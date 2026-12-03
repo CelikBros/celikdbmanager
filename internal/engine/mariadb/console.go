@@ -1,0 +1,568 @@
+package mariadb
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// console is one connection of the person's own, taken out of the session's
+// pool for good and closed, never given back, when the console ends: the
+// person's variables, settings, temporary tables and locks die with it.
+// Statements are sent one at a time, exactly as written, with the text
+// protocol ("COM_QUERY", client/server protocol); the library has
+// multi-statements off, so the server refuses a text with two statements.
+//
+// Every statement of this engine that changes structure commits an open
+// transaction first ("Implicit Commits", MariaDB; "Statements That Cause an
+// Implicit Commit", MySQL). Nothing here depends on it yet; InTransaction
+// reports what the server says after each statement.
+type console struct {
+	s *session
+	p *pinned
+
+	// run guards the connection: one statement at a time.
+	run sync.Mutex
+
+	mu      sync.Mutex
+	id      uint64
+	mode    mode
+	inTx    bool
+	closed  bool
+	broken  bool
+	current *outcome
+	// serverLimit is the engine's own time limit last set on the
+	// connection; zero is none.
+	serverLimit time.Duration
+}
+
+func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
+	if len(scope) > 1 {
+		return nil, notFound("there is no container inside the database %s", scope[0])
+	}
+	p, err := s.pin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := &console{s: s, p: p, id: p.id, mode: modeOf("")}
+	fail := func(err error) (engine.Console, error) {
+		c.discard()
+		return nil, err
+	}
+	if len(scope) == 1 {
+		// USE makes the database the default for unqualified names
+		// ("USE", both manuals). An unknown database is ER_BAD_DB_ERROR.
+		if err := p.each(ctx, "USE "+quote(scope[0]), nil, ignoreRows); err != nil {
+			return fail(err)
+		}
+	}
+	if _, _, err := c.refresh(ctx, engine.EffectSession, ""); err != nil {
+		return fail(err)
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return fail(errSessionClosed)
+	}
+	s.consoles[c] = struct{}{}
+	s.mu.Unlock()
+	return c, nil
+}
+
+func ignoreRows(*sql.Rows) error { return nil }
+
+// discard closes the console's connection without giving it back to the pool.
+func (c *console) discard() {
+	c.s.forget(c.p.conn)
+	// A function given to Raw that answers driver.ErrBadConn makes the pool
+	// close the connection instead of keeping it ("Conn.Raw", database/sql).
+	_ = c.p.conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = c.p.conn.Close()
+}
+
+func (c *console) Split(script string) ([]engine.Statement, error) {
+	c.mu.Lock()
+	m := c.mode
+	c.mu.Unlock()
+	return split(script, m), nil
+}
+
+func (c *console) InTransaction() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inTx
+}
+
+// refresh asks the server, after a statement, what the statement left behind:
+// the rows it changed, its warnings, the connection's sql_mode (a statement may
+// have changed it, and Split reads by it) and whether a transaction is open.
+//
+// MariaDB says the last in @@in_transaction ("Server System Variables",
+// in_transaction): 1 after BEGIN, 0 after COMMIT or ROLLBACK, and 1 once a
+// statement under autocommit=0 has touched a table (checked on the lab's 11.8).
+// MySQL has no such variable, and the library does not expose the server's
+// "in transaction" status flag; for MySQL the console keeps its own account,
+// which errs towards "open": see account.
+//
+// Reading these is a statement of its own, so afterwards ROW_COUNT() and
+// FOUND_ROWS() describe it and not the person's statement. The list of warnings
+// survives it: a SELECT that reads no table does not clear it (checked on the
+// lab's 11.8).
+func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
+	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@in_transaction"
+	if !c.s.mariadb {
+		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@autocommit"
+	}
+	var (
+		affected, warnings, flag int64
+		sqlMode                  string
+	)
+	read := func() error {
+		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &flag)
+		return err
+	}
+	err := read()
+	if isNumber(err, errQueryInterrupted) {
+		// A kill meant for the statement before arrived after it ended.
+		err = read()
+	}
+	if err != nil {
+		return -1, nil, err
+	}
+	var messages []string
+	if warnings > 0 {
+		err = c.p.each(ctx, "SHOW WARNINGS", nil, func(rows *sql.Rows) error {
+			var level, message string
+			var code int64
+			if err := rows.Scan(&level, &code, &message); err != nil {
+				return err
+			}
+			messages = append(messages, fmt.Sprintf("%s %d: %s", level, code, message))
+			return nil
+		})
+		if err != nil {
+			return -1, nil, err
+		}
+		// A statement that reads no table and raises no warning leaves the
+		// list of the statement before it in place (checked on the lab's
+		// 11.8). A query over a derived table empties it, so that the next
+		// statement's warnings are its own.
+		if err := c.p.each(ctx, "SELECT 1 FROM (SELECT 1) AS cleared", nil, ignoreRows); err != nil {
+			return -1, nil, err
+		}
+	}
+	c.mu.Lock()
+	c.mode = modeOf(sqlMode)
+	if c.s.mariadb {
+		c.inTx = flag != 0
+	} else {
+		c.inTx = c.account(effect, text, flag == 0)
+	}
+	c.mu.Unlock()
+	return affected, messages, nil
+}
+
+// account is MySQL's transaction state as the console can know it without the
+// server's word (untested: the lab has no MySQL). COMMIT and ROLLBACK end a
+// transaction; everything that may open one, or that the console cannot tell
+// about, counts as opening one, and with autocommit off any statement may. A
+// structure change commits implicitly but is not counted as ending one, so the
+// account may say "open" too long, never "closed" too early.
+func (c *console) account(effect engine.Effect, text string, autocommitOff bool) bool {
+	words := strings.Fields(strings.ToUpper(text))
+	if effect == engine.EffectTransaction && len(words) > 0 && (words[0] == "COMMIT" || words[0] == "ROLLBACK") {
+		for _, w := range words {
+			if w == "TO" {
+				return true
+			}
+		}
+		return false
+	}
+	return c.inTx || autocommitOff || effect == engine.EffectTransaction || effect == engine.EffectUnknown
+}
+
+func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
+	c.run.Lock()
+	c.mu.Lock()
+	gone := c.closed || c.broken
+	idle := !c.inTx
+	c.mu.Unlock()
+	if gone {
+		c.run.Unlock()
+		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+	}
+	ctx, cancel := withLimit(ctx, limits)
+
+	// The engine's own time limit stands behind the tool's, a little later,
+	// for the case that the tool cannot reach the server to stop the
+	// statement. MariaDB's max_statement_time is in seconds and ends any
+	// statement; MySQL's max_execution_time is in milliseconds and ends
+	// SELECT only. It is a setting of the connection, not of the
+	// transaction, so it may be set inside one. A value the person set
+	// themselves is replaced before their next statement.
+	want := time.Duration(0)
+	if limits.Timeout > 0 {
+		want = limits.Timeout + 2*time.Second
+	}
+	if want != c.serverLimit {
+		set := "SET SESSION max_statement_time = " + strconv.FormatFloat(want.Seconds(), 'f', 3, 64)
+		if !c.s.mariadb {
+			set = "SET SESSION max_execution_time = " + strconv.FormatInt(want.Milliseconds(), 10)
+		}
+		if err := c.p.each(ctx, set, nil, ignoreRows); err != nil {
+			err = c.s.wrap(ctx, err)
+			cancel()
+			c.run.Unlock()
+			return nil, err
+		}
+		c.serverLimit = want
+	}
+
+	o := &outcome{c: c, ctx: ctx, cancel: cancel, limits: limits, stmt: stmt, affected: -1}
+	// Only a statement that reads, outside a transaction, is stopped at the
+	// row limit, with KILL QUERY. Anything else is read to its end and the
+	// rows past the limit are thrown away: stopping it would undo what it did,
+	// or leave it half done in a table that cannot roll back, and inside a
+	// transaction a stopped statement would leave the person's transaction
+	// in a state they did not ask for. A read that calls a stored function
+	// which writes is still classed a read; stopping it undoes those writes
+	// as stopping it at its time limit would.
+	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
+	lib, g := c.s.watch(ctx, c.id)
+	o.g = g
+	c.mu.Lock()
+	c.current = o
+	c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, o.finish(err)
+	}
+	rows, err := c.p.conn.QueryContext(lib, stmt.Text)
+	if err != nil {
+		return nil, o.finish(err)
+	}
+	o.rows = rows
+	return o, nil
+}
+
+func (c *console) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	current := c.current
+	c.mu.Unlock()
+
+	c.s.mu.Lock()
+	delete(c.s.consoles, c)
+	c.s.mu.Unlock()
+
+	// A statement still running is stopped, so that closing does not wait
+	// for it. If its outcome is not closed within five seconds, the
+	// connection is given up under it.
+	locked := c.run.TryLock()
+	if !locked {
+		_ = c.s.kill(c.id)
+		for deadline := time.Now().Add(5 * time.Second); !locked && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+			locked = c.run.TryLock()
+		}
+		if !locked && current != nil {
+			current.g.hard()
+		}
+	}
+	if locked {
+		defer c.run.Unlock()
+		// The server rolls back what a connection leaves open when it
+		// ends, but only once it notices; the rollback is asked for here so
+		// that it has happened when Close returns.
+		if c.InTransaction() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.p.each(ctx, "ROLLBACK", nil, ignoreRows)
+			cancel()
+		}
+	}
+	c.discard()
+	return nil
+}
+
+// outcome is what one statement produced.
+type outcome struct {
+	c      *console
+	ctx    context.Context
+	cancel context.CancelFunc
+	limits engine.Limits
+	stmt   engine.Statement
+	g      *guard
+	rows   *sql.Rows
+	// current is the result being read.
+	current     *consoleRows
+	started     bool
+	stopAtLimit bool
+	stopped     bool // the driver itself stopped the statement at the row limit
+	done        bool
+	err         error
+	affected    int64
+	messages    []string
+}
+
+// finish ends the statement: reads what is left of it, classes its error while
+// the request's context still says why it ended, gives the context up, asks the
+// server what the statement left behind, and frees the connection.
+func (o *outcome) finish(err error) error {
+	if o.done {
+		return o.err
+	}
+	o.done = true
+	if o.rows != nil {
+		if cerr := o.rows.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			err = o.rows.Err()
+		}
+	}
+	if o.stopped && isNumber(err, errQueryInterrupted) {
+		err = nil
+	}
+	if err == nil && o.g.killed.Load() {
+		// The request ended while the statement ran; what came back may be
+		// incomplete (MySQL answers a killed SLEEP() with a row).
+		err = o.ctx.Err()
+	}
+	if err != nil {
+		err = o.c.s.wrap(o.ctx, err)
+	}
+	o.g.end()
+	o.cancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	affected, messages, rerr := o.c.refresh(ctx, o.stmt.Effect, o.stmt.Text)
+	cancel()
+	o.c.mu.Lock()
+	if rerr != nil {
+		// The connection did not answer: it is gone, and with it any
+		// transaction it held.
+		o.c.broken = true
+		o.c.inTx = false
+		if err == nil {
+			err = o.c.s.wrap(nil, rerr)
+		}
+	}
+	o.c.current = nil
+	o.c.mu.Unlock()
+	o.affected, o.messages = affected, messages
+	o.err = err
+	o.c.run.Unlock()
+	return err
+}
+
+func (o *outcome) Next(context.Context) (engine.Result, error) {
+	if o.done {
+		if len(o.messages) > 0 && o.started {
+			// The warnings of a statement that returned rows arrive after
+			// its rows: they come as a last result of their own.
+			m := o.messages
+			o.messages = nil
+			return engine.Result{Affected: -1, Messages: m}, nil
+		}
+		return engine.Result{}, io.EOF
+	}
+	if o.current != nil {
+		o.current.Close()
+		if err := o.current.err; err != nil {
+			return engine.Result{}, o.finish(err)
+		}
+		o.current = nil
+		if o.stopped {
+			// The statement was stopped at the row limit: it has no more
+			// results.
+			if err := o.finish(nil); err != nil {
+				return engine.Result{}, err
+			}
+			return o.Next(context.Background())
+		}
+		if !o.rows.NextResultSet() {
+			if err := o.finish(nil); err != nil {
+				return engine.Result{}, err
+			}
+			return o.Next(context.Background())
+		}
+	}
+	first := !o.started
+	o.started = true
+	types, err := o.rows.ColumnTypes()
+	if err != nil {
+		return engine.Result{}, o.finish(err)
+	}
+	if len(types) == 0 && first {
+		// The statement returned no rows and has ended.
+		if err := o.finish(nil); err != nil {
+			return engine.Result{}, err
+		}
+		o.started = false
+		r := engine.Result{Affected: o.affected, Messages: o.messages}
+		o.messages = nil
+		return r, nil
+	}
+	columns := make([]engine.Column, len(types))
+	binary := make([]bool, len(types))
+	for i, t := range types {
+		name := strings.ToLower(t.DatabaseTypeName())
+		nullable, ok := t.Nullable()
+		columns[i] = engine.Column{Name: t.Name(), Type: name, Class: resultClass(name), Nullable: nullable || !ok}
+		binary[i] = columns[i].Class == engine.ClassBinary || name == "bit" || name == "geometry" || name == "vector"
+	}
+	maxRows, maxCell := o.limits.MaxRows, o.limits.MaxCellBytes
+	if maxRows <= 0 {
+		maxRows = 1000
+	}
+	if maxCell <= 0 {
+		maxCell = 1 << 20
+	}
+	o.current = &consoleRows{o: o, columns: columns, binary: binary, maxRows: maxRows, maxCell: maxCell}
+	return engine.Result{Rows: o.current, Affected: -1}, nil
+}
+
+// resultClass picks the cell for a result column from the type the protocol
+// names (the library spells it in upper case, with UNSIGNED in front).
+func resultClass(name string) engine.TypeClass {
+	name = strings.TrimPrefix(name, "unsigned ")
+	switch name {
+	case "char", "varchar", "tinytext", "text", "mediumtext", "longtext":
+		return engine.ClassText
+	}
+	return classOf(name)
+}
+
+func (o *outcome) Close() error {
+	if o.current != nil {
+		o.current.Close()
+		o.current = nil
+	}
+	return o.finish(nil)
+}
+
+// consoleRows are the rows of one result of a statement.
+type consoleRows struct {
+	o       *outcome
+	columns []engine.Column
+	binary  []bool
+	maxRows int
+	maxCell int
+	count   int
+	more    bool
+	closed  bool
+	current []engine.Value
+	err     error
+}
+
+func (r *consoleRows) Columns() []engine.Column { return r.columns }
+func (r *consoleRows) Row() []engine.Value      { return r.current }
+func (r *consoleRows) More() bool               { return r.more }
+func (r *consoleRows) Err() error               { return r.err }
+
+func (r *consoleRows) Next(context.Context) bool {
+	if r.closed || r.more || r.err != nil {
+		return false
+	}
+	o := r.o
+	if !o.rows.Next() {
+		r.closed = true
+		if err := o.rows.Err(); err != nil && !(o.stopped && isNumber(err, errQueryInterrupted)) {
+			r.err = o.c.s.wrap(o.ctx, err)
+		}
+		return false
+	}
+	if r.count == r.maxRows {
+		r.cut()
+		return false
+	}
+	r.count++
+	raw := make([]any, len(r.columns))
+	targets := make([]any, len(r.columns))
+	for i := range raw {
+		targets[i] = &raw[i]
+	}
+	if err := o.rows.Scan(targets...); err != nil {
+		r.err = o.c.s.wrap(o.ctx, err)
+		return false
+	}
+	r.current = make([]engine.Value, len(raw))
+	for i, v := range raw {
+		full, ok := textOf(v)
+		switch {
+		case !ok:
+			r.current[i] = engine.Value{Null: true}
+		case r.binary[i]:
+			r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
+		default:
+			text := cut(full, r.maxCell)
+			r.current[i] = engine.Value{Text: text, Size: int64(len(full)), Truncated: len(text) < len(full)}
+		}
+	}
+	return true
+}
+
+// textOf turns a value of the text protocol back into its text. The engine
+// sends every value as text and NULL as nothing; an empty text stays an empty,
+// not a missing, value. The library parses integer and floating-point columns
+// into Go numbers on the way. An integer is written back with every digit (a
+// ZEROFILL column's leading zeros are lost); a FLOAT or DOUBLE is written back
+// as the shortest text that reads as the same number, which keeps every digit
+// the value has but may be spelled differently from the engine's own text (an
+// exponent written "1e+20").
+func textOf(v any) (string, bool) {
+	switch x := v.(type) {
+	case nil:
+		return "", false
+	case []byte:
+		return string(x), true
+	case string:
+		return x, true
+	case int64:
+		return strconv.FormatInt(x, 10), true
+	case uint64:
+		return strconv.FormatUint(x, 10), true
+	case float32:
+		return strconv.FormatFloat(float64(x), 'g', -1, 32), true
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64), true
+	}
+	return fmt.Sprint(v), true
+}
+
+// cut marks the result as cut at the row limit and, where the statement may be
+// stopped, stops it on the server: the rows past the limit then never travel.
+func (r *consoleRows) cut() {
+	r.more = true
+	r.closed = true
+	if r.o.stopAtLimit && !r.o.stopped {
+		r.o.stopped = true
+		_ = r.o.c.s.kill(r.o.c.id)
+	}
+}
+
+func (r *consoleRows) Close() error {
+	if !r.closed && !r.more && r.err == nil {
+		// Whether rows the caller did not read were there is learnt from
+		// one more row.
+		if r.o.rows.Next() {
+			r.cut()
+		} else if err := r.o.rows.Err(); err != nil && !(r.o.stopped && isNumber(err, errQueryInterrupted)) {
+			r.err = r.o.c.s.wrap(r.o.ctx, err)
+		}
+	}
+	r.closed = true
+	return r.err
+}

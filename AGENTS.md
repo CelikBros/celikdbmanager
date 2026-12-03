@@ -19,6 +19,8 @@ The owner's word always comes first.
   against that: it must work behind the panel on an address of its own, sign in by a ticket
   the panel hands over, and store no password there.
 - First engines: MariaDB / MySQL and PostgreSQL, then SQLite as the third.
+- 2026-12-03: proving a driver on one version of its engine is enough for now, on Debian or
+  Ubuntu with the system's own packages. Other versions and other Linux systems come later.
 - Nothing of this tool enters CelikPanel before CelikPanel's first beta. The panel's side
   is separate work in CelikPanel's own repository.
 - 2026-12-03: there is always a free version, and the tool is free now. A paid edition

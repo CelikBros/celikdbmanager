@@ -1,0 +1,912 @@
+// Package conformance is the suite every driver must pass, run against a real
+// engine. A driver's own test builds a Harness (how to sign in to the test
+// engine, how to make the fixture in that engine's own SQL) and calls Run.
+//
+// The suite is written against the contract only. It has one group of checks
+// per shared feature, and grows with the list of shared features.
+package conformance
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// The fixture every harness builds, inside one container of its own:
+//
+//	people       id integer key; name text; note text, may be NULL
+//	             (1,'Ada',''), (2,'Grace',NULL), (3,'Linus','kernel'),
+//	             (4,'Ünsal','100%_sure'), (5,'O'Brien','quote')
+//	people_view  a view: id and name of people
+//	series       n integer key, 1 to 250; label text, 'row-001' to 'row-250'
+//	nokey        a integer, b integer, no key of any kind; two rows (1,1)
+//	kinds        id integer key, one row:
+//	             big    64-bit integer    9223372036854775807
+//	             exact  decimal(38,9)     12345678901234567890.123456789
+//	             long   text              LongLength times the letter x
+//	             bytes  binary            the three bytes 00 ff 10
+//	             day    date              2024-02-29
+//	             stamp  date and time     2024-02-29 13:14:15, without zone
+//	OddTable     one column, OddColumn, an integer key; one row (7)
+const (
+	OddTable   = "Odd \"Ta`ble\" ığ"
+	OddColumn  = "Odd \"Co`l\" ş"
+	LongLength = 100000
+	Big        = "9223372036854775807"
+	Exact      = "12345678901234567890.123456789"
+)
+
+// Login is one way to sign in to the test engine.
+type Login struct {
+	Target  engine.Target
+	Secrets engine.Secrets
+}
+
+// Harness is what a driver's test gives the suite.
+type Harness struct {
+	Driver engine.Driver
+	// Login is a user who may build the fixture.
+	Login Login
+	// Plain is a user with no right on the fixture.
+	Plain Login
+	// Unreachable is a target nobody listens on.
+	Unreachable engine.Target
+	// Prepare builds the fixture, replacing an older one, and returns the
+	// container it is in.
+	Prepare func(t *testing.T, s engine.Session) engine.Path
+	// Sleep returns a statement that runs for about that many seconds and
+	// then returns one row.
+	Sleep func(seconds int) string
+}
+
+// Limits are the limits the suite works under where a check is not about them.
+var Limits = engine.Limits{Timeout: 30 * time.Second, MaxRows: 1000, MaxCellBytes: 4096}
+
+// Exec runs statements in a console and fails the test on the first error. A
+// harness uses it to build its fixture.
+func Exec(t *testing.T, c engine.Console, statements ...string) {
+	t.Helper()
+	for _, text := range statements {
+		if _, err := run(c, context.Background(), text, Limits); err != nil {
+			t.Fatalf("fixture statement failed: %v\n%s", err, text)
+		}
+	}
+}
+
+// Run runs the whole suite.
+func Run(t *testing.T, h Harness) {
+	var reg engine.Registry
+	if err := reg.Register(h.Driver); err != nil {
+		t.Fatalf("the driver is refused at registration: %v", err)
+	}
+
+	ctx := context.Background()
+	s, err := h.Driver.Open(ctx, h.Login.Target, h.Login.Secrets)
+	if err != nil {
+		t.Fatalf("sign-in to the test engine failed: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	scope := h.Prepare(t, s)
+	if len(scope) != len(h.Driver.Hierarchy()) {
+		t.Fatalf("the fixture's path %q does not have one name per level of the hierarchy", scope)
+	}
+
+	t.Run("SignIn", func(t *testing.T) { signIn(t, h, s) })
+	t.Run("Tree", func(t *testing.T) { tree(t, h, s, scope) })
+	t.Run("Describe", func(t *testing.T) { describe(t, s, scope) })
+	t.Run("Read", func(t *testing.T) { read(t, s, scope) })
+	t.Run("Count", func(t *testing.T) { count(t, s, scope) })
+	t.Run("Console", func(t *testing.T) { console(t, h, s, scope) })
+	t.Run("Limits", func(t *testing.T) { limits(t, h, s, scope) })
+	t.Run("Activity", func(t *testing.T) { activity(t, h, s, scope) })
+	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
+}
+
+func signIn(t *testing.T, h Harness, s engine.Session) {
+	server := s.Server()
+	if server.Product == "" || server.Version == "" || server.User == "" {
+		t.Errorf("the session does not say what it is connected to: %+v", server)
+	}
+	set := s.Features()
+	if err := set.Narrows(h.Driver); err != nil {
+		t.Error(err)
+	}
+	for _, f := range engine.Features() {
+		if f.Class == engine.Common && !set.Has(f.ID) {
+			t.Errorf("the session does not offer %q, which every engine must have", f.ID)
+		}
+	}
+
+	t.Run("a wrong password is refused without being repeated", func(t *testing.T) {
+		wrong := make(engine.Secrets)
+		var values []string
+		for key, secret := range h.Login.Secrets {
+			value := "wrong-" + fmt.Sprint(time.Now().UnixNano())
+			wrong[key] = engine.NewSecret(value)
+			values = append(values, value, secret.Reveal())
+		}
+		bad, err := h.Driver.Open(context.Background(), h.Login.Target, wrong)
+		if err == nil {
+			_ = bad.Close()
+			t.Fatal("a wrong password signed in")
+		}
+		if code := engine.CodeOf(err); code != engine.CodeSignIn {
+			t.Errorf("code %q, want %q: %v", code, engine.CodeSignIn, err)
+		}
+		for _, value := range values {
+			if value != "" && strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), value) {
+				t.Fatal("the error carries a password")
+			}
+		}
+	})
+
+	t.Run("an address nobody listens on is unreachable", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		bad, err := h.Driver.Open(ctx, h.Unreachable, h.Login.Secrets)
+		if err == nil {
+			_ = bad.Close()
+			t.Fatal("signed in where nobody listens")
+		}
+		if code := engine.CodeOf(err); code != engine.CodeUnreachable {
+			t.Errorf("code %q, want %q: %v", code, engine.CodeUnreachable, err)
+		}
+	})
+}
+
+func tree(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+	for i, level := range h.Driver.Hierarchy() {
+		objects, err := s.List(ctx, scope[:i])
+		if err != nil {
+			t.Fatalf("listing %q: %v", scope[:i], err)
+		}
+		found := false
+		for _, o := range objects {
+			if o.Ref.Name == scope[i] && o.Ref.Kind == level.Kind {
+				found = true
+				if !o.Container {
+					t.Errorf("%q is listed but cannot be opened", scope[i])
+				}
+				if strings.Join(o.Ref.Path, "\x00") != strings.Join(scope[:i], "\x00") {
+					t.Errorf("%q is listed under the path %q, want %q", scope[i], o.Ref.Path, scope[:i])
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("level %d: %q is not listed as a %s", i, scope[i], level.Kind)
+		}
+	}
+
+	objects, err := s.List(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make(map[string]engine.Kind)
+	for _, o := range objects {
+		kinds[o.Ref.Name] = o.Ref.Kind
+		if o.Container {
+			t.Errorf("%q inside the innermost container is listed as a container", o.Ref.Name)
+		}
+	}
+	for _, name := range []string{"people", "series", "nokey", "kinds", OddTable} {
+		if kinds[name] != engine.KindTable {
+			t.Errorf("table %q is listed as %q", name, kinds[name])
+		}
+	}
+	if kinds["people_view"] != engine.KindView {
+		t.Errorf("view people_view is listed as %q", kinds["people_view"])
+	}
+
+	views, err := s.List(ctx, scope, engine.KindView)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(views) != 1 || views[0].Ref.Name != "people_view" {
+		t.Errorf("asking for views only returned %+v", views)
+	}
+
+	missing := append(append(engine.Path{}, scope[:len(scope)-1]...), "no such container")
+	if len(scope) > 0 {
+		if _, err := s.List(ctx, missing); engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("listing a container that does not exist: %v, want code %q", err, engine.CodeNotFound)
+		}
+	}
+}
+
+func table(scope engine.Path, name string) engine.Ref {
+	return engine.Ref{Path: scope, Kind: engine.KindTable, Name: name}
+}
+
+func describe(t *testing.T, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+
+	people, err := s.Describe(ctx, table(scope, "people"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, c := range people.Columns {
+		names = append(names, c.Name)
+		if c.Type == "" {
+			t.Errorf("column %q has no type", c.Name)
+		}
+	}
+	if strings.Join(names, ",") != "id,name,note" {
+		t.Fatalf("columns of people: %v", names)
+	}
+	if strings.Join(people.Key, ",") != "id" {
+		t.Errorf("key of people: %v", people.Key)
+	}
+	if people.Columns[0].Nullable || !people.Columns[2].Nullable {
+		t.Errorf("nullable: id %v, note %v", people.Columns[0].Nullable, people.Columns[2].Nullable)
+	}
+	if people.Columns[0].Class != engine.ClassInteger || people.Columns[1].Class != engine.ClassText {
+		t.Errorf("classes of id and name: %v %v", people.Columns[0].Class, people.Columns[1].Class)
+	}
+
+	nokey, err := s.Describe(ctx, table(scope, "nokey"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nokey.Key) != 0 {
+		t.Errorf("a table without a key has the key %v", nokey.Key)
+	}
+
+	odd, err := s.Describe(ctx, table(scope, OddTable))
+	if err != nil {
+		t.Fatalf("describing the oddly named table: %v", err)
+	}
+	if len(odd.Columns) != 1 || odd.Columns[0].Name != OddColumn || strings.Join(odd.Key, ",") != OddColumn {
+		t.Errorf("the oddly named table: columns %+v key %v", odd.Columns, odd.Key)
+	}
+
+	kinds, err := s.Describe(ctx, table(scope, "kinds"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]engine.TypeClass{
+		"big": engine.ClassInteger, "exact": engine.ClassDecimal, "long": engine.ClassText,
+		"bytes": engine.ClassBinary, "day": engine.ClassDate, "stamp": engine.ClassDateTime,
+	}
+	for _, c := range kinds.Columns {
+		if class, ok := want[c.Name]; ok && c.Class != class {
+			t.Errorf("column %q (%s) has class %v, want %v", c.Name, c.Type, c.Class, class)
+		}
+	}
+
+	view, err := s.Describe(ctx, engine.Ref{Path: scope, Kind: engine.KindView, Name: "people_view"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Columns) != 2 {
+		t.Errorf("columns of the view: %+v", view.Columns)
+	}
+
+	if _, err := s.Describe(ctx, table(scope, "no such table")); engine.CodeOf(err) != engine.CodeNotFound {
+		t.Errorf("describing a table that does not exist: %v, want code %q", err, engine.CodeNotFound)
+	}
+}
+
+// all reads a request to its end.
+func all(t *testing.T, s engine.Session, req engine.ReadRequest) ([]engine.Column, [][]engine.Value, bool) {
+	t.Helper()
+	if req.Limits == (engine.Limits{}) {
+		req.Limits = Limits
+	}
+	rows, err := s.Read(context.Background(), req)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	defer rows.Close()
+	return drain(t, rows)
+}
+
+func drain(t *testing.T, rows engine.Rows) ([]engine.Column, [][]engine.Value, bool) {
+	t.Helper()
+	var out [][]engine.Value
+	for rows.Next(context.Background()) {
+		out = append(out, append([]engine.Value(nil), rows.Row()...))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading rows: %v", err)
+	}
+	return rows.Columns(), out, rows.More()
+}
+
+// firsts returns the first cell of each row, joined.
+func firsts(rows [][]engine.Value) string {
+	var cells []string
+	for _, r := range rows {
+		cells = append(cells, r[0].Text)
+	}
+	return strings.Join(cells, ",")
+}
+
+func read(t *testing.T, s engine.Session, scope engine.Path) {
+	byID := []engine.Order{{Column: "id"}}
+
+	t.Run("NULL and empty stay different", func(t *testing.T) {
+		cols, rows, more := all(t, s, engine.ReadRequest{Relation: table(scope, "people"), Sort: byID})
+		if len(cols) != 3 || len(rows) != 5 || more {
+			t.Fatalf("people: %d columns, %d rows, more %v", len(cols), len(rows), more)
+		}
+		if empty := rows[0][2]; empty.Null || empty.Text != "" {
+			t.Errorf("the empty note reads as %+v", empty)
+		}
+		if null := rows[1][2]; !null.Null || null.Text != "" {
+			t.Errorf("the NULL note reads as %+v", null)
+		}
+		if rows[3][1].Text != "Ünsal" || rows[4][1].Text != "O'Brien" {
+			t.Errorf("names read as %q and %q", rows[3][1].Text, rows[4][1].Text)
+		}
+	})
+
+	t.Run("filters", func(t *testing.T) {
+		cases := []struct {
+			column string
+			op     engine.Operator
+			value  string
+			want   string
+		}{
+			{"name", engine.OpEqual, "Ada", "1"},
+			{"name", engine.OpEqual, "x' OR '1'='1", ""},
+			{"id", engine.OpNotEqual, "1", "2,3,4,5"},
+			{"id", engine.OpLess, "2", "1"},
+			{"id", engine.OpLessOrEqual, "2", "1,2"},
+			{"id", engine.OpGreater, "3", "4,5"},
+			{"id", engine.OpGreaterOrEqual, "4", "4,5"},
+			{"note", engine.OpIsNull, "", "2"},
+			{"note", engine.OpIsNotNull, "", "1,3,4,5"},
+			{"note", engine.OpEqual, "", "1"},
+			{"note", engine.OpContains, "%_", "4"},
+			{"note", engine.OpContains, "ern", "3"},
+			{"name", engine.OpStartsWith, "O'", "5"},
+			{"name", engine.OpStartsWith, "Ü", "4"},
+			{"id", engine.OpContains, "5", "5"},
+		}
+		for _, c := range cases {
+			_, rows, _ := all(t, s, engine.ReadRequest{
+				Relation: table(scope, "people"),
+				Filter:   []engine.Condition{{Column: c.column, Op: c.op, Value: c.value}},
+				Sort:     byID,
+			})
+			if got := firsts(rows); got != c.want {
+				t.Errorf("%s op %d %q: rows %q, want %q", c.column, c.op, c.value, got, c.want)
+			}
+		}
+
+		_, rows, _ := all(t, s, engine.ReadRequest{
+			Relation: table(scope, "people"),
+			Filter: []engine.Condition{
+				{Column: "id", Op: engine.OpGreater, Value: "1"},
+				{Column: "note", Op: engine.OpIsNotNull},
+			},
+			Sort: byID,
+		})
+		if got := firsts(rows); got != "3,4,5" {
+			t.Errorf("two conditions: rows %q, want 3,4,5", got)
+		}
+	})
+
+	t.Run("a column that does not exist is refused", func(t *testing.T) {
+		for _, req := range []engine.ReadRequest{
+			{Filter: []engine.Condition{{Column: "nope", Op: engine.OpEqual, Value: "1"}}},
+			{Sort: []engine.Order{{Column: "nope"}}},
+			{Columns: []string{"nope"}},
+		} {
+			req.Relation = table(scope, "people")
+			req.Limits = Limits
+			rows, err := s.Read(context.Background(), req)
+			if err == nil {
+				_ = rows.Close()
+				t.Fatal("a read naming a missing column succeeded")
+			}
+			if engine.CodeOf(err) != engine.CodeNotFound {
+				t.Errorf("code %q, want %q: %v", engine.CodeOf(err), engine.CodeNotFound, err)
+			}
+		}
+	})
+
+	t.Run("pages, order and the row limit", func(t *testing.T) {
+		limits := Limits
+		limits.MaxRows = 100
+		series := table(scope, "series")
+
+		_, rows, more := all(t, s, engine.ReadRequest{Relation: series, Sort: []engine.Order{{Column: "n"}}, Limits: limits})
+		if len(rows) != 100 || !more || rows[0][0].Text != "1" || rows[99][0].Text != "100" {
+			t.Errorf("first page: %d rows, more %v", len(rows), more)
+		}
+		_, rows, more = all(t, s, engine.ReadRequest{Relation: series, Sort: []engine.Order{{Column: "n"}}, Offset: 200, Limits: limits})
+		if len(rows) != 50 || more || rows[0][0].Text != "201" || rows[49][0].Text != "250" {
+			t.Errorf("last page: %d rows, more %v", len(rows), more)
+		}
+		_, rows, _ = all(t, s, engine.ReadRequest{Relation: series, Sort: []engine.Order{{Column: "label", Descending: true}}, Limits: limits})
+		if len(rows) != 100 || rows[0][0].Text != "250" || rows[0][1].Text != "row-250" {
+			t.Errorf("descending by label starts with %+v", rows[0])
+		}
+		cols, rows, _ := all(t, s, engine.ReadRequest{Relation: series, Columns: []string{"label"}, Sort: []engine.Order{{Column: "n"}}, Limits: limits})
+		if len(cols) != 1 || cols[0].Name != "label" || rows[0][0].Text != "row-001" {
+			t.Errorf("one chosen column: %+v, first %+v", cols, rows[0])
+		}
+		_, rows, _ = all(t, s, engine.ReadRequest{
+			Relation: series,
+			Filter:   []engine.Condition{{Column: "n", Op: engine.OpContains, Value: "25"}},
+			Sort:     []engine.Order{{Column: "n"}},
+		})
+		if got := firsts(rows); got != "25,125,225,250" {
+			t.Errorf("a number containing 25: %q", got)
+		}
+	})
+
+	t.Run("numbers keep every digit, long values are cut and marked", func(t *testing.T) {
+		cols, rows, _ := all(t, s, engine.ReadRequest{Relation: table(scope, "kinds")})
+		if len(rows) != 1 {
+			t.Fatalf("kinds has %d rows", len(rows))
+		}
+		cell := make(map[string]engine.Value)
+		for i, c := range cols {
+			cell[c.Name] = rows[0][i]
+		}
+		if cell["big"].Text != Big {
+			t.Errorf("big reads as %q", cell["big"].Text)
+		}
+		if cell["exact"].Text != Exact {
+			t.Errorf("exact reads as %q", cell["exact"].Text)
+		}
+		long := cell["long"]
+		if !long.Truncated || long.Size != LongLength || long.Text != strings.Repeat("x", Limits.MaxCellBytes) {
+			t.Errorf("long: truncated %v, size %d, %d bytes of text", long.Truncated, long.Size, len(long.Text))
+		}
+		bytes := cell["bytes"]
+		if !bytes.Binary || bytes.Size != 3 || bytes.Null {
+			t.Errorf("bytes: %+v", bytes)
+		}
+		if !strings.HasPrefix(cell["day"].Text, "2024-02-29") || !strings.HasPrefix(cell["stamp"].Text, "2024-02-29 13:14:15") {
+			t.Errorf("day %q, stamp %q", cell["day"].Text, cell["stamp"].Text)
+		}
+		if cell["big"].Truncated || cell["big"].Size != int64(len(Big)) {
+			t.Errorf("big: %+v", cell["big"])
+		}
+	})
+
+	t.Run("odd names survive", func(t *testing.T) {
+		cols, rows, _ := all(t, s, engine.ReadRequest{
+			Relation: table(scope, OddTable),
+			Filter:   []engine.Condition{{Column: OddColumn, Op: engine.OpEqual, Value: "7"}},
+			Sort:     []engine.Order{{Column: OddColumn}},
+		})
+		if len(cols) != 1 || cols[0].Name != OddColumn || firsts(rows) != "7" {
+			t.Errorf("the oddly named table reads as %+v %q", cols, firsts(rows))
+		}
+	})
+
+	t.Run("a view and a table without a key are read like any table", func(t *testing.T) {
+		_, rows, _ := all(t, s, engine.ReadRequest{
+			Relation: engine.Ref{Path: scope, Kind: engine.KindView, Name: "people_view"}, Sort: byID,
+		})
+		if firsts(rows) != "1,2,3,4,5" {
+			t.Errorf("the view reads as %q", firsts(rows))
+		}
+		_, rows, _ = all(t, s, engine.ReadRequest{Relation: table(scope, "nokey")})
+		if len(rows) != 2 {
+			t.Errorf("the table without a key has %d rows", len(rows))
+		}
+	})
+}
+
+func count(t *testing.T, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+	series := table(scope, "series")
+
+	c, err := s.Count(ctx, engine.CountRequest{Relation: series, Limits: Limits})
+	if err != nil || c.Rows != 250 || c.Estimated {
+		t.Errorf("count of series: %+v %v", c, err)
+	}
+	c, err = s.Count(ctx, engine.CountRequest{
+		Relation: series, Limits: Limits,
+		Filter: []engine.Condition{{Column: "n", Op: engine.OpGreater, Value: "200"}},
+	})
+	if err != nil || c.Rows != 50 || c.Estimated {
+		t.Errorf("filtered count: %+v %v", c, err)
+	}
+	// With a filter the answer is always a real count, whatever was asked.
+	c, err = s.Count(ctx, engine.CountRequest{
+		Relation: series, Limits: Limits, Estimate: true,
+		Filter: []engine.Condition{{Column: "n", Op: engine.OpGreater, Value: "200"}},
+	})
+	if err != nil || c.Rows != 50 || c.Estimated {
+		t.Errorf("an estimate asked with a filter: %+v %v", c, err)
+	}
+	c, err = s.Count(ctx, engine.CountRequest{Relation: series, Limits: Limits, Estimate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Estimated && !s.Features().Has(engine.DataCountEstimate) {
+		t.Error("the session estimates without offering estimates")
+	}
+	if !c.Estimated && c.Rows != 250 {
+		t.Errorf("a count that is not an estimate says %d", c.Rows)
+	}
+}
+
+// outcome is everything one statement produced.
+type outcome struct {
+	results []result
+}
+
+type result struct {
+	columns  []engine.Column
+	rows     [][]engine.Value
+	more     bool
+	affected int64
+}
+
+// run executes one statement text in a console and reads everything it
+// produces.
+func run(c engine.Console, ctx context.Context, text string, limits engine.Limits) (outcome, error) {
+	statements, err := c.Split(text)
+	if err != nil {
+		return outcome{}, err
+	}
+	if len(statements) != 1 {
+		return outcome{}, fmt.Errorf("the text splits into %d statements, want 1", len(statements))
+	}
+	out, err := c.Run(ctx, statements[0], limits)
+	if err != nil {
+		return outcome{}, err
+	}
+	var all outcome
+	for {
+		r, err := out.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = out.Close()
+			return all, err
+		}
+		res := result{affected: r.Affected}
+		if r.Rows != nil {
+			res.columns = r.Rows.Columns()
+			for r.Rows.Next(ctx) {
+				res.rows = append(res.rows, append([]engine.Value(nil), r.Rows.Row()...))
+			}
+			res.more = r.Rows.More()
+			if err := r.Rows.Err(); err != nil {
+				_ = r.Rows.Close()
+				_ = out.Close()
+				return all, err
+			}
+			if err := r.Rows.Close(); err != nil {
+				_ = out.Close()
+				return all, err
+			}
+		}
+		all.results = append(all.results, res)
+	}
+	return all, out.Close()
+}
+
+func open(t *testing.T, s engine.Session, scope engine.Path) engine.Console {
+	t.Helper()
+	c, err := s.Console(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("opening a console: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func console(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+	c := open(t, s, scope)
+
+	t.Run("a script is cut where statements end, not inside strings or comments", func(t *testing.T) {
+		script := "SELECT 'a;b' AS x; -- one; two\nSELECT 2 AS y /* three; four */;\n\n  SELECT 3;  "
+		statements, err := c.Split(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(statements) != 3 {
+			t.Fatalf("%d statements: %+v", len(statements), statements)
+		}
+		for i, st := range statements {
+			if st.Offset < 0 || st.Offset+len(st.Text) > len(script) || script[st.Offset:st.Offset+len(st.Text)] != st.Text {
+				t.Errorf("statement %d: its offset %d does not point at its text %q", i, st.Offset, st.Text)
+			}
+			if st.Effect != engine.EffectRead {
+				t.Errorf("statement %d is classed %d, want read", i, st.Effect)
+			}
+		}
+		if !strings.HasPrefix(statements[0].Text, "SELECT 'a;b' AS x") || !strings.HasPrefix(statements[2].Text, "SELECT 3") {
+			t.Errorf("statements: %+v", statements)
+		}
+		if empty, err := c.Split("  ;; -- nothing\n /* at all */ ; "); err != nil || len(empty) != 0 {
+			t.Errorf("a script with no statement gives %+v %v", empty, err)
+		}
+	})
+
+	t.Run("what a statement does is told, and doubt asks", func(t *testing.T) {
+		asks := func(e engine.Effect) bool { return e == engine.EffectDestructive || e == engine.EffectUnknown }
+		exact := map[string]engine.Effect{
+			"SELECT 1":                                   engine.EffectRead,
+			"select 'DROP TABLE scratch'":                engine.EffectRead,
+			"INSERT INTO scratch VALUES (1)":             engine.EffectWrite,
+			"UPDATE scratch SET n = 2 WHERE n = 1":       engine.EffectWrite,
+			"DELETE FROM scratch WHERE n = 1":            engine.EffectWrite,
+			"CREATE TABLE scratch2 (n integer)":          engine.EffectStructure,
+			"BEGIN":                                      engine.EffectTransaction,
+			"COMMIT":                                     engine.EffectTransaction,
+			"ROLLBACK":                                   engine.EffectTransaction,
+			"/* why */ SELECT 1 -- really":               engine.EffectRead,
+			"update scratch set n = 'WHERE' where n = 1": engine.EffectWrite,
+		}
+		for text, want := range exact {
+			statements, err := c.Split(text)
+			if err != nil || len(statements) != 1 {
+				t.Errorf("%q: %+v %v", text, statements, err)
+				continue
+			}
+			if statements[0].Effect != want {
+				t.Errorf("%q is classed %d, want %d", text, statements[0].Effect, want)
+			}
+		}
+		for _, text := range []string{
+			"DROP TABLE scratch",
+			"drop table scratch",
+			"TRUNCATE TABLE scratch",
+			"DELETE FROM scratch",
+			"UPDATE scratch SET n = 2",
+			"/* tidy */ DELETE FROM scratch",
+			"DELETE FROM scratch -- WHERE n = 1",
+			"UPDATE scratch SET n = 1 /* WHERE n = 2 */",
+			"UPDATE scratch SET n = 'WHERE'",
+			"ALTER TABLE scratch DROP COLUMN n",
+			"gibberish that is no statement",
+		} {
+			statements, err := c.Split(text)
+			if err != nil || len(statements) != 1 {
+				t.Errorf("%q: %+v %v", text, statements, err)
+				continue
+			}
+			if !asks(statements[0].Effect) {
+				t.Errorf("%q is classed %d: it would run without asking", text, statements[0].Effect)
+			}
+		}
+	})
+
+	t.Run("statements run and say what they did", func(t *testing.T) {
+		out, err := run(c, ctx, "SELECT 1 AS one, 'two' AS two", Limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.results) != 1 || len(out.results[0].rows) != 1 {
+			t.Fatalf("a select gave %+v", out)
+		}
+		r := out.results[0]
+		if r.columns[0].Name != "one" || r.columns[1].Name != "two" || r.rows[0][0].Text != "1" || r.rows[0][1].Text != "two" {
+			t.Errorf("a select gave %+v %+v", r.columns, r.rows)
+		}
+
+		Exec(t, c, "CREATE TABLE scratch (n integer)")
+		out, err = run(c, ctx, "INSERT INTO scratch VALUES (1), (2), (3)", Limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.results) != 1 || out.results[0].affected != 3 || out.results[0].columns != nil {
+			t.Errorf("an insert of three rows gave %+v", out)
+		}
+
+		_, err = run(c, ctx, "SELEC 1", Limits)
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("a misspelt statement: %v, want code %q", err, engine.CodeStatement)
+		}
+		_, err = run(c, ctx, "SELECT * FROM no_such_table_here", Limits)
+		if engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("a missing table: %v, want code %q", err, engine.CodeNotFound)
+		}
+		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
+			t.Errorf("the console is not usable after an error: %v", err)
+		}
+	})
+
+	t.Run("a transaction the person opens stays open and is theirs", func(t *testing.T) {
+		if c.InTransaction() {
+			t.Fatal("a fresh console reports an open transaction")
+		}
+		Exec(t, c, "BEGIN", "DELETE FROM scratch WHERE n = 1")
+		if !c.InTransaction() {
+			t.Fatal("after BEGIN the console reports no open transaction")
+		}
+		other := open(t, s, scope)
+		out, err := run(other, ctx, "SELECT count(*) FROM scratch", Limits)
+		if err != nil || out.results[0].rows[0][0].Text != "3" {
+			t.Errorf("another console sees the open transaction's change: %+v %v", out, err)
+		}
+		Exec(t, c, "ROLLBACK")
+		if c.InTransaction() {
+			t.Fatal("after ROLLBACK the console still reports an open transaction")
+		}
+		out, err = run(c, ctx, "SELECT count(*) FROM scratch", Limits)
+		if err != nil || out.results[0].rows[0][0].Text != "3" {
+			t.Errorf("the rolled back delete is not undone: %+v %v", out, err)
+		}
+	})
+
+	t.Run("closing a console rolls its open transaction back", func(t *testing.T) {
+		temp, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		Exec(t, temp, "BEGIN", "DELETE FROM scratch WHERE n = 2")
+		if err := temp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		out, err := run(c, ctx, "SELECT count(*) FROM scratch", Limits)
+		if err != nil || out.results[0].rows[0][0].Text != "3" {
+			t.Errorf("the closed console's delete was kept: %+v %v", out, err)
+		}
+	})
+
+	t.Run("the row limit cuts a result and says so", func(t *testing.T) {
+		limits := Limits
+		limits.MaxRows = 10
+		out, err := run(c, ctx, "SELECT n FROM series ORDER BY n", limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := out.results[0]; len(r.rows) != 10 || !r.more || r.rows[9][0].Text != "10" {
+			t.Errorf("a limited select gave %d rows, more %v", len(r.rows), r.more)
+		}
+		limits.MaxCellBytes = 5
+		out, err = run(c, ctx, "SELECT label FROM series ORDER BY n", limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v := out.results[0].rows[0][0]; v.Text != "row-0" || !v.Truncated || v.Size != 7 {
+			t.Errorf("a cut cell: %+v", v)
+		}
+		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
+			t.Errorf("the console is not usable after a cut result: %v", err)
+		}
+	})
+}
+
+func limits(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	c := open(t, s, scope)
+
+	t.Run("a statement that runs too long is stopped at its time limit", func(t *testing.T) {
+		short := Limits
+		short.Timeout = time.Second
+		ctx, cancel := context.WithTimeout(context.Background(), short.Timeout)
+		defer cancel()
+		start := time.Now()
+		_, err := run(c, ctx, h.Sleep(30), short)
+		if took := time.Since(start); took > 8*time.Second {
+			t.Errorf("stopping took %v", took)
+		}
+		if engine.CodeOf(err) != engine.CodeTimeLimit {
+			t.Errorf("a statement past its time limit: %v, want code %q", err, engine.CodeTimeLimit)
+		}
+	})
+
+	t.Run("a statement is stopped when its request ends", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(500*time.Millisecond, cancel)
+		start := time.Now()
+		_, err := run(c, ctx, h.Sleep(30), Limits)
+		if took := time.Since(start); took > 8*time.Second {
+			t.Errorf("stopping took %v", took)
+		}
+		if engine.CodeOf(err) != engine.CodeStopped {
+			t.Errorf("a stopped statement: %v, want code %q", err, engine.CodeStopped)
+		}
+	})
+
+	t.Run("the console is still usable after both", func(t *testing.T) {
+		out, err := run(c, context.Background(), "SELECT 41 + 1", Limits)
+		if err != nil || out.results[0].rows[0][0].Text != "42" {
+			t.Errorf("%+v %v", out, err)
+		}
+	})
+
+	t.Run("a read is stopped at its time limit too", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		time.Sleep(40 * time.Millisecond)
+		rows, err := s.Read(ctx, engine.ReadRequest{Relation: table(scope, "series"), Limits: Limits})
+		if err == nil {
+			for rows.Next(ctx) {
+			}
+			err = rows.Err()
+			_ = rows.Close()
+		}
+		if code := engine.CodeOf(err); code != engine.CodeTimeLimit {
+			t.Errorf("a read after its deadline: %v, want code %q", err, engine.CodeTimeLimit)
+		}
+		if _, rows, _ := all(t, s, engine.ReadRequest{Relation: table(scope, "nokey")}); len(rows) != 2 {
+			t.Error("the session is not usable after a read ran out of time")
+		}
+	})
+}
+
+func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	c := open(t, s, scope)
+	sleep := h.Sleep(30)
+	done := make(chan error, 1)
+	go func() {
+		_, err := run(c, context.Background(), sleep, Limits)
+		done <- err
+	}()
+
+	var id string
+	deadline := time.Now().Add(10 * time.Second)
+	for id == "" && time.Now().Before(deadline) {
+		list, err := s.Activity(context.Background())
+		if err != nil {
+			t.Fatalf("listing activity: %v", err)
+		}
+		for _, a := range list {
+			if a.Own && strings.Contains(a.Statement, sleep) {
+				id = a.ID
+				if a.User != s.Server().User {
+					t.Errorf("the session's own statement is listed for user %q", a.User)
+				}
+				if a.Since.IsZero() || time.Since(a.Since) > time.Minute || time.Since(a.Since) < -time.Minute {
+					t.Errorf("the running statement started at %v", a.Since)
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if id == "" {
+		t.Fatal("the running statement never appeared in the activity list")
+	}
+
+	if err := s.Stop(context.Background(), id); err != nil {
+		t.Fatalf("stopping the statement: %v", err)
+	}
+	select {
+	case err := <-done:
+		if engine.CodeOf(err) != engine.CodeStopped {
+			t.Errorf("the stopped statement ended with %v, want code %q", err, engine.CodeStopped)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("the statement kept running after Stop")
+	}
+
+	if err := s.Stop(context.Background(), "no such statement"); err == nil {
+		t.Error("stopping a statement that does not exist succeeded")
+	}
+}
+
+func denied(t *testing.T, h Harness, scope engine.Path) {
+	ctx := context.Background()
+	plain, err := h.Driver.Open(ctx, h.Plain.Target, h.Plain.Secrets)
+	if err != nil {
+		t.Fatalf("the user without rights cannot sign in: %v", err)
+	}
+	defer plain.Close()
+
+	rows, err := plain.Read(ctx, engine.ReadRequest{Relation: table(scope, "people"), Limits: Limits})
+	if err == nil {
+		for rows.Next(ctx) {
+		}
+		err = rows.Err()
+		_ = rows.Close()
+	}
+	if err == nil {
+		t.Fatal("a user without rights read the table")
+	}
+	if code := engine.CodeOf(err); code != engine.CodeDenied && code != engine.CodeNotFound {
+		t.Errorf("code %q, want %q (or %q where the engine hides what one may not see): %v",
+			code, engine.CodeDenied, engine.CodeNotFound, err)
+	}
+}

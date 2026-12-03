@@ -5,11 +5,18 @@ core and the engine drivers, written down so that it can be agreed before any dr
 
 **State.** The part of the contract that reading needs (connect, browse, read a table, run
 SQL, stop it, list activity) is written as Go in `internal/engine` and its own rules are
-tested there. No driver exists yet and no engine has been connected to. Every section below
-marked *planned* describes a part that is designed and not written. The engine facts in the
-table of differences are stated from general knowledge of the engines; each one is cited from
-the engine's own documentation in its driver and proven on a real engine by the conformance
-suite before anything relies on it.
+tested there. The conformance suite for that stage is written
+(`internal/engine/conformance`), and the PostgreSQL driver (`internal/engine/postgres`)
+passes it on a real PostgreSQL 17.12 from Debian 13's own package, over the network with TLS
+and through the socket. The MariaDB / MySQL driver (`internal/engine/mariadb`) passes it the
+same two ways on a real MariaDB 11.8.9 from the same system. It has never been run against
+MySQL: every branch written for MySQL is untested. The feature-by-engine table generated from
+the two drivers is `docs/FEATURES.md`. There is no core, no screen and no program to start
+yet. Every
+section below marked *planned* describes a part that is designed and not written. An engine
+fact in the table of differences counts as proven only for an engine whose driver passes the
+suite; for the others it is stated from general knowledge of the engine and waits for its
+driver.
 
 **What may still change.** Until two drivers pass the reading stage on real engines, the
 contract is a proposal and will be corrected by what they find. After that, a change to
@@ -58,6 +65,7 @@ they are registered.
   `Activity`, `Limits`.
 - `form.go`: `Field` (an input the driver asks the core to draw), `Secret`.
 - `errors.go`: `Error` with a stable `Code`.
+- `texts.go`: a driver's own product texts, in every language.
 - `table.go`: the feature-by-engine table, rendered from the drivers' answers.
 
 ### Features and answers
@@ -115,7 +123,8 @@ connection screen is the first use. The same mechanism later carries everything 
 brings to a shared screen: column options, table options, export choices.
 
 Labels are keys into the product's texts. Every key has an English and a Turkish entry; a
-driver ships the entries for its own keys.
+driver ships the entries for its own keys, and a driver with a label that has no text in
+either language is refused when the program starts.
 
 ### Secrets
 
@@ -199,11 +208,12 @@ parts. The driver supplies the data and the actions; the core supplies the look.
 needs a part the core cannot draw is a decision to add that part for everyone, not a custom
 screen.
 
-## The conformance suite (*planned, with the first driver*)
+## The conformance suite
 
-One suite that every driver must pass, written against the contract and run against real
-engines in the supported versions on every change. It has one section per shared feature and
-checks, among other things: names with quotes, spaces, upper case and non-Latin letters
+One suite that every driver must pass (`internal/engine/conformance`), written against the
+contract and run against real engines. A driver's own test gives it a harness: how to sign in
+to the test engine, and the fixture written in that engine's own SQL. It checks, among other
+things: names with quotes, spaces, upper case and non-Latin letters
 survive a round trip; NULL and empty stay different; large numbers keep every digit; a long
 value is cut and marked; a sleeping statement stops within its limit; a session's set never
 offers more than the declaration; an error for a wrong password carries the sign-in code and
@@ -213,8 +223,31 @@ Each driver also has its own tests for what only it has. Nothing that decides be
 tested against a mocked database.
 
 The real engines come from official distribution packages in a test machine of this project's
-own. Which versions are "supported" is fixed when that machine is built, starting from what
-the systems CelikPanel supports ship today.
+own: `lab/setup-debian.sh` prepares it, `lab/conformance.sh` builds the drivers' tests for
+Linux and runs them inside it. Today that machine is one Debian 13 with one version of each
+engine. Which versions are "supported" is not fixed yet; an engine version counts as supported
+only once the suite has passed on it. Running the suite on every change (a CI job with real
+engines) is *planned*.
+
+### Known limits of the reading stage
+
+- A console result longer than the row limit: a statement that only reads, outside a
+  transaction, is stopped on the server at the limit. Any other statement is read to its end
+  and the extra rows are dropped, because stopping it would undo what it did; the time limit
+  bounds that. Asking the engine for only the first rows of any statement is *planned*.
+- MariaDB / MySQL console: after each statement the driver asks the server for the row count,
+  the warnings and whether a transaction is open, on the same connection. `ROW_COUNT()` and
+  `FOUND_ROWS()` typed by the person afterwards therefore describe the driver's question. The
+  driver also sets the session's `max_statement_time` before a statement, replacing a value
+  the person set.
+- MariaDB / MySQL console: whole numbers and floating-point numbers of a result are written
+  back as text by the driver, so a zero-filled column loses its leading zeros there and a
+  float may be spelled differently from the engine's own text. Reading a table through the
+  grid is not affected.
+- What a statement does is told from its words, not by parsing it. A SELECT that calls a
+  function which changes data is classed as a read. Doubt is always classed as unknown and
+  asked about; the code that decides this is security-relevant and gets its independent
+  review before the first release.
 
 ## The two ways of running
 
@@ -251,9 +284,12 @@ The CelikPanel side is separate work in CelikPanel's repository, after its first
 
 ## Open points
 
-- Supported versions of each engine. The start brief names PostgreSQL 13 to 17; version 13
-  appears to have reached the end of its support and a newer version is current. To be
-  checked against each project's own support page when the test machine is built.
+- Engine versions. The owner decided on 3 December 2026 that one version of each engine is
+  enough for now, on Debian or Ubuntu with the system's own packages; other versions and
+  other Linux systems come later. Until then the product's pages name only the versions the
+  suite has passed on.
+- MySQL. Debian does not ship it, so the lab has none and the driver's MySQL branches are
+  untested. Proving them needs a lab machine that carries MySQL.
 - Whether MariaDB and MySQL stay one driver or become two. They start as one that reports
   which product it found; if the conformance suite shows the differences are large, they
   split, which the model allows without a change to the core.
