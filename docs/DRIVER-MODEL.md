@@ -284,9 +284,12 @@ The CelikPanel side is separate work in CelikPanel's repository, after its first
 
 ## Open points
 
-- Supported versions of each engine. The start brief names PostgreSQL 13 to 17; version 13
-  appears to have reached the end of its support and a newer version is current. To be
-  checked against each project's own support page when the test machine is built.
+- Engine versions. The owner decided on 3 December 2026 that one version of each engine is
+  enough for now, on Debian or Ubuntu with the system's own packages; other versions and
+  other Linux systems come later. Until then the product's pages name only the versions the
+  suite has passed on.
+- MySQL. Debian does not ship it, so the lab has none and the driver's MySQL branches are
+  untested. Proving them needs a lab machine that carries MySQL.
 - Whether MariaDB and MySQL stay one driver or become two. They start as one that reports
   which product it found; if the conformance suite shows the differences are large, they
   split, which the model allows without a change to the core.
