@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Runs the drivers' tests against the real engines of the lab machine.
+# Runs the tests that need real engines against the lab machine.
 #
-# Run it from the developer's machine (Git Bash on Windows). It builds each
-# driver's test program for Linux and runs it inside the lab machine, where the
-# engines listen. Arguments are passed to the test programs, for example:
+# Run it from the developer's machine (Git Bash on Windows). It builds, for
+# Linux, the test program of every package whose tests read the lab's
+# CDM_LAB_ variables (the drivers' conformance tests, and the program's own
+# test through HTTP), and runs them inside the lab machine, where the engines
+# listen. Arguments are passed to the test programs, for example:
 #
 #   lab/conformance.sh -test.run 'Conformance/Read' -test.v
 #
@@ -18,15 +20,14 @@ mkdir -p "$out"
 cd "$root"
 
 built=0
-for dir in internal/engine/*/; do
-	name="$(basename "$dir")"
-	ls "$dir"*_test.go >/dev/null 2>&1 || continue
-	grep -lq 'CDM_LAB_' "$dir"*_test.go 2>/dev/null || continue
+for dir in $(grep -rl --include='*_test.go' 'CDM_LAB_' cmd internal 2>/dev/null | xargs -n1 dirname | sort -u); do
+	# internal/engine/postgres -> internal-engine-postgres
+	name="$(echo "$dir" | tr '/' '-')"
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$out/$name.test" "./$dir"
 	built=$((built + 1))
 done
 if [ "$built" -eq 0 ]; then
-	echo "No driver tests found." >&2
+	echo "No lab tests found." >&2
 	exit 1
 fi
 

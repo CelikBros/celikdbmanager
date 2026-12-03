@@ -1,0 +1,366 @@
+// Package httpapi is the program's HTTP side: the JSON API under /api/v1 and
+// the web screens. It joins the stand-alone sign-in (package standalone) to the
+// person's open work (package work).
+//
+// The handlers and their tests are the API's specification: the screens are
+// written against them.
+package httpapi
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
+	"github.com/CelikBros/celikdbmanager/internal/core/work"
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// maxBody is the largest request body the API reads.
+const maxBody = 1 << 20
+
+// contentSecurityPolicy lets the pages load only what this program serves,
+// and nothing may frame them.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
+	"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+// Options configure the server.
+type Options struct {
+	Registry *engine.Registry
+	Auth     *standalone.Auth
+	// Port is the port the program listens on. Only requests that name it
+	// in their Host header are answered (see allowedHost).
+	Port string
+	// Log receives one line per request: method, path, status, duration.
+	Log io.Writer
+	// Now is the clock for idle limits; time.Now when nil.
+	Now func() time.Time
+	// Web holds the built screens; nil or without index.html, a plain page
+	// says they are not part of this build.
+	Web fs.FS
+	// ConsoleIdle overrides work.ConsoleIdle (tests).
+	ConsoleIdle time.Duration
+}
+
+// Server answers the API and serves the screens.
+type Server struct {
+	reg         *engine.Registry
+	auth        *standalone.Auth
+	port        string
+	now         func() time.Time
+	consoleIdle time.Duration
+	// tokenKey signs confirmation tokens. It is made at start and lives
+	// only in this process.
+	tokenKey []byte
+	mux      *http.ServeMux
+	web      http.Handler
+
+	logMu sync.Mutex
+	log   io.Writer
+}
+
+// New returns the server.
+func New(o Options) *Server {
+	s := &Server{
+		reg:         o.Registry,
+		auth:        o.Auth,
+		port:        o.Port,
+		now:         o.Now,
+		consoleIdle: o.ConsoleIdle,
+		tokenKey:    work.NewTokenKey(),
+		mux:         http.NewServeMux(),
+		log:         o.Log,
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.log == nil {
+		s.log = io.Discard
+	}
+	s.web = webHandler(o.Web)
+	s.routes()
+	return s
+}
+
+// PageKeyHeader is the request header that carries the second value of a
+// sign-in (see standalone.Credentials). The answers to setup and sign-in carry
+// it under the same name; the page keeps it in its own storage and sends it
+// with every request.
+const PageKeyHeader = "X-CDM-Key"
+
+// access says who may call a route and whether the call keeps the sign-in
+// alive.
+//
+// No request extends the sign-in by being made: the screens refresh lists and
+// poll statuses by themselves, and an open window must not keep a sign-in
+// alive (a sister project had exactly that defect). The one route that
+// extends it is the presence report, which the page sends when the person
+// moves the pointer, types or touches, at most once a minute. A forgotten
+// report signs the person out early; it can never keep a window alive.
+type access int
+
+const (
+	// public routes need no sign-in.
+	public access = iota
+	// signedIn routes need a sign-in and never extend it.
+	signedIn
+	// presence is the presence report: signed in, and it restarts the idle
+	// limit.
+	presence
+)
+
+// call is one request to a route, with the sign-in it was made under.
+type call struct {
+	w    http.ResponseWriter
+	r    *http.Request
+	sess *standalone.Session
+	ws   *work.Workspace
+}
+
+func (s *Server) handle(pattern string, a access, h func(*call)) {
+	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+		c := &call{w: w, r: r}
+		if a != public {
+			if !s.auth.Store().IsSetUp() {
+				fail(w, standalone.ErrNotSetUp)
+				return
+			}
+			var err error
+			c.sess, err = s.session(r)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			if c.sess != nil {
+				c.ws, _ = c.sess.Attached().(*work.Workspace)
+			}
+			if c.sess == nil || c.ws == nil {
+				fail(w, work.ErrEnded)
+				return
+			}
+			if a == presence {
+				s.auth.Touch(c.sess)
+			}
+		}
+		h(c)
+	})
+}
+
+// errTwoCookies refuses a request that carries the sign-in cookie twice:
+// another program on the same host name may have set one of them, and the
+// server does not guess which is the tool's own.
+var errTwoCookies = errors.New("more than one sign-in cookie")
+
+// session returns the signed-in session the request's cookie and page key
+// belong to, or nil. It does not count as activity.
+func (s *Server) session(r *http.Request) (*standalone.Session, error) {
+	cookies := r.CookiesNamed(standalone.SessionCookie)
+	if len(cookies) == 0 {
+		return nil, nil
+	}
+	if len(cookies) > 1 {
+		return nil, errTwoCookies
+	}
+	keys := r.Header.Values(PageKeyHeader)
+	if len(keys) != 1 {
+		return nil, nil
+	}
+	return s.auth.Lookup(cookies[0].Value, keys[0]), nil
+}
+
+// Sweep ends a sign-in that has been idle past its limit and closes consoles
+// idle past theirs. The program calls it now and then.
+func (s *Server) Sweep() {
+	s.auth.Sweep()
+	if cur := s.auth.Current(); cur != nil {
+		if ws, ok := cur.Attached().(*work.Workspace); ok {
+			ws.Sweep()
+		}
+	}
+}
+
+// recorder notes the status written, for the log.
+type recorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (rec *recorder) WriteHeader(status int) {
+	if rec.status == 0 {
+		rec.status = status
+	}
+	rec.ResponseWriter.WriteHeader(status)
+}
+
+func (rec *recorder) Write(b []byte) (int, error) {
+	if rec.status == 0 {
+		rec.status = http.StatusOK
+	}
+	return rec.ResponseWriter.Write(b)
+}
+
+// ServeHTTP applies the checks every request passes, then routes it.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rec := &recorder{ResponseWriter: w}
+	defer func() {
+		status := rec.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		// Method, path, status and duration only: never a query string,
+		// a body, a header or a cookie. The path is logged escaped, so a
+		// line cannot be broken or forged through it.
+		s.logMu.Lock()
+		fmt.Fprintf(s.log, "%s %s %s %d %dms\n", time.Now().UTC().Format(time.RFC3339),
+			r.Method, r.URL.EscapedPath(), status, time.Since(start).Milliseconds())
+		s.logMu.Unlock()
+	}()
+
+	h := rec.Header()
+	h.Set("Content-Security-Policy", contentSecurityPolicy)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cross-Origin-Opener-Policy", "same-origin")
+	api := strings.HasPrefix(r.URL.Path, "/api/")
+	if api {
+		h.Set("Cache-Control", "no-store")
+	}
+
+	if !s.allowedHost(r) {
+		writeError(rec, http.StatusMisdirectedRequest, coreError(codeWrongHost, "this program answers only to localhost, 127.0.0.1 or [::1] on its own port"))
+		return
+	}
+	if changes(r.Method) {
+		if msg := s.checkChange(r); msg != "" {
+			writeError(rec, http.StatusForbidden, coreError(codeForbidden, msg))
+			return
+		}
+	}
+	if api {
+		r.Body = http.MaxBytesReader(rec, r.Body, maxBody)
+	}
+	s.mux.ServeHTTP(rec, r)
+}
+
+// changes reports whether a method may change something. Only GET and HEAD
+// are taken to be safe.
+func changes(method string) bool {
+	return method != http.MethodGet && method != http.MethodHead
+}
+
+// allowedHost checks the Host header: the name must be a loopback name or
+// address and the port the one this program listens on. A page on another
+// site that makes its own name resolve to 127.0.0.1 (DNS rebinding) sends its
+// own name here and is refused; the browser's same-origin rule alone would let
+// it read the answers.
+func (s *Server) allowedHost(r *http.Request) bool {
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		// No port: the scheme's default port (RFC 9110, section 7.2).
+		host, port = r.Host, "80"
+		if r.TLS != nil {
+			port = "443"
+		}
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+	}
+	if port != s.port {
+		return false
+	}
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+// checkChange applies the rules for a request that may change something, and
+// returns why it is refused, or "".
+//
+//   - The body is JSON, said by Content-Type. A plain HTML form cannot send
+//     that type, and a script on another site cannot send it, nor the header
+//     below, without a CORS preflight, which this program never answers.
+//   - The header X-CDM-Request: 1 is present, for the same reason.
+//   - An Origin header, which browsers send with such requests (Fetch
+//     standard, "origin" header), names this program's own scheme and host.
+//   - A Sec-Fetch-Site header, where the browser sends one, says
+//     same-origin.
+func (s *Server) checkChange(r *http.Request) string {
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
+		return "a request that changes something must carry Content-Type: application/json"
+	}
+	if r.Header.Get("X-CDM-Request") != "1" {
+		return "a request that changes something must carry the header X-CDM-Request: 1"
+	}
+	if origins, ok := r.Header["Origin"]; ok {
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		if len(origins) != 1 || !strings.EqualFold(origins[0], scheme+"://"+r.Host) {
+			return "the request comes from another site"
+		}
+	}
+	if site := r.Header.Values("Sec-Fetch-Site"); len(site) > 0 && (len(site) != 1 || site[0] != "same-origin") {
+		return "the request comes from another site"
+	}
+	return ""
+}
+
+// signedIn hands a new sign-in's two values to the browser.
+func (s *Server) signedIn(c *call, creds standalone.Credentials) {
+	c.w.Header().Set(PageKeyHeader, creds.PageKey)
+	s.setCookie(c, creds.Cookie)
+}
+
+func (s *Server) setCookie(c *call, token string) {
+	// RFC 6265bis: HttpOnly keeps the token from scripts, SameSite=Strict
+	// keeps the browser from sending it with a request another site starts.
+	// Secure is set when the request came over TLS; on a plain loopback
+	// connection a Secure cookie would not be sent back at all.
+	http.SetCookie(c.w, &http.Cookie{
+		Name:     standalone.SessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   c.r.TLS != nil,
+	})
+}
+
+func (s *Server) clearCookie(c *call) {
+	http.SetCookie(c.w, &http.Cookie{
+		Name:     standalone.SessionCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   c.r.TLS != nil,
+	})
+}
+
+// newWorkspace gives a new sign-in its own workspace, which ends with it.
+func (s *Server) newWorkspace(sess *standalone.Session) {
+	source := func(id string) (engine.Target, engine.Secrets, error) {
+		target, secrets, err := sess.Resolve(id)
+		if errors.Is(err, standalone.ErrUnknown) {
+			err = work.ErrUnknownConnection
+		}
+		return target, secrets, err
+	}
+	ws := work.New(work.Options{
+		Registry:    s.reg,
+		Source:      source,
+		Now:         s.now,
+		ConsoleIdle: s.consoleIdle,
+		TokenKey:    s.tokenKey,
+	})
+	sess.Attach(ws)
+}

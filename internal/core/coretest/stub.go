@@ -1,0 +1,485 @@
+// Package coretest is an in-memory driver for the core's own tests. It
+// implements the contract just far enough to test what belongs to the core
+// alone (sign-in, idle ends, confirmation, busy consoles, validation). It
+// decides no engine behaviour: that is tested against real engines.
+//
+// Only test files import this package.
+package coretest
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// ID is the stub driver's identifier.
+const ID = "stub"
+
+// Password is the only password the stub engine accepts.
+const Password = "stub-engine-Pw-81fq2"
+
+// Driver is the stub driver. Its State records what was opened and closed.
+type Driver struct{ *State }
+
+// State is what the stub saw.
+type State struct {
+	mu       sync.Mutex
+	sessions []*Session
+}
+
+// New returns a stub driver with an empty state.
+func New() Driver { return Driver{&State{}} }
+
+// Sessions returns every session opened so far.
+func (s *State) Sessions() []*Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*Session(nil), s.sessions...)
+}
+
+// OpenSessions counts the sessions not closed.
+func (s *State) OpenSessions() int {
+	n := 0
+	for _, x := range s.Sessions() {
+		if !x.IsClosed() {
+			n++
+		}
+	}
+	return n
+}
+
+// OpenConsoles counts the consoles not closed, over every session.
+func (s *State) OpenConsoles() int {
+	n := 0
+	for _, x := range s.Sessions() {
+		for _, c := range x.Consoles() {
+			if !c.IsClosed() {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func (Driver) Info() engine.Info { return engine.Info{ID: ID, Name: "Stub"} }
+
+func (Driver) Declaration() engine.Declaration {
+	d := engine.Declaration{}
+	for _, f := range engine.Features() {
+		d[f.ID] = engine.Answer{Support: engine.Supported}
+	}
+	d[engine.ConnectTLS] = engine.Answer{Support: engine.NotSupported, Note: "The stub has no network."}
+	d[engine.ActivityList] = engine.Answer{Support: engine.Differs, Note: "Only the stub's own statements."}
+	return d
+}
+
+func (Driver) OwnFeatures() []engine.OwnFeature {
+	return []engine.OwnFeature{{ID: ID + ":pages", Title: "Pages of its own"}}
+}
+
+func (Driver) Hierarchy() []engine.Level {
+	return []engine.Level{{Kind: engine.KindDatabase, Title: "stub.level.database"}}
+}
+
+func (Driver) ConnectionForm() []engine.Field {
+	network := &engine.When{Key: "via", Values: []string{"network"}}
+	return []engine.Field{
+		{Key: "via", Kind: engine.FieldChoice, Label: "stub.via", Required: true, Default: "network",
+			Choices: []engine.Choice{{Value: "network", Label: "stub.via.network"}, {Value: "socket", Label: "stub.via.socket"}}},
+		{Key: "host", Kind: engine.FieldText, Label: "stub.host", Required: true, ShownWhen: network},
+		{Key: "port", Kind: engine.FieldNumber, Label: "stub.port", Required: true, Default: "1", ShownWhen: network},
+		{Key: "socket", Kind: engine.FieldPath, Label: "stub.socket", Help: "stub.socket.help", Required: true,
+			ShownWhen: &engine.When{Key: "via", Values: []string{"socket"}}},
+		{Key: "user", Kind: engine.FieldText, Label: "stub.user", Required: true},
+		{Key: "password", Kind: engine.FieldSecret, Label: "stub.password"},
+		{Key: "compress", Kind: engine.FieldToggle, Label: "stub.compress"},
+	}
+}
+
+func (Driver) Texts() engine.Texts {
+	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
+		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress"}
+	texts := engine.Texts{}
+	for _, lang := range engine.Languages {
+		texts[lang] = map[engine.Text]string{}
+		for _, k := range keys {
+			texts[lang][k] = lang + ":" + string(k)
+		}
+	}
+	return texts
+}
+
+func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &engine.Error{Code: engine.CodeStopped, Position: -1}
+	}
+	if secrets["password"].Reveal() != Password {
+		return nil, &engine.Error{Code: engine.CodeSignIn, Message: "password authentication failed for user " + target.Values["user"], State: "28P01", Position: -1}
+	}
+	s := &Session{user: target.Values["user"], target: target, driver: d}
+	d.mu.Lock()
+	d.sessions = append(d.sessions, s)
+	d.mu.Unlock()
+	return s, nil
+}
+
+// Session is a stub session.
+type Session struct {
+	user   string
+	target engine.Target
+	driver Driver
+
+	mu       sync.Mutex
+	closed   bool
+	consoles []*Console
+	// LastRead is the last read request, so tests can see the limits set.
+	lastRead engine.ReadRequest
+}
+
+// Target returns what the session was opened with.
+func (s *Session) Target() engine.Target { return s.target }
+
+// IsClosed reports whether the session was closed.
+func (s *Session) IsClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// Consoles returns the consoles opened on the session.
+func (s *Session) Consoles() []*Console {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*Console(nil), s.consoles...)
+}
+
+// LastRead returns the last read request.
+func (s *Session) LastRead() engine.ReadRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastRead
+}
+
+func (s *Session) Server() engine.Server {
+	return engine.Server{Product: "Stub", Version: "1.0", User: s.user}
+}
+
+func (s *Session) Features() engine.Set {
+	answers := map[engine.Feature]engine.Answer{}
+	for id, a := range s.driver.Declaration() {
+		answers[id] = a
+	}
+	answers[ID+":pages"] = engine.Answer{Support: engine.Supported}
+	return engine.NewSet(answers)
+}
+
+func notFound(what string) error {
+	return &engine.Error{Code: engine.CodeNotFound, Message: what + " does not exist", Position: -1}
+}
+
+func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
+	switch {
+	case len(parent) == 0:
+		return []engine.Object{{Ref: engine.Ref{Kind: engine.KindDatabase, Name: "app"}, Container: true}}, nil
+	case len(parent) == 1 && parent[0] == "app":
+		all := []engine.Object{
+			{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: "t"}, Comment: "a table"},
+			{Ref: engine.Ref{Path: parent, Kind: engine.KindView, Name: "v"}},
+		}
+		if len(kinds) == 0 {
+			return all, nil
+		}
+		var out []engine.Object
+		for _, o := range all {
+			for _, k := range kinds {
+				if o.Ref.Kind == k {
+					out = append(out, o)
+				}
+			}
+		}
+		return out, nil
+	}
+	return nil, notFound("the container")
+}
+
+func (s *Session) Describe(_ context.Context, ref engine.Ref) (engine.Relation, error) {
+	if ref.Name != "t" {
+		return engine.Relation{}, notFound("the table")
+	}
+	def := "0"
+	return engine.Relation{Ref: ref, Key: []string{"id"}, Columns: []engine.Column{
+		{Name: "id", Type: "int", Class: engine.ClassInteger, Default: &def},
+		{Name: "name", Type: "text", Class: engine.ClassText, Nullable: true},
+	}}, nil
+}
+
+func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, error) {
+	s.mu.Lock()
+	s.lastRead = req
+	s.mu.Unlock()
+	if req.Relation.Name != "t" {
+		return nil, notFound("the table")
+	}
+	all := [][]engine.Value{
+		{{Text: "1", Size: 1}, {Text: "one", Size: 3}},
+		{{Text: "2", Size: 1}, {Null: true}},
+		{{Text: "3", Size: 1}, {Text: "three", Size: 5}},
+	}
+	return newRows([]engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}, {Name: "name", Type: "text", Class: engine.ClassText, Nullable: true}},
+		all, req.Limits.MaxRows), nil
+}
+
+func (s *Session) Count(_ context.Context, req engine.CountRequest) (engine.Count, error) {
+	if req.Relation.Name != "t" {
+		return engine.Count{}, notFound("the table")
+	}
+	return engine.Count{Rows: 3, Estimated: req.Estimate && len(req.Filter) == 0}, nil
+}
+
+func (s *Session) Console(_ context.Context, _ engine.Path) (engine.Console, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, &engine.Error{Code: engine.CodeConnectionLost, Position: -1}
+	}
+	c := &Console{session: s, id: fmt.Sprint(len(s.consoles) + 1)}
+	s.consoles = append(s.consoles, c)
+	return c, nil
+}
+
+func (s *Session) Activity(context.Context) ([]engine.Activity, error) {
+	var out []engine.Activity
+	for _, c := range s.Consoles() {
+		c.mu.Lock()
+		if c.sleeping != nil {
+			out = append(out, engine.Activity{ID: c.id, User: s.user, Statement: c.sleepText, Since: c.since, Own: true})
+		}
+		c.mu.Unlock()
+	}
+	return out, nil
+}
+
+func (s *Session) Stop(_ context.Context, id string) error {
+	for _, c := range s.Consoles() {
+		c.mu.Lock()
+		stop := c.sleeping
+		c.mu.Unlock()
+		if c.id == id && stop != nil {
+			stop()
+			return nil
+		}
+	}
+	return notFound("the statement")
+}
+
+func (s *Session) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	for _, c := range s.Consoles() {
+		_ = c.Close()
+	}
+	return nil
+}
+
+// Console is a stub console. Statements are cut at semicolons; what a
+// statement does is told by its first word. "sleep" runs until it is stopped
+// or its context ends; "fail" fails.
+type Console struct {
+	session *Session
+	id      string
+
+	mu        sync.Mutex
+	closed    bool
+	inTx      bool
+	ran       []string
+	sleeping  context.CancelFunc
+	sleepText string
+	since     time.Time
+}
+
+// IsClosed reports whether the console was closed.
+func (c *Console) IsClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+// Ran returns the statements the console ran.
+func (c *Console) Ran() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.ran...)
+}
+
+func effect(text string) engine.Effect {
+	words := strings.Fields(strings.ToLower(text))
+	if len(words) == 0 {
+		return engine.EffectUnknown
+	}
+	hasWhere := strings.Contains(strings.ToLower(text), " where ")
+	switch words[0] {
+	case "select", "sleep", "fail":
+		return engine.EffectRead
+	case "insert":
+		return engine.EffectWrite
+	case "update", "delete":
+		if hasWhere {
+			return engine.EffectWrite
+		}
+		return engine.EffectDestructive
+	case "drop", "truncate":
+		return engine.EffectDestructive
+	case "create":
+		return engine.EffectStructure
+	case "begin", "commit", "rollback":
+		return engine.EffectTransaction
+	case "set":
+		return engine.EffectSession
+	}
+	return engine.EffectUnknown
+}
+
+func (c *Console) Split(script string) ([]engine.Statement, error) {
+	var out []engine.Statement
+	offset := 0
+	for _, part := range strings.Split(script, ";") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			start := offset + strings.Index(part, trimmed)
+			out = append(out, engine.Statement{Text: trimmed, Offset: start, Effect: effect(trimmed)})
+		}
+		offset += len(part) + 1
+	}
+	return out, nil
+}
+
+func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Limits) (engine.Outcome, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, &engine.Error{Code: engine.CodeConnectionLost, Position: -1}
+	}
+	c.ran = append(c.ran, st.Text)
+	c.mu.Unlock()
+	word := strings.ToLower(strings.Fields(st.Text)[0])
+	switch word {
+	case "sleep":
+		ctx, cancel := context.WithCancelCause(ctx)
+		stopped := fmt.Errorf("stopped by request")
+		c.mu.Lock()
+		c.sleeping, c.sleepText, c.since = func() { cancel(stopped) }, st.Text, time.Now()
+		c.mu.Unlock()
+		<-ctx.Done()
+		c.mu.Lock()
+		c.sleeping = nil
+		c.mu.Unlock()
+		if context.Cause(ctx) == context.DeadlineExceeded {
+			return nil, &engine.Error{Code: engine.CodeTimeLimit, Message: "statement timeout", Position: -1}
+		}
+		return nil, &engine.Error{Code: engine.CodeStopped, Message: "canceling statement due to user request", Position: -1}
+	case "fail":
+		return nil, &engine.Error{Code: engine.CodeStatement, Message: "syntax error at or near \"fail\"", State: "42601", Position: st.Offset + 1}
+	case "begin":
+		c.mu.Lock()
+		c.inTx = true
+		c.mu.Unlock()
+	case "commit", "rollback":
+		c.mu.Lock()
+		c.inTx = false
+		c.mu.Unlock()
+	case "select":
+		cols := []engine.Column{{Name: "n", Type: "int", Class: engine.ClassInteger, Nullable: true}}
+		rows := [][]engine.Value{{{Text: "1", Size: 1}}, {{Text: "2", Size: 1}}}
+		return &outcome{results: []engine.Result{{Rows: newRows(cols, rows, limits.MaxRows), Affected: -1}}}, nil
+	}
+	return &outcome{results: []engine.Result{{Affected: 1, Messages: []string{"NOTICE: done"}}}}, nil
+}
+
+func (c *Console) InTransaction() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inTx
+}
+
+func (c *Console) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.inTx = false
+	return nil
+}
+
+type outcome struct {
+	results []engine.Result
+	next    int
+}
+
+func (o *outcome) Next(context.Context) (engine.Result, error) {
+	if o.next >= len(o.results) {
+		return engine.Result{}, io.EOF
+	}
+	o.next++
+	return o.results[o.next-1], nil
+}
+
+func (o *outcome) Close() error { return nil }
+
+type rows struct {
+	cols  []engine.Column
+	all   [][]engine.Value
+	max   int
+	at    int
+	more  bool
+	value []engine.Value
+}
+
+func newRows(cols []engine.Column, all [][]engine.Value, max int) *rows {
+	return &rows{cols: cols, all: all, max: max}
+}
+
+func (r *rows) Columns() []engine.Column { return r.cols }
+func (r *rows) Next(context.Context) bool {
+	if r.at >= len(r.all) {
+		return false
+	}
+	if r.max > 0 && r.at >= r.max {
+		r.more = true
+		return false
+	}
+	r.value = r.all[r.at]
+	r.at++
+	return true
+}
+func (r *rows) Row() []engine.Value { return r.value }
+func (r *rows) More() bool          { return r.more }
+func (r *rows) Err() error          { return nil }
+func (r *rows) Close() error        { return nil }
+
+// Clock is a clock the tests move by hand.
+type Clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+// NewClock returns a clock set to a fixed time.
+func NewClock() *Clock { return &Clock{t: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)} }
+
+// Now returns the clock's time.
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+// Add moves the clock forward.
+func (c *Clock) Add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
+}

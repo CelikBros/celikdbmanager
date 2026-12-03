@@ -1,0 +1,223 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+
+	"github.com/CelikBros/celikdbmanager/internal/core/coretest"
+	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+const (
+	adminPassword = "Admin-Password-0912"
+	port          = "8480"
+	host          = "127.0.0.1:" + port
+)
+
+// lockedBuffer is a log the server and the test share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// env is one server with the stub driver, a store in a temporary directory, a
+// clock the test moves and a browser holding a cookie.
+type env struct {
+	t      *testing.T
+	srv    *Server
+	auth   *standalone.Auth
+	clock  *coretest.Clock
+	drv    coretest.Driver
+	log    *lockedBuffer
+	cookie string
+	// pageKey is what the page keeps in its own storage.
+	pageKey string
+
+	mu     sync.Mutex
+	bodies []string
+	// secrets are values that must never appear in an answer or the log.
+	secrets []string
+}
+
+func newEnv(t *testing.T, web fstest.MapFS) *env {
+	t.Helper()
+	reg := new(engine.Registry)
+	drv := coretest.New()
+	if err := reg.Register(drv); err != nil {
+		t.Fatal(err)
+	}
+	store, err := standalone.OpenStore(t.TempDir(), standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := coretest.NewClock()
+	auth := standalone.NewAuth(store, clock.Now)
+	e := &env{t: t, auth: auth, clock: clock, drv: drv, log: &lockedBuffer{},
+		secrets: []string{adminPassword, coretest.Password}}
+	o := Options{Registry: reg, Auth: auth, Port: port, Log: e.log, Now: clock.Now}
+	if web != nil {
+		o.Web = web
+	}
+	e.srv = New(o)
+	t.Cleanup(func() {
+		auth.EndAll()
+		e.checkNoSecretLeaked()
+	})
+	return e
+}
+
+// checkNoSecretLeaked searches every answer and the whole log for every
+// password the test used.
+func (e *env) checkNoSecretLeaked() {
+	e.t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	all := append([]string{e.log.String()}, e.bodies...)
+	for _, secret := range e.secrets {
+		for _, text := range all {
+			if strings.Contains(text, secret) {
+				e.t.Errorf("a password appears in an answer or the log: %s", text)
+			}
+		}
+	}
+}
+
+func (e *env) secret(s string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.secrets = append(e.secrets, s)
+	return s
+}
+
+// request builds a request the way the screens send it: right host, JSON,
+// the request header, the cookie.
+func (e *env) request(method, path string, body any) *http.Request {
+	var r io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		r = strings.NewReader(b)
+	default:
+		data, err := json.Marshal(b)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		r = bytes.NewReader(data)
+	}
+	req := httptest.NewRequest(method, path, r)
+	req.Host = host
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CDM-Request", "1")
+	}
+	if e.cookie != "" {
+		req.AddCookie(&http.Cookie{Name: standalone.SessionCookie, Value: e.cookie})
+	}
+	if e.pageKey != "" {
+		req.Header.Set(PageKeyHeader, e.pageKey)
+	}
+	return req
+}
+
+// send serves a request and keeps its answer for the leak check.
+func (e *env) send(req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.srv.ServeHTTP(rec, req)
+	e.mu.Lock()
+	e.bodies = append(e.bodies, rec.Body.String())
+	e.mu.Unlock()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == standalone.SessionCookie {
+			e.cookie = c.Value
+		}
+	}
+	if key := rec.Header().Get(PageKeyHeader); key != "" {
+		e.pageKey = key
+	}
+	return rec
+}
+
+func (e *env) do(method, path string, body any) *httptest.ResponseRecorder {
+	return e.send(e.request(method, path, body))
+}
+
+// want checks an answer's status and, for an error, its code; it decodes
+// the body into out when out is not nil.
+func (e *env) want(rec *httptest.ResponseRecorder, status int, code string, out any) {
+	e.t.Helper()
+	if rec.Code != status {
+		e.t.Fatalf("status %d, want %d: %s", rec.Code, status, rec.Body.String())
+	}
+	if code != "" {
+		var body struct {
+			Error map[string]any `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			e.t.Fatalf("an error answer that is not JSON: %s", rec.Body.String())
+		}
+		if body.Error["code"] != code {
+			e.t.Fatalf("code %v, want %q: %s", body.Error["code"], code, rec.Body.String())
+		}
+		for _, key := range []string{"code", "message", "state", "position"} {
+			if _, ok := body.Error[key]; !ok {
+				e.t.Fatalf("an error answer without %q: %s", key, rec.Body.String())
+			}
+		}
+	}
+	if out != nil {
+		if err := json.Unmarshal(rec.Body.Bytes(), out); err != nil {
+			e.t.Fatalf("%v: %s", err, rec.Body.String())
+		}
+	}
+}
+
+// setUp sets the administrator password and leaves the browser signed in.
+func (e *env) setUp() {
+	e.t.Helper()
+	e.want(e.do("POST", "/api/v1/setup", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+}
+
+// connection saves a stub connection and returns its identifier.
+func (e *env) connection() string {
+	e.t.Helper()
+	var c connectionJSON
+	e.want(e.do("POST", "/api/v1/connections", map[string]any{
+		"name": "main", "driver": coretest.ID,
+		"values":  map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"},
+		"secrets": map[string]string{"password": coretest.Password},
+	}), http.StatusCreated, "", &c)
+	return c.ID
+}
+
+// console opens a console on a connection and returns its path.
+func (e *env) console(id string) string {
+	e.t.Helper()
+	var out newConsoleJSON
+	e.want(e.do("POST", "/api/v1/connections/"+id+"/consoles", map[string]any{"path": []string{"app"}}), http.StatusCreated, "", &out)
+	return "/api/v1/connections/" + id + "/consoles/" + out.Console
+}
+
+func contextWithCancel() (context.Context, context.CancelFunc) {
+	return context.WithCancel(context.Background())
+}
