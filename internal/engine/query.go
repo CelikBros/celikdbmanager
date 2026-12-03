@@ -100,11 +100,22 @@ type Count struct {
 // Console runs the person's own SQL on one connection of its own.
 type Console interface {
 	// Split cuts a script into statements, by the engine's own rules for
-	// strings, comments and quoted names under the connection's settings.
+	// strings, comments and quoted names under the connection's settings as
+	// last known. It may be called while a statement runs on the console;
+	// its classes then rest on the settings before that statement, and Run's
+	// own reading is what binds.
 	Split(script string) ([]Statement, error)
 
 	// Run executes one statement. The outcome must be closed before the next
 	// Run.
+	//
+	// Before it sends anything, Run reads the statement's text again under
+	// the connection's settings as they stand at that moment (a statement
+	// before it in the same script may have changed how text is read) and
+	// refuses, with CodeStatement and nothing run, a text that does not read
+	// as one statement spanning the whole Text, or whose class is no longer
+	// the Effect stated. A Statement whose Effect is not the class of its
+	// Text is refused the same way, wherever it came from.
 	Run(ctx context.Context, stmt Statement, limits Limits) (Outcome, error)
 
 	// InTransaction reports whether the person has a transaction open. The
@@ -117,7 +128,11 @@ type Console interface {
 
 // Statement is one statement of a script.
 type Statement struct {
-	// Text is exactly what will be sent to the engine.
+	// Text is exactly what will be sent to the engine. It holds one
+	// statement, and the driver makes sure the engine runs at most one
+	// statement per Text, whatever the text holds: a text the engine would
+	// read as two is refused, by the engine or by the driver, and nothing of
+	// it runs.
 	Text string
 	// Offset is where the statement starts in the script, in bytes.
 	Offset int
@@ -132,9 +147,17 @@ type Effect int
 
 const (
 	EffectUnknown Effect = iota
-	// EffectRead returns data and changes nothing.
+	// EffectRead is a query that itself changes nothing. A function it
+	// calls may still act (a function the person wrote, or a built-in one
+	// the driver does not know to act), and no reading of the text rules
+	// that out; built-in functions the driver knows to act make a statement
+	// something other than a read.
 	EffectRead
-	// EffectWrite changes rows, each statement naming a condition.
+	// EffectWrite adds rows, or changes or removes rows chosen by a
+	// condition the person wrote: an INSERT, an UPDATE or DELETE with a WHERE
+	// clause of its own, and a MERGE, whose rows are chosen by its ON
+	// condition. The condition is not judged: one that matches every row is
+	// still the person's condition.
 	EffectWrite
 	// EffectStructure creates or changes objects without removing data.
 	EffectStructure

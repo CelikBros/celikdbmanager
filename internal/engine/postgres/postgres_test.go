@@ -2,10 +2,15 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 	"github.com/CelikBros/celikdbmanager/internal/engine/conformance"
@@ -188,7 +193,7 @@ func TestSplitFollowsTheEnginesOwnRules(t *testing.T) {
 	}
 	for _, c := range cases {
 		var got []string
-		for _, st := range split(c.script, c.backslashes) {
+		for _, st := range split(c.script, reading{backslashes: c.backslashes}) {
 			got = append(got, st.Text)
 		}
 		if strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
@@ -228,7 +233,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"(SELECT 1)":                                            engine.EffectUnknown,
 	}
 	for text, want := range cases {
-		st := split(text, false)
+		st := split(text, reading{})
 		if len(st) != 1 || st[0].Effect != want {
 			t.Errorf("%q: %+v, want effect %d", text, st, want)
 		}
@@ -264,5 +269,265 @@ func TestTheDriverRegisters(t *testing.T) {
 	var reg engine.Registry
 	if err := reg.Register(New()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// throwaway makes a database of its own for one test and drops it at the end,
+// also when the test fails, and returns a session and a console in it.
+func throwaway(t *testing.T, name string) (engine.Session, *console) {
+	t.Helper()
+	env := lab(t)
+	ctx := context.Background()
+	s, err := New().Open(ctx, network(env, env["USER"], tlsEncrypt), password(env["PASSWORD"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := func(statements ...string) {
+		t.Helper()
+		c, err := s.Console(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conformance.Exec(t, c, statements...)
+	}
+	admin("DROP DATABASE IF EXISTS "+name+" WITH (FORCE)", "CREATE DATABASE "+name)
+	t.Cleanup(func() {
+		admin("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)")
+		_ = s.Close()
+	})
+	c, err := s.Console(ctx, engine.Path{name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return s, c.(*console)
+}
+
+// outcomeOf runs one Statement as given and reads all it produces: the first
+// column of every row, the rows changed, the messages.
+func outcomeOf(c engine.Console, stmt engine.Statement) (cells []string, affected int64, messages []string, err error) {
+	ctx := context.Background()
+	out, err := c.Run(ctx, stmt, conformance.Limits)
+	if err != nil {
+		return nil, -1, nil, err
+	}
+	affected = -1
+	for {
+		res, err := out.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = out.Close()
+			return cells, affected, messages, err
+		}
+		messages = append(messages, res.Messages...)
+		if res.Affected >= 0 {
+			affected = res.Affected
+		}
+		if res.Rows != nil {
+			for res.Rows.Next(ctx) {
+				cells = append(cells, res.Rows.Row()[0].Text)
+			}
+			err := res.Rows.Err()
+			_ = res.Rows.Close()
+			if err != nil {
+				_ = out.Close()
+				return cells, affected, messages, err
+			}
+		}
+	}
+	return cells, affected, messages, out.Close()
+}
+
+// must runs a text that splits into one statement and fails the test on an
+// error.
+func must(t *testing.T, c engine.Console, text string) []string {
+	t.Helper()
+	st, err := c.Split(text)
+	if err != nil || len(st) != 1 {
+		t.Fatalf("%q splits into %+v %v", text, st, err)
+	}
+	cells, _, _, err := outcomeOf(c, st[0])
+	if err != nil {
+		t.Fatalf("%q: %v", text, err)
+	}
+	return cells
+}
+
+// TestTheServerRunsOneStatementPerText proves what the console rests on: sent
+// as the console sends a statement, a text that holds two commands is refused
+// whole and nothing of it runs (the reviewer's C1 and C2 texts).
+func TestTheServerRunsOneStatementPerText(t *testing.T) {
+	_, c := throwaway(t, "cdmtest_fix_pg_one")
+	must(t, c, "CREATE TABLE t (n int)")
+	must(t, c, "INSERT INTO t VALUES (1), (2), (3)")
+	ctx := context.Background()
+	for _, text := range []string{
+		"SELECT 1 --\r; DELETE FROM t; SELECT 2\n, 3",
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; DROP TABLE t;",
+		"CREATE VIEW v AS SELECT s.begin atomic FROM (SELECT 1 AS begin) s; DROP TABLE t;",
+		"SELECT 1; DELETE FROM t",
+	} {
+		c.run.Lock()
+		_, err := send(ctx, c.conn, text).Close()
+		c.note()
+		c.run.Unlock()
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "42601" {
+			t.Errorf("%q: %v, want the server's refusal 42601", text, err)
+		}
+		if got := must(t, c, "SELECT count(*) FROM t"); got[0] != "3" {
+			t.Fatalf("after %q the table holds %v rows", text, got)
+		}
+	}
+	// The driver's own reading of the same texts.
+	st, _ := c.Split("SELECT 1 --\r; DELETE FROM t; SELECT 2\n, 3")
+	if len(st) != 3 || st[1].Text != "DELETE FROM t" || st[1].Effect != engine.EffectDestructive {
+		t.Errorf("C1 splits into %+v", st)
+	}
+	st, _ = c.Split("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; DROP TABLE t;")
+	if len(st) != 2 || st[1].Text != "DROP TABLE t" || st[1].Effect != engine.EffectDestructive {
+		t.Errorf("C2 splits into %+v", st)
+	}
+}
+
+// TestRunReadsTheStatementAgain: a setting that changes how text is read,
+// changed by a statement of the same script, makes Run refuse the statements
+// after it, and the table stands. Split afterwards reads by the new setting.
+func TestRunReadsTheStatementAgain(t *testing.T) {
+	_, c := throwaway(t, "cdmtest_fix_pg_again")
+	must(t, c, "CREATE TABLE t (id int PRIMARY KEY, a int, n text)")
+	reset := func() {
+		must(t, c, "TRUNCATE t")
+		must(t, c, "INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')")
+	}
+	unchanged := func(when string) {
+		t.Helper()
+		if got := strings.Join(must(t, c, "SELECT a::text || n FROM t ORDER BY id"), ","); got != "1a,2b,3c" {
+			t.Errorf("%s the table holds %s", when, got)
+		}
+	}
+	reset()
+	for _, script := range []string{
+		`SET standard_conforming_strings = off; UPDATE t SET n = 'x\' WHERE id = 1 '`,
+		`SET standard_conforming_strings = off; UPDATE t SET n = 'x\' WHERE id = 1 --'`,
+		`SET client_encoding = 'SJIS'; UPDATE t SET n = E'Ã\', a = 0 --' WHERE id = 1`,
+	} {
+		st, _ := c.Split(script)
+		if len(st) != 2 {
+			t.Fatalf("%q splits into %+v", script, st)
+		}
+		if _, _, _, err := outcomeOf(c, st[0]); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err := outcomeOf(c, st[1])
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("%q after the setting changed: %v, want code %q", st[1].Text, err, engine.CodeStatement)
+		}
+		unchanged("after " + script)
+		again, _ := c.Split(st[1].Text)
+		if len(again) != 1 || (again[0].Effect != engine.EffectUnknown && again[0].Effect != engine.EffectDestructive) {
+			t.Errorf("%q split again under the new setting: %+v", st[1].Text, again)
+		}
+		if strings.Contains(script, "SJIS") {
+			// The engine reads the text otherwise than the lexer: under
+			// SJIS the bytes 83 5C are one character, the string ends
+			// after them and the condition is a comment. Run after the
+			// window, the statement changes every row.
+			_, affected, _, err := outcomeOf(c, again[0])
+			if err != nil || affected != 3 {
+				t.Errorf("under SJIS the statement changed %d rows: %v", affected, err)
+			}
+			reset()
+		}
+		must(t, c, "RESET ALL")
+		unchanged("after RESET ALL")
+	}
+
+	// An E string continued over a line break keeps its escapes: the
+	// statement has no condition of its own, and the engine agrees.
+	st, _ := c.Split("UPDATE t SET n = E'x'\n'\\' WHERE id = 1 --'")
+	if len(st) != 1 || st[0].Effect != engine.EffectDestructive {
+		t.Fatalf("the continued string: %+v", st)
+	}
+	if _, affected, _, err := outcomeOf(c, st[0]); err != nil || affected != 3 {
+		t.Errorf("the continued string changed %d rows: %v", affected, err)
+	}
+}
+
+// TestTheConsoleKeepsWhatItNeeds: what the console does, sent with the
+// extended protocol.
+func TestTheConsoleKeepsWhatItNeeds(t *testing.T) {
+	_, c := throwaway(t, "cdmtest_fix_pg_keeps")
+	must(t, c, "CREATE TABLE t (n int)")
+	must(t, c, "INSERT INTO t VALUES (1), (2), (3)")
+	refused := func(text string, effect engine.Effect) {
+		t.Helper()
+		start := time.Now()
+		_, _, _, err := outcomeOf(c, engine.Statement{Text: text, Effect: effect})
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("%q: %v, want code %q", text, err, engine.CodeStatement)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("%q took %v", text, took)
+		}
+		if got := must(t, c, "SELECT count(*) FROM t"); got[0] != "3" {
+			t.Errorf("after %q: %v", text, got)
+		}
+	}
+	refused("COPY t FROM STDIN", engine.EffectUnknown)
+	refused("COPY t TO STDOUT", engine.EffectUnknown)
+	refused("COPY (SELECT 1) TO STDOUT", engine.EffectUnknown)
+	refused("SELECT $1", engine.EffectRead)
+	refused("", engine.EffectUnknown)
+	refused("SELECT 1 \x00", engine.EffectUnknown)
+
+	// The server refuses a parameter the statement has no value for; the
+	// connection stays.
+	c.run.Lock()
+	_, err := send(context.Background(), c.conn, "SELECT $1").Close()
+	c.note()
+	c.run.Unlock()
+	if err == nil || c.conn.IsClosed() {
+		t.Errorf("a parameter without a value: %v, connection closed %v", err, c.conn.IsClosed())
+	}
+
+	for _, text := range []string{
+		"VACUUM t", "ANALYZE t", "LISTEN cdmtest_fix_channel", "SET work_mem = '8MB'",
+		"CREATE DATABASE cdmtest_fix_pg_keeps2", "DROP DATABASE cdmtest_fix_pg_keeps2",
+		"CREATE FUNCTION body() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT CASE WHEN true THEN 2 END; END",
+		"CREATE FUNCTION dollar() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 3; END $$",
+	} {
+		must(t, c, text)
+	}
+	if got := must(t, c, "SHOW work_mem"); got[0] != "8MB" {
+		t.Errorf("SHOW after SET: %v", got)
+	}
+	if got := must(t, c, "SELECT body() + dollar()"); got[0] != "5" {
+		t.Errorf("the two functions: %v", got)
+	}
+	st, _ := c.Split("DO $$ BEGIN RAISE NOTICE 'hello from the lab'; END $$")
+	if _, _, messages, err := outcomeOf(c, st[0]); err != nil || !strings.Contains(strings.Join(messages, " "), "hello from the lab") {
+		t.Errorf("a notice: %v %v", messages, err)
+	}
+
+	// A failed transaction.
+	must(t, c, "BEGIN")
+	st, _ = c.Split("SELECT 1 / 0")
+	if _, _, _, err := outcomeOf(c, st[0]); engine.CodeOf(err) != engine.CodeStatement {
+		t.Errorf("division by zero: %v", err)
+	}
+	if !c.InTransaction() {
+		t.Error("a failed transaction is not reported as open")
+	}
+	st, _ = c.Split("SELECT 1")
+	if _, _, _, err := outcomeOf(c, st[0]); err == nil {
+		t.Error("a statement ran inside a failed transaction")
+	}
+	must(t, c, "ROLLBACK")
+	if c.InTransaction() {
+		t.Error("ROLLBACK left a transaction open")
 	}
 }

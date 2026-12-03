@@ -32,8 +32,11 @@ type console struct {
 	// run guards the connection: one statement at a time.
 	run sync.Mutex
 
-	mu      sync.Mutex
-	id      uint64
+	mu sync.Mutex
+	id uint64
+	// mode is how the connection reads a text, as last seen: its sql_mode
+	// and its character set. Split reads by it; Run reads both again
+	// before every statement.
 	mode    mode
 	inTx    bool
 	closed  bool
@@ -89,6 +92,10 @@ func (c *console) discard() {
 	_ = c.p.conn.Close()
 }
 
+// Split reads the script under the settings the console last saw. It never
+// touches the connection, so it may be called while a statement runs; Run reads
+// each statement again under the settings of that moment, and that is what
+// binds.
 func (c *console) Split(script string) ([]engine.Statement, error) {
 	c.mu.Lock()
 	m := c.mode
@@ -103,8 +110,9 @@ func (c *console) InTransaction() bool {
 }
 
 // refresh asks the server, after a statement, what the statement left behind:
-// the rows it changed, its warnings, the connection's sql_mode (a statement may
-// have changed it, and Split reads by it) and whether a transaction is open.
+// the rows it changed, its warnings, the connection's sql_mode and character
+// set (a statement may have changed them, and Split reads by them) and whether
+// a transaction is open.
 //
 // MariaDB says the last in @@in_transaction ("Server System Variables",
 // in_transaction): 1 after BEGIN, 0 after COMMIT or ROLLBACK, and 1 once a
@@ -118,16 +126,16 @@ func (c *console) InTransaction() bool {
 // survives it: a SELECT that reads no table does not clear it (checked on the
 // lab's 11.8).
 func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
-	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@in_transaction"
+	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, @@in_transaction"
 	if !c.s.mariadb {
-		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@autocommit"
+		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, @@autocommit"
 	}
 	var (
 		affected, warnings, flag int64
-		sqlMode                  string
+		sqlMode, charset         string
 	)
 	read := func() error {
-		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &flag)
+		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &flag)
 		return err
 	}
 	err := read()
@@ -161,7 +169,7 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 		}
 	}
 	c.mu.Lock()
-	c.mode = modeOf(sqlMode)
+	c.mode = modeOf(sqlMode).withCharset(charset)
 	if c.s.mariadb {
 		c.inTx = flag != 0
 	} else {
@@ -190,6 +198,60 @@ func (c *console) account(effect engine.Effect, text string, autocommitOff bool)
 	return c.inTx || autocommitOff || effect == engine.EffectTransaction || effect == engine.EffectUnknown
 }
 
+// reading asks the server how the connection reads a text now: its sql_mode
+// and its character set ("Server System Variables": sql_mode,
+// character_set_client). It is one round trip before every statement.
+func (c *console) reading(ctx context.Context) (mode, error) {
+	var sqlMode, charset string
+	if _, err := c.p.one(ctx, "SELECT @@sql_mode, @@character_set_client", nil, &sqlMode, &charset); err != nil {
+		return mode{}, c.s.wrap(ctx, err)
+	}
+	m := modeOf(sqlMode).withCharset(charset)
+	c.mu.Lock()
+	c.mode = m
+	c.mu.Unlock()
+	return m, nil
+}
+
+func rejected(format string, args ...any) error {
+	return &engine.Error{Code: engine.CodeStatement, Message: fmt.Sprintf(format, args...), Position: -1}
+}
+
+// effectNames name the classes in the driver's messages.
+var effectNames = map[engine.Effect]string{
+	engine.EffectUnknown:     "a statement whose effect cannot be told",
+	engine.EffectRead:        "a read",
+	engine.EffectWrite:       "a change of rows chosen by a condition",
+	engine.EffectStructure:   "a change of structure",
+	engine.EffectDestructive: "a destructive statement",
+	engine.EffectTransaction: "a transaction statement",
+	engine.EffectSession:     "a change of the connection's settings",
+}
+
+// check reads a statement's text again under the connection's settings of the
+// moment, as one statement, and says why it must not be sent, if it must not.
+// That the server runs at most one statement of the text is the server's own
+// doing: the library has multi-statements off, and the server refuses a text
+// with two (TestTwoStatementsInOneTextAreRefused). Here the text must read as
+// one run of tokens from its first byte to its last, of the class stated. A
+// text that holds a semicolon outside a routine's body is unknown both when it
+// is split and here, and the server refuses it.
+func check(stmt engine.Statement, m mode) error {
+	tokens := whole(stmt.Text, m)
+	if len(tokens) == 0 || tokens[0].start != 0 || tokens[len(tokens)-1].end != len(stmt.Text) {
+		return rejected("nothing was run: under the connection's present settings the text does not read as " +
+			"one statement from its first character to its last. If a setting that changes how SQL text is read " +
+			"(sql_mode, the character set) was changed after the script was checked, run the rest of the script again")
+	}
+	if e := classifyText(stmt.Text, tokens, m); e != stmt.Effect {
+		return rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
+			"not as %s as it was checked. A setting that changes how SQL text is read (sql_mode, the character "+
+			"set) was changed after the script was checked; run the rest of the script again",
+			effectNames[e], effectNames[stmt.Effect])
+	}
+	return nil
+}
+
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
 	c.run.Lock()
 	c.mu.Lock()
@@ -201,6 +263,19 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
 	}
 	ctx, cancel := withLimit(ctx, limits)
+
+	// The statement is read again under the connection's settings of this
+	// moment: a statement before it in the same script may have changed
+	// sql_mode or the character set after the script was split.
+	m, err := c.reading(ctx)
+	if err == nil {
+		err = check(stmt, m)
+	}
+	if err != nil {
+		cancel()
+		c.run.Unlock()
+		return nil, err
+	}
 
 	// The engine's own time limit stands behind the tool's, a little later,
 	// for the case that the tool cannot reach the server to stop the
@@ -234,8 +309,11 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// or leave it half done in a table that cannot roll back, and inside a
 	// transaction a stopped statement would leave the person's transaction
 	// in a state they did not ask for. A read that calls a stored function
-	// which writes is still classed a read; stopping it undoes those writes
-	// as stopping it at its time limit would.
+	// which writes is still classed a read, and is stopped all the same: what
+	// the function wrote to a transactional table is rolled back with the
+	// statement, but what it wrote to a table that cannot roll back (Aria,
+	// MyISAM, MEMORY) stays as far as it got, as it would when the statement
+	// is stopped at its time limit.
 	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
 	lib, g := c.s.watch(ctx, c.id)
 	o.g = g

@@ -15,9 +15,13 @@ import (
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
-// console is one connection of the person's own. Statements are sent with the
-// simple query protocol ("Message Flow", section "Simple Query"), one at a
-// time, exactly as written.
+// console is one connection of the person's own. Statements are sent one at a
+// time, exactly as written, with the extended query protocol ("Message Flow",
+// "Extended Query"): Parse, Bind without parameters, Describe, Execute, Sync.
+// There the server refuses a text that holds more than one command (a syntax
+// error, "cannot insert multiple commands into a prepared statement"; checked on
+// the lab's 17.12), so a text is never run as two statements, whatever the
+// driver's reading of it was.
 type console struct {
 	s    *session
 	conn *pgconn.PgConn
@@ -28,6 +32,17 @@ type console struct {
 	mu      sync.Mutex
 	notices []string
 	closed  bool
+	// known is how the connection reads a text and whether a transaction is
+	// open, as last seen. The connection's own record of the server's
+	// reports may change while a statement runs, so Split and InTransaction
+	// read this copy, which is taken only while run is held.
+	known known
+}
+
+// known is what the console last saw of the connection's state.
+type known struct {
+	reading reading
+	tx      byte
 }
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
@@ -59,6 +74,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 			return nil, s.wrap(ctx, res.Err)
 		}
 	}
+	c.note()
 
 	s.mu.Lock()
 	if s.closed {
@@ -71,17 +87,44 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	return c, nil
 }
 
+// note copies the connection's state into known. It is called only while
+// nothing reads from the connection: under run, or before the console is
+// handed out.
+func (c *console) note() known {
+	// The server reports standard_conforming_strings and client_encoding
+	// whenever they change ("Message Flow", "Asynchronous Operations":
+	// ParameterStatus). With standard_conforming_strings off, a backslash
+	// escapes inside a plain string ("String Constants").
+	k := known{
+		reading: reading{
+			backslashes: c.conn.ParameterStatus("standard_conforming_strings") != "on",
+			foreign:     c.conn.ParameterStatus("client_encoding") != "UTF8",
+		},
+		tx: c.conn.TxStatus(),
+	}
+	c.mu.Lock()
+	c.known = k
+	c.mu.Unlock()
+	return k
+}
+
+// Split reads the script under the settings the console last saw. It never
+// touches the connection, so it may be called while a statement runs; Run reads
+// each statement again under the settings of that moment, and that is what
+// binds.
 func (c *console) Split(script string) ([]engine.Statement, error) {
-	// With standard_conforming_strings off, a backslash escapes inside a
-	// plain string: "String Constants" and the setting of that name.
-	backslashes := c.conn.ParameterStatus("standard_conforming_strings") == "off"
-	return split(script, backslashes), nil
+	c.mu.Lock()
+	r := c.known.reading
+	c.mu.Unlock()
+	return split(script, r), nil
 }
 
 func (c *console) InTransaction() bool {
 	// 'I' is idle; 'T' is inside a transaction, 'E' inside a failed one:
 	// "Message Formats", ReadyForQuery.
-	return c.conn.TxStatus() != 'I'
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.known.tx != 'I'
 }
 
 func (c *console) takeNotices() []string {
@@ -92,13 +135,73 @@ func (c *console) takeNotices() []string {
 	return n
 }
 
+func rejected(format string, args ...any) error {
+	return &engine.Error{Code: engine.CodeStatement, Message: fmt.Sprintf(format, args...), Position: -1}
+}
+
+// effectNames name the classes in the driver's messages.
+var effectNames = map[engine.Effect]string{
+	engine.EffectUnknown:     "a statement whose effect cannot be told",
+	engine.EffectRead:        "a read",
+	engine.EffectWrite:       "a change of rows chosen by a condition",
+	engine.EffectStructure:   "a change of structure",
+	engine.EffectDestructive: "a destructive statement",
+	engine.EffectTransaction: "a transaction statement",
+	engine.EffectSession:     "a change of the connection's settings",
+}
+
+// check reads a statement's text again under the connection's settings of the
+// moment and says why it must not be sent, if it must not.
+func check(stmt engine.Statement, r reading) error {
+	sts := statements(stmt.Text, r)
+	if len(sts) != 1 || sts[0].Offset != 0 || sts[0].Text != stmt.Text {
+		return rejected("nothing was run: under the connection's present settings the text does not read as " +
+			"exactly one statement. If a setting that changes how SQL text is read (standard_conforming_strings, " +
+			"client_encoding) was changed after the script was checked, run the rest of the script again")
+	}
+	st := sts[0]
+	if st.Effect != stmt.Effect {
+		return rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
+			"not as %s as it was checked. A setting that changes how SQL text is read (standard_conforming_strings, "+
+			"client_encoding) was changed after the script was checked; run the rest of the script again",
+			effectNames[st.Effect], effectNames[stmt.Effect])
+	}
+	if strings.IndexByte(stmt.Text, 0) >= 0 {
+		return rejected("nothing was run: the statement holds a NUL character, which the engine does not take in a statement")
+	}
+	for _, t := range st.tokens {
+		if t.kind == tokParam {
+			return rejected("nothing was run: the statement holds a parameter (%s), and the console sends no parameter values",
+				stmt.Text[t.start:t.end])
+		}
+	}
+	// COPY ... FROM STDIN waits for data from the client and COPY ... TO
+	// STDOUT sends its rows as copy data, not as a result ("COPY",
+	// "Message Flow", "COPY Operations"); the console does neither. Sent
+	// with the extended protocol, COPY FROM STDIN would wait until the time
+	// limit and cost the connection (checked on the lab's 17.12).
+	if isWord(st.tokens[0], "COPY") {
+		for _, t := range st.tokens {
+			if isWord(t, "STDIN") || isWord(t, "STDOUT") {
+				return rejected("nothing was run: COPY to or from the client (STDIN, STDOUT) is not offered in the console")
+			}
+		}
+	}
+	return nil
+}
+
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
 	c.run.Lock()
 	if c.conn.IsClosed() {
 		c.run.Unlock()
 		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
 	}
-	idle := c.conn.TxStatus() == 'I'
+	k := c.note()
+	if err := check(stmt, k.reading); err != nil {
+		c.run.Unlock()
+		return nil, err
+	}
+	idle := k.tx == 'I'
 	parent := ctx
 	ctx, cancel := withLimit(ctx, limits)
 
@@ -111,6 +214,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 		if _, err := c.conn.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", ms)).ReadAll(); err != nil {
 			err = c.s.wrap(ctx, err)
 			cancel()
+			c.note()
 			c.run.Unlock()
 			return nil, err
 		}
@@ -122,8 +226,14 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
 	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
-	o.results = c.conn.Exec(ctx, stmt.Text)
+	o.reader = send(ctx, c.conn, stmt.Text)
 	return o, nil
+}
+
+// send sends one statement with the extended query protocol, without
+// parameters, every result column as text.
+func send(ctx context.Context, conn *pgconn.PgConn, text string) *pgconn.ResultReader {
+	return conn.ExecParams(ctx, text, nil, nil, nil, nil)
 }
 
 func (c *console) Close() error {
@@ -159,7 +269,8 @@ type outcome struct {
 	cancel      context.CancelFunc
 	limits      engine.Limits
 	started     time.Time
-	results     *pgconn.MultiResultReader
+	reader      *pgconn.ResultReader
+	served      bool // the statement's one result has been handed out
 	rows        *consoleRows
 	stopAtLimit bool
 	stopped     bool // the driver itself stopped the statement at the row limit
@@ -183,6 +294,13 @@ func (o *outcome) fail(err error) error {
 			e.Code = engine.CodeStopped
 		}
 	}
+	if errors.As(wrapped, &e) && e.State == "08P01" && !o.c.conn.IsClosed() {
+		// A protocol violation the server reports for the statement
+		// (parameters it expected and did not receive) leaves the
+		// connection in place: the statement was refused, the connection
+		// is not lost.
+		e.Code = engine.CodeStatement
+	}
 	return wrapped
 }
 
@@ -196,14 +314,16 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 		}
 		o.rows = nil
 	}
-	if !o.results.NextResult() {
+	// A statement sent with the extended protocol has exactly one result.
+	if o.served {
 		err := o.finish()
 		if err != nil {
 			return engine.Result{}, err
 		}
 		return engine.Result{}, io.EOF
 	}
-	reader := o.results.ResultReader()
+	o.served = true
+	reader := o.reader
 	fields := reader.FieldDescriptions()
 	if len(fields) == 0 {
 		tag, err := reader.Close()
@@ -254,7 +374,7 @@ func (o *outcome) finish() error {
 		return nil
 	}
 	o.done = true
-	err := o.results.Close()
+	_, err := o.reader.Close()
 	if err != nil && o.stopped {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "57014" {
@@ -265,6 +385,7 @@ func (o *outcome) finish() error {
 	// statement ended; only then is the context given up.
 	err = o.fail(err)
 	o.cancel()
+	o.c.note()
 	o.c.run.Unlock()
 	return err
 }

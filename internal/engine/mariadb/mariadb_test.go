@@ -450,8 +450,8 @@ func TestWhatAStatementDoes(t *testing.T) {
 		`DELETE FROM t WHERE a = 'x\' WHERE'`:                    engine.EffectWrite,
 		"/*! DROP TABLE t */":                                    engine.EffectDestructive,
 		"SELECT 1 /*! , (DELETE FROM t) */":                      engine.EffectRead,
-		"/*!40101 SET NAMES utf8mb4 */":                          engine.EffectSession,
-		"/*M!100100 TRUNCATE t */":                               engine.EffectDestructive,
+		"/*!40101 SET NAMES utf8mb4 */":                          engine.EffectUnknown, // versioned: see sql.go
+		"/*M!100100 TRUNCATE t */":                               engine.EffectUnknown,
 		"TRUNCATE t":                                             engine.EffectDestructive,
 		"DROP DATABASE d":                                        engine.EffectDestructive,
 		"ALTER TABLE t ADD COLUMN c int":                         engine.EffectStructure,
@@ -565,5 +565,240 @@ func TestTheDriverRegisters(t *testing.T) {
 	var reg engine.Registry
 	if err := reg.Register(New()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// throwaway makes a database of its own for one test and drops it at the end,
+// also when the test fails, and returns the session.
+func throwaway(t *testing.T, name string) engine.Session {
+	t.Helper()
+	env := lab(t)
+	s, err := New().Open(context.Background(), socket(env, env["USER"]), password(env["PASSWORD"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execIn(t, s, nil, "DROP DATABASE IF EXISTS "+name, "CREATE DATABASE "+name+" CHARACTER SET utf8mb4")
+	t.Cleanup(func() {
+		execIn(t, s, nil, "DROP DATABASE IF EXISTS "+name)
+		_ = s.Close()
+	})
+	return s
+}
+
+// outcomeOf runs one Statement as given and reads all it produces: the last
+// column of every row and the rows changed.
+func outcomeOf(c engine.Console, stmt engine.Statement) (cells []string, affected int64, err error) {
+	ctx := context.Background()
+	out, err := c.Run(ctx, stmt, conformance.Limits)
+	if err != nil {
+		return nil, -1, err
+	}
+	affected = -1
+	for {
+		res, err := out.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = out.Close()
+			return cells, affected, err
+		}
+		if res.Affected >= 0 {
+			affected = res.Affected
+		}
+		if res.Rows != nil {
+			for res.Rows.Next(ctx) {
+				row := res.Rows.Row()
+				cells = append(cells, row[len(row)-1].Text)
+			}
+			err := res.Rows.Err()
+			_ = res.Rows.Close()
+			if err != nil {
+				_ = out.Close()
+				return cells, affected, err
+			}
+		}
+	}
+	return cells, affected, out.Close()
+}
+
+// TestRunReadsTheStatementAgain: the reviewer's C6 and H1 scripts. A setting
+// that changes how text is read, changed by a statement of the same script,
+// makes Run refuse the statement after it; the table stands. Split afterwards
+// reads by the new setting.
+func TestRunReadsTheStatementAgain(t *testing.T) {
+	const db = "cdmtest_fix_my_again"
+	s := throwaway(t, db)
+	ctx := context.Background()
+	scope := engine.Path{db}
+	setup := func() {
+		execIn(t, s, scope, "DROP TABLE IF EXISTS t",
+			"CREATE TABLE t (id int PRIMARY KEY, a int, c varchar(50), d int)",
+			"INSERT INTO t VALUES (1, 1, 'a', 1), (2, 2, 'b', 2), (3, 3, 'c', 3)")
+	}
+	stands := func(c engine.Console, when string) {
+		t.Helper()
+		got := result(t, c, "SELECT CONCAT(a, c, d) FROM t ORDER BY id")
+		if strings.Join(got[0], ",") != "1a1,2b2,3c3" {
+			t.Errorf("%s the table holds %v", when, got)
+		}
+	}
+	cases := []struct{ mode, script string }{
+		{"", `SET sql_mode = 'NO_BACKSLASH_ESCAPES'; ALTER TABLE t COMMENT 'C:\', DROP COLUMN d -- '`},
+		{"NO_BACKSLASH_ESCAPES", `SET sql_mode = ''; UPDATE t SET c = 'x\' WHERE id = 1 '`},
+		{"ANSI_QUOTES", `SET sql_mode = ''; UPDATE t SET c = "x\" WHERE id = 1 -- "`},
+		{"", `SET NAMES gbk; ALTER TABLE t COMMENT '€\', DROP COLUMN d -- '`},
+		{"", `SET NAMES big5; ALTER TABLE t COMMENT '€\', DROP COLUMN d -- '`},
+	}
+	for _, cs := range cases {
+		setup()
+		c, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cs.mode != "" {
+			result(t, c, "SET SESSION sql_mode = '"+cs.mode+"'")
+		}
+		st, _ := c.Split(cs.script)
+		if len(st) != 2 || st[0].Effect != engine.EffectSession {
+			t.Fatalf("%q splits into %+v", cs.script, st)
+		}
+		if _, _, err := outcomeOf(c, st[0]); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = outcomeOf(c, st[1])
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("%q after the setting changed: %v, want code %q", st[1].Text, err, engine.CodeStatement)
+		}
+		// A later script is read by the new setting.
+		again, _ := c.Split(st[1].Text)
+		if len(again) != 1 || (again[0].Effect != engine.EffectUnknown && again[0].Effect != engine.EffectDestructive) {
+			t.Errorf("%q split again: %+v", st[1].Text, again)
+		}
+		result(t, c, "SET NAMES utf8mb4")
+		stands(c, "after "+cs.script)
+		if strings.HasPrefix(cs.script, "SET NAMES gbk") {
+			// The engine reads the text otherwise than the lexer: in gbk
+			// the last byte of € and the backslash are one character, the
+			// string ends there and the column is dropped. Run after the
+			// window, the statement drops it.
+			result(t, c, "SET NAMES gbk")
+			again, _ := c.Split(st[1].Text)
+			if _, _, err := outcomeOf(c, again[0]); err != nil {
+				t.Errorf("run under gbk: %v", err)
+			}
+			result(t, c, "SET NAMES utf8mb4")
+			if got := result(t, c, "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '"+db+"' AND TABLE_NAME = 't' AND COLUMN_NAME = 'd'"); got[0][0] != "0" {
+				t.Errorf("under gbk the column d is still there: the engine read the text as this file does")
+			}
+		}
+		_ = c.Close()
+	}
+}
+
+// TestCommentsFollowTheServer: for every byte that can follow "--" in UTF-8
+// text, and for characters beyond ASCII, the split's reading of a comment is
+// the server's. The whole text goes to the server as it is, on the console's
+// own connection: Run would refuse a text that ends in a comment.
+func TestCommentsFollowTheServer(t *testing.T) {
+	const db = "cdmtest_fix_my_dashes"
+	s := throwaway(t, db)
+	ctx := context.Background()
+	opened, err := s.Console(ctx, engine.Path{db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	c := opened.(*console)
+	// server reports whether the server reads the text as SELECT 7 alone.
+	server := func(text string) bool {
+		rows, err := c.p.conn.QueryContext(ctx, text)
+		if err != nil {
+			return false
+		}
+		defer rows.Close()
+		columns, _ := rows.Columns()
+		return len(columns) == 1
+	}
+	var after []string
+	for b := 1; b <= 0x7f; b++ {
+		after = append(after, string(rune(b)))
+	}
+	after = append(after, "\u00a0", "\u0085", "\u2028", "\u3000", "\u00d7")
+	texts := []string{"SELECT 7 # x\r, 8", "SELECT 7 -- x\r, 8", "SELECT 7 # x\n, 8", "SELECT 7 --"}
+	for _, x := range after {
+		texts = append(texts, "SELECT 7 --"+x+" , 8")
+	}
+	for _, text := range texts {
+		st, _ := c.Split(text)
+		ours := len(st) == 1 && st[0].Text == "SELECT 7"
+		if theirs := server(text); ours != theirs {
+			t.Errorf("%q: SELECT 7 alone for the split %v, for the server %v", text, ours, theirs)
+		}
+	}
+}
+
+// TestVersionedCommentsAsk: the server skips or runs the content of a versioned
+// executed comment by rules of its own; every such statement asks.
+func TestVersionedCommentsAsk(t *testing.T) {
+	const db = "cdmtest_fix_my_versions"
+	s := throwaway(t, db)
+	c, err := s.Console(context.Background(), engine.Path{db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for text, want := range map[string]string{
+		"SELECT 1 /*!50699 + 1 */":   "2",
+		"SELECT 1 /*!50700 + 1 */":   "1", // MySQL's versions above 5.7 are skipped
+		"SELECT 1 /*!80000 + 1 */":   "1",
+		"SELECT 1 /*M!100000 + 1 */": "2",
+		"SELECT 1 /*M!999999 + 1 */": "1",
+		"SELECT 1 /*! + 1 */":        "2",
+	} {
+		st, _ := c.Split(text)
+		if len(st) != 1 {
+			t.Fatalf("%q: %+v", text, st)
+		}
+		if versioned := !strings.HasPrefix(text, "SELECT 1 /*! "); versioned != (st[0].Effect == engine.EffectUnknown) {
+			t.Errorf("%q is classed %d", text, st[0].Effect)
+		}
+		if cells, _, err := outcomeOf(c, st[0]); err != nil || len(cells) != 1 || cells[0] != want {
+			t.Errorf("%q gave %v %v, want %s", text, cells, err, want)
+		}
+	}
+}
+
+// TestADelimiterScriptRuns: an ordinary routine script for the command-line
+// client, with END$$ and END// right after the word, splits and runs.
+func TestADelimiterScriptRuns(t *testing.T) {
+	const db = "cdmtest_fix_my_delimiter"
+	s := throwaway(t, db)
+	c, err := s.Console(context.Background(), engine.Path{db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	script := "DELIMITER $$\n" +
+		"CREATE PROCEDURE one()\nBEGIN\n  SELECT 1;\nEND$$\n" +
+		"CREATE FUNCTION two() RETURNS int\nBEGIN\n  DECLARE x int DEFAULT 2;\n  RETURN x;\nEND$$\n" +
+		"DELIMITER //\n" +
+		"CREATE PROCEDURE three()\nBEGIN\n  IF 1 THEN SELECT 3; END IF;\nEND//\n" +
+		"DELIMITER ;\n" +
+		"CALL one();\nSELECT two();\nCALL three();\n"
+	st, _ := c.Split(script)
+	if len(st) != 6 {
+		t.Fatalf("the script splits into %d statements: %+v", len(st), st)
+	}
+	var got []string
+	for _, x := range st {
+		cells, _, err := outcomeOf(c, x)
+		if err != nil {
+			t.Fatalf("%q: %v", x.Text, err)
+		}
+		got = append(got, cells...)
+	}
+	if strings.Join(got, ",") != "1,2,3" {
+		t.Errorf("the routines gave %v", got)
 	}
 }

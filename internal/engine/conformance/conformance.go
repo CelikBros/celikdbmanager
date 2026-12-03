@@ -594,6 +594,38 @@ func run(c engine.Console, ctx context.Context, text string, limits engine.Limit
 	return all, out.Close()
 }
 
+// runStatement runs a Statement as given, not as Split would give it, reads
+// everything it produces, and returns the number of rows that came back.
+func runStatement(c engine.Console, ctx context.Context, stmt engine.Statement) (int, error) {
+	out, err := c.Run(ctx, stmt, Limits)
+	if err != nil {
+		return 0, err
+	}
+	rows := 0
+	for {
+		r, err := out.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = out.Close()
+			return rows, err
+		}
+		if r.Rows != nil {
+			for r.Rows.Next(ctx) {
+				rows++
+			}
+			err := r.Rows.Err()
+			_ = r.Rows.Close()
+			if err != nil {
+				_ = out.Close()
+				return rows, err
+			}
+		}
+	}
+	return rows, out.Close()
+}
+
 func open(t *testing.T, s engine.Session, scope engine.Path) engine.Console {
 	t.Helper()
 	c, err := s.Console(context.Background(), scope)
@@ -679,6 +711,56 @@ func console(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			if !asks(statements[0].Effect) {
 				t.Errorf("%q is classed %d: it would run without asking", text, statements[0].Effect)
 			}
+		}
+	})
+
+	t.Run("a text with two statements runs neither", func(t *testing.T) {
+		// The driver must make sure the engine runs at most one statement
+		// per Text, whatever class it is given.
+		for _, effect := range []engine.Effect{engine.EffectRead, engine.EffectUnknown} {
+			rows, err := runStatement(c, ctx, engine.Statement{Text: "SELECT 1; SELECT 2", Effect: effect})
+			if err == nil {
+				t.Errorf("stated as %d, the text ran", effect)
+			}
+			if rows > 0 {
+				t.Errorf("stated as %d, the text returned %d rows", effect, rows)
+			}
+		}
+		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
+			t.Errorf("the console is not usable afterwards: %v", err)
+		}
+	})
+
+	t.Run("a statement whose stated class is not its own is refused", func(t *testing.T) {
+		// The table does not exist, so nothing can be lost if the check
+		// is missing; the engine would answer not_found.
+		_, err := runStatement(c, ctx, engine.Statement{Text: "DROP TABLE cdm_no_such_table", Effect: engine.EffectRead})
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("a drop stated as a read: %v, want code %q", err, engine.CodeStatement)
+		}
+		_, err = runStatement(c, ctx, engine.Statement{Text: "", Effect: engine.EffectUnknown})
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("an empty text: %v, want code %q", err, engine.CodeStatement)
+		}
+	})
+
+	t.Run("Split may be called while a statement runs", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() {
+			_, err := run(c, context.Background(), h.Sleep(1), Limits)
+			done <- err
+		}()
+		deadline := time.Now().Add(700 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			st, err := c.Split("SELECT 1; DELETE FROM scratch")
+			if err != nil || len(st) != 2 || st[0].Effect != engine.EffectRead || st[1].Effect != engine.EffectDestructive {
+				t.Errorf("Split while a statement runs: %+v %v", st, err)
+				break
+			}
+			_ = c.InTransaction()
+		}
+		if err := <-done; err != nil {
+			t.Errorf("the statement that ran meanwhile: %v", err)
 		}
 	})
 
