@@ -1,0 +1,414 @@
+package mariadb
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// quote writes a name as a quoted identifier: between backticks, a backtick
+// inside the name written twice ("Identifier Names", both manuals). Under the
+// ANSI_QUOTES mode a double quote also quotes a name, but the backtick always
+// does, so the driver's statements read the same under every mode.
+func quote(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+func qualified(ref engine.Ref) string {
+	return quote(ref.Path[0]) + "." + quote(ref.Name)
+}
+
+// likeEscape makes a text match itself inside a LIKE pattern whose escape
+// character is "!".
+//
+// The pattern travels as a parameter, so no string-literal rule touches it.
+// Only the escape character is written into the statement, and the backslash,
+// LIKE's default, would be read differently there with and without the
+// NO_BACKSLASH_ESCAPES mode ("String Literals"; "LIKE", both manuals). "!" means
+// nothing in a string literal under any mode. With an ESCAPE clause the
+// backslash in the pattern is an ordinary character. TestLikeMatchesItself
+// proves both on the engine, under both settings of the mode.
+func likeEscape(text string) string {
+	return strings.NewReplacer(`!`, `!!`, `%`, `!%`, `_`, `!_`).Replace(text)
+}
+
+const likeTail = ` ESCAPE '!'`
+
+// render says how a column is read.
+type render int
+
+const (
+	// renderText: the value as text, cut on the server.
+	renderText render = iota
+	// renderBinary: only the length travels.
+	renderBinary
+)
+
+// renderOf picks how a column travels, and the expression that gives its text.
+func renderOf(col engine.Column, dataType string) (render, string) {
+	name := quote(col.Name)
+	switch {
+	case col.Class == engine.ClassBinary, dataType == "vector":
+		return renderBinary, ""
+	case dataType == "bit":
+		// A BIT value is bytes; its number is what a person reads.
+		return renderText, name + " + 0"
+	case isSpatial(dataType):
+		// A spatial value is stored as bytes; its well-known text is what a
+		// person reads ("ST_AsText", both manuals).
+		return renderText, "ST_AsText(" + name + ")"
+	}
+	return renderText, name
+}
+
+func isSpatial(dataType string) bool {
+	switch dataType {
+	case "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring",
+		"multipolygon", "geometrycollection", "geomcollection":
+		return true
+	}
+	return false
+}
+
+// asText is the expression for a column's text form, for LIKE.
+func asText(col engine.Column, dataType string) string {
+	_, expr := renderOf(col, dataType)
+	if expr == "" {
+		expr = quote(col.Name)
+	}
+	switch col.Class {
+	case engine.ClassText, engine.ClassEnum, engine.ClassSet:
+		if expr == quote(col.Name) {
+			// Compared in the column's own collation.
+			return expr
+		}
+	}
+	return "CAST(" + expr + " AS CHAR)"
+}
+
+// where builds the conditions of a filter. Every value travels as a parameter
+// ("?", the engine's only placeholder). A text compared with a column is
+// converted by the server to the column's type ("Type Conversion in Expression
+// Evaluation"), which is how a typed text finds a number or a date.
+func where(rel relation, filter []engine.Condition, args *[]any) (string, error) {
+	if len(filter) == 0 {
+		return "", nil
+	}
+	byName := make(map[string]engine.Column, len(rel.Columns))
+	for _, c := range rel.Columns {
+		byName[c.Name] = c
+	}
+	var parts []string
+	for _, cond := range filter {
+		c, ok := byName[cond.Column]
+		if !ok {
+			return "", notFound("there is no column %s", cond.Column)
+		}
+		col := quote(cond.Column)
+		compare := func(op string) {
+			*args = append(*args, cond.Value)
+			parts = append(parts, col+" "+op+" ?")
+		}
+		switch cond.Op {
+		case engine.OpEqual:
+			compare("=")
+		case engine.OpNotEqual:
+			compare("<>")
+		case engine.OpLess:
+			compare("<")
+		case engine.OpLessOrEqual:
+			compare("<=")
+		case engine.OpGreater:
+			compare(">")
+		case engine.OpGreaterOrEqual:
+			compare(">=")
+		case engine.OpContains:
+			*args = append(*args, "%"+likeEscape(cond.Value)+"%")
+			parts = append(parts, asText(c, rel.dataTypes[c.Name])+" LIKE ?"+likeTail)
+		case engine.OpStartsWith:
+			*args = append(*args, likeEscape(cond.Value)+"%")
+			parts = append(parts, asText(c, rel.dataTypes[c.Name])+" LIKE ?"+likeTail)
+		case engine.OpIsNull:
+			parts = append(parts, col+" IS NULL")
+		case engine.OpIsNotNull:
+			parts = append(parts, col+" IS NOT NULL")
+		default:
+			return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
+		}
+	}
+	return " WHERE " + strings.Join(parts, " AND "), nil
+}
+
+// limited puts the engine's own time limit on a SELECT the driver wrote, a
+// little later than the tool's own, for the case that the tool cannot reach the
+// server to stop it. MariaDB: SET STATEMENT max_statement_time = seconds FOR
+// ("SET STATEMENT"). MySQL: the optimizer hint MAX_EXECUTION_TIME(milliseconds)
+// ("Optimizer Hints").
+func (s *session) limited(text string, timeout time.Duration) string {
+	if timeout <= 0 {
+		return text
+	}
+	timeout += 2 * time.Second
+	if s.mariadb {
+		return "SET STATEMENT max_statement_time = " + strconv.FormatFloat(timeout.Seconds(), 'f', 3, 64) + " FOR " + text
+	}
+	rest, _ := strings.CutPrefix(text, "SELECT ")
+	return fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ %s", timeout.Milliseconds(), rest)
+}
+
+func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
+	ctx, cancel := withLimit(ctx, req.Limits)
+	p, err := s.pin(ctx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	fail := func(err error) (engine.Rows, error) {
+		err = s.wrap(ctx, err)
+		p.release()
+		cancel()
+		return nil, err
+	}
+	rel, err := s.describe(ctx, p, req.Relation)
+	if err != nil {
+		return fail(err)
+	}
+
+	byName := make(map[string]engine.Column, len(rel.Columns))
+	for _, c := range rel.Columns {
+		byName[c.Name] = c
+	}
+	columns := rel.Columns
+	if len(req.Columns) > 0 {
+		columns = nil
+		for _, name := range req.Columns {
+			c, ok := byName[name]
+			if !ok {
+				return fail(notFound("there is no column %s", name))
+			}
+			columns = append(columns, c)
+		}
+	}
+
+	maxCell := req.Limits.MaxCellBytes
+	if maxCell <= 0 {
+		maxCell = 1 << 20
+	}
+	// Each column is asked for as text, cut on the server, together with the
+	// full length of that text in bytes: a long value never travels whole.
+	// LEFT counts characters, so a cut text may still hold more than maxCell
+	// bytes and is cut again here. OCTET_LENGTH counts bytes in both
+	// products; LENGTH counts characters in MariaDB's Oracle mode ("LENGTH",
+	// "OCTET_LENGTH"). A binary column sends its length only.
+	renders := make([]render, len(columns))
+	var selects []string
+	for i, c := range columns {
+		r, expr := renderOf(c, rel.dataTypes[c.Name])
+		renders[i] = r
+		if r == renderBinary {
+			selects = append(selects, "NULL", "OCTET_LENGTH("+quote(c.Name)+")")
+		} else {
+			text := "CAST(" + expr + " AS CHAR)"
+			selects = append(selects, fmt.Sprintf("LEFT(%s, %d)", text, maxCell), "OCTET_LENGTH("+text+")")
+		}
+	}
+	text := "SELECT " + strings.Join(selects, ", ") + " FROM " + qualified(rel.Ref)
+
+	var args []any
+	cond, err := where(rel, req.Filter, &args)
+	if err != nil {
+		return fail(err)
+	}
+	text += cond
+
+	// The key's columns end every order, so that pages do not overlap when
+	// the chosen order leaves rows tied.
+	var orders []string
+	ordered := make(map[string]bool)
+	for _, o := range req.Sort {
+		if _, ok := byName[o.Column]; !ok {
+			return fail(notFound("there is no column %s", o.Column))
+		}
+		dir := " ASC"
+		if o.Descending {
+			dir = " DESC"
+		}
+		orders = append(orders, quote(o.Column)+dir)
+		ordered[o.Column] = true
+	}
+	for _, k := range rel.Key {
+		if !ordered[k] {
+			orders = append(orders, quote(k)+" ASC")
+		}
+	}
+	if len(orders) > 0 {
+		text += " ORDER BY " + strings.Join(orders, ", ")
+	}
+
+	maxRows := req.Limits.MaxRows
+	if maxRows <= 0 {
+		maxRows = 1000
+	}
+	// One row more than the limit is asked for, only to learn whether more
+	// are there.
+	text += fmt.Sprintf(" LIMIT %d OFFSET %d", maxRows+1, max(req.Offset, 0))
+
+	lib, g := s.watch(ctx, p.id)
+	rows, err := p.conn.QueryContext(lib, s.limited(text, req.Limits.Timeout), args...)
+	if err != nil {
+		err = s.wrap(ctx, err)
+		g.end()
+		p.release()
+		cancel()
+		return nil, err
+	}
+	return &tableRows{s: s, ctx: ctx, cancel: cancel, p: p, g: g, rows: rows,
+		columns: columns, renders: renders, maxRows: maxRows, maxCell: maxCell}, nil
+}
+
+// tableRows are the rows of a Read.
+type tableRows struct {
+	s       *session
+	ctx     context.Context
+	cancel  context.CancelFunc
+	p       *pinned
+	g       *guard
+	rows    *sql.Rows
+	columns []engine.Column
+	renders []render
+	maxRows int
+	maxCell int
+	count   int
+	more    bool
+	closed  bool
+	current []engine.Value
+	err     error
+}
+
+func (r *tableRows) Columns() []engine.Column { return r.columns }
+func (r *tableRows) Row() []engine.Value      { return r.current }
+func (r *tableRows) More() bool               { return r.more }
+func (r *tableRows) Err() error               { return r.err }
+
+func (r *tableRows) Next(context.Context) bool {
+	if r.err != nil || r.more || r.closed {
+		return false
+	}
+	if !r.rows.Next() {
+		err := r.rows.Err()
+		if err == nil && r.g.killed.Load() {
+			err = r.ctx.Err()
+		}
+		r.err = r.s.wrap(r.ctx, err)
+		return false
+	}
+	if r.count == r.maxRows {
+		r.more = true
+		return false
+	}
+	r.count++
+	targets := make([]any, 0, 2*len(r.columns))
+	texts := make([]sql.NullString, len(r.columns))
+	sizes := make([]sql.NullInt64, len(r.columns))
+	for i := range r.columns {
+		targets = append(targets, &texts[i], &sizes[i])
+	}
+	if err := r.rows.Scan(targets...); err != nil {
+		r.err = r.s.wrap(r.ctx, err)
+		return false
+	}
+	r.current = make([]engine.Value, len(r.columns))
+	for i := range r.columns {
+		if !sizes[i].Valid {
+			r.current[i] = engine.Value{Null: true}
+			continue
+		}
+		v := engine.Value{Size: sizes[i].Int64}
+		if r.renders[i] == renderBinary {
+			v.Binary = true
+		} else if texts[i].Valid {
+			v.Text = cut(texts[i].String, r.maxCell)
+			v.Truncated = int64(len(v.Text)) < v.Size
+		}
+		r.current[i] = v
+	}
+	return true
+}
+
+func (r *tableRows) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	_ = r.rows.Close()
+	r.g.end()
+	r.p.release()
+	r.cancel()
+	return nil
+}
+
+// cut shortens a text to at most limit bytes without splitting a character.
+func cut(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
+// withLimit gives the work its time limit.
+func withLimit(ctx context.Context, limits engine.Limits) (context.Context, context.CancelFunc) {
+	if limits.Timeout > 0 {
+		return context.WithTimeout(ctx, limits.Timeout)
+	}
+	return context.WithCancel(ctx)
+}
+
+func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	ctx, cancel := withLimit(ctx, req.Limits)
+	defer cancel()
+	var out engine.Count
+	err := s.withConn(ctx, func(p *pinned) error {
+		rel, err := s.describe(ctx, p, req.Relation)
+		if err != nil {
+			return err
+		}
+		db := rel.Ref.Path[0]
+		if req.Estimate && len(req.Filter) == 0 && rel.Ref.Kind != engine.KindView {
+			// TABLES.TABLE_ROWS is the storage engine's own figure: exact
+			// for MyISAM and Aria, an estimate for InnoDB, NULL for a view
+			// ("Information Schema TABLES Table"). MySQL may answer from a
+			// cache up to information_schema_stats_expiry old.
+			var estimate sql.NullInt64
+			found, err := p.one(ctx, `SELECT TABLE_ROWS FROM information_schema.TABLES
+				WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME"),
+				[]any{db, db, rel.Ref.Name, rel.Ref.Name}, &estimate)
+			if err != nil {
+				return err
+			}
+			if found && estimate.Valid {
+				out = engine.Count{Rows: estimate.Int64, Estimated: true}
+				return nil
+			}
+		}
+		var args []any
+		cond, err := where(rel, req.Filter, &args)
+		if err != nil {
+			return err
+		}
+		_, err = p.one(ctx, s.limited("SELECT COUNT(*) FROM "+qualified(rel.Ref)+cond, req.Limits.Timeout), args, &out.Rows)
+		return err
+	})
+	if err != nil {
+		return engine.Count{}, s.wrap(ctx, err)
+	}
+	return out, nil
+}
