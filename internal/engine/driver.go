@@ -1,0 +1,168 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+)
+
+// Driver is one engine family. It is written once, registered at start-up and
+// shared by every session.
+type Driver interface {
+	// Info identifies the driver.
+	Info() Info
+
+	// Declaration answers for every shared feature. See Declaration.
+	Declaration() Declaration
+
+	// OwnFeatures lists what only this engine has.
+	OwnFeatures() []OwnFeature
+
+	// Hierarchy lists the container levels between a server and its tables,
+	// outermost first. It is the driver's answer to "what is a database
+	// here": two levels where a database holds schemas, one where a database
+	// is the only container, none where the connection is a single file.
+	Hierarchy() []Level
+
+	// ConnectionForm describes what the connection screen asks for. The core
+	// draws it without knowing what the fields mean.
+	ConnectionForm() []Field
+
+	// Open signs in to one server as one database user. The secrets are used
+	// for the sign-in and are kept only as long as the session needs them to
+	// reach another container on the same server; they are never written
+	// anywhere and never appear in an error.
+	Open(ctx context.Context, target Target, secrets Secrets) (Session, error)
+}
+
+// Info identifies a driver.
+type Info struct {
+	// ID is stable, lower-case and used in stored connections: letters,
+	// digits and hyphens, starting with a letter.
+	ID string
+	// Name is the engine family's name as its own project writes it.
+	Name string
+}
+
+// Level is one container level of an engine.
+type Level struct {
+	Kind Kind
+	// Title is the level's name on the screens.
+	Title Text
+}
+
+// Target says where to connect: the values of the connection form's fields that
+// are not secret. It may be stored.
+type Target struct {
+	// Driver is the Info.ID of the driver the target belongs to.
+	Driver string
+	// Values holds one entry per form field, by Field.Key.
+	Values map[string]string
+}
+
+// Session is one sign-in to one server as one database user.
+//
+// A session may hold several connections (for example one per database on an
+// engine whose connections are bound to a database); that is the driver's
+// business. Every method honours its context: when the context ends, the method
+// stops the work on the server and returns.
+type Session interface {
+	// Server says what the session is connected to.
+	Server() Server
+
+	// Features says what this session can do. See Set.
+	Features() Set
+
+	// List returns the containers or objects directly inside parent. With no
+	// kinds it returns everything the tree shows at that place.
+	List(ctx context.Context, parent Path, kinds ...Kind) ([]Object, error)
+
+	// Describe returns the columns and the row key of a table or view.
+	Describe(ctx context.Context, ref Ref) (Relation, error)
+
+	// Read returns rows of a table or view.
+	Read(ctx context.Context, req ReadRequest) (Rows, error)
+
+	// Count returns the number of rows the request's filter matches.
+	Count(ctx context.Context, req CountRequest) (Count, error)
+
+	// Console opens a place to run the person's own SQL, inside the given
+	// container. It holds one connection of its own, so that a transaction
+	// the person opens stays theirs.
+	Console(ctx context.Context, scope Path) (Console, error)
+
+	// Activity lists the statements running on the server that this user may
+	// see.
+	Activity(ctx context.Context) ([]Activity, error)
+
+	// Stop ends the running statement with the given Activity.ID.
+	Stop(ctx context.Context, id string) error
+
+	// Close ends the sign-in and every connection and console it holds.
+	Close() error
+}
+
+// Server describes what a session is connected to.
+type Server struct {
+	// Product is the engine's own name for itself. One driver may serve more
+	// than one product of a family.
+	Product string
+	// Version is the version as the server reports it.
+	Version string
+	// User is the database user the session signed in as.
+	User string
+}
+
+// Registry holds the drivers the program was built with.
+type Registry struct {
+	drivers map[string]Driver
+}
+
+var driverID = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+// Register adds a driver. It refuses a driver whose identifier is malformed or
+// taken, or whose answers break the rules of Declaration and OwnFeature.
+func (r *Registry) Register(d Driver) error {
+	info := d.Info()
+	if !driverID.MatchString(info.ID) {
+		return fmt.Errorf("driver identifier %q must be lower-case letters, digits and hyphens, starting with a letter", info.ID)
+	}
+	if info.Name == "" {
+		return fmt.Errorf("driver %q has no name", info.ID)
+	}
+	if _, taken := r.drivers[info.ID]; taken {
+		return fmt.Errorf("driver %q is registered twice", info.ID)
+	}
+	if err := checkDeclaration(d); err != nil {
+		return err
+	}
+	if err := checkForm(info.ID, d.ConnectionForm()); err != nil {
+		return err
+	}
+	if r.drivers == nil {
+		r.drivers = make(map[string]Driver)
+	}
+	r.drivers[info.ID] = d
+	return nil
+}
+
+// Driver returns the driver with the given identifier.
+func (r *Registry) Driver(id string) (Driver, bool) {
+	d, ok := r.drivers[id]
+	return d, ok
+}
+
+// Drivers returns every registered driver, ordered by identifier.
+func (r *Registry) Drivers() []Driver {
+	ids := make([]string, 0, len(r.drivers))
+	for id := range r.drivers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]Driver, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, r.drivers[id])
+	}
+	return out
+}

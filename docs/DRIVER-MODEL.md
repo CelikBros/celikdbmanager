@@ -1,0 +1,259 @@
+# The driver model: one core, one driver per engine, stated features
+
+Written 3 December 2026. This is the first job of the project: the contract between the
+core and the engine drivers, written down so that it can be agreed before any driver exists.
+
+**State.** The part of the contract that reading needs (connect, browse, read a table, run
+SQL, stop it, list activity) is written as Go in `internal/engine` and its own rules are
+tested there. No driver exists yet and no engine has been connected to. Every section below
+marked *planned* describes a part that is designed and not written. The engine facts in the
+table of differences are stated from general knowledge of the engines; each one is cited from
+the engine's own documentation in its driver and proven on a real engine by the conformance
+suite before anything relies on it.
+
+**What may still change.** Until two drivers pass the reading stage on real engines, the
+contract is a proposal and will be corrected by what they find. After that, a change to
+`internal/engine` is a decision that is written down with its reason.
+
+## The question this answers
+
+Engines share a great deal and differ in a great deal: what a database is, how names are
+quoted, whether a structure change can be undone, who may do what, how a backup is taken.
+Two easy answers are both wrong. Pretending the engines are the same gives screens that lie.
+Offering only what all of them share gives a tool nobody wants.
+
+The answer here: every feature belongs to exactly one of three classes, and a screen offers
+what the connected engine's driver says it can do.
+
+| Class | Who owns it | How an engine takes part |
+|---|---|---|
+| The same for every engine | The core | The driver supplies the small pieces the core needs (list, read, run, stop). Every driver must make it work. |
+| The same idea, done differently | The core owns the screen, the driver owns its parts | The driver answers supported, not supported or differs, and describes its own types, options and rules through the contract. |
+| Only this engine has it | The driver | The driver declares the feature and brings its page. Other engines show nothing: no greyed-out placeholder. |
+
+A new engine is a new driver that passes the conformance suite. The core does not change.
+
+## The rule that keeps it true
+
+The core never names an engine. It imports no driver package, never compares a driver's
+identifier, and never writes SQL. It hands the driver a request in the contract's own terms
+(read this relation with these conditions, in this order, from this row) and the driver
+writes the statement with the engine's quoting, parameters and paging.
+
+Enforced by tests: `internal/engine` imports the standard library only (written). The core
+packages import no driver package and contain no driver identifier (*planned*, with the first
+core package). The only place that knows which drivers exist is the program's start-up, where
+they are registered.
+
+## The contract as written
+
+`internal/engine`, one file per concern:
+
+- `driver.go`: `Driver` (one engine family: who it is, what it declares, its container
+  levels, its connection form, `Open`), `Session` (one sign-in to one server as one database
+  user), `Registry`.
+- `feature.go`: the shared features, a driver's `Declaration`, a session's `Set`.
+- `object.go`: `Path`, `Ref`, `Object`, `Relation`, `Column`, `TypeClass`, `Value`.
+- `query.go`: `ReadRequest`, `Rows`, `Count`, `Console`, `Statement`, `Effect`, `Outcome`,
+  `Activity`, `Limits`.
+- `form.go`: `Field` (an input the driver asks the core to draw), `Secret`.
+- `errors.go`: `Error` with a stable `Code`.
+- `table.go`: the feature-by-engine table, rendered from the drivers' answers.
+
+### Features and answers
+
+A shared feature has an identifier, a class and a title. Every driver must answer for every
+shared feature: supported, not supported, or differs with one sentence saying how. A driver
+that leaves one out, answers "not supported" for something every engine must have, or says
+"differs" without saying how is refused when the program starts. That is why the generated
+table has no blank cell.
+
+There are two levels of answer:
+
+- The driver's **declaration**: what the engine family can do at its best across the
+  versions the driver supports. The table in the documents is generated from it.
+- The session's **set**: the declaration narrowed to the server actually connected to (its
+  product, its version, its settings). The screens read the set. A set may lose features
+  against the declaration and never gain one; the conformance suite checks that.
+
+What only one engine has is declared by the driver itself, under its own prefix
+(`<driver>:<feature>`), so it never touches the core's list.
+
+The list of shared features grows one stage at a time. A feature enters the list together
+with the section of the conformance suite that proves it, so no driver can answer for
+something nobody can check. Today the list holds the reading stage: browse the tree, read a
+table, run SQL under limits, stop a statement, list activity (every engine must), and row
+count estimate, engine-side time limit, socket connection, TLS connection (may vary).
+
+### The differences the contract carries from the first day
+
+| Difference | PostgreSQL | MariaDB / MySQL | SQLite | Carried by |
+|---|---|---|---|---|
+| What a database is | A server holds databases, a database holds schemas; a connection is bound to one database | A server holds databases; database and schema are the same thing | The connection is one file | `Driver.Hierarchy()`: two levels, one level, none. `Path` has one name per level. A session reaches another database by itself; the core only passes paths |
+| Quoting and case of names | Double quotes; unquoted names fold to lower case | Backticks; case rules depend on the server's settings and file system | Double quotes; names compare without case | Names travel exactly as stored. Only the driver quotes |
+| Parameters and paging | Numbered parameters | Positional parameters | Positional parameters | The core sends structured requests; values always travel as parameters |
+| Types and how a cell is shown and edited | Arrays, JSON, enums as types, ranges, time with zone | Enum and set per column, unsigned numbers, JSON | Loose typing: a column's declared type is a hint | `Column.Type` keeps the engine's own spelling; `Column.Class` picks the cell. A type the driver does not classify is shown as text and not edited by guesswork |
+| NULL against empty | Same question on every engine | | | `Value.Null` is its own flag everywhere; numbers travel as text so no digit is lost |
+| Row identity for editing | Primary or unique key | Primary or unique key | Primary key or the row id | `Relation.Key`. Without a key the grid does not edit rows |
+| Stopping a statement | A cancel request to the server | A kill sent over a second connection | An interrupt inside the process | Every method honours its context; `Session.Stop` for other statements. The suite proves it with a statement that sleeps |
+| Time limit by the engine | A per-statement setting | A setting that differs between the two products | None; the driver interrupts | Feature `sql.server_time_limit`, answered per session. The tool's own limit always applies as well |
+| Listing activity | The user's own statements; others' text is hidden without the right | The user's own threads without the right to see all | No server: only this tool's own statements | Feature `activity.list`, answered "differs" where it is narrower |
+| Row count without counting | The planner's estimate | The storage engine's estimate | None | Feature `data.count_estimate`; otherwise rows are counted under the time limit |
+| Splitting a script and telling what a statement does | Dollar-quoted bodies, settings change how strings read | A mode changes what a quote means | Its own rules for strings and comments | `Console.Split` belongs to the connection, not the driver, because the answer depends on the connection's settings. A statement the driver cannot class is `EffectUnknown` and is asked about like a destructive one |
+| A transaction the person opens | Same question on every engine | | | `Console` holds one connection of its own and reports `InTransaction`; the core ends an idle console that holds one |
+| Undoing a structure change | Inside a transaction, with named exceptions | Each statement commits by itself | Inside a transaction | *Planned*: the plan of a change says whether it is all-or-nothing, before it runs |
+| Versions and forks | Several supported versions | Two products that have diverged | The library built into the tool | `Server.Product` and `Server.Version` are reported; the session's set follows them |
+| Character sets and collations | Per database and per column collation | Per server, database, table and column | A few built-in collations | *Planned*: options the driver describes as fields |
+| Users and rights | Roles, ownership, schemas | Users at hosts, grants | None | *Planned*: see "Users and rights" |
+
+### Forms the driver describes
+
+A driver asks the core to draw inputs through `Field`: a key, a kind (text, number, secret,
+choice, toggle, path), a label, an optional help sentence, and an optional condition for when
+it shows. The core knows how to draw each kind and nothing about what a field means. The
+connection screen is the first use. The same mechanism later carries everything a driver
+brings to a shared screen: column options, table options, export choices.
+
+Labels are keys into the product's texts. Every key has an English and a Turkish entry; a
+driver ships the entries for its own keys.
+
+### Secrets
+
+A password travels as a `Secret`: a value that prints as `[secret]` under every formatting
+verb, refuses to be encoded as JSON or text, and gives its value only through `Reveal`. The
+test `TestASecretIsNeverPrinted` formats, logs and encodes a secret in every position,
+including an unexported struct field, and was shown to fail when the protection is removed.
+A `Target` (where to connect) holds no secret and may be stored; `Secrets` never are, by the
+contract.
+
+### Errors
+
+A driver returns `*engine.Error` with a stable code (sign-in refused, unreachable, permission
+denied, statement rejected, time limit, stopped, connection lost, and so on), the engine's
+own message and its own error code. The screens choose their guidance by the code: what
+happened, who acts, what to do next. "Connection lost" is its own code because the result of
+the interrupted work is unknown, which is different from failed.
+
+## Planned parts of the contract
+
+Each is written with its stage, in the same package, with its features added to the shared
+list and its section added to the conformance suite.
+
+### Changes: plan, show, run
+
+Every change the tool makes (a row edit, a structure change, a grant) goes through two steps.
+
+1. **Plan.** The core describes the change in the contract's terms. The driver answers with a
+   plan: the exact statements, their parameters, whether the plan is all-or-nothing or each
+   statement stands alone, and the effect class of each statement.
+2. **Run.** The person sees the plan. The core runs the stored plan by its identity. The
+   browser never sends SQL back for a planned change, so the SQL shown is the SQL that runs.
+
+Values are shown beside the statement as its parameters, never pasted into it. A plan with a
+destructive statement, or one the driver could not class, opens the tool's own confirmation
+window. Where the engine cannot undo a multi-statement structure change, the plan says so
+before it runs, in words.
+
+The person's own SQL in the console is the one path that is not planned by a driver. There
+the driver splits and classes the statements, and the same confirmation rule applies.
+
+### Structure
+
+The driver supplies its catalogue of column types (name, class, parameters) and its options
+as fields. The core owns the screen for tables, columns, indexes, keys, views and routines.
+Operations an engine lacks (for example changing a column's place) are features answered
+"not supported" and do not appear.
+
+### Export, import, backup, restore
+
+- The engine's own tool does the work. The driver turns a request into a description of a
+  command: program, arguments, the environment it needs, what goes in and what comes out. A
+  password is never an argument.
+- Who runs that command sits behind one small interface, the runner. On its own, the tool
+  runs the client programs found on its machine and says clearly when one is missing or older
+  than the server. Inside CelikPanel, the panel's agent runs them.
+- Around it, one job model owned by the core: start, progress, cancel, result, log, the file
+  with its size and checksum. Streamed, never held in memory.
+- Common choices (whole database or chosen tables; structure, data or both; compressed)
+  belong to the core. Engine-only choices come from the driver as fields.
+- Restore is into the same engine, into a new database first. Before a restore the driver
+  inspects the dump and refuses or filters statements that create users, change rights
+  outside the database or reach the shell. The rules are per engine and their tests use real
+  dumps. CelikPanel met this in its release alpha.141; its notes are read before this stage.
+- For a small database, a plain SQL export through the connection is the fallback that needs
+  no client program.
+
+### Users and rights
+
+One "who may do what" screen whose parts come from the driver: what kinds of principals
+exist, which rights exist at which level, what the current grants are. Changes go through
+plan, show, run. The first version stops at what a hosting customer needs for their own
+database.
+
+### Pages of an engine's own
+
+For what only one engine has, the driver describes a page from a small set of parts the core
+can draw: a list of rows, a set of facts, actions (each one a planned change), a form of
+fields. Extensions, sequences, storage engines, events, an integrity check all fit these
+parts. The driver supplies the data and the actions; the core supplies the look. A page that
+needs a part the core cannot draw is a decision to add that part for everyone, not a custom
+screen.
+
+## The conformance suite (*planned, with the first driver*)
+
+One suite that every driver must pass, written against the contract and run against real
+engines in the supported versions on every change. It has one section per shared feature and
+checks, among other things: names with quotes, spaces, upper case and non-Latin letters
+survive a round trip; NULL and empty stay different; large numbers keep every digit; a long
+value is cut and marked; a sleeping statement stops within its limit; a session's set never
+offers more than the declaration; an error for a wrong password carries the sign-in code and
+no part of the password.
+
+Each driver also has its own tests for what only it has. Nothing that decides behaviour is
+tested against a mocked database.
+
+The real engines come from official distribution packages in a test machine of this project's
+own. Which versions are "supported" is fixed when that machine is built, starting from what
+the systems CelikPanel supports ship today.
+
+## The two ways of running
+
+The contract is the same in both. What differs is where the secrets come from and who runs
+client programs:
+
+- **On its own:** the person signs in to the tool; stored connection passwords are encrypted
+  with a key the person holds, decrypted into a `Secret` in memory for the sign-in.
+- **Inside CelikPanel (later, separate work):** the panel hands the tool a short-lived
+  ticket; the tool stores nothing, and the runner is the panel's agent.
+
+A driver cannot tell the two apart and must not need to.
+
+## Libraries
+
+Chosen when the drivers are written, stated here so the choice is visible: for PostgreSQL the
+`pgx` library and for SQLite the pure-Go `modernc.org/sqlite`, both already used and proven in
+CelikPanel; for MariaDB / MySQL the `go-sql-driver/mysql` library. All three build without a
+C compiler, so the tool stays one program that is built the same way for every system. The
+web screens are planned in React and TypeScript, built into the program, the same stack as
+CelikPanel, so that its proven screen parts can be taken over with a source note.
+
+## Order of work
+
+1. This contract, agreed. *(this document)*
+2. The core with the PostgreSQL and MariaDB / MySQL drivers, reading only: tree, grid, SQL.
+3. Editing and structure.
+4. Export, import, restore.
+5. Rights.
+6. SQLite.
+7. Packaging and update.
+
+The CelikPanel side is separate work in CelikPanel's repository, after its first beta.
+
+## Open points
+
+- Supported versions of each engine. The start brief names PostgreSQL 13 to 17; version 13
+  appears to have reached the end of its support and a newer version is current. To be
+  checked against each project's own support page when the test machine is built.
+- Whether MariaDB and MySQL stay one driver or become two. They start as one that reports
+  which product it found; if the conformance suite shows the differences are large, they
+  split, which the model allows without a change to the core.
