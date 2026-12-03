@@ -35,6 +35,22 @@ var (
 	ErrEmptyScript = errors.New("the script holds no statement")
 	// ErrEnded: the workspace was closed: the person's sign-in has ended.
 	ErrEnded = errors.New("the sign-in has ended")
+	// ErrTooManyConsoles: the connection or the sign-in has as many open
+	// consoles as it may (MaxConsolesPerConnection, MaxConsoles).
+	ErrTooManyConsoles = errors.New("too many open consoles")
+	// ErrNotOpen: the connection has no open engine session, and the request
+	// may not open one.
+	ErrNotOpen = errors.New("the connection is not open")
+)
+
+// The most consoles open at once. Each console is a database connection of its
+// own, so without a bound one person could use up the server's connections for
+// everybody.
+const (
+	// MaxConsolesPerConnection bounds the consoles open on one connection.
+	MaxConsolesPerConnection = 8
+	// MaxConsoles bounds the consoles open in one workspace (one sign-in).
+	MaxConsoles = 24
 )
 
 // Source gives the target and secrets of a connection by its identifier. It
@@ -75,6 +91,9 @@ type Workspace struct {
 	mu     sync.Mutex
 	closed bool
 	conns  map[string]*conn
+	// pending counts the consoles being opened, over every connection, so
+	// that two requests together cannot pass the bound.
+	pending int
 }
 
 // conn is one connection of the workspace and what is open on it.
@@ -89,6 +108,8 @@ type conn struct {
 	session  engine.Session
 	consoles map[string]*Console
 	gone     bool
+	// pending counts the consoles being opened on this connection.
+	pending int
 }
 
 // New returns an empty workspace.
@@ -132,19 +153,37 @@ func randomID() string {
 
 // Session returns the open engine session of a connection, signing in on
 // first use. The session stays open until CloseConnection or Close.
+//
+// A session is only ever stored on the entry that is the connection's entry in
+// the workspace at that moment, so that CloseConnection and Close always find
+// it. A request that waited behind another one's sign-in and finds, once its
+// turn comes, that the entry it waited on is no longer the connection's (that
+// sign-in failed, or the connection was closed, edited or deleted meanwhile)
+// starts again and makes its own attempt.
 func (w *Workspace) Session(ctx context.Context, id string) (engine.Session, engine.Driver, error) {
-	w.mu.Lock()
-	if w.closed {
+	for {
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return nil, nil, ErrEnded
+		}
+		c := w.conns[id]
+		if c == nil {
+			c = &conn{id: id, consoles: make(map[string]*Console)}
+			w.conns[id] = c
+		}
 		w.mu.Unlock()
-		return nil, nil, ErrEnded
-	}
-	c := w.conns[id]
-	if c == nil {
-		c = &conn{id: id, consoles: make(map[string]*Console)}
-		w.conns[id] = c
-	}
-	w.mu.Unlock()
 
+		s, d, again, err := w.sessionOf(ctx, c)
+		if !again {
+			return s, d, err
+		}
+	}
+}
+
+// sessionOf returns the session of one entry, signing in when it has none. It
+// answers again when the entry is no longer the connection's entry.
+func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d engine.Driver, again bool, err error) {
 	c.opening.Lock()
 	defer c.opening.Unlock()
 
@@ -152,37 +191,40 @@ func (w *Workspace) Session(ctx context.Context, id string) (engine.Session, eng
 	switch {
 	case w.closed:
 		w.mu.Unlock()
-		return nil, nil, ErrEnded
-	case c.gone:
+		return nil, nil, false, ErrEnded
+	case w.conns[c.id] != c:
 		w.mu.Unlock()
-		return nil, nil, ErrUnknownConnection
+		return nil, nil, true, nil
 	case c.session != nil:
 		s, d := c.session, c.driver
 		w.mu.Unlock()
-		return s, d, nil
+		return s, d, false, nil
 	}
 	w.mu.Unlock()
 
-	s, d, err := w.open(ctx, id)
+	s, d, err = w.open(ctx, c.id)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
-		if w.conns[id] == c && c.session == nil {
-			delete(w.conns, id)
+		// An entry without a session is never left behind, so identifiers
+		// that name no connection do not pile up.
+		if w.conns[c.id] == c && c.session == nil {
+			delete(w.conns, c.id)
 		}
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	if w.closed || c.gone {
-		// The work was ended, or the connection edited or deleted, while
-		// the sign-in was under way: what it opened is given up at once.
+	if w.closed || c.gone || w.conns[c.id] != c {
+		// The work was ended, or the connection closed, edited or deleted,
+		// while the sign-in was under way: what it opened is given up at
+		// once, never stored where nothing would close it.
 		_ = s.Close()
 		if w.closed {
-			return nil, nil, ErrEnded
+			return nil, nil, false, ErrEnded
 		}
-		return nil, nil, ErrUnknownConnection
+		return nil, nil, false, ErrUnknownConnection
 	}
 	c.session, c.driver = s, d
-	return s, d, nil
+	return s, d, false, nil
 }
 
 func (w *Workspace) open(ctx context.Context, id string) (engine.Session, engine.Driver, error) {
@@ -283,22 +325,55 @@ func (w *Workspace) shut(c *conn) {
 }
 
 // NewConsole opens a console on a connection, inside the given container, and
-// returns its identifier.
+// returns its identifier. It answers ErrTooManyConsoles when the connection
+// already has MaxConsolesPerConnection consoles open, or the workspace
+// MaxConsoles; consoles idle past their limit are closed first and do not count.
 func (w *Workspace) NewConsole(ctx context.Context, connID string, scope engine.Path) (string, error) {
 	s, _, err := w.Session(ctx, connID)
 	if err != nil {
 		return "", err
 	}
-	ec, err := s.Console(ctx, scope)
-	if err != nil {
-		return "", err
-	}
+	w.Sweep()
+
+	// A place is taken before the engine console is opened, so that never
+	// more engine consoles exist than the bounds allow, not even for a
+	// moment.
 	w.mu.Lock()
 	c := w.conns[connID]
 	if w.closed || c == nil || c.gone || c.session != s {
+		closed := w.closed
+		w.mu.Unlock()
+		if closed {
+			return "", ErrEnded
+		}
+		return "", ErrUnknownConnection
+	}
+	total := w.pending
+	for _, other := range w.conns {
+		total += len(other.consoles)
+	}
+	if len(c.consoles)+c.pending >= MaxConsolesPerConnection || total >= MaxConsoles {
+		w.mu.Unlock()
+		return "", ErrTooManyConsoles
+	}
+	c.pending++
+	w.pending++
+	w.mu.Unlock()
+
+	ec, err := s.Console(ctx, scope)
+
+	w.mu.Lock()
+	c.pending--
+	w.pending--
+	if err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	if w.closed || c.gone || w.conns[connID] != c || c.session != s {
+		closed := w.closed
 		w.mu.Unlock()
 		_ = ec.Close()
-		if w.closed {
+		if closed {
 			return "", ErrEnded
 		}
 		return "", ErrUnknownConnection
@@ -313,6 +388,23 @@ func (w *Workspace) NewConsole(ctx context.Context, connID string, scope engine.
 	c.consoles[k.id] = k
 	w.mu.Unlock()
 	return k.id, nil
+}
+
+// OpenSession returns the engine session of a connection only when it is open
+// already, and ErrNotOpen otherwise. It never signs in: it is for requests that
+// must not open a connection by themselves, such as one a screen refreshes on
+// its own.
+func (w *Workspace) OpenSession(id string) (engine.Session, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, ErrEnded
+	}
+	c := w.conns[id]
+	if c == nil || c.session == nil {
+		return nil, ErrNotOpen
+	}
+	return c.session, nil
 }
 
 // Console returns an open console. A console that has been idle past the

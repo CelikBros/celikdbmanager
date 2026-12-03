@@ -8,8 +8,10 @@ package coretest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,27 @@ const ID = "stub"
 // Password is the only password the stub engine accepts.
 const Password = "stub-engine-Pw-81fq2"
 
+// Undescribed is text the stub puts into an error that is not an
+// *engine.Error: a driver's error the core must never pass on, because nobody
+// checked it for secrets. The stub returns such an error from Open when the
+// user is "undescribed", from List for the path ["undescribed"], and from a
+// console statement "explode".
+const Undescribed = "Undescribed-Secret-Pw-6630"
+
+func undescribed() error {
+	return errors.New("the engine said: password " + Undescribed + " was refused")
+}
+
+// WideColumns and WideRows give the size of the table "wide", whose every
+// cell holds WideCell bytes: a table larger than any page may be.
+const (
+	WideColumns = 9
+	WideRows    = 600
+	WideCell    = 4096
+)
+
+var wideText = strings.Repeat("w", WideCell)
+
 // Driver is the stub driver. Its State records what was opened and closed.
 type Driver struct{ *State }
 
@@ -30,6 +53,37 @@ type Driver struct{ *State }
 type State struct {
 	mu       sync.Mutex
 	sessions []*Session
+	// gate, when set, holds every Open until it is closed or the Open's
+	// context ends; held counts the Opens waiting on it.
+	gate chan struct{}
+	held int
+}
+
+// HeldOpens counts the Opens waiting for HoldOpens to be released.
+func (s *State) HeldOpens() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.held
+}
+
+// HoldOpens makes every Open wait until release is called, or until its own
+// context ends (then it fails as stopped, as a driver does).
+func (s *State) HoldOpens() (release func()) {
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.gate = gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.gate == gate {
+				s.gate = nil
+			}
+			s.mu.Unlock()
+			close(gate)
+		})
+	}
 }
 
 // New returns a stub driver with an empty state.
@@ -115,8 +169,26 @@ func (Driver) Texts() engine.Texts {
 }
 
 func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
+	d.mu.Lock()
+	gate := d.gate
+	d.mu.Unlock()
+	if gate != nil {
+		d.mu.Lock()
+		d.held++
+		d.mu.Unlock()
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
+		d.mu.Lock()
+		d.held--
+		d.mu.Unlock()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, &engine.Error{Code: engine.CodeStopped, Position: -1}
+	}
+	if target.Values["user"] == "undescribed" {
+		return nil, undescribed()
 	}
 	if secrets["password"].Reveal() != Password {
 		return nil, &engine.Error{Code: engine.CodeSignIn, Message: "password authentication failed for user " + target.Values["user"], State: "28P01", Position: -1}
@@ -184,6 +256,8 @@ func notFound(what string) error {
 
 func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
 	switch {
+	case len(parent) == 1 && parent[0] == "undescribed":
+		return nil, undescribed()
 	case len(parent) == 0:
 		return []engine.Object{{Ref: engine.Ref{Kind: engine.KindDatabase, Name: "app"}, Container: true}}, nil
 	case len(parent) == 1 && parent[0] == "app":
@@ -222,16 +296,38 @@ func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, 
 	s.mu.Lock()
 	s.lastRead = req
 	s.mu.Unlock()
-	if req.Relation.Name != "t" {
+	var (
+		cols []engine.Column
+		all  [][]engine.Value
+	)
+	switch req.Relation.Name {
+	case "t":
+		cols = []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}, {Name: "name", Type: "text", Class: engine.ClassText, Nullable: true}}
+		all = [][]engine.Value{
+			{{Text: "1", Size: 1}, {Text: "one", Size: 3}},
+			{{Text: "2", Size: 1}, {Null: true}},
+			{{Text: "3", Size: 1}, {Text: "three", Size: 5}},
+		}
+	case "wide":
+		for i := range WideColumns {
+			cols = append(cols, engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText})
+		}
+		for range WideRows {
+			row := make([]engine.Value, WideColumns)
+			for i := range row {
+				row[i] = engine.Value{Text: wideText, Size: WideCell}
+			}
+			all = append(all, row)
+		}
+	default:
 		return nil, notFound("the table")
 	}
-	all := [][]engine.Value{
-		{{Text: "1", Size: 1}, {Text: "one", Size: 3}},
-		{{Text: "2", Size: 1}, {Null: true}},
-		{{Text: "3", Size: 1}, {Text: "three", Size: 5}},
+	if req.Offset < int64(len(all)) {
+		all = all[req.Offset:]
+	} else {
+		all = nil
 	}
-	return newRows([]engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}, {Name: "name", Type: "text", Class: engine.ClassText, Nullable: true}},
-		all, req.Limits.MaxRows), nil
+	return newRows(cols, all, req.Limits.MaxRows), nil
 }
 
 func (s *Session) Count(_ context.Context, req engine.CountRequest) (engine.Count, error) {
@@ -289,7 +385,9 @@ func (s *Session) Close() error {
 
 // Console is a stub console. Statements are cut at semicolons; what a
 // statement does is told by its first word. "sleep" runs until it is stopped
-// or its context ends; "fail" fails.
+// or its context ends; "pause N" waits N milliseconds; "fail" fails; "explode"
+// fails with an error that is not an *engine.Error; "wide R B" returns R rows
+// of one column, each cell B bytes long.
 type Console struct {
 	session *Session
 	id      string
@@ -324,7 +422,7 @@ func effect(text string) engine.Effect {
 	}
 	hasWhere := strings.Contains(strings.ToLower(text), " where ")
 	switch words[0] {
-	case "select", "sleep", "fail":
+	case "select", "sleep", "fail", "pause", "explode", "wide":
 		return engine.EffectRead
 	case "insert":
 		return engine.EffectWrite
@@ -385,6 +483,25 @@ func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Li
 		return nil, &engine.Error{Code: engine.CodeStopped, Message: "canceling statement due to user request", Position: -1}
 	case "fail":
 		return nil, &engine.Error{Code: engine.CodeStatement, Message: "syntax error at or near \"fail\"", State: "42601", Position: st.Offset + 1}
+	case "explode":
+		return nil, undescribed()
+	case "pause":
+		ms, _ := strconv.Atoi(argument(st.Text, 1))
+		select {
+		case <-time.After(time.Duration(ms) * time.Millisecond):
+		case <-ctx.Done():
+			return nil, &engine.Error{Code: engine.CodeStopped, Message: "canceling statement due to user request", Position: -1}
+		}
+	case "wide":
+		n, _ := strconv.Atoi(argument(st.Text, 1))
+		size, _ := strconv.Atoi(argument(st.Text, 2))
+		text := strings.Repeat("w", size)
+		rows := make([][]engine.Value, n)
+		for i := range rows {
+			rows[i] = []engine.Value{{Text: text, Size: int64(size)}}
+		}
+		cols := []engine.Column{{Name: "w", Type: "text", Class: engine.ClassText}}
+		return &outcome{results: []engine.Result{{Rows: newRows(cols, rows, limits.MaxRows), Affected: -1}}}, nil
 	case "begin":
 		c.mu.Lock()
 		c.inTx = true
@@ -399,6 +516,15 @@ func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Li
 		return &outcome{results: []engine.Result{{Rows: newRows(cols, rows, limits.MaxRows), Affected: -1}}}, nil
 	}
 	return &outcome{results: []engine.Result{{Affected: 1, Messages: []string{"NOTICE: done"}}}}, nil
+}
+
+// argument returns the i-th word of a statement, or "".
+func argument(text string, i int) string {
+	words := strings.Fields(text)
+	if i < len(words) {
+		return words[i]
+	}
+	return ""
 }
 
 func (c *Console) InTransaction() bool {

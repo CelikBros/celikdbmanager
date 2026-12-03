@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -50,6 +49,8 @@ type App struct {
 	api      *httpapi.Server
 	auth     *standalone.Auth
 	data     string
+	// lock holds the data directory for this process (see lockDataDir).
+	lock io.Closer
 }
 
 // CheckListen refuses any address that is not this computer's own loopback.
@@ -64,18 +65,34 @@ func CheckListen(addr string) (host, port string, err error) {
 }
 
 // DefaultDataDir is the directory the program keeps its store in when none is
-// given: celikdbmanager in the user's configuration directory.
+// given: celikdbmanager in the user's own application data directory (see
+// userDataDir: on Windows the local one, which is not copied to a server).
 func DefaultDataDir() (string, error) {
-	base, err := os.UserConfigDir()
+	base, err := userDataDir()
 	if err != nil {
-		return "", fmt.Errorf("no data directory was given and the user's configuration directory is unknown: %w", err)
+		return "", fmt.Errorf("no data directory was given and the user's application data directory is unknown: %w", err)
 	}
 	return filepath.Join(base, "celikdbmanager"), nil
 }
 
+// listen opens the listener; tests replace it.
+var listen = net.Listen
+
+// boundToLoopback reports whether a listener's address is a loopback address.
+// "localhost" is resolved by the system, and what it resolves to is checked
+// here, after listening, rather than trusted.
+func boundToLoopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP.IsLoopback()
+}
+
 // New checks the configuration, opens the store and starts listening. It does
 // not serve yet: see Serve.
-func New(cfg Config) (*App, error) {
+//
+// The data directory is closed to other accounts (see protectDataDir) and held
+// for this process (see lockDataDir): a second program on the same directory is
+// refused, so that neither overwrites what the other saved.
+func New(cfg Config) (a *App, err error) {
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
 	}
@@ -96,11 +113,18 @@ func New(cfg Config) (*App, error) {
 	if err := os.MkdirAll(cfg.Data, 0o700); err != nil {
 		return nil, fmt.Errorf("the data directory %s cannot be made: %w", cfg.Data, err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(cfg.Data, 0o700); err != nil {
-			return nil, fmt.Errorf("the data directory %s cannot be closed to other users: %w", cfg.Data, err)
-		}
+	if err := protectDataDir(cfg.Data); err != nil {
+		return nil, fmt.Errorf("the data directory %s cannot be closed to other users: %w", cfg.Data, err)
 	}
+	lock, err := lockDataDir(cfg.Data)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = lock.Close()
+		}
+	}()
 
 	reg, err := drivers.Registry()
 	if err != nil {
@@ -115,10 +139,18 @@ func New(cfg Config) (*App, error) {
 		return nil, err
 	}
 	auth := standalone.NewAuth(store, nil)
+	// Before setup anybody who reaches the port could set the password: the
+	// code printed at start (see SetupCode) is needed for it.
+	auth.NewSetupCode()
 
-	listener, err := net.Listen("tcp", cfg.Listen)
+	listener, err := listen("tcp", cfg.Listen)
 	if err != nil {
 		return nil, fmt.Errorf("%s cannot listen on %s: %w", product.Name, cfg.Listen, err)
+	}
+	if !boundToLoopback(listener.Addr()) {
+		_ = listener.Close()
+		return nil, fmt.Errorf("%s was asked to listen on %s, which the system gave as %s, not this computer's own address, so it does not start",
+			product.Name, cfg.Listen, listener.Addr())
 	}
 	_, port, _ := net.SplitHostPort(listener.Addr().String())
 
@@ -134,14 +166,18 @@ func New(cfg Config) (*App, error) {
 		api:      api,
 		auth:     auth,
 		data:     cfg.Data,
+		lock:     lock,
 		server: &http.Server{
 			Handler:           api,
 			ReadHeaderTimeout: 10 * time.Second,
-			// No read or write timeout: a console run may take
-			// minutes and is bounded by its own limits instead. A read
-			// timeout would also end the request's context when it
-			// passes, which stops a run that is still within them.
-			// The body is limited to 1 MiB by the API.
+			// No write timeout: a console run may take minutes and is
+			// bounded by its own limits instead. No server-wide read
+			// timeout either: the API bounds the time for reading a
+			// request's body itself and takes the deadline away once
+			// the body is in, because a deadline left on the
+			// connection would end the request's context and stop a
+			// run that is still within its limits. The body is
+			// limited to 1 MiB.
 			IdleTimeout:    2 * time.Minute,
 			MaxHeaderBytes: 64 << 10,
 			// The server's own messages (a recovered panic among them)
@@ -152,6 +188,11 @@ func New(cfg Config) (*App, error) {
 	}, nil
 }
 
+// SetupCode is the one-time code that setting the administrator password
+// needs, or "" when it is set already. The program prints it where it was
+// started; it is kept nowhere else.
+func (a *App) SetupCode() string { return a.auth.SetupCode() }
+
 // URL is the address to open in a browser.
 func (a *App) URL() string {
 	return "http://" + a.listener.Addr().String() + "/"
@@ -161,7 +202,8 @@ func (a *App) URL() string {
 func (a *App) DataDir() string { return a.data }
 
 // Serve answers requests until ctx ends, then stops: the sign-in is ended,
-// which closes every engine session and console.
+// which closes every engine session and console, and the data directory is
+// let go.
 func (a *App) Serve(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
@@ -191,6 +233,7 @@ func (a *App) Serve(ctx context.Context) error {
 	// waiting on them can finish before the server shuts down.
 	a.auth.EndAll()
 	_ = a.server.Shutdown(shutdown)
+	_ = a.lock.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}

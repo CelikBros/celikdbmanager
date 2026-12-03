@@ -22,7 +22,9 @@ import (
 // Error codes of the tool itself. An engine's error passes its own
 // engine.Code through instead, with status 422.
 const (
-	codeSetupRequired        = "setup_required"
+	codeSetupRequired = "setup_required"
+	// codeWrongSetupCode: setup without the code printed at start (403).
+	codeWrongSetupCode       = "wrong_setup_code"
 	codeAlreadySetUp         = "already_set_up"
 	codeSignInRequired       = "sign_in_required"
 	codeWrongPassword        = "wrong_password"
@@ -33,10 +35,28 @@ const (
 	codeConfirmationRequired = "confirmation_required"
 	codeBusy                 = "busy"
 	codeForbidden            = "forbidden"
+	// codeTooManyConsoles: the connection or the sign-in has as many open
+	// consoles as it may (status 409).
+	codeTooManyConsoles = "too_many_consoles"
+	// codeScriptTooLong: the script holds more statements than one run may
+	// (status 422); nothing of it ran.
+	codeScriptTooLong = "script_too_long"
+	// codeResultTooLarge is the error of the statement whose result used up
+	// the run's byte budget, inside a run's answer.
+	codeResultTooLarge = "result_too_large"
+	// codeNotOpen: the request needs an open connection and may not open one
+	// itself (status 409).
+	codeNotOpen = "not_open"
+	// codeSecretRequired: an edit changes a connection's driver or values and
+	// does not carry again a secret stored for it (status 422, with field).
+	codeSecretRequired = "secret_required"
 	// codeWrongHost: the request named a host this program does not answer
 	// for (status 421). Only a page served from another name, as in a DNS
 	// rebinding attack, ever sees it.
 	codeWrongHost = "wrong_host"
+	// codeRequestTimeout: the request's body did not arrive within the time
+	// for reading it (status 408).
+	codeRequestTimeout = "request_timeout"
 	// codeInternal: the tool itself failed, for example writing its store.
 	codeInternal = "internal_error"
 )
@@ -47,6 +67,10 @@ type apiError struct {
 	Message  string `json:"message"`
 	State    string `json:"state"`
 	Position int    `json:"position"`
+	// Field names the input of the request the error is about, when the
+	// error is about one (invalid_request from a form check, secret_required).
+	// It is only ever a field key of plain lower-case letters and "_".
+	Field string `json:"field,omitempty"`
 	// RetryAfter is set only with too_many_attempts.
 	RetryAfter *int `json:"retry_after_seconds,omitempty"`
 }
@@ -98,8 +122,14 @@ func fail(w http.ResponseWriter, err error) {
 		locked  *standalone.LockedError
 		confirm *work.ConfirmationRequired
 		tooBig  *http.MaxBytesError
+		secret  *secretRequired
 	)
 	switch {
+	case errors.As(err, &secret):
+		e := coreError(codeSecretRequired, "the field \""+secret.field+"\" holds a stored secret, which is not kept when "+
+			"the connection's driver or values change; send it again, or send \"\" to clear it")
+		e.Field = secret.field
+		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
 		writeJSON(w, http.StatusConflict, confirmationBody{
 			Error:        coreError(codeConfirmationRequired, "the script holds a statement that removes data or that could not be classed; confirm it to run it"),
@@ -109,7 +139,11 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.As(err, &ee):
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: ee.Message, State: ee.State, Position: ee.Position})
 	case errors.As(err, &field):
-		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, field.Message))
+		e := coreError(codeInvalidRequest, field.Message)
+		if plainName.MatchString(field.Field) {
+			e.Field = field.Field
+		}
+		writeError(w, http.StatusBadRequest, e)
 	case errors.As(err, &locked):
 		seconds := int((locked.RetryAfter + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.Itoa(seconds))
@@ -130,6 +164,14 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, coreError(codeBusy, "the console is running a script; wait for it or stop it"))
 	case errors.Is(err, work.ErrEmptyScript):
 		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, "the script holds no statement"))
+	case errors.Is(err, work.ErrScriptTooLong):
+		writeError(w, http.StatusUnprocessableEntity, coreError(codeScriptTooLong,
+			"the script holds more than 500 statements; nothing of it ran; run it in parts"))
+	case errors.Is(err, work.ErrTooManyConsoles):
+		writeError(w, http.StatusConflict, coreError(codeTooManyConsoles,
+			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))
+	case errors.Is(err, work.ErrNotOpen):
+		writeError(w, http.StatusConflict, coreError(codeNotOpen, "the connection is not open; open it first"))
 	case errors.Is(err, errTwoCookies):
 		writeError(w, http.StatusForbidden, coreError(codeForbidden, "the browser sent the sign-in cookie twice; clear this site's cookies and sign in again"))
 	case errors.Is(err, work.ErrEnded), errors.Is(err, standalone.ErrKeyDropped):
@@ -140,6 +182,9 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, coreError(codeAlreadySetUp, "the administrator password is already set"))
 	case errors.Is(err, standalone.ErrWrongPassword):
 		writeError(w, http.StatusUnauthorized, coreError(codeWrongPassword, "the password is wrong"))
+	case errors.Is(err, standalone.ErrWrongSetupCode):
+		writeError(w, http.StatusForbidden, coreError(codeWrongSetupCode,
+			"the setup code is missing or wrong; it is printed where the program was started"))
 	case errors.Is(err, standalone.ErrPasswordTooShort):
 		writeError(w, http.StatusUnprocessableEntity, coreError(codePasswordTooShort, "the password must be at least 12 characters long"))
 	default:
@@ -161,6 +206,8 @@ func engineFail(w http.ResponseWriter, err error) {
 	case errors.Is(err, work.ErrUnknownConnection), errors.Is(err, work.ErrUnknownConsole),
 		errors.Is(err, work.ErrUnknownDriver), errors.Is(err, work.ErrBusy),
 		errors.Is(err, work.ErrEmptyScript), errors.Is(err, work.ErrEnded),
+		errors.Is(err, work.ErrScriptTooLong), errors.Is(err, work.ErrTooManyConsoles),
+		errors.Is(err, work.ErrNotOpen),
 		errors.Is(err, standalone.ErrUnknown), errors.Is(err, standalone.ErrKeyDropped),
 		errors.Is(err, standalone.ErrDamaged):
 		fail(w, err)
@@ -613,6 +660,11 @@ func statementError(err error) *apiError {
 	var ee *engine.Error
 	if errors.As(err, &ee) {
 		return &apiError{Code: string(ee.Code), Message: ee.Message, State: ee.State, Position: ee.Position}
+	}
+	if errors.Is(err, work.ErrResultTooLarge) {
+		e := coreError(codeResultTooLarge, "the results of this script passed 16 MiB: this result was cut here, "+
+			"and the statements after this one were not run")
+		return &e
 	}
 	return &apiError{Code: string(engine.CodeEngine), Message: "the engine reported an error the driver did not describe", Position: -1}
 }

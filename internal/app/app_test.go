@@ -1,10 +1,15 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -83,20 +88,40 @@ func TestTheProgramStartsAndKeepsItsDataPrivate(t *testing.T) {
 		t.Fatalf("state: %d %v", resp.StatusCode, st)
 	}
 
-	req, _ := http.NewRequest("POST", base+"/api/v1/setup", strings.NewReader(`{"password":"a long enough password"}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-CDM-Request", "1")
-	resp, err = http.DefaultClient.Do(req)
+	code := a.SetupCode()
+	if len(code) != 23 {
+		t.Fatalf("the setup code %q", code)
+	}
+	setUp := func(body string) int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", base+"/api/v1/setup", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CDM-Request", "1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if status := setUp(`{"password":"a long enough password"}`); status != http.StatusForbidden {
+		t.Fatalf("setup without the code: %d", status)
+	}
+	if status := setUp(`{"setup_code":"` + code + `","password":"a long enough password"}`); status != http.StatusNoContent {
+		t.Fatalf("setup: %d", status)
+	}
+	if a.SetupCode() != "" {
+		t.Fatal("the setup code outlived the setup")
+	}
+	store := filepath.Join(a.DataDir(), standalone.StoreFile)
+	raw, err := os.ReadFile(store)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		t.Fatalf("setup: %d", resp.StatusCode)
-	}
-	store := filepath.Join(a.DataDir(), standalone.StoreFile)
-	if _, err := os.Stat(store); err != nil {
-		t.Fatal(err)
+	for _, text := range []string{string(raw), log.String()} {
+		if strings.Contains(text, code) || strings.Contains(text, strings.ReplaceAll(code, "-", "")) {
+			t.Fatal("the setup code was written to the store or the log")
+		}
 	}
 	if runtime.GOOS != "windows" {
 		for path, want := range map[string]os.FileMode{a.DataDir(): 0o700, store: 0o600} {
@@ -114,7 +139,184 @@ func TestTheProgramStartsAndKeepsItsDataPrivate(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Security-Policy") == "" {
 		t.Fatalf("the screens: %d", resp.StatusCode)
 	}
-	if lines := strings.Count(log.String(), "\n"); lines != 3 {
-		t.Fatalf("%d log lines for 3 requests:\n%s", lines, log.String())
+	if lines := strings.Count(log.String(), "\n"); lines != 4 {
+		t.Fatalf("%d log lines for 4 requests:\n%s", lines, log.String())
+	}
+}
+
+func TestAStoreSetUpMakesNoSetupCode(t *testing.T) {
+	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
+	dir := filepath.Join(t.TempDir(), "data")
+	_ = os.MkdirAll(dir, 0o700)
+	store, err := standalone.OpenStore(dir, cheap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUp("a long enough password"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, a)
+	if a.SetupCode() != "" {
+		t.Fatal("a setup code was made for a store that is set up")
+	}
+}
+
+// serve runs a until the test ends.
+func serve(t *testing.T, a *App) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Serve(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
+func TestTwoProgramsDoNotShareADataDirectory(t *testing.T) {
+	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
+	dir := filepath.Join(t.TempDir(), "data")
+	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- first.Serve(ctx) }()
+
+	_, err = New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	if err == nil || !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), dir) {
+		t.Fatalf("a second program on the same data directory: %v", err)
+	}
+	// Another directory is no matter.
+	other, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "other"), Log: io.Discard, KDF: &cheap})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, other)
+
+	// Once the first has stopped, the directory is free.
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	third, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	if err != nil {
+		t.Fatalf("the directory was not let go: %v", err)
+	}
+	serve(t, third)
+}
+
+// TestHoldTheDataDirectory is not a test of its own: the next test runs this
+// test program again with CDM_HOLD_DATA_DIR set, as a program to be killed.
+func TestHoldTheDataDirectory(t *testing.T) {
+	dir := os.Getenv("CDM_HOLD_DATA_DIR")
+	if dir == "" {
+		t.Skip("only run by TestAKilledProgramLetsItsDataDirectoryGo")
+	}
+	if _, err := lockDataDir(dir); err != nil {
+		fmt.Println("refused:", err)
+		os.Exit(1)
+	}
+	fmt.Println("holding")
+	time.Sleep(2 * time.Minute)
+	os.Exit(1)
+}
+
+func TestAKilledProgramLetsItsDataDirectoryGo(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHoldTheDataDirectory$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "CDM_HOLD_DATA_DIR="+dir)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	if strings.TrimSpace(line) != "holding" {
+		_ = cmd.Process.Kill()
+		t.Fatalf("the other program: %q", line)
+	}
+	if lock, err := lockDataDir(dir); err == nil {
+		_ = lock.Close()
+		_ = cmd.Process.Kill()
+		t.Fatal("the directory was taken while another program held it")
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	var lock closer
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lock, err = lockDataDir(dir)
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("the killed program's hold was not let go: %v", err)
+	}
+	_ = lock.Close()
+}
+
+// fakeListener is a listener on 127.0.0.1 that says it listens elsewhere, as
+// one would where "localhost" resolves to another address.
+type fakeListener struct {
+	net.Listener
+	addr   net.Addr
+	closed bool
+}
+
+func (l *fakeListener) Addr() net.Addr { return l.addr }
+func (l *fakeListener) Close() error {
+	l.closed = true
+	return l.Listener.Close()
+}
+
+func TestAListenerOffLoopbackIsRefused(t *testing.T) {
+	var made *fakeListener
+	listen = func(network, addr string) (net.Listener, error) {
+		inner, err := net.Listen(network, "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		made = &fakeListener{Listener: inner, addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8480}}
+		return made, nil
+	}
+	t.Cleanup(func() { listen = net.Listen })
+	dir := filepath.Join(t.TempDir(), "data")
+	_, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
+	if err == nil || !strings.Contains(err.Error(), "192.0.2.10") {
+		t.Fatalf("a listener off loopback: %v", err)
+	}
+	if made == nil || !made.closed {
+		t.Fatal("the listener was not closed")
+	}
+	// The refusal let the data directory go.
+	listen = net.Listen
+	a, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, a)
+	for _, addr := range []string{"127.0.0.1:1", "[::1]:1", "127.5.6.7:1"} {
+		tcp, _ := net.ResolveTCPAddr("tcp", addr)
+		if !boundToLoopback(tcp) {
+			t.Errorf("%s is loopback", addr)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:1", "[::]:1", "192.168.1.5:1", "[::ffff:192.168.1.5]:1"} {
+		tcp, _ := net.ResolveTCPAddr("tcp", addr)
+		if boundToLoopback(tcp) {
+			t.Errorf("%s is not loopback", addr)
+		}
 	}
 }

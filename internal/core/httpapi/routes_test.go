@@ -71,19 +71,28 @@ func TestSavedConnections(t *testing.T) {
 		t.Fatalf("list: %+v", list)
 	}
 
-	// Open it, then edit it: the open engine session is closed.
+	// Open it, then rename it: the open engine session is closed, and the
+	// password, whose settings did not change, is kept.
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
 	edit := map[string]any{"name": "renamed", "driver": coretest.ID,
-		"values": map[string]string{"via": "network", "host": "db2", "port": "1", "user": "app"}}
+		"values": map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"}}
 	var c connectionJSON
 	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
-	if c.Name != "renamed" || c.Values["host"] != "db2" || strings.Join(c.SecretsSet, ",") != "password" {
-		t.Fatalf("an edit without secrets: %+v", c)
+	if c.Name != "renamed" || strings.Join(c.SecretsSet, ",") != "password" {
+		t.Fatalf("a new name without secrets: %+v", c)
 	}
 	if e.drv.OpenSessions() != 0 {
 		t.Fatal("editing did not close the open session")
 	}
-	// The kept password still signs in, with the new values.
+	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
+
+	// A new host with the password sent again.
+	edit["values"] = map[string]string{"via": "network", "host": "db2", "port": "1", "user": "app"}
+	edit["secrets"] = map[string]string{"password": coretest.Password}
+	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
+	if c.Values["host"] != "db2" || strings.Join(c.SecretsSet, ",") != "password" {
+		t.Fatalf("an edit with the password: %+v", c)
+	}
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
 	sessions := e.drv.Sessions()
 	if got := sessions[len(sessions)-1].Target().Values["host"]; got != "db2" {
@@ -116,6 +125,68 @@ func TestSavedConnections(t *testing.T) {
 	if len(list) != 0 {
 		t.Fatalf("list after delete: %+v", list)
 	}
+}
+
+// A stored password is never sent to settings it was not saved for: an edit
+// that changes the driver or any value must carry it again, or clear it.
+func TestChangingAConnectionsSettingsNeedsItsSecretAgain(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	id := e.connection()
+	values := func() map[string]string {
+		return map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"}
+	}
+	for _, c := range []struct {
+		name   string
+		change func(map[string]string)
+	}{
+		{"another host", func(v map[string]string) { v["host"] = "elsewhere.example" }},
+		{"another port", func(v map[string]string) { v["port"] = "6432" }},
+		{"a value added", func(v map[string]string) { v["compress"] = "true" }},
+		{"a value removed", func(v map[string]string) {
+			delete(v, "port")
+			v["via"] = "socket"
+			v["socket"] = "/s"
+			delete(v, "host")
+		}},
+		{"a value emptied", func(v map[string]string) { v["user"] = "app"; v["compress"] = "" }},
+	} {
+		v := values()
+		c.change(v)
+		rec := e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": v})
+		var refused errorBody
+		e.want(rec, http.StatusUnprocessableEntity, codeSecretRequired, &refused)
+		if refused.Error.Field != "password" || !strings.Contains(refused.Error.Message, `"password"`) {
+			t.Fatalf("%s: %+v", c.name, refused.Error)
+		}
+	}
+	// Nothing was changed: the connection still opens where it was saved.
+	var list []connectionJSON
+	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
+	if len(list) != 1 || list[0].Values["host"] != "db" || list[0].Values["port"] != "5432" || len(list[0].Values) != 4 ||
+		strings.Join(list[0].SecretsSet, ",") != "password" {
+		t.Fatalf("a refused edit changed the connection: %+v", list)
+	}
+	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
+
+	// Cleared on purpose, the change is taken and no password is kept.
+	moved := values()
+	moved["host"] = "elsewhere.example"
+	var c connectionJSON
+	e.want(e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved,
+		"secrets": map[string]string{"password": ""}}), http.StatusOK, "", &c)
+	if c.Values["host"] != "elsewhere.example" || len(c.SecretsSet) != 0 {
+		t.Fatalf("an edit that cleared the password: %+v", c)
+	}
+	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusUnprocessableEntity, "sign_in_refused", nil)
+	for _, s := range e.drv.Sessions() {
+		if s.Target().Values["host"] == "elsewhere.example" {
+			t.Fatal("the password saved for one host was sent to another")
+		}
+	}
+	// With no secret stored, a change needs none.
+	moved["host"] = "third.example"
+	e.want(e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved}), http.StatusOK, "", nil)
 }
 
 func TestAConnectionIsCheckedAgainstItsForm(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -21,18 +22,39 @@ const MinPasswordLength = 12
 // IdleLimit is how long a sign-in lasts without a request the person caused.
 const IdleLimit = 15 * time.Minute
 
-// The sign-in attempt limit: after maxFailures wrong passwords in a row, the
-// next attempt is refused for firstLockout, the wait doubling with every
-// further wrong password up to lastLockout. A right password clears the count.
+// The sign-in attempt limit: after maxFailures wrong passwords in a row,
+// attempts are taken at most once every attemptGap. An attempt inside the gap
+// is refused at once, without the key derivation, and told how long to wait. A
+// right password clears the count.
+//
+// There is no lock that grows: one wrong password costs the person at most one
+// gap, so somebody who sends a wrong password now and then can no longer keep
+// the right one refused for hours. What a gap cannot do is tell the person's
+// attempt from anybody else's: a flood that sends attempts at least once a gap
+// and times them to its end takes every turn while it goes on.
 const (
-	maxFailures  = 5
-	firstLockout = time.Minute
-	lastLockout  = 15 * time.Minute
+	maxFailures = 5
+	attemptGap  = 3 * time.Second
 )
 
 // Errors of signing in.
 var (
 	ErrPasswordTooShort = errors.New("the password is shorter than 12 characters")
+	// ErrWrongSetupCode: the setup request did not carry the setup code
+	// the program printed at start.
+	ErrWrongSetupCode = errors.New("the setup code is missing or wrong")
+)
+
+// The one-time setup code. Before setup anybody who reaches the port could set
+// the administrator password: every local account and program can. So the
+// program makes a code at start, prints it where it was started, and setup
+// needs it. The code is 4 groups of 5 characters from an alphabet of 32 that
+// leaves out the look-alikes 0, 1, I and O: 100 random bits. It lives only in
+// the process's memory and is gone once setup has succeeded.
+const (
+	setupAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+	setupGroups   = 4
+	setupGroupLen = 5
 )
 
 // LockedError refuses a sign-in attempt while the attempt limit holds.
@@ -85,10 +107,19 @@ type Auth struct {
 	// memory) runs at a time.
 	attempt sync.Mutex
 
-	mu          sync.Mutex
-	current     *Session
-	failures    int
-	lockedUntil time.Time
+	// unlock checks a password: the store's Unlock (tests count the
+	// derivations through it).
+	unlock func(password string) (*DataKey, error)
+
+	// setupCode is the code setup needs, without its dashes; nil once the
+	// store is set up. Guarded by attempt.
+	setupCode []byte
+
+	mu       sync.Mutex
+	current  *Session
+	failures int
+	// lastAttempt is when the last attempt that ran the key derivation ended.
+	lastAttempt time.Time
 }
 
 // NewAuth returns the sign-in over a store. now is the clock (time.Now when
@@ -97,7 +128,7 @@ func NewAuth(store *Store, now func() time.Time) *Auth {
 	if now == nil {
 		now = time.Now
 	}
-	return &Auth{store: store, now: now, idle: IdleLimit}
+	return &Auth{store: store, now: now, idle: IdleLimit, unlock: store.Unlock}
 }
 
 // Store returns the store the sign-in opens.
@@ -111,12 +142,88 @@ func newToken() (string, [sha256.Size]byte) {
 	return base64.RawURLEncoding.EncodeToString(raw), sha256.Sum256(raw)
 }
 
-// SetUp sets the administrator password on first run and signs in.
-func (a *Auth) SetUp(password string) (Credentials, *Session, error) {
+// NewSetupCode makes a new one-time setup code, replacing any earlier one, and
+// returns it written in groups for a person to type. When the store is already
+// set up it makes none and returns "". The program calls it once, at start.
+func (a *Auth) NewSetupCode() string {
+	a.attempt.Lock()
+	defer a.attempt.Unlock()
+	clear(a.setupCode)
+	a.setupCode = nil
+	if a.store.IsSetUp() {
+		return ""
+	}
+	n := setupGroups * setupGroupLen
+	// Five bits a character: 13 random bytes give the 100 bits needed, and
+	// every character is drawn evenly from the 32.
+	raw := make([]byte, (n*5+7)/8)
+	if _, err := rand.Read(raw); err != nil {
+		panic(err) // crypto/rand does not fail on a supported system
+	}
+	code := make([]byte, n)
+	for i := range code {
+		bit := i * 5
+		v := uint(raw[bit/8])<<8 | uint(raw[min(bit/8+1, len(raw)-1)])
+		code[i] = setupAlphabet[(v>>(11-bit%8))&31]
+	}
+	clear(raw)
+	a.setupCode = code
+	return formatSetupCode(code)
+}
+
+// SetupCode returns the setup code in effect, written in groups, or "" when
+// there is none (the store is set up).
+func (a *Auth) SetupCode() string {
+	a.attempt.Lock()
+	defer a.attempt.Unlock()
+	if a.setupCode == nil {
+		return ""
+	}
+	return formatSetupCode(a.setupCode)
+}
+
+func formatSetupCode(code []byte) string {
+	var b strings.Builder
+	for i, c := range code {
+		if i > 0 && i%setupGroupLen == 0 {
+			b.WriteByte('-')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// setupCodeMatches compares a typed code with the one in effect, in constant
+// time. Case, spaces and dashes do not matter.
+func (a *Auth) setupCodeMatches(typed string) bool {
+	if a.setupCode == nil {
+		return false
+	}
+	got := make([]byte, 0, len(typed))
+	for i := 0; i < len(typed); i++ {
+		c := typed[i]
+		switch {
+		case c == '-' || c == ' ':
+			continue
+		case c >= 'a' && c <= 'z':
+			c -= 'a' - 'A'
+		}
+		got = append(got, c)
+	}
+	return subtle.ConstantTimeCompare(got, a.setupCode) == 1
+}
+
+// SetUp sets the administrator password on first run and signs in. It needs
+// the setup code (see NewSetupCode): without the right one it answers
+// ErrWrongSetupCode and does not look at the password.
+func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
 	a.attempt.Lock()
 	defer a.attempt.Unlock()
 	if a.store.IsSetUp() {
 		return Credentials{}, nil, ErrAlreadySetUp
+	}
+	if !a.setupCodeMatches(code) {
+		return Credentials{}, nil, ErrWrongSetupCode
 	}
 	if utf8.RuneCountInString(password) < MinPasswordLength {
 		return Credentials{}, nil, ErrPasswordTooShort
@@ -125,12 +232,16 @@ func (a *Auth) SetUp(password string) (Credentials, *Session, error) {
 	if err != nil {
 		return Credentials{}, nil, err
 	}
+	clear(a.setupCode)
+	a.setupCode = nil
 	creds, s := a.begin(key)
 	return creds, s, nil
 }
 
-// SignIn checks the administrator password and signs in. While the attempt
-// limit holds it answers *LockedError without looking at the password.
+// SignIn checks the administrator password and signs in. After maxFailures
+// wrong passwords in a row, an attempt that comes sooner than attemptGap after
+// the last one that was checked is answered *LockedError without looking at
+// the password.
 func (a *Auth) SignIn(password string) (Credentials, *Session, error) {
 	a.attempt.Lock()
 	defer a.attempt.Unlock()
@@ -138,41 +249,28 @@ func (a *Auth) SignIn(password string) (Credentials, *Session, error) {
 		return Credentials{}, nil, ErrNotSetUp
 	}
 	a.mu.Lock()
-	now := a.now()
-	if wait := a.lockedUntil.Sub(now); wait > 0 {
-		a.mu.Unlock()
-		return Credentials{}, nil, &LockedError{RetryAfter: wait}
+	if a.failures >= maxFailures {
+		if wait := a.lastAttempt.Add(attemptGap).Sub(a.now()); wait > 0 {
+			a.mu.Unlock()
+			return Credentials{}, nil, &LockedError{RetryAfter: wait}
+		}
 	}
 	a.mu.Unlock()
 
-	key, err := a.store.Unlock(password)
+	key, err := a.unlock(password)
+	a.mu.Lock()
+	a.lastAttempt = a.now()
 	if err != nil {
 		if errors.Is(err, ErrWrongPassword) {
-			a.mu.Lock()
 			a.failures++
-			if a.failures >= maxFailures {
-				a.lockedUntil = a.now().Add(lockout(a.failures))
-			}
-			a.mu.Unlock()
 		}
+		a.mu.Unlock()
 		return Credentials{}, nil, err
 	}
-	a.mu.Lock()
 	a.failures = 0
-	a.lockedUntil = time.Time{}
 	a.mu.Unlock()
 	creds, s := a.begin(key)
 	return creds, s, nil
-}
-
-// lockout is how long attempts are refused after the given number of wrong
-// passwords in a row (at least maxFailures).
-func lockout(failures int) time.Duration {
-	wait := firstLockout
-	for i := maxFailures; i < failures && wait < lastLockout; i++ {
-		wait *= 2
-	}
-	return min(wait, lastLockout)
 }
 
 // begin makes the new session the current one and ends the one before it.

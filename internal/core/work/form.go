@@ -25,6 +25,20 @@ func fieldError(field, format string, args ...any) *FieldError {
 
 var number = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
 
+// fieldKey is the shape of a field key: plain lower-case letters and "_", the
+// same shape the API's JSON decoding names in its own errors.
+var fieldKey = regexp.MustCompile(`^[a-z_]{1,40}$`)
+
+// keyError refuses a key the request sent under values or secrets. The key is
+// named only when it has the shape of a field key: anything else may be a
+// password pasted into the wrong place, and is never repeated.
+func keyError(where, key, named, unnamed string) *FieldError {
+	if fieldKey.MatchString(key) {
+		return &FieldError{Field: key, Message: fmt.Sprintf(named, key)}
+	}
+	return &FieldError{Field: where, Message: unnamed}
+}
+
 // CheckConnection checks a connection's values and secrets against the
 // connection form of its driver, the same form the screens draw:
 //
@@ -52,20 +66,25 @@ func CheckConnection(reg *engine.Registry, driverID string, values map[string]st
 	for _, key := range sortedKeys(values) {
 		f, ok := fields[key]
 		if !ok {
-			return nil, fieldError(key, "the field %q is not part of this driver's form", key)
+			return nil, keyError("values", key, "the field %q is not part of this driver's form",
+				`a field in "values" is not part of this driver's form`)
 		}
 		if f.Kind == engine.FieldSecret {
-			return nil, fieldError(key, "the field %q is a secret and belongs in secrets, not in values", key)
+			return nil, keyError("values", key, "the field %q is a secret and belongs in secrets, not in values",
+				`a field in "values" is a secret and belongs in secrets`)
 		}
 	}
 	given := make(map[string]bool)
+	sort.Strings(secrets)
 	for _, key := range secrets {
 		f, ok := fields[key]
 		if !ok {
-			return nil, fieldError(key, "the field %q is not part of this driver's form", key)
+			return nil, keyError("secrets", key, "the field %q is not part of this driver's form",
+				`a field in "secrets" is not part of this driver's form`)
 		}
 		if f.Kind != engine.FieldSecret {
-			return nil, fieldError(key, "the field %q is not a secret and belongs in values, not in secrets", key)
+			return nil, keyError("secrets", key, "the field %q is not a secret and belongs in values, not in secrets",
+				`a field in "secrets" is not a secret and belongs in values`)
 		}
 		given[key] = true
 	}

@@ -245,10 +245,10 @@ const labAdminPassword = "lab-Admin-password-77"
 func TestTheProgramAgainstTheLabEngines(t *testing.T) {
 	env := lab(t)
 	log := &lockedLog{}
-	_, base := start(t, log)
+	a, base := start(t, log)
 	b := newBrowser(t, base)
 
-	b.must("POST", "/api/v1/setup", map[string]string{"password": labAdminPassword}, http.StatusNoContent, nil)
+	b.must("POST", "/api/v1/setup", map[string]string{"setup_code": a.SetupCode(), "password": labAdminPassword}, http.StatusNoContent, nil)
 	for _, e := range engines(env) {
 		t.Run(e.name, func(t *testing.T) {
 			b.t = t

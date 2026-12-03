@@ -99,6 +99,28 @@ func TestCheckConnectionNeverRepeatsAValue(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	}
+	// A key that is not a field key is not repeated either: it may be a
+	// password pasted into the wrong place.
+	good := map[string]string{"via": "network", "user": "u", "host": "h"}
+	withKey := map[string]string{value: "x"}
+	for k, v := range good {
+		withKey[k] = v
+	}
+	for _, c := range []struct {
+		values  map[string]string
+		secrets []string
+		field   string
+	}{
+		{withKey, nil, "values"},
+		{good, []string{value}, "secrets"},
+		{good, []string{"password", "Host"}, "secrets"},
+	} {
+		_, err := CheckConnection(reg, coretest.ID, c.values, c.secrets, nil)
+		var fe *FieldError
+		if !errors.As(err, &fe) || strings.Contains(err.Error(), value) || strings.Contains(err.Error(), "Host") || fe.Field != c.field {
+			t.Fatalf("%v (field %v)", err, fe)
+		}
+	}
 }
 
 func workspace(t *testing.T) (*Workspace, coretest.Driver, *coretest.Clock) {
@@ -106,7 +128,7 @@ func workspace(t *testing.T) (*Workspace, coretest.Driver, *coretest.Clock) {
 	reg, d := registry(t)
 	clock := coretest.NewClock()
 	src := func(id string) (engine.Target, engine.Secrets, error) {
-		if id != "c1" && id != "c2" {
+		if id != "c1" && id != "c2" && id != "c3" && id != "c4" {
 			return engine.Target{}, nil, ErrUnknownConnection
 		}
 		return engine.Target{Driver: coretest.ID, Values: map[string]string{"user": id}},
@@ -382,4 +404,133 @@ func TestAConsoleRunningIsNeverIdle(t *testing.T) {
 	}
 	k.Stop()
 	<-done
+}
+
+func TestNoEntryIsLeftForAConnectionThatDidNotOpen(t *testing.T) {
+	w, _, _ := workspace(t)
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 50 {
+		if _, _, err := w.Session(context.Background(), "nope"); !errors.Is(err, ErrUnknownConnection) {
+			t.Fatalf("an unknown connection: %v", err)
+		}
+		if _, _, err := w.Session(stopped, "c1"); engine.CodeOf(err) != engine.CodeStopped {
+			t.Fatalf("a sign-in whose request ended: %v", err)
+		}
+	}
+	w.mu.Lock()
+	n := len(w.conns)
+	w.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d entries left behind by sign-ins that failed", n)
+	}
+}
+
+func TestARequestBehindAFailedSignInMakesItsOwnAttempt(t *testing.T) {
+	w, d, _ := workspace(t)
+	release := d.HoldOpens()
+	defer release()
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, _, err := w.Session(ctx, "c1")
+		first <- err
+	}()
+	for d.HeldOpens() != 1 {
+		time.Sleep(time.Millisecond)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, _, err := w.Session(context.Background(), "c1")
+		second <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-first; engine.CodeOf(err) != engine.CodeStopped {
+		t.Fatalf("the first sign-in: %v", err)
+	}
+	for d.HeldOpens() != 1 {
+		time.Sleep(time.Millisecond)
+	}
+	release()
+	if err := <-second; err != nil {
+		t.Fatalf("the request that waited: %v", err)
+	}
+	if !w.IsOpen("c1") || d.OpenSessions() != 1 {
+		t.Fatalf("open %v, %d engine sessions", w.IsOpen("c1"), d.OpenSessions())
+	}
+	w.CloseConnection("c1")
+	if d.OpenSessions() != 0 {
+		t.Fatal("the session of the request that waited outlived its connection")
+	}
+}
+
+func TestConsolesAreBounded(t *testing.T) {
+	w, d, clock := workspace(t)
+	ctx := context.Background()
+	var first string
+	for i := range MaxConsolesPerConnection {
+		id, err := w.NewConsole(ctx, "c1", nil)
+		if err != nil {
+			t.Fatalf("console %d: %v", i+1, err)
+		}
+		if i == 0 {
+			first = id
+		}
+	}
+	if _, err := w.NewConsole(ctx, "c1", nil); !errors.Is(err, ErrTooManyConsoles) {
+		t.Fatalf("a ninth console on one connection: %v", err)
+	}
+	if err := w.CloseConsole("c1", first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.NewConsole(ctx, "c1", nil); err != nil {
+		t.Fatalf("a console after one was closed: %v", err)
+	}
+	for _, conn := range []string{"c2", "c3"} {
+		for range MaxConsolesPerConnection {
+			if _, err := w.NewConsole(ctx, conn, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := w.NewConsole(ctx, "c4", nil); !errors.Is(err, ErrTooManyConsoles) {
+		t.Fatalf("a twenty-fifth console in one sign-in: %v", err)
+	}
+	if n := d.OpenConsoles(); n != MaxConsoles {
+		t.Fatalf("%d engine consoles open, want %d", n, MaxConsoles)
+	}
+	// Consoles idle past their limit are closed and do not count.
+	clock.Add(ConsoleIdle)
+	if _, err := w.NewConsole(ctx, "c4", nil); err != nil {
+		t.Fatalf("idle consoles counted: %v", err)
+	}
+	if n := d.OpenConsoles(); n != 1 {
+		t.Fatalf("%d engine consoles open after the idle ones were closed", n)
+	}
+}
+
+func TestConsolesOpenedTogetherStayWithinTheBound(t *testing.T) {
+	w, d, _ := workspace(t)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	opened := 0
+	for range 40 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := w.NewConsole(context.Background(), "c1", nil)
+			if err == nil {
+				mu.Lock()
+				opened++
+				mu.Unlock()
+			} else if !errors.Is(err, ErrTooManyConsoles) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if opened != MaxConsolesPerConnection || d.OpenConsoles() != MaxConsolesPerConnection {
+		t.Fatalf("%d consoles handed out, %d engine consoles open", opened, d.OpenConsoles())
+	}
 }

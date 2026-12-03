@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -178,31 +179,43 @@ func TestStoredSecretsAreSealedAndBoundToTheirPlace(t *testing.T) {
 func TestUpdateKeepsOrClearsSecrets(t *testing.T) {
 	s, _ := newStore(t)
 	key, _ := s.SetUp(adminPassword)
-	c, _ := s.Create(key, Draft{Name: "a", Driver: coretest.ID,
+	values := map[string]string{"host": "db", "user": "u"}
+	c, _ := s.Create(key, Draft{Name: "a", Driver: coretest.ID, Values: values,
 		Secrets: engine.Secrets{"password": engine.NewSecret("first-secret")}})
 	all := map[string]bool{"password": true}
 
-	c, err := s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u"}}, all)
+	// A new name alone keeps an absent secret.
+	c, err := s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "db"}}, all)
 	if err != nil || strings.Join(c.SecretsSet, ",") != "password" || c.Name != "b" {
 		t.Fatalf("an absent secret was not kept: %+v %v", c, err)
 	}
-	_, secrets, _ := s.Open(key, c.ID)
-	if secrets["password"].Reveal() != "first-secret" {
-		t.Fatal("the kept secret changed")
+	_, secrets, err := s.Open(key, c.ID)
+	if err != nil || secrets["password"].Reveal() != "first-secret" {
+		t.Fatalf("the kept secret changed: %v", err)
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Secrets: engine.Secrets{"password": engine.NewSecret("second")}}, all)
+	// Other values drop it.
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "other"}}, all)
+	if len(c.SecretsSet) != 0 {
+		t.Fatalf("a secret was kept for other values: %v", c.SecretsSet)
+	}
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("second")}}, all)
 	_, secrets, _ = s.Open(key, c.ID)
 	if secrets["password"].Reveal() != "second" {
 		t.Fatal("a new secret was not stored")
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Secrets: engine.Secrets{"password": engine.NewSecret("")}}, all)
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("")}}, all)
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("an empty secret did not clear: %v", c.SecretsSet)
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Secrets: engine.Secrets{"password": engine.NewSecret("third")}}, all)
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other"}, map[string]bool{})
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("third")}}, all)
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values}, all)
 	if len(c.SecretsSet) != 0 {
-		t.Fatalf("a secret the new driver has no field for was kept: %v", c.SecretsSet)
+		t.Fatalf("a secret was kept for another driver: %v", c.SecretsSet)
+	}
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("fourth")}}, all)
+	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values}, map[string]bool{})
+	if len(c.SecretsSet) != 0 {
+		t.Fatalf("a secret the driver has no field for was kept: %v", c.SecretsSet)
 	}
 	if _, err := s.Update(key, "nope", Draft{}, all); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("updating an unknown connection: %v", err)
@@ -212,6 +225,73 @@ func TestUpdateKeepsOrClearsSecrets(t *testing.T) {
 	}
 	if err := s.Delete(c.ID); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("deleting twice: %v", err)
+	}
+}
+
+// The reviewer changed the driver, the host and the port of a record in the
+// store file by hand, and its password still opened, to be sent to the other
+// host. A sealed secret is bound to its whole record, so it no longer opens.
+func TestARecordChangedOutsideTheProgramDoesNotOpen(t *testing.T) {
+	s, dir := newStore(t)
+	key, err := s.SetUp(adminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Create(key, Draft{Name: "main", Driver: coretest.ID,
+		Values:  map[string]string{"host": "db.example", "port": "5432", "user": "app"},
+		Secrets: engine.Secrets{"password": engine.NewSecret("bound-secret-61")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, StoreFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopen := func(change func(c *storedConn)) error {
+		t.Helper()
+		var f storeFile
+		if err := json.Unmarshal(raw, &f); err != nil {
+			t.Fatal(err)
+		}
+		change(&f.Connections[0])
+		data, _ := json.Marshal(f)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := OpenStore(dir, cheap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := store.Unlock(adminPassword)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, secrets, err := store.Open(k, c.ID)
+		if err == nil && secrets["password"].Reveal() != "bound-secret-61" {
+			t.Fatal("a secret opened to another value")
+		}
+		return err
+	}
+	for name, change := range map[string]func(c *storedConn){
+		"the driver":      func(c *storedConn) { c.Driver = "other" },
+		"the host":        func(c *storedConn) { c.Values["host"] = "attacker.example" },
+		"the port":        func(c *storedConn) { c.Values["port"] = "6543" },
+		"a value added":   func(c *storedConn) { c.Values["socket"] = "/tmp/elsewhere" },
+		"a value removed": func(c *storedConn) { delete(c.Values, "port") },
+		"a key renamed":   func(c *storedConn) { c.Values["hos"] = c.Values["host"]; delete(c.Values, "host") },
+		"values joined":   func(c *storedConn) { c.Values["host"] = "db.example\x00port"; delete(c.Values, "port") },
+	} {
+		if err := reopen(change); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s changed by hand: %v", name, err)
+		}
+	}
+	// The name is not bound: renaming by hand changes nothing that matters.
+	if err := reopen(func(c *storedConn) { c.Name = "renamed by hand" }); err != nil {
+		t.Fatalf("a record renamed by hand: %v", err)
+	}
+	if err := reopen(func(*storedConn) {}); err != nil {
+		t.Fatalf("the untouched record: %v", err)
 	}
 }
 
@@ -234,27 +314,124 @@ func newAuth(t *testing.T) (*Auth, *coretest.Clock) {
 	t.Helper()
 	s, _ := newStore(t)
 	clock := coretest.NewClock()
-	return NewAuth(s, clock.Now), clock
+	a := NewAuth(s, clock.Now)
+	if a.NewSetupCode() == "" {
+		t.Fatal("no setup code for a store not set up")
+	}
+	return a, clock
+}
+
+// setUp sets the password with the setup code in effect.
+func setUp(a *Auth, password string) (Credentials, *Session, error) {
+	return a.SetUp(a.SetupCode(), password)
 }
 
 type closer struct{ closed int }
 
 func (c *closer) Close() error { c.closed++; return nil }
 
+func TestSetupNeedsTheCodeMadeAtStart(t *testing.T) {
+	s, _ := newStore(t)
+	a := NewAuth(s, nil)
+	if _, _, err := a.SetUp("", adminPassword); !errors.Is(err, ErrWrongSetupCode) {
+		t.Fatalf("setup before any code was made: %v", err)
+	}
+	code := a.NewSetupCode()
+	if !regexp.MustCompile(`^[2-9A-HJ-NP-Z]{5}(-[2-9A-HJ-NP-Z]{5}){3}$`).MatchString(code) {
+		t.Fatalf("the code %q is not four groups of five characters without look-alikes", code)
+	}
+	if a.SetupCode() != code {
+		t.Fatal("the code in effect is another")
+	}
+	wrong := []byte(code)
+	wrong[0] = map[bool]byte{true: '2', false: '3'}[wrong[0] != '2']
+	for _, bad := range []string{"", string(wrong), code[:len(code)-1], code + "2", strings.ReplaceAll(code, "-", "")[1:]} {
+		// The password is not looked at: a short one is not reported.
+		if _, _, err := a.SetUp(bad, "short"); !errors.Is(err, ErrWrongSetupCode) {
+			t.Fatalf("setup with code %q: %v", bad, err)
+		}
+	}
+	if s.IsSetUp() {
+		t.Fatal("a refused setup set the password")
+	}
+	// A new code replaces the old one.
+	old := code
+	code = a.NewSetupCode()
+	if code == old {
+		t.Fatal("the same code twice")
+	}
+	if _, _, err := a.SetUp(old, adminPassword); !errors.Is(err, ErrWrongSetupCode) {
+		t.Fatalf("an old code was taken: %v", err)
+	}
+	// Typed in lower case, with spaces for dashes, it is taken.
+	if _, _, err := a.SetUp(strings.ToLower(strings.ReplaceAll(code, "-", " ")), adminPassword); err != nil {
+		t.Fatalf("the right code: %v", err)
+	}
+	if a.SetupCode() != "" || a.NewSetupCode() != "" {
+		t.Fatal("a setup code outlived the setup")
+	}
+	if _, _, err := a.SetUp(code, adminPassword); !errors.Is(err, ErrAlreadySetUp) {
+		t.Fatalf("a second setup: %v", err)
+	}
+	// After a restart of a store that is set up, no code is made.
+	again := NewAuth(s, nil)
+	if again.NewSetupCode() != "" {
+		t.Fatal("a code was made for a store that is set up")
+	}
+}
+
+func TestSetupCodesAreEvenlyDrawn(t *testing.T) {
+	s, _ := newStore(t)
+	a := NewAuth(s, nil)
+	counts := map[rune]int{}
+	seen := map[string]bool{}
+	const n = 2000
+	for range n {
+		code := a.NewSetupCode()
+		if seen[code] {
+			t.Fatal("a code came twice")
+		}
+		seen[code] = true
+		for _, c := range strings.ReplaceAll(code, "-", "") {
+			counts[c]++
+		}
+	}
+	if len(counts) != 32 {
+		t.Fatalf("%d different characters, want 32", len(counts))
+	}
+	// 40,000 characters, 1,250 expected for each; a bias of a bit or a
+	// missing one shows far outside this band.
+	for c, k := range counts {
+		if k < 1000 || k > 1500 {
+			t.Errorf("%q came %d times", c, k)
+		}
+	}
+}
+
 func TestThePasswordRuleIsLengthOnly(t *testing.T) {
 	a, _ := newAuth(t)
 	for _, short := range []string{"", "elevenchars", "çok kısa şş"} {
-		if _, _, err := a.SetUp(short); !errors.Is(err, ErrPasswordTooShort) {
+		if _, _, err := setUp(a, short); !errors.Is(err, ErrPasswordTooShort) {
 			t.Fatalf("%q was taken: %v", short, err)
 		}
 	}
 	// Twelve characters, in fewer than twelve letters of the Latin alphabet.
-	if _, _, err := a.SetUp("şşşşşşşşşşşş"); err != nil {
+	if _, _, err := setUp(a, "şşşşşşşşşşşş"); err != nil {
 		t.Fatalf("twelve characters were refused: %v", err)
 	}
-	if _, _, err := a.SetUp(adminPassword); !errors.Is(err, ErrAlreadySetUp) {
+	if _, _, err := setUp(a, adminPassword); !errors.Is(err, ErrAlreadySetUp) {
 		t.Fatalf("a second setup: %v", err)
 	}
+}
+
+// countDerivations makes the sign-in count the key derivations it runs.
+func countDerivations(a *Auth) *int {
+	n := new(int)
+	a.unlock = func(password string) (*DataKey, error) {
+		*n++
+		return a.store.Unlock(password)
+	}
+	return n
 }
 
 func TestSignInAttemptsAreLimited(t *testing.T) {
@@ -262,41 +439,48 @@ func TestSignInAttemptsAreLimited(t *testing.T) {
 	if _, _, err := a.SignIn(adminPassword); !errors.Is(err, ErrNotSetUp) {
 		t.Fatalf("signing in before setup: %v", err)
 	}
-	if _, _, err := a.SetUp(adminPassword); err != nil {
+	if _, _, err := setUp(a, adminPassword); err != nil {
 		t.Fatal(err)
 	}
+	derived := countDerivations(a)
 	wrong := func() error {
 		_, _, err := a.SignIn("wrong password here")
 		return err
 	}
 	locked := func(want time.Duration) {
 		t.Helper()
+		before := *derived
 		_, _, err := a.SignIn(adminPassword)
 		var le *LockedError
 		if !errors.As(err, &le) || le.RetryAfter != want {
 			t.Fatalf("want locked for %v: %v", want, err)
 		}
+		if *derived != before {
+			t.Fatal("an attempt inside the wait ran the key derivation")
+		}
 	}
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= 5; i++ {
 		if err := wrong(); !errors.Is(err, ErrWrongPassword) {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
 	}
-	if err := wrong(); !errors.Is(err, ErrWrongPassword) {
-		t.Fatalf("the fifth attempt: %v", err)
-	}
-	// Five wrong: even the right password is refused for a minute.
-	locked(time.Minute)
-	clock.Add(30 * time.Second)
-	locked(30 * time.Second)
-	clock.Add(30 * time.Second)
-	// Each further wrong password doubles the wait, up to 15 minutes.
-	for _, want := range []time.Duration{2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute, 15 * time.Minute} {
+	// Five wrong: the next attempt waits for the gap, even with the right
+	// password, and nothing is derived for it.
+	locked(3 * time.Second)
+	clock.Add(time.Second)
+	locked(2 * time.Second)
+	clock.Add(2 * time.Second)
+	// After the gap an attempt is taken; a wrong one starts another gap of
+	// the same length, never a longer one.
+	for range 20 {
 		if err := wrong(); !errors.Is(err, ErrWrongPassword) {
 			t.Fatalf("after the wait: %v", err)
 		}
-		locked(want)
-		clock.Add(want)
+		locked(3 * time.Second)
+		clock.Add(3 * time.Second)
+	}
+	if *derived != 25 {
+		t.Fatalf("%d derivations for 25 attempts that were taken", *derived)
 	}
 	if _, _, err := a.SignIn(adminPassword); err != nil {
 		t.Fatalf("the right password after the wait: %v", err)
@@ -310,9 +494,85 @@ func TestSignInAttemptsAreLimited(t *testing.T) {
 	}
 }
 
+// retryAfter is the wait the API tells: whole seconds, rounded up.
+func retryAfter(err error) time.Duration {
+	var le *LockedError
+	if !errors.As(err, &le) {
+		return 0
+	}
+	return (le.RetryAfter + time.Second - 1) / time.Second * time.Second
+}
+
+// The reviewer kept the right password refused for a whole simulated day with
+// about 96 wrong attempts: one every 15 minutes renewed a lock that had grown
+// to 15 minutes. Wrong attempts now cost the person at most one gap.
+func TestWrongAttemptsNowAndThenNeverKeepThePersonOut(t *testing.T) {
+	for _, every := range []time.Duration{15 * time.Minute, time.Minute, 4 * time.Second} {
+		worst := time.Duration(0)
+		// The person comes at every tenth of a second of the attacker's
+		// cycle, and on a refusal waits as told and tries again.
+		for phase := time.Duration(0); phase < min(every, 8*time.Second); phase += 100 * time.Millisecond {
+			a, clock := newAuth(t)
+			if _, _, err := setUp(a, adminPassword); err != nil {
+				t.Fatal(err)
+			}
+			start := clock.Now()
+			attacker := start
+			for range 5 {
+				_, _, _ = a.SignIn("wrong password here")
+			}
+			person := start.Add(phase)
+			tries := 0
+			for {
+				// The next event; at the same moment the attacker goes
+				// first, which is the worst case for the person.
+				if !attacker.After(person) {
+					clock.Add(attacker.Sub(clock.Now()))
+					_, _, _ = a.SignIn("wrong password here")
+					attacker = attacker.Add(every)
+					continue
+				}
+				clock.Add(person.Sub(clock.Now()))
+				tries++
+				_, _, err := a.SignIn(adminPassword)
+				if err == nil {
+					worst = max(worst, clock.Now().Sub(start.Add(phase)))
+					break
+				}
+				if tries > 10 {
+					t.Fatalf("one wrong attempt every %v keeps the right password out: %v", every, err)
+				}
+				person = person.Add(retryAfter(err))
+			}
+		}
+		if worst > 3*time.Second {
+			t.Errorf("one wrong attempt every %v kept the person waiting %v", every, worst)
+		}
+		t.Logf("one wrong attempt every %v: the person waited at most %v", every, worst)
+	}
+}
+
+// However many attempts come, at most one key derivation runs per gap: the
+// bound on guessing.
+func TestAFloodGetsOneGuessPerGap(t *testing.T) {
+	a, clock := newAuth(t)
+	if _, _, err := setUp(a, adminPassword); err != nil {
+		t.Fatal(err)
+	}
+	derived := countDerivations(a)
+	for range 30000 {
+		_, _, _ = a.SignIn("wrong password here")
+		clock.Add(time.Millisecond)
+	}
+	// 5 before the limit, then one per 3 seconds of the 30.
+	if *derived > 5+10+1 {
+		t.Fatalf("%d key derivations in 30 seconds", *derived)
+	}
+}
+
 func TestTheSessionNeedsBothValuesAndKeepsOnlyTheirHashes(t *testing.T) {
 	a, _ := newAuth(t)
-	creds, s, err := a.SetUp(adminPassword)
+	creds, s, err := setUp(a, adminPassword)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,7 +608,7 @@ func TestTheSessionNeedsBothValuesAndKeepsOnlyTheirHashes(t *testing.T) {
 
 func TestANewSignInEndsTheOldOne(t *testing.T) {
 	a, _ := newAuth(t)
-	first, s1, _ := a.SetUp(adminPassword)
+	first, s1, _ := setUp(a, adminPassword)
 	c := &closer{}
 	s1.Attach(c)
 	second, s2, err := a.SignIn(adminPassword)
@@ -368,7 +628,7 @@ func TestANewSignInEndsTheOldOne(t *testing.T) {
 
 func TestAnIdleSessionEnds(t *testing.T) {
 	a, clock := newAuth(t)
-	creds, s, _ := a.SetUp(adminPassword)
+	creds, s, _ := setUp(a, adminPassword)
 	c := &closer{}
 	s.Attach(c)
 	lookup := func() *Session { return a.Lookup(creds.Cookie, creds.PageKey) }

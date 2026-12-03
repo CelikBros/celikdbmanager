@@ -6,7 +6,9 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,8 +16,17 @@ import (
 
 const module = "github.com/CelikBros/celikdbmanager"
 
-// coreFiles returns every Go file under internal/core, tests included: a test
-// that needs a real engine belongs to the composition root, not here.
+// thisFile is this test. It is the one file of the core that spells the
+// engines' names, to look for them everywhere else.
+const thisFile = "architecture_test.go"
+
+// engineNames are the names of the first three engines in their usual
+// spellings, compared without case.
+var engineNames = []string{"postgres", "postgresql", "mariadb", "mysql", "sqlite"}
+
+// coreFiles returns every Go file under internal/core, tests included (a test
+// that needs a real engine belongs to the composition root, not here), except
+// this one.
 func coreFiles(t *testing.T) []string {
 	t.Helper()
 	var files []string
@@ -23,7 +34,7 @@ func coreFiles(t *testing.T) []string {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(path, ".go") {
+		if !d.IsDir() && strings.HasSuffix(path, ".go") && path != thisFile {
 			files = append(files, path)
 		}
 		return nil
@@ -82,34 +93,87 @@ func driverNames(t *testing.T) []string {
 	return names
 }
 
-func TestTheCoreImportsNoEngine(t *testing.T) {
-	fset := token.NewFileSet()
-	for _, name := range coreFiles(t) {
-		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
-		if err != nil {
-			t.Fatal(err)
+// coreDependencies lists every package the core's packages and their tests
+// depend on, directly or through others, on one system, as the go command
+// resolves them; the standard library is left out.
+func coreDependencies(t *testing.T, goos string) []string {
+	t.Helper()
+	cmd := exec.Command("go", "list", "-deps", "-test", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "./...")
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0")
+	out, err := cmd.Output()
+	if err != nil {
+		var stderr string
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = string(ee.Stderr)
 		}
-		for _, imp := range file.Imports {
-			path, _ := strconv.Unquote(imp.Path.Value)
-			switch {
-			case path == module+"/internal/drivers",
-				strings.HasPrefix(path, module+"/internal/drivers/"),
-				strings.HasPrefix(path, module+"/internal/engine/"),
-				path == module+"/internal/app":
-				t.Errorf("%s imports %q: the core never names an engine", name, path)
-			case strings.HasPrefix(path, module+"/"), !strings.Contains(strings.SplitN(path, "/", 2)[0], "."):
-				// The contract, the core's own packages and the
-				// standard library.
-			case strings.HasPrefix(path, "golang.org/x/crypto/"):
-			default:
-				t.Errorf("%s imports %q, which the core has no use for (a database library?)", name, path)
+		t.Fatalf("go list: %v\n%s", err, stderr)
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(string(out), "\n") {
+		// A package compiled for a test is listed as "p [p.test]"; the
+		// test's main package as "p.test".
+		path, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		path = strings.TrimSuffix(path, ".test")
+		if path != "" {
+			seen[path] = true
+		}
+	}
+	deps := make([]string, 0, len(seen))
+	for path := range seen {
+		deps = append(deps, path)
+	}
+	sort.Strings(deps)
+	return deps
+}
+
+// allowedDependency says whether the core may depend on a package that is not
+// part of the standard library.
+func allowedDependency(path string) bool {
+	switch {
+	case path == module+"/internal/core", strings.HasPrefix(path, module+"/internal/core/"):
+		return true
+	case path == module+"/internal/engine": // the contract, not a driver
+		return true
+	case path == module+"/internal/product":
+		return true
+	case strings.HasPrefix(path, "golang.org/x/crypto/"):
+		return true
+	case path == "golang.org/x/sys/cpu":
+		// golang.org/x/crypto's own dependency, to choose its assembly
+		// code by what the processor offers.
+		return true
+	}
+	return false
+}
+
+// The core never depends on an engine: not on a driver, not on the list of
+// drivers, not on a database library, and not on a package of this module
+// that might depend on one of those. The whole list of what it depends on,
+// through every package in between, is checked, for each system the program
+// is built for, so that a file built only on one system cannot hide an import.
+func TestTheCoreDependsOnNoEngine(t *testing.T) {
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		deps := coreDependencies(t, goos)
+		found := map[string]bool{}
+		for _, path := range deps {
+			found[path] = true
+			if !allowedDependency(path) {
+				t.Errorf("%s: the core depends on %q: the core never names an engine, and needs nothing beyond "+
+					"the standard library, the contract, its own packages and golang.org/x/crypto", goos, path)
+			}
+		}
+		// The list is the whole one: it holds what the core reaches only
+		// through others.
+		for _, want := range []string{module + "/internal/core/httpapi", module + "/internal/engine", "golang.org/x/crypto/argon2"} {
+			if !found[want] {
+				t.Fatalf("%s: the dependencies were not all listed; %q is missing from %v", goos, want, deps)
 			}
 		}
 	}
 }
 
 func TestTheCoreContainsNoDriverIdentifier(t *testing.T) {
-	names := driverNames(t)
+	names := append(driverNames(t), engineNames...)
 	for _, name := range coreFiles(t) {
 		src, err := os.ReadFile(name)
 		if err != nil {

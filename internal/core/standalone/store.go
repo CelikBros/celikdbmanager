@@ -9,10 +9,12 @@ package standalone
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -207,11 +209,42 @@ func derive(password string, salt []byte, p KDF) []byte {
 
 func dataKeyAD() []byte { return []byte("cdm-data-key\x00" + strconv.Itoa(FormatVersion)) }
 
-// secretAD binds a sealed secret to the format, its connection and its field,
-// so that a sealed value moved to another connection or field fails to open.
-// Identifiers and field keys hold no NUL byte, so the joining is unambiguous.
-func secretAD(connID, field string) []byte {
-	return []byte("cdm-secret\x00" + strconv.Itoa(FormatVersion) + "\x00" + connID + "\x00" + field)
+// secretAD binds a sealed secret to the format and to the whole record it
+// belongs to: the connection's identifier, the field, the driver and every
+// value of the connection (not its name). A sealed value moved to another
+// connection or field fails to open, and so does one whose record was changed
+// outside the program: a stored password is never sent to a host, port or
+// driver it was not saved for.
+//
+// The encoding is unambiguous: every string is preceded by its length, the
+// values by their number, and the values come sorted by key.
+func secretAD(connID, field, driver string, values map[string]string) []byte {
+	b := []byte("cdm-secret\x00")
+	b = binary.AppendUvarint(b, FormatVersion)
+	put := func(s string) {
+		b = binary.AppendUvarint(b, uint64(len(s)))
+		b = append(b, s...)
+	}
+	put(connID)
+	put(field)
+	put(driver)
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b = binary.AppendUvarint(b, uint64(len(keys)))
+	for _, k := range keys {
+		put(k)
+		put(values[k])
+	}
+	return b
+}
+
+// SameSettings reports whether a connection's driver and values are what is
+// stored for it. A stored secret is kept by an edit only then (see Update).
+func (c Connection) SameSettings(driver string, values map[string]string) bool {
+	return c.Driver == driver && maps.Equal(c.Values, values)
 }
 
 func random(n int) []byte {
@@ -347,7 +380,7 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 			if secret.Empty() {
 				continue
 			}
-			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(c.ID, field))
+			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(c.ID, field, c.Driver, c.Values))
 			c.Secrets[field] = sealedValue{Nonce: nonce, Sealed: sealed}
 		}
 		return nil
@@ -367,16 +400,21 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 }
 
 // Update replaces a connection's name, driver and values, and changes its
-// secrets as Draft says. A kept secret whose key is not in secretKeys (the
-// secret fields of the connection's driver) is dropped.
+// secrets as Draft says. A secret the draft does not carry is kept only when
+// the driver and the values stay exactly as stored (a change of the name alone
+// keeps it) and its key is in secretKeys (the secret fields of the
+// connection's driver); otherwise it is dropped. The API refuses such an edit
+// before it gets here (see httpapi's secret_required), so a stored secret
+// never follows the connection to another host.
 func (s *Store) Update(key *DataKey, id string, d Draft, secretKeys map[string]bool) (Connection, error) {
+	values := copyValues(d.Values)
 	sealedNow := make(map[string]sealedValue)
 	err := key.use(func(k []byte) error {
 		for field, secret := range d.Secrets {
 			if secret.Empty() {
 				continue
 			}
-			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(id, field))
+			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(id, field, d.Driver, values))
 			sealedNow[field] = sealedValue{Nonce: nonce, Sealed: sealed}
 		}
 		return nil
@@ -391,9 +429,10 @@ func (s *Store) Update(key *DataKey, id string, d Draft, secretKeys map[string]b
 		return Connection{}, ErrUnknown
 	}
 	old := s.file.Connections[i]
-	c := storedConn{ID: id, Name: d.Name, Driver: d.Driver, Values: copyValues(d.Values), Secrets: map[string]sealedValue{}}
+	c := storedConn{ID: id, Name: d.Name, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
+	same := old.public().SameSettings(d.Driver, values)
 	for field, v := range old.Secrets {
-		if _, given := d.Secrets[field]; !given && secretKeys[field] {
+		if _, given := d.Secrets[field]; !given && same && secretKeys[field] {
 			c.Secrets[field] = v
 		}
 	}
@@ -443,7 +482,7 @@ func (s *Store) Open(key *DataKey, id string) (engine.Target, engine.Secrets, er
 			return ErrUnknown
 		}
 		for field, v := range c.Secrets {
-			plain, err := open(k, v.Nonce, v.Sealed, secretAD(c.ID, field))
+			plain, err := open(k, v.Nonce, v.Sealed, secretAD(c.ID, field, c.Driver, c.Values))
 			if err != nil {
 				return ErrDamaged
 			}

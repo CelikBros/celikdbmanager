@@ -7,6 +7,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,10 @@ import (
 
 // maxBody is the largest request body the API reads.
 const maxBody = 1 << 20
+
+// bodyTimeout bounds the time for reading a request's body. It bounds the
+// reading only, never the handler's run (see readBody).
+const bodyTimeout = 10 * time.Second
 
 // contentSecurityPolicy lets the pages load only what this program serves,
 // and nothing may frame them.
@@ -47,6 +52,8 @@ type Options struct {
 	Web fs.FS
 	// ConsoleIdle overrides work.ConsoleIdle (tests).
 	ConsoleIdle time.Duration
+	// BodyTimeout overrides bodyTimeout (tests).
+	BodyTimeout time.Duration
 }
 
 // Server answers the API and serves the screens.
@@ -56,6 +63,7 @@ type Server struct {
 	port        string
 	now         func() time.Time
 	consoleIdle time.Duration
+	bodyTimeout time.Duration
 	// tokenKey signs confirmation tokens. It is made at start and lives
 	// only in this process.
 	tokenKey []byte
@@ -74,6 +82,7 @@ func New(o Options) *Server {
 		port:        o.Port,
 		now:         o.Now,
 		consoleIdle: o.ConsoleIdle,
+		bodyTimeout: o.BodyTimeout,
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
 		log:         o.Log,
@@ -83,6 +92,9 @@ func New(o Options) *Server {
 	}
 	if s.log == nil {
 		s.log = io.Discard
+	}
+	if s.bodyTimeout == 0 {
+		s.bodyTimeout = bodyTimeout
 	}
 	s.web = webHandler(o.Web)
 	s.routes()
@@ -206,6 +218,40 @@ func (rec *recorder) Write(b []byte) (int, error) {
 	return rec.ResponseWriter.Write(b)
 }
 
+// Unwrap lets http.ResponseController reach the connection.
+func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
+
+// readBody reads a request's whole body, at most maxBody bytes, within the
+// server's body timeout, and puts it back as the request's body for the
+// handler.
+//
+// The deadline must bound the body only, never the handler's run: once the
+// body is in, the server reads the connection to notice that the browser went
+// away, and a deadline that passes during that read counts as the browser
+// going away, which ends the request's context and so stops a console run that
+// is still within its own limits. So the deadline is set on the connection for
+// the body alone and taken away as soon as the body is in. (Go's server, as of
+// Go 1.27.1, also clears the deadline itself when it starts that read, in
+// net/http's connReader.startBackgroundRead; this code does not rely on it.) A
+// connection that does not support deadlines (a test's recorder) is read
+// without one.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request) error {
+	rc := http.NewResponseController(w)
+	bounded := rc.SetReadDeadline(time.Now().Add(s.bodyTimeout)) == nil
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	switch {
+	case bounded && err == nil:
+		_ = rc.SetReadDeadline(time.Time{})
+	case bounded:
+		// The body was refused: the deadline stays passed, so that the
+		// server does not wait for the rest of it before answering, and
+		// gives the connection up after the answer.
+		_ = rc.SetReadDeadline(time.Now())
+	}
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	return err
+}
+
 // ServeHTTP applies the checks every request passes, then routes it.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -245,7 +291,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if api {
-		r.Body = http.MaxBytesReader(rec, r.Body, maxBody)
+		if err := s.readBody(rec, r); err != nil {
+			var tooBig *http.MaxBytesError
+			var netErr net.Error
+			switch {
+			case errors.As(err, &tooBig):
+				fail(rec, err)
+			case errors.As(err, &netErr) && netErr.Timeout():
+				writeError(rec, http.StatusRequestTimeout, coreError(codeRequestTimeout,
+					"the request body did not arrive in time"))
+			default:
+				writeError(rec, http.StatusBadRequest, coreError(codeInvalidRequest, "the request body could not be read"))
+			}
+			return
+		}
 	}
 	s.mux.ServeHTTP(rec, r)
 }

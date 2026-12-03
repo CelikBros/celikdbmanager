@@ -23,6 +23,9 @@ const (
 	maxPageSize = 500
 	// cellBytes is the longest value returned whole.
 	cellBytes = 4096
+	// readBudget is the most cell data one read page returns, counted by
+	// work.CellCost. A page that would pass it holds fewer rows than asked.
+	readBudget = 16 << 20
 	// nameLength is the longest connection name, in characters.
 	nameLength = 200
 )
@@ -117,13 +120,20 @@ type passwordBody struct {
 	Password string `json:"password"`
 }
 
+// setupBody is what setup takes: the one-time setup code the program printed
+// at start, and the administrator password.
+type setupBody struct {
+	SetupCode string `json:"setup_code"`
+	Password  string `json:"password"`
+}
+
 func (s *Server) setUp(c *call) {
-	var body passwordBody
+	var body setupBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
 	}
-	creds, sess, err := s.auth.SetUp(body.Password)
+	creds, sess, err := s.auth.SetUp(body.SetupCode, body.Password)
 	if err != nil {
 		fail(c.w, err)
 		return
@@ -258,9 +268,20 @@ func (s *Server) createConnection(c *call) {
 	writeJSON(c.w, http.StatusCreated, toConnectionJSON(conn))
 }
 
-// updateConnection replaces a connection. A secret key that is absent keeps
-// the stored secret; present with "" it clears it. The connection's open
-// engine session, if any, is closed: it was opened with the old settings.
+// secretRequired refuses an edit that changes a connection's driver or values
+// without carrying again a secret stored for it: the stored secret is not
+// kept for other settings, so that it can never be sent to another host.
+type secretRequired struct{ field string }
+
+func (e *secretRequired) Error() string { return "a stored secret must be sent again" }
+
+// updateConnection replaces a connection. While the driver and the values stay
+// as stored (a new name alone), a secret key that is absent keeps the stored
+// secret. When the driver or any value changes, no stored secret is kept: the
+// request must carry each one again, or "" to clear it, and is otherwise
+// refused with secret_required, changing nothing. Present with "" a secret is
+// cleared. The connection's open engine session, if any, is closed: it was
+// opened with the old settings.
 func (s *Server) updateConnection(c *call) {
 	id := c.r.PathValue("id")
 	var body connectionBody
@@ -289,6 +310,15 @@ func (s *Server) updateConnection(c *call) {
 	if err != nil {
 		fail(c.w, err)
 		return
+	}
+	if !old.SameSettings(body.Driver, body.Values) {
+		secretKeys := work.SecretKeys(d)
+		for _, k := range old.SecretsSet {
+			if _, given := body.Secrets[k]; !given && secretKeys[k] {
+				fail(c.w, &secretRequired{field: k})
+				return
+			}
+		}
 	}
 	conn, err := c.sess.Update(id, standalone.Draft{
 		Name: strings.TrimSpace(body.Name), Driver: body.Driver, Values: body.Values, Secrets: wrapSecrets(body.Secrets),
@@ -474,10 +504,16 @@ type readBody struct {
 	PageSize int             `json:"page_size"`
 }
 
+// readJSON is one page of a read. More says that rows follow the page; the
+// next page starts at NextOffset, which is the request's offset plus the number
+// of rows in this page. SizeLimited says that the page holds fewer rows than
+// asked because their data passed the page's byte budget (then More is true).
 type readJSON struct {
-	Columns []columnJSON `json:"columns"`
-	Rows    [][]cellJSON `json:"rows"`
-	More    bool         `json:"more"`
+	Columns     []columnJSON `json:"columns"`
+	Rows        [][]cellJSON `json:"rows"`
+	More        bool         `json:"more"`
+	NextOffset  int64        `json:"next_offset"`
+	SizeLimited bool         `json:"size_limited"`
 }
 
 func (s *Server) read(c *call) {
@@ -523,14 +559,25 @@ func (s *Server) read(c *call) {
 	}
 	defer rows.Close()
 	var values [][]engine.Value
+	budget, sizeLimited := readBudget, false
 	for rows.Next(ctx) {
-		values = append(values, append([]engine.Value(nil), rows.Row()...))
+		row := rows.Row()
+		cost := work.RowCost(row)
+		if cost > budget {
+			// The row is not returned: the caller reads it again from
+			// next_offset.
+			sizeLimited = true
+			break
+		}
+		budget -= cost
+		values = append(values, append([]engine.Value(nil), row...))
 	}
 	if err := rows.Err(); err != nil {
 		engineFail(c.w, err)
 		return
 	}
-	writeJSON(c.w, http.StatusOK, readJSON{Columns: columnsJSON(rows.Columns()), Rows: rowsJSON(values), More: rows.More()})
+	writeJSON(c.w, http.StatusOK, readJSON{Columns: columnsJSON(rows.Columns()), Rows: rowsJSON(values),
+		More: sizeLimited || rows.More(), NextOffset: body.Offset + int64(len(values)), SizeLimited: sizeLimited})
 }
 
 type countBody struct {
@@ -579,14 +626,22 @@ type activityListJSON struct {
 }
 
 // activity is refreshed by the screen by itself; like every route it does
-// not extend the sign-in.
+// not extend the sign-in. Being a GET, it never signs in to the database: on a
+// connection that is not open it answers not_open, and the screen opens the
+// connection with the route made for that.
 func (s *Server) activity(c *call) {
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
-	if !ok {
+	id := c.r.PathValue("id")
+	if _, err := s.auth.Store().Connection(id); err != nil {
+		fail(c.w, err)
 		return
 	}
+	session, err := c.ws.OpenSession(id)
+	if err != nil {
+		fail(c.w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
+	defer cancel()
 	list, err := session.Activity(ctx)
 	if err != nil {
 		engineFail(c.w, err)

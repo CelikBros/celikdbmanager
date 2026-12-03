@@ -53,6 +53,8 @@ type env struct {
 	cookie string
 	// pageKey is what the page keeps in its own storage.
 	pageKey string
+	// setupCode is what the program printed at start.
+	setupCode string
 
 	mu     sync.Mutex
 	bodies []string
@@ -73,8 +75,9 @@ func newEnv(t *testing.T, web fstest.MapFS) *env {
 	}
 	clock := coretest.NewClock()
 	auth := standalone.NewAuth(store, clock.Now)
-	e := &env{t: t, auth: auth, clock: clock, drv: drv, log: &lockedBuffer{},
-		secrets: []string{adminPassword, coretest.Password}}
+	code := auth.NewSetupCode()
+	e := &env{t: t, auth: auth, clock: clock, drv: drv, log: &lockedBuffer{}, setupCode: code,
+		secrets: []string{adminPassword, coretest.Password, code, strings.ReplaceAll(code, "-", "")}}
 	o := Options{Registry: reg, Auth: auth, Port: port, Log: e.log, Now: clock.Now}
 	if web != nil {
 		o.Web = web
@@ -195,7 +198,7 @@ func (e *env) want(rec *httptest.ResponseRecorder, status int, code string, out 
 // setUp sets the administrator password and leaves the browser signed in.
 func (e *env) setUp() {
 	e.t.Helper()
-	e.want(e.do("POST", "/api/v1/setup", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/setup", map[string]string{"setup_code": e.setupCode, "password": adminPassword}), http.StatusNoContent, "", nil)
 }
 
 // connection saves a stub connection and returns its identifier.

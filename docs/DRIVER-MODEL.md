@@ -249,10 +249,28 @@ engines) is *planned*.
   back as text by the driver, so a zero-filled column loses its leading zeros there and a
   float may be spelled differently from the engine's own text. Reading a table through the
   grid is not affected.
-- What a statement does is told from its words, not by parsing it. A SELECT that calls a
-  function which changes data is classed as a read. Doubt is always classed as unknown and
-  asked about; the code that decides this is security-relevant and gets its independent
-  review before the first release.
+- What a statement does is told from its words, not by parsing it. Doubt is always classed
+  as unknown and asked about. The first independent review of this code (4 December 2026)
+  found inputs that lost rows or columns on the real engines without a confirmation; the fix
+  round closed them and added three rules to the contract: the engine runs at most one
+  statement per text (PostgreSQL through the extended query protocol, MariaDB / MySQL with
+  multi-statements off); `Run` reads every statement again under the connection's settings
+  of that moment and refuses one whose reading has changed; under a client encoding or
+  character set the text is not written in, every statement is unknown. The second
+  independent review of that round is under way.
+- A function the person wrote is not looked into: a SELECT that calls one which changes data
+  is classed as a read. Built-in functions known to act (ending sessions, large objects,
+  sequences, files, locks, settings) make a statement something other than a read; the lists
+  are not complete.
+- MariaDB / MySQL: a statement classed as a read that is stopped (at the row limit, at the
+  time limit or by the person) keeps what a function it called had already written to a
+  table that cannot roll back (Aria, MyISAM, MEMORY).
+- `PREPARE` and `EXECUTE`: the confirmation shows `EXECUTE s`, not the statement that `s`
+  was prepared from.
+- PostgreSQL console: `COPY` to or from the client (`STDIN`, `STDOUT`) and statements with
+  `$1`-style parameters are refused; the console sends no copy data and no parameter values.
+- MariaDB / MySQL console: one extra question to the server before every statement (its
+  `sql_mode` and character set), beside the one after it.
 
 ## The two ways of running
 
@@ -265,6 +283,38 @@ client programs:
   ticket; the tool stores nothing, and the runner is the panel's agent.
 
 A driver cannot tell the two apart and must not need to.
+
+### What the stand-alone core does, and its known limits
+
+Written after the first independent review of the core (4 December 2026) and its fix round;
+the second independent review of that round is still owed.
+
+- First run: the program prints a one-time setup code where it was started, and the
+  administrator password can be set only with it. Listening on a loopback address is not a
+  boundary, so without the code any account of the machine could set the password first.
+- The data directory is closed to other accounts: mode 0700 on Unix; on Windows an access
+  list of its own for the account the program runs as and SYSTEM, checked at every start. On
+  Windows the default directory is the local application data folder, not the roaming one.
+  One program at a time holds a data directory.
+- A stored secret is sealed together with its record (connection, field, driver and every
+  value), so a record changed outside the program does not open, and an edit that changes
+  the driver or a value needs the secret again.
+- Limits: 8 consoles on a connection and 24 in a sign-in; 500 statements in a script; 16 MiB
+  of cell data for one run and for one page of a table.
+- Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
+  every 3 seconds. The limit is shared by everybody who reaches the port, so another account
+  of the same machine that sends wrong passwords on a steady rhythm can still keep the person
+  waiting. Guessing stays slow (the key derivation costs 64 MiB and a noticeable time per
+  guess) and the password has at least 12 characters.
+- Whoever can write to the data directory can put back an older copy of the store (a deleted
+  connection returns) or remove the key from it (setup opens again, with a new setup code).
+  The directory's protection is what stands against that.
+- Go cannot wipe a string: the administrator password and opened connection passwords stay
+  in memory until the garbage collector frees them. The data key itself is wiped at sign-out
+  and at the idle end.
+- The core calls one engine session from several requests at once, and the drivers allow it;
+  the contract does not say so yet. The race detector has never been run (it needs a C
+  compiler, which the development machine lacks).
 
 ## Libraries
 

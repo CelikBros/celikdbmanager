@@ -34,7 +34,21 @@ func TestFirstRunAllowsOnlySetup(t *testing.T) {
 		e.want(e.do(r.method, r.path, body), http.StatusConflict, codeSetupRequired, nil)
 	}
 
-	e.want(e.do("POST", "/api/v1/setup", map[string]string{"password": "short pass"}), http.StatusUnprocessableEntity, codePasswordTooShort, nil)
+	// The setup code printed at start is needed, and the password is not
+	// looked at without it.
+	for _, body := range []map[string]string{
+		{"password": adminPassword},
+		{"setup_code": "", "password": adminPassword},
+		{"setup_code": "22222-22222-22222-22222", "password": "short"},
+		{"setup_code": e.setupCode[1:], "password": adminPassword},
+	} {
+		e.want(e.do("POST", "/api/v1/setup", body), http.StatusForbidden, codeWrongSetupCode, nil)
+	}
+	e.want(e.do("GET", "/api/v1/state", nil), http.StatusOK, "", &st)
+	if !st.SetupRequired {
+		t.Fatal("a setup without the code set the password")
+	}
+	e.want(e.do("POST", "/api/v1/setup", map[string]string{"setup_code": e.setupCode, "password": "short pass"}), http.StatusUnprocessableEntity, codePasswordTooShort, nil)
 	e.setUp()
 	if e.cookie == "" {
 		t.Fatal("setup did not sign in")
@@ -43,7 +57,7 @@ func TestFirstRunAllowsOnlySetup(t *testing.T) {
 	if st.SetupRequired || !st.SignedIn || st.IdleRemaining != 15*60 {
 		t.Fatalf("state after setup: %+v", st)
 	}
-	e.want(e.do("POST", "/api/v1/setup", map[string]string{"password": "another long password"}), http.StatusConflict, codeAlreadySetUp, nil)
+	e.want(e.do("POST", "/api/v1/setup", map[string]string{"setup_code": e.setupCode, "password": "another long password"}), http.StatusConflict, codeAlreadySetUp, nil)
 	e.want(e.do("GET", "/api/v1/drivers", nil), http.StatusOK, "", nil)
 }
 
@@ -63,17 +77,17 @@ func TestSignInSignOutAndTheAttemptLimit(t *testing.T) {
 		} `json:"error"`
 	}
 	e.want(rec, http.StatusTooManyRequests, codeTooManyAttempts, &locked)
-	if locked.Error.RetryAfter != 60 || rec.Header().Get("Retry-After") != "60" {
+	if locked.Error.RetryAfter != 3 || rec.Header().Get("Retry-After") != "3" {
 		t.Fatalf("retry after %d, header %q", locked.Error.RetryAfter, rec.Header().Get("Retry-After"))
 	}
-	e.clock.Add(time.Minute)
+	e.clock.Add(3 * time.Second)
 	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
 	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", nil)
 }
 
 func TestTheSessionCookie(t *testing.T) {
 	e := newEnv(t, nil)
-	rec := e.do("POST", "/api/v1/setup", map[string]string{"password": adminPassword})
+	rec := e.do("POST", "/api/v1/setup", map[string]string{"setup_code": e.setupCode, "password": adminPassword})
 	cookies := rec.Result().Cookies()
 	if len(cookies) != 1 {
 		t.Fatalf("cookies: %v", cookies)
