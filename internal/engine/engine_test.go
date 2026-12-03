@@ -18,16 +18,19 @@ import (
 // stubDriver answers the questions a driver is asked at registration. It opens
 // nothing: these tests are about the contract's own rules, not about an engine.
 type stubDriver struct {
-	info Info
-	decl Declaration
-	own  []OwnFeature
-	form []Field
+	info   Info
+	decl   Declaration
+	own    []OwnFeature
+	form   []Field
+	texts  Texts
+	levels []Level
 }
 
 func (d stubDriver) Info() Info                { return d.info }
 func (d stubDriver) Declaration() Declaration  { return d.decl }
 func (d stubDriver) OwnFeatures() []OwnFeature { return d.own }
-func (d stubDriver) Hierarchy() []Level        { return nil }
+func (d stubDriver) Hierarchy() []Level        { return d.levels }
+func (d stubDriver) Texts() Texts              { return d.texts }
 func (d stubDriver) ConnectionForm() []Field   { return d.form }
 func (d stubDriver) Open(context.Context, Target, Secrets) (Session, error) {
 	return nil, &Error{Code: CodeNotSupported, Position: -1}
@@ -40,6 +43,18 @@ func fullDeclaration() Declaration {
 		decl[f.ID] = Answer{Support: Supported}
 	}
 	return decl
+}
+
+// bothLanguages gives every key a text in every language.
+func bothLanguages(keys ...Text) Texts {
+	texts := make(Texts)
+	for _, lang := range Languages {
+		texts[lang] = make(map[Text]string)
+		for _, key := range keys {
+			texts[lang][key] = lang + " " + string(key)
+		}
+	}
+	return texts
 }
 
 func stub(id string) stubDriver {
@@ -55,6 +70,8 @@ func TestRegisterAcceptsACompleteDriver(t *testing.T) {
 		{Key: "path", Kind: FieldPath, Label: "alpha.path", ShownWhen: &When{Key: "how", Values: []string{"socket"}}},
 		{Key: "password", Kind: FieldSecret, Label: "alpha.password"},
 	}
+	d.levels = []Level{{Kind: KindDatabase, Title: "alpha.database"}}
+	d.texts = bothLanguages("alpha.how", "alpha.socket", "alpha.path", "alpha.password", "alpha.database")
 	if err := reg.Register(d); err != nil {
 		t.Fatalf("a complete driver was refused: %v", err)
 	}
@@ -83,23 +100,32 @@ func TestRegisterRefuses(t *testing.T) {
 		{"an own feature twice", func(d *stubDriver) {
 			d.own = []OwnFeature{{ID: "alpha:pages", Title: "Pages"}, {ID: "alpha:pages", Title: "Pages"}}
 		}, "twice"},
-		{"a malformed field key", func(d *stubDriver) { d.form = []Field{{Key: "Host", Kind: FieldText, Label: "l"}} }, "malformed key"},
+		{"a malformed field key", func(d *stubDriver) { d.form = []Field{{Key: "Host", Kind: FieldText, Label: "alpha.l"}} }, "malformed key"},
 		{"a field twice", func(d *stubDriver) {
-			d.form = []Field{{Key: "host", Kind: FieldText, Label: "l"}, {Key: "host", Kind: FieldText, Label: "l"}}
+			d.form = []Field{{Key: "host", Kind: FieldText, Label: "alpha.l"}, {Key: "host", Kind: FieldText, Label: "alpha.l"}}
 		}, "twice"},
-		{"a field of no kind", func(d *stubDriver) { d.form = []Field{{Key: "host", Label: "l"}} }, "unknown kind"},
+		{"a field of no kind", func(d *stubDriver) { d.form = []Field{{Key: "host", Label: "alpha.l"}} }, "unknown kind"},
 		{"a field without a label", func(d *stubDriver) { d.form = []Field{{Key: "host", Kind: FieldText}} }, "without a label"},
-		{"a choice without choices", func(d *stubDriver) { d.form = []Field{{Key: "how", Kind: FieldChoice, Label: "l"}} }, "without choices"},
+		{"a choice without choices", func(d *stubDriver) { d.form = []Field{{Key: "how", Kind: FieldChoice, Label: "alpha.l"}} }, "without choices"},
 		{"a secret with a default", func(d *stubDriver) {
-			d.form = []Field{{Key: "password", Kind: FieldSecret, Label: "l", Default: "x"}}
+			d.form = []Field{{Key: "password", Kind: FieldSecret, Label: "alpha.l", Default: "x"}}
 		}, "default value"},
+		{"a text missing in one language", func(d *stubDriver) { delete(d.texts["tr"], "alpha.l") }, `no "tr" text`},
+		{"a text in an unknown language", func(d *stubDriver) { d.texts["xx"] = map[Text]string{"alpha.l": "x"} }, "unknown language"},
+		{"a text outside its prefix", func(d *stubDriver) {
+			for _, lang := range Languages {
+				d.texts[lang]["beta.l"] = "x"
+			}
+		}, "prefix"},
+		{"a label without a text", func(d *stubDriver) { d.form = []Field{{Key: "host", Kind: FieldText, Label: "alpha.missing"}} }, "does not ship"},
+		{"a level without a text", func(d *stubDriver) { d.levels = []Level{{Kind: KindDatabase, Title: "alpha.level"}} }, "does not ship"},
 		{"a field shown by a missing field", func(d *stubDriver) {
-			d.form = []Field{{Key: "path", Kind: FieldPath, Label: "l", ShownWhen: &When{Key: "how"}}}
+			d.form = []Field{{Key: "path", Kind: FieldPath, Label: "alpha.l", ShownWhen: &When{Key: "how"}}}
 		}, "does not exist"},
 		{"a field shown by a secret", func(d *stubDriver) {
 			d.form = []Field{
-				{Key: "password", Kind: FieldSecret, Label: "l"},
-				{Key: "path", Kind: FieldPath, Label: "l", ShownWhen: &When{Key: "password", Values: []string{"x"}}},
+				{Key: "password", Kind: FieldSecret, Label: "alpha.l"},
+				{Key: "path", Kind: FieldPath, Label: "alpha.l", ShownWhen: &When{Key: "password", Values: []string{"x"}}},
 			}
 		}, "value of a secret"},
 	}
@@ -107,6 +133,7 @@ func TestRegisterRefuses(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var reg Registry
 			d := stub("alpha")
+			d.texts = bothLanguages("alpha.l")
 			c.change(&d)
 			err := reg.Register(d)
 			if err == nil {

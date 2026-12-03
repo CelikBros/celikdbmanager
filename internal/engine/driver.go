@@ -29,6 +29,9 @@ type Driver interface {
 	// draws it without knowing what the fields mean.
 	ConnectionForm() []Field
 
+	// Texts returns the driver's own product texts, in every language.
+	Texts() Texts
+
 	// Open signs in to one server as one database user. The secrets are used
 	// for the sign-in and are kept only as long as the session needs them to
 	// reach another container on the same server; they are never written
@@ -138,6 +141,9 @@ func (r *Registry) Register(d Driver) error {
 		return err
 	}
 	if err := checkForm(info.ID, d.ConnectionForm()); err != nil {
+		return err
+	}
+	if err := checkTexts(d); err != nil {
 		return err
 	}
 	if r.drivers == nil {
