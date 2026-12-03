@@ -8,11 +8,16 @@ SQL, stop it, list activity) is written as Go in `internal/engine` and its own r
 tested there. The conformance suite for that stage is written
 (`internal/engine/conformance`), and the PostgreSQL driver (`internal/engine/postgres`)
 passes it on a real PostgreSQL 17.12 from Debian 13's own package, over the network with TLS
-and through the socket. The MariaDB / MySQL driver (`internal/engine/mariadb`) passes it the
+and through the socket (the socket run under an access rule the lab adds: see "Decisions
+taken from CelikPanel's experience"). The MariaDB / MySQL driver (`internal/engine/mariadb`) passes it the
 same two ways on a real MariaDB 11.8.9 from the same system. It has never been run against
 MySQL: every branch written for MySQL is untested. The feature-by-engine table generated from
-the two drivers is `docs/FEATURES.md`. There is no core, no screen and no program to start
-yet. Every
+the two drivers is `docs/FEATURES.md`. The core for running on its own is written and not
+yet reviewed independently: the stand-alone sign-in and encrypted store
+(`internal/core/standalone`), the person's open work (`internal/core/work`) and the JSON API
+(`internal/core/httpapi`), started by `cmd/celikdbmanager`. Its test through HTTP passes on
+the same two real engines. There are no web screens yet, and nothing for the CelikPanel
+ticket. Every
 section below marked *planned* describes a part that is designed and not written. An engine
 fact in the table of differences counts as proven only for an engine whose driver passes the
 suite; for the others it is stated from general knowledge of the engine and waits for its
@@ -48,9 +53,9 @@ identifier, and never writes SQL. It hands the driver a request in the contract'
 writes the statement with the engine's quoting, parameters and paging.
 
 Enforced by tests: `internal/engine` imports the standard library only (written). The core
-packages import no driver package and contain no driver identifier (*planned*, with the first
-core package). The only place that knows which drivers exist is the program's start-up, where
-they are registered.
+packages import no driver package and contain no driver identifier or engine name (written:
+`internal/core/architecture_test.go`). The only place that knows which drivers exist is the
+program's start-up (`internal/app`, through `internal/drivers`), where they are registered.
 
 ## The contract as written
 
@@ -223,8 +228,8 @@ Each driver also has its own tests for what only it has. Nothing that decides be
 tested against a mocked database.
 
 The real engines come from official distribution packages in a test machine of this project's
-own: `lab/setup-debian.sh` prepares it, `lab/conformance.sh` builds the drivers' tests for
-Linux and runs them inside it. Today that machine is one Debian 13 with one version of each
+own: `lab/setup-debian.sh` prepares it, `lab/conformance.sh` builds the drivers' tests and
+the program's own test through HTTP for Linux and runs them inside it. Today that machine is one Debian 13 with one version of each
 engine. Which versions are "supported" is not fixed yet; an engine version counts as supported
 only once the suite has passed on it. Running the suite on every change (a CI job with real
 engines) is *planned*.
@@ -269,6 +274,54 @@ CelikPanel; for MariaDB / MySQL the `go-sql-driver/mysql` library. All three bui
 C compiler, so the tool stays one program that is built the same way for every system. The
 web screens are planned in React and TypeScript, built into the program, the same stack as
 CelikPanel, so that its proven screen parts can be taken over with a source note.
+
+## Decisions taken from CelikPanel's experience (4 December 2026)
+
+CelikPanel's release notes alpha.141 and alpha.153 to alpha.156, its draft for alpha.158 and
+the designs of its present database tools were read on 4 December 2026 (a helper extracted
+them with citations; samples of the citations were checked against the files). What this
+project takes from them. Each item is *decided, not built* unless it says otherwise.
+
+- **A sign-in rests on the person's password, never on a name.** On a stock Debian or Ubuntu
+  server PostgreSQL's access file gives local socket connections the `peer` rule: the system
+  account named X signs in as the database user X and the typed password is not looked at.
+  MariaDB's `unix_socket` plugin does the same for the accounts that carry it. A driver
+  therefore refuses a sign-in that the server lets through without checking a password, and
+  says why. The tool never runs as `root`, `postgres` or `mysql`, and the name of the system
+  account it runs under must not be the name of a database user.
+- **What the lab's socket run proves, and what it does not.** `lab/setup-debian.sh` adds a
+  line to PostgreSQL's access file that asks the two test users for their password on the
+  socket. The suite's run "through the socket" is proof under that line only. On a stock
+  server the same connection is refused or, for a matching account name, let in without the
+  password, which the item above closes.
+- **Being signed in to the tool is extended only by what the person does.** CelikPanel
+  counted every changing request of a tool's page as use, the page sent such requests by
+  itself, and an open window kept a sign-in alive past its idle setting (closed in its
+  alpha.155). Here no request extends the idle time by being made. The tool's own page
+  reports the person's own pointer, key and touch events, at most once a minute, and only
+  that report extends it. A forgotten report signs a person out early; it can never keep a
+  window alive. *Built on the server (the presence route of `internal/core/httpapi`); the
+  page's side comes with the screens.*
+- **A cookie is not enough by itself.** Cookies are shared by every port of one host name, so
+  another program on the same host name receives the tool's cookie. Beside the cookie, every
+  request carries a second value that only the tool's own page holds (kept in the page's own
+  storage, which is separated by port). More than one cookie under the tool's name is refused.
+  *Built (`standalone.Credentials`, the `X-CDM-Key` header).*
+- **Listening on a loopback address is not a boundary.** Every account on the machine reaches
+  it. Every request needs the tool's own sign-in (or, inside CelikPanel, what the ticket
+  gave), and nothing is served before it except the sign-in itself.
+- **Restore and import** (for stage 4). The file is somebody else's text even when the tool
+  wrote it. Proven in CelikPanel: it runs with the database owner's rights, never an
+  administrator's; for MariaDB through the engine's own client in its sandbox mode, without
+  option files, refusing a client that has no sandbox mode; for PostgreSQL without the
+  engine's command-line client at all, statement by statement over the protocol in one
+  transaction, refusing its meta-commands and the statements that steer the transaction;
+  a role that is the engine's superuser is refused, read from what the server reports at
+  sign-in. Its tests for this are the acceptance cases when the stage is built.
+- **The ticket for the CelikPanel mode** is not designed. Known from now: CelikPanel's present
+  pass is 32 random bytes, kept hashed, single use, 60 seconds, bound to the panel session,
+  and travels in an address; this project's rule is that no key travels in an address, so the
+  ticket is handed over in a request body unless the owner decides otherwise.
 
 ## Order of work
 
