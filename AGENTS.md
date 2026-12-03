@@ -13,7 +13,11 @@ The owner's word always comes first.
 - 2026-12-03: the project and its repository are named `celikdbmanager`
   (`github.com/CelikBros/celikdbmanager`); the product is written "CelikDBManager".
 - 2026-12-03: the repository was created public, with the GNU GPL version 3 as its licence.
-- Language of the code: Go. PHP as little as possible.
+- 2026-12-03: the technologies are approved: the program in Go; the web screens in React
+  and TypeScript, built into the program; no PHP.
+- 2026-12-03: the tool must be usable inside CelikPanel. Every design choice is checked
+  against that: it must work behind the panel on an address of its own, sign in by a ticket
+  the panel hands over, and store no password there.
 - First engines: MariaDB / MySQL and PostgreSQL, then SQLite as the third.
 - Nothing of this tool enters CelikPanel before CelikPanel's first beta. The panel's side
   is separate work in CelikPanel's own repository.
