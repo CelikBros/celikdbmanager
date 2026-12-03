@@ -1,0 +1,66 @@
+package engine
+
+import "errors"
+
+// Code is a stable name for why something failed. The screens choose their
+// guidance (what happened, who acts, what to do next) by the code; the engine's
+// own words are shown beside it, never instead of it.
+type Code string
+
+const (
+	// CodeSignIn: the engine refused the user name or password.
+	CodeSignIn Code = "sign_in_refused"
+	// CodeUnreachable: no connection could be made to the address.
+	CodeUnreachable Code = "unreachable"
+	// CodeTLS: the connection could not be protected as the target asks.
+	CodeTLS Code = "tls_failed"
+	// CodeDenied: the database user lacks the right for this.
+	CodeDenied Code = "permission_denied"
+	// CodeNotFound: the named container or object does not exist.
+	CodeNotFound Code = "not_found"
+	// CodeStatement: the engine rejected the statement as written.
+	CodeStatement Code = "statement_rejected"
+	// CodeConstraint: the data breaks a rule of the table.
+	CodeConstraint Code = "constraint_violated"
+	// CodeTimeLimit: the work ran into its time limit and was stopped.
+	CodeTimeLimit Code = "time_limit"
+	// CodeStopped: the work was stopped on request.
+	CodeStopped Code = "stopped"
+	// CodeConnectionLost: the connection ended while the work ran, so its
+	// result is unknown.
+	CodeConnectionLost Code = "connection_lost"
+	// CodeNotSupported: the session does not offer this feature.
+	CodeNotSupported Code = "not_supported"
+	// CodeEngine: the engine reported an error that fits none of the above.
+	CodeEngine Code = "engine_error"
+)
+
+// Error is the only error a driver returns for something the engine or the
+// connection did. It never carries a password, a key or a connection string.
+type Error struct {
+	Code Code
+	// Message is the engine's own message.
+	Message string
+	// State is the engine's own error code (an SQLSTATE or a number), if any.
+	State string
+	// Position is the byte offset in the statement the engine points at, or
+	// -1.
+	Position int
+}
+
+func (e *Error) Error() string {
+	if e.Message == "" {
+		return string(e.Code)
+	}
+	return string(e.Code) + ": " + e.Message
+}
+
+// CodeOf returns the code of err, or CodeEngine for an error that is not an
+// *Error.
+func CodeOf(err error) Code {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return CodeEngine
+}

@@ -1,0 +1,19 @@
+# Built programs never enter the repository.
+/bin/
+/dist/
+/celikdbmanager
+/celikdbmanager.exe
+
+# Run-time data of a locally started tool (its own store, logs).
+/data/
+*.log
+*.pid
+
+# Keys, certificates and environment files are never committed.
+/certs/
+.env
+.env.*
+
+# Web screens: dependencies and build output.
+node_modules/
+/web/dist/

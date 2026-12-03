@@ -1,0 +1,97 @@
+# Project instructions
+
+CelikDBManager is one program written in Go, with its web screens built in, that manages
+databases of several engines. It runs on its own (a person starts it and adds connections)
+and, later, inside CelikPanel (the panel starts it for a signed-in person). One code base
+serves both.
+
+Source of these rules: the project start brief of 3 December 2026 and the owner's messages.
+The owner's word always comes first.
+
+## Owner decisions
+
+- 2026-12-03: the project and its repository are named `celikdbmanager`
+  (`github.com/CelikBros/celikdbmanager`); the product is written "CelikDBManager".
+- 2026-12-03: the repository was created public, with the GNU GPL version 3 as its licence.
+- Language of the code: Go. PHP as little as possible.
+- First engines: MariaDB / MySQL and PostgreSQL, then SQLite as the third.
+- Nothing of this tool enters CelikPanel before CelikPanel's first beta. The panel's side
+  is separate work in CelikPanel's own repository.
+- 2026-12-03: there is always a free version, and the tool is free now. A paid edition
+  beside it may come later; nothing of it is decided or built, so nothing of it is written
+  on the product's pages.
+
+## How to work with the owner
+
+- Replies to the owner: plain Turkish, one or two decisions at a time, no internal code
+  names. Everything else (code, comments, commits, documents) is in English.
+- Product texts exist in English and Turkish, always both.
+- Hard and medium work may be given to helpers.
+- Leave nothing behind: no stray files, branches or test machines.
+- Before building a common system (update, licence, website, operation guidance, skins and
+  the like), read the owner's shared catalogue of proven systems and start from what is
+  there. Other projects' folders are read-only. No secret, key, real server address or
+  personal data crosses from one project to another.
+
+## Architecture rules
+
+Read `docs/DRIVER-MODEL.md` before changing anything under `internal/engine`.
+
+- One core, one driver per engine. The core never names an engine: it does not import a
+  driver package and does not compare an engine's identifier. What a screen shows comes
+  from what the connected engine's driver says it can do.
+- The tool does not pretend engines are the same and does not shrink to what all of them
+  share. A feature is one of three: the same for every engine (the core owns it); the same
+  idea done differently (the driver answers through the contract); only this engine has it
+  (the driver adds its own page). No greyed-out placeholder for what an engine lacks.
+- A new engine is a new driver that passes the conformance suite, with no change to the core.
+- The conformance suite runs against real engines in the supported versions. No mocked
+  database for anything that decides behaviour.
+- The feature-by-engine table is generated from the drivers' own answers. Never edit it by
+  hand.
+- Each engine's own documentation is the authority. Where it was read, cite it in the code's
+  comments.
+- Backup and restore are done by each engine's own tool. No dump format of our own. Restore
+  is into the same engine; moving data between engines is a different feature and is never
+  called restore.
+
+## Security rules, from the first commit
+
+- The tool signs in to a database as the person's own database user and asks for nothing
+  higher.
+- Every change is shown as SQL before it runs, and the SQL shown is the SQL that runs.
+- Destructive statements (drop, truncate, delete or update without a condition) ask in the
+  tool's own confirmation window, never the browser's. A check that cannot tell what a
+  statement does treats it as destructive.
+- Every query has a time limit and a row limit. An idle sign-in ends; an open window alone
+  must not keep it alive.
+- No password or key in a log, a URL or an error.
+- The tool's pages load nothing from other sites.
+- Stored connection passwords (stand-alone mode only) are encrypted at rest with a key the
+  person holds. Inside CelikPanel the tool stores no password at all.
+- Every security-relevant part gets an independent review before a release, and its fix
+  round gets a second one. The reviewer is given the code, never the author's conclusion.
+
+## Product rules
+
+- No competitor's product name appears in anything that is ours: names, identifiers,
+  classes, comments, site texts.
+- Say plainly what the product does. Never write what is undecided or promised for later.
+- Simple screens: no extra filters, tabs or views. A problem and its fix are shown together.
+  Lists refresh by themselves. Settings are saved with an explicit Save. Every operation
+  shows its progress and its result. No browser dialogs.
+- Do not copy older tools' screens. Find what is missing or clumsy in them and make it
+  simpler, safer and faster.
+- Security and stability before freedom. Official distribution packages only.
+- The first version does not include: diagrams, replication, scheduled jobs, moving data
+  between engines, engines beyond the first three.
+
+## Türkçe özet
+
+CelikDBManager, birden çok veritabanı motorunu yöneten, Go ile yazılmış tek bir programdır.
+Sahibe yanıtlar sade Türkçe ve her seferinde bir iki kararla verilir; geri kalan her şey
+İngilizcedir. Çekirdek hiçbir motorun adını bilmez; her motorun kendi sürücüsü vardır ve
+ekranlar sürücünün "yapabilirim" dediğine göre kurulur. Denemeler gerçek motorlarda yapılır.
+Her değişiklik çalışmadan önce SQL olarak gösterilir; silen işlemler programın kendi onay
+penceresinde sorulur; parola hiçbir kayda, adrese ya da hata metnine yazılmaz. Rakip ürün adı
+bizim hiçbir metnimizde geçmez. Ürün sayfalarında yalnız yapılan iş yazılır.
