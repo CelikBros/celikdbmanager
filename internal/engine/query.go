@@ -216,7 +216,11 @@ type Result struct {
 
 // Activity is one statement running on the server.
 type Activity struct {
-	// ID is what Session.Stop takes.
+	// ID is what Session.Stop takes. It names the statement, not only the
+	// connection that runs it: the same statement keeps its ID from one list
+	// to the next, and the connection's next statement has another. It is
+	// short (at most 64 bytes), holds no secret, and means nothing to the
+	// core.
 	ID string
 	// User is the database user running it.
 	User string
@@ -224,7 +228,8 @@ type Activity struct {
 	Container string
 	// Statement is the statement's text, where this user may see it.
 	Statement string
-	// Since is when it started.
+	// Since is when it started. A statement listed again by the same
+	// session keeps the same Since.
 	Since time.Time
 	// Own reports that it belongs to this session.
 	Own bool

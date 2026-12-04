@@ -66,7 +66,18 @@ type Harness struct {
 	// Rows returns a query that returns the numbers from 1 to n, one row
 	// each, produced as they are sent.
 	Rows func(n int) string
+	// LongTexts returns statements that make, in the fixture's container, a
+	// table named long_texts, replacing an older one, with one column, c,
+	// whose default is a text of n letters x, and give the table and the
+	// column comments of n letters x, or as long as the engine takes. The
+	// suite drops the table when it is done.
+	LongTexts func(n int) []string
 }
+
+// MaxText is the bound the contract states for the texts List, Describe and
+// Activity hand out and for error messages (Session.List): 16 KiB, and three
+// bytes of the mark after a text that was cut.
+const MaxText = 16 << 10
 
 // Limits are the limits the suite works under where a check is not about them.
 var Limits = engine.Limits{Timeout: 30 * time.Second, MaxRows: 1000, MaxCellBytes: 4096}
@@ -108,6 +119,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Console", func(t *testing.T) { console(t, h, s, scope) })
 	t.Run("Limits", func(t *testing.T) { limits(t, h, s, scope) })
 	t.Run("Activity", func(t *testing.T) { activity(t, h, s, scope) })
+	t.Run("Bounds", func(t *testing.T) { bounds(t, h, s, scope) })
 	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
 }
 
@@ -989,6 +1001,32 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 	if id == "" {
 		t.Fatal("the running statement never appeared in the activity list")
 	}
+	if len(id) > 64 {
+		t.Errorf("the statement's ID is %d bytes long", len(id))
+	}
+
+	t.Run("a statement listed again keeps its ID and its start", func(t *testing.T) {
+		since := func() time.Time {
+			list, err := s.Activity(context.Background())
+			if err != nil {
+				t.Fatalf("listing activity: %v", err)
+			}
+			for _, a := range list {
+				if a.ID == id {
+					return a.Since
+				}
+			}
+			t.Fatalf("the running statement %s is no longer listed", id)
+			return time.Time{}
+		}
+		first := since()
+		for i := 0; i < 5; i++ {
+			time.Sleep(150 * time.Millisecond)
+			if again := since(); !again.Equal(first) {
+				t.Fatalf("the statement's start moved from %v to %v", first, again)
+			}
+		}
+	})
 
 	if err := s.Stop(context.Background(), id); err != nil {
 		t.Fatalf("stopping the statement: %v", err)
@@ -1002,9 +1040,159 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		t.Fatal("the statement kept running after Stop")
 	}
 
-	if err := s.Stop(context.Background(), "no such statement"); err == nil {
-		t.Error("stopping a statement that does not exist succeeded")
+	for _, bad := range []string{"no such statement", "", "1", "-1", "1-2-3-4-5", strings.Repeat("9", 5000), id + "0", "0-0-0", "0-0"} {
+		if err := s.Stop(context.Background(), bad); engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("stopping the statement %.40q: %v, want code %q", bad, err, engine.CodeNotFound)
+		} else if len(err.Error()) > MaxText+64 {
+			t.Errorf("the refusal of a long ID is %d bytes long", len(err.Error()))
+		}
 	}
+
+	t.Run("the ID of a statement that has ended stops nothing", func(t *testing.T) {
+		// The third review's M1: an ID listed for one statement, used after
+		// that statement ended, must not stop the connection's next one.
+		c := open(t, s, scope)
+		first := h.Sleep(1)
+		done := make(chan error, 1)
+		go func() {
+			_, err := run(c, context.Background(), first, Limits)
+			done <- err
+		}()
+		old := listed(t, s, first, "")
+		if err := <-done; err != nil {
+			t.Fatalf("the first statement: %v", err)
+		}
+		second := h.Sleep(3)
+		go func() {
+			_, err := run(c, context.Background(), second, Limits)
+			done <- err
+		}()
+		now := listed(t, s, second, "")
+		if now == old {
+			t.Fatalf("the connection's next statement has the ID %s of the one before", old)
+		}
+		if err := s.Stop(context.Background(), old); engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("stopping a statement that has ended: %v, want code %q", err, engine.CodeNotFound)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("the next statement of the connection ended with %v", err)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("the next statement of the connection never ended")
+		}
+	})
+
+	t.Run("a running statement's text is bounded", func(t *testing.T) {
+		c := open(t, s, scope)
+		// A long literal in a condition makes the text long. (A comment
+		// after the statement would not do: a console sends the statement
+		// without it.)
+		start := "SELECT * FROM (" + h.Sleep(2) + ") q WHERE '"
+		long := start + strings.Repeat("x", 3*MaxText) + "' <> ''"
+		done := make(chan error, 1)
+		go func() {
+			_, err := run(c, context.Background(), long, Limits)
+			done <- err
+		}()
+		found := false
+		for deadline := time.Now().Add(10 * time.Second); !found && time.Now().Before(deadline); {
+			select {
+			case err := <-done:
+				t.Fatalf("the long statement ended before it was listed: %v", err)
+			case <-time.After(50 * time.Millisecond):
+			}
+			list, err := s.Activity(context.Background())
+			if err != nil {
+				t.Fatalf("listing activity: %v", err)
+			}
+			for _, a := range list {
+				for _, text := range []string{a.Statement, a.User, a.Container} {
+					if len(text) > MaxText+3 || (len(text) > MaxText && !strings.HasSuffix(text, "…")) {
+						t.Errorf("a listed statement's text is %d bytes long", len(text))
+					}
+				}
+				found = found || (a.Own && strings.HasPrefix(a.Statement, start))
+			}
+		}
+		if !found {
+			t.Error("the long statement never appeared in the activity list")
+		}
+		if err := <-done; err != nil {
+			t.Errorf("the long statement: %v", err)
+		}
+	})
+}
+
+// listed waits until a statement of this session whose text starts with the
+// given one is listed, and returns its ID.
+func listed(t *testing.T, s engine.Session, text, not string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var seen []string
+	for time.Now().Before(deadline) {
+		list, err := s.Activity(context.Background())
+		if err != nil {
+			t.Fatalf("listing activity: %v", err)
+		}
+		seen = seen[:0]
+		for _, a := range list {
+			if a.Own && strings.HasPrefix(a.Statement, text) && a.ID != not {
+				return a.ID
+			}
+			seen = append(seen, fmt.Sprintf("%.60q", a.Statement))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the statement %.60q never appeared in the activity list (last listed: %s)", text, strings.Join(seen, ", "))
+	return ""
+}
+
+// bounds checks the bound of the texts that List, Describe and Activity hand
+// out and of error messages (Session.List).
+func bounds(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	c := open(t, s, scope)
+	const n = 3 * MaxText
+	Exec(t, c, h.LongTexts(n)...)
+	defer Exec(t, c, "DROP TABLE long_texts")
+	short := func(what, text string, mustCut bool) {
+		t.Helper()
+		if len(text) > MaxText+3 || (len(text) > MaxText && !strings.HasSuffix(text, "…")) {
+			t.Errorf("%s is %d bytes long", what, len(text))
+		}
+		if mustCut && !strings.HasSuffix(text, "…") {
+			t.Errorf("%s was cut without the mark", what)
+		}
+	}
+	rel, err := s.Describe(context.Background(), table(scope, "long_texts"))
+	if err != nil {
+		t.Fatalf("describing long_texts: %v", err)
+	}
+	short("the table's comment", rel.Comment, false)
+	if len(rel.Columns) != 1 || rel.Columns[0].Default == nil {
+		t.Fatalf("long_texts is described as %+v", rel.Columns)
+	}
+	col := rel.Columns[0]
+	short("the column's default", *col.Default, true)
+	short("the column's comment", col.Comment, false)
+	short("the column's type", col.Type, false)
+	objects, err := s.List(context.Background(), scope)
+	if err != nil {
+		t.Fatalf("listing the container: %v", err)
+	}
+	for _, o := range objects {
+		short("the comment of "+o.Ref.Name, o.Comment, false)
+	}
+	_, err = run(c, context.Background(), "SELECT 1 FROM '"+strings.Repeat("x", n)+"'", Limits)
+	if err == nil {
+		t.Fatal("a statement with a long error ran")
+	}
+	var e *engine.Error
+	if !errors.As(err, &e) {
+		t.Fatalf("the error is not the contract's: %v", err)
+	}
+	short("the error message", e.Message, false)
 }
 
 func denied(t *testing.T, h Harness, scope engine.Path) {

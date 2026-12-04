@@ -254,9 +254,9 @@ func (st settings) config() *mysql.Config {
 	// The library's own messages are not written anywhere.
 	cfg.Logger = &mysql.NopLogger{}
 	// The dial is the driver's own, so that a dialer another part of the
-	// program registered with the library is never used.
-	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
-	cfg.DialFunc = dialer.DialContext
+	// program registered with the library is never used. It reads every
+	// connection under the bound of one row (maxRow).
+	cfg.DialFunc = dial(&net.Dialer{KeepAlive: 30 * time.Second})
 	// Shown to the server's administrators beside the connection.
 	cfg.ConnectionAttributes = "program_name:celikdbmanager"
 	return cfg

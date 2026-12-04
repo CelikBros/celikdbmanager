@@ -79,6 +79,13 @@ type Session interface {
 
 	// List returns the containers or objects directly inside parent. With no
 	// kinds it returns everything the tree shows at that place.
+	//
+	// The texts that List, Describe and Activity hand out, and the Message of
+	// every Error a driver returns, are bounded: at most 16 KiB of the text,
+	// cut at the edge of a character, followed by the mark "…" (three bytes)
+	// when it was cut. Names (of containers, objects, columns, users) are
+	// never cut; each engine bounds them itself, and its driver says where.
+	// The number of objects, columns and choices is not bounded.
 	List(ctx context.Context, parent Path, kinds ...Kind) ([]Object, error)
 
 	// Describe returns the columns and the row key of a table or view.
@@ -99,7 +106,12 @@ type Session interface {
 	// see.
 	Activity(ctx context.Context) ([]Activity, error)
 
-	// Stop ends the running statement with the given Activity.ID.
+	// Stop ends the running statement with the given Activity.ID, and only
+	// that statement. When it has ended, or the ID is not one Activity
+	// writes, Stop changes nothing and returns an Error with CodeNotFound;
+	// it never ends a later statement of the same connection in its place,
+	// save where the driver states a limit of its engine. A malformed ID is
+	// refused without asking the server.
 	Stop(ctx context.Context, id string) error
 
 	// Close ends the sign-in and every connection and console it holds.

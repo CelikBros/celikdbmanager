@@ -3,6 +3,7 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"strconv"
 	"strings"
@@ -33,8 +34,11 @@ type session struct {
 
 	mu       sync.Mutex
 	closed   bool
-	ids      map[any]uint64 // the connection id of each connection of db, by the library's connection
+	ids      map[any]known // what the driver knows of each connection of db, by the library's connection
 	consoles map[*console]struct{}
+	// since holds the start of each statement of the last activity list,
+	// by Activity.ID, so that a statement listed again keeps the same start.
+	since map[string]time.Time
 }
 
 func newSession(st settings) (*session, error) {
@@ -51,8 +55,9 @@ func newSession(st settings) (*session, error) {
 		settings: st,
 		db:       db,
 		control:  control,
-		ids:      make(map[any]uint64),
+		ids:      make(map[any]known),
 		consoles: make(map[*console]struct{}),
+		since:    make(map[string]time.Time),
 	}, nil
 }
 
@@ -60,61 +65,91 @@ func (s *session) Server() engine.Server { return s.server }
 func (s *session) Features() engine.Set  { return s.features }
 
 // pinned is one connection of the pool, held for one piece of work, with the
-// number the server knows it by.
+// number the server knows it by and the meter it is read under (maxRow).
 type pinned struct {
-	s    *session
-	conn *sql.Conn
-	id   uint64
+	s     *session
+	conn  *sql.Conn
+	id    uint64
+	meter *meter
+}
+
+// known is what the driver knows of one connection of the pool.
+type known struct {
+	id    uint64
+	meter *meter
 }
 
 func (s *session) pin(ctx context.Context) (*pinned, error) {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		return nil, errSessionClosed
+	for range 3 {
+		s.mu.Lock()
+		closed := s.closed
+		s.mu.Unlock()
+		if closed {
+			return nil, errSessionClosed
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, s.wrap(ctx, err)
+		}
+		// A connection the library makes for this request leaves its meter
+		// in d (dial).
+		d := &dialed{}
+		conn, err := s.db.Conn(context.WithValue(ctx, dialedKey{}, d))
+		if err != nil {
+			return nil, s.wrap(ctx, err)
+		}
+		var key any
+		_ = conn.Raw(func(dc any) error { key = dc; return nil })
+		s.mu.Lock()
+		k := s.ids[key]
+		s.mu.Unlock()
+		if d.m != nil {
+			k = known{meter: d.m}
+		}
+		if k.meter == nil {
+			// A connection whose meter was forgotten (connID) is closed,
+			// and another one taken.
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			_ = conn.Close()
+			continue
+		}
+		if k.id == 0 {
+			if k.id, err = s.connID(ctx, conn); err != nil {
+				err = s.wrap(ctx, err)
+				_ = conn.Close()
+				return nil, err
+			}
+			s.mu.Lock()
+			// Connections the pool has closed are never removed one by one:
+			// the library does not say when it closes one. The table is
+			// emptied now and then instead and fills again as connections
+			// are made; one made before is then closed when next taken.
+			if len(s.ids) >= 64 {
+				clear(s.ids)
+			}
+			s.ids[key] = k
+			s.mu.Unlock()
+		}
+		return &pinned{s: s, conn: conn, id: k.id, meter: k.meter}, nil
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, s.wrap(ctx, err)
-	}
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, s.wrap(ctx, err)
-	}
-	id, err := s.connID(ctx, conn)
-	if err != nil {
-		err = s.wrap(ctx, err)
-		_ = conn.Close()
-		return nil, err
-	}
-	return &pinned{s: s, conn: conn, id: id}, nil
+	return nil, s.wrap(ctx, driver.ErrBadConn)
 }
 
-// connID returns the server's number for a connection: CONNECTION_ID(), the
+// connID asks the server's number for a connection: CONNECTION_ID(), the
 // number KILL takes and the processlist shows ("CONNECTION_ID", both manuals).
-// It is asked once per connection and remembered.
+// It is asked once per connection and remembered (pin).
 func (s *session) connID(ctx context.Context, conn *sql.Conn) (uint64, error) {
-	var key any
-	_ = conn.Raw(func(dc any) error { key = dc; return nil })
-	s.mu.Lock()
-	id, known := s.ids[key]
-	s.mu.Unlock()
-	if known {
-		return id, nil
+	var id uint64
+	err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id)
+	return id, err
+}
+
+// wrap turns an error of the pinned connection into the contract's error, and
+// says so when the row bound closed it (maxRow).
+func (p *pinned) wrap(ctx context.Context, err error) error {
+	if err != nil && p.meter.over() {
+		return errRowTooLarge
 	}
-	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&id); err != nil {
-		return 0, err
-	}
-	s.mu.Lock()
-	// Connections the pool has closed are never removed one by one: the
-	// library does not say when it closes one. The table is emptied now and
-	// then instead and fills again as connections are used.
-	if len(s.ids) >= 64 {
-		clear(s.ids)
-	}
-	s.ids[key] = id
-	s.mu.Unlock()
-	return id, nil
+	return p.s.wrap(ctx, err)
 }
 
 // forget drops a connection the driver is about to close.
@@ -215,10 +250,12 @@ func (p *pinned) each(ctx context.Context, text string, args []any, fn func(*sql
 	rows, err := p.conn.QueryContext(lib, text, args...)
 	if err == nil {
 		for rows.Next() {
+			p.meter.reset()
 			if err = fn(rows); err != nil {
 				break
 			}
 		}
+		drain(rows, p.meter)
 		if cerr := rows.Close(); err == nil {
 			err = rows.Err()
 			if err == nil {
@@ -231,7 +268,7 @@ func (p *pinned) each(ctx context.Context, text string, args []any, fn func(*sql
 		// may be incomplete.
 		err = ctx.Err()
 	}
-	err = p.s.wrap(ctx, err)
+	err = p.wrap(ctx, err)
 	g.end()
 	return err
 }
@@ -331,7 +368,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.
 		if !exists {
 			return notFound("there is no database %s", parent[0])
 		}
-		return p.each(ctx, `SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES
+		return p.each(ctx, `SELECT TABLE_NAME, TABLE_TYPE, LEFT(TABLE_COMMENT, `+textCut+`) FROM information_schema.TABLES
 			WHERE `+sameName("TABLE_SCHEMA")+` ORDER BY TABLE_NAME`, []any{parent[0], parent[0]},
 			func(rows *sql.Rows) error {
 				var name, kind, comment string
@@ -342,7 +379,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.
 				if k == engine.KindView {
 					comment = ""
 				}
-				add(k, name, comment, false)
+				add(k, name, bound(comment), false)
 				return nil
 			})
 	})
@@ -389,7 +426,7 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 	}
 	db := ref.Path[0]
 	var tableType string
-	found, err := p.one(ctx, `SELECT TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES
+	found, err := p.one(ctx, `SELECT TABLE_TYPE, LEFT(TABLE_COMMENT, `+textCut+`) FROM information_schema.TABLES
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME"),
 		[]any{db, db, ref.Name, ref.Name}, &tableType, &rel.Comment)
 	if err != nil {
@@ -403,37 +440,41 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 		// A view's TABLE_COMMENT is the word VIEW, not a comment.
 		rel.Comment = ""
 	}
+	rel.Comment = bound(rel.Comment)
 	rel.Ref = engine.Ref{Path: append(engine.Path(nil), ref.Path...), Kind: kind, Name: ref.Name}
 	rel.dataTypes = make(map[string]string)
 
 	// "Information Schema COLUMNS Table". COLUMN_TYPE is the type as the
 	// engine writes it; COLUMN_DEFAULT is the default as stored (MariaDB
-	// quotes a literal since 10.2.7, MySQL does not).
-	err = p.each(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA,
-			COALESCE(GENERATION_EXPRESSION, ''), COLUMN_COMMENT
+	// quotes a literal since 10.2.7, MySQL does not). The texts are bounded
+	// (maxText).
+	err = p.each(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, LEFT(COLUMN_DEFAULT, `+textCut+`), EXTRA,
+			COALESCE(GENERATION_EXPRESSION, '') <> '', LEFT(COLUMN_COMMENT, `+textCut+`)
 		FROM information_schema.COLUMNS
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME")+`
 		ORDER BY ORDINAL_POSITION`, []any{db, db, ref.Name, ref.Name},
 		func(rows *sql.Rows) error {
 			var (
-				col                              engine.Column
-				dataType, nullable, extra, gexpr string
-				def                              sql.NullString
+				col                       engine.Column
+				dataType, nullable, extra string
+				expression                bool
+				def                       sql.NullString
 			)
-			if err := rows.Scan(&col.Name, &col.Type, &dataType, &nullable, &def, &extra, &gexpr, &col.Comment); err != nil {
+			if err := rows.Scan(&col.Name, &col.Type, &dataType, &nullable, &def, &extra, &expression, &col.Comment); err != nil {
 				return err
 			}
 			dataType = strings.ToLower(dataType)
 			col.Nullable = nullable == "YES"
-			col.Generated = gexpr != "" || generatedExtra(extra)
+			col.Generated = expression || generatedExtra(extra)
 			if def.Valid && !col.Generated {
-				d := def.String
+				d := bound(def.String)
 				col.Default = &d
 			}
 			col.Class = classOf(dataType)
 			if col.Class == engine.ClassEnum || col.Class == engine.ClassSet {
 				col.Choices = choices(col.Type)
 			}
+			col.Type, col.Comment = bound(col.Type), bound(col.Comment)
 			rel.Columns = append(rel.Columns, col)
 			rel.dataTypes[col.Name] = dataType
 			return nil
@@ -589,18 +630,79 @@ func choices(columnType string) []string {
 	return out
 }
 
+// An Activity.ID names one statement, never only its connection: the third
+// review's M1 listed a SLEEP, let it end, and the stop of its ID then ended the
+// UPDATE the same connection had started since.
+//
+// On MariaDB the ID is the connection's number and the statement's query id,
+// "<connection>-<query id>". The query id is the server's own number for each
+// statement, counted up for the whole server (QUERY_ID of "Information Schema
+// PROCESSLIST Table"), and KILL QUERY ID ends the statement with that number
+// and no other ("KILL", MariaDB). A statement that has ended is not found:
+// KILL QUERY ID refuses its number with ER_NO_SUCH_QUERY ("Unknown query id",
+// checked on the lab's 11.8), which Stop gives as not found, and nothing else
+// is touched. Inside a stored routine every statement the routine runs has a
+// query id of its own (checked on the lab's 11.8): the ID listed for a CALL
+// names the routine's statement running at the time of the list, and once
+// that one has ended the ID is not found; a new list names the next one.
+//
+// MySQL has no query id in its process list and no KILL QUERY ID ("KILL",
+// MySQL). There the ID is the connection's number and the second the
+// statement started, "<connection>-<second>", and Stop ends the connection's
+// statement only if one that started in the same second (one second either
+// side) is running: two statements of one connection that start within the
+// same second cannot be told apart, and a statement that starts between the
+// check and the KILL QUERY can still be ended. Not run: the lab has no MySQL.
+//
+// The bounds of the texts are stated at maxText.
+
+// activityID writes an Activity.ID.
+func activityID(conn, statement uint64) string {
+	return strconv.FormatUint(conn, 10) + "-" + strconv.FormatUint(statement, 10)
+}
+
+// parseActivityID reads an Activity.ID strictly: two numbers as activityID
+// writes them, nothing else.
+func parseActivityID(id string) (conn, statement uint64, ok bool) {
+	if len(id) > 41 {
+		return 0, 0, false
+	}
+	a, b, found := strings.Cut(id, "-")
+	if !found {
+		return 0, 0, false
+	}
+	conn, err1 := strconv.ParseUint(a, 10, 64)
+	statement, err2 := strconv.ParseUint(b, 10, 64)
+	if err1 != nil || err2 != nil || conn == 0 || activityID(conn, statement) != id {
+		return 0, 0, false
+	}
+	return conn, statement, true
+}
+
 func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 	// "Information Schema PROCESSLIST Table": without the PROCESS right a
-	// user sees only their own threads. TIME_MS is MariaDB's; MySQL has
-	// TIME in seconds only.
-	elapsed := "TIME_MS"
+	// user sees only their own threads. The start is worked out on the
+	// server, from its clock and the statement's running time: @@timestamp
+	// (the time this statement started, in seconds since 1970 with
+	// microseconds, whatever the time zone; "timestamp", server system
+	// variables) less TIME_MS (milliseconds, three decimals) on MariaDB;
+	// UNIX_TIMESTAMP() less TIME (whole seconds) on MySQL. The statement's text is cut on the server (maxText).
+	query := `SELECT ID, QUERY_ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + textCut + `), ''),
+			CAST(@@timestamp * 1000000 AS SIGNED) - CAST(TIME_MS * 1000 AS SIGNED)
+		FROM information_schema.PROCESSLIST
+		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
+		ORDER BY 6`
 	if !s.mariadb {
-		elapsed = "TIME * 1000"
+		query = `SELECT ID, UNIX_TIMESTAMP() - TIME, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + textCut + `), ''),
+			(UNIX_TIMESTAMP() - TIME) * 1000000
+		FROM information_schema.PROCESSLIST
+		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
+		ORDER BY 6`
 	}
 	own := make(map[uint64]bool)
 	s.mu.Lock()
-	for _, id := range s.ids {
-		own[id] = true
+	for _, k := range s.ids {
+		own[k.id] = true
 	}
 	for c := range s.consoles {
 		own[c.id] = true
@@ -608,47 +710,76 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 	s.mu.Unlock()
 
 	var out []engine.Activity
-	now := time.Now()
 	err := s.withConn(ctx, func(p *pinned) error {
-		return p.each(ctx, `SELECT ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(INFO, ''), `+elapsed+`
-			FROM information_schema.PROCESSLIST
-			WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
-			ORDER BY 5 DESC`, nil,
+		return p.each(ctx, query, nil,
 			func(rows *sql.Rows) error {
 				var (
-					a  engine.Activity
-					id uint64
-					ms float64
+					a              engine.Activity
+					conn, stmt     uint64
+					micros         int64
+					user, db, text string
 				)
-				if err := rows.Scan(&id, &a.User, &a.Container, &a.Statement, &ms); err != nil {
+				if err := rows.Scan(&conn, &stmt, &user, &db, &text, &micros); err != nil {
 					return err
 				}
-				a.ID = strconv.FormatUint(id, 10)
-				a.Since = now.Add(-time.Duration(ms * float64(time.Millisecond)))
-				a.Own = own[id] && a.User == s.server.User
+				a.ID = activityID(conn, stmt)
+				a.User, a.Container, a.Statement = bound(user), bound(db), bound(text)
+				// To the millisecond: the server's clock is read anew for
+				// every list, and the microseconds wander by one or two.
+				a.Since = time.UnixMilli(micros / 1000)
+				a.Own = own[conn] && user == s.server.User
 				out = append(out, a)
 				return nil
 			})
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// A statement listed before keeps the start it was first listed with.
+	s.mu.Lock()
+	since := make(map[string]time.Time, len(out))
+	for i := range out {
+		if first, ok := s.since[out[i].ID]; ok {
+			out[i].Since = first
+		}
+		since[out[i].ID] = out[i].Since
+	}
+	s.since = since
+	s.mu.Unlock()
+	return out, nil
 }
 
 func (s *session) Stop(ctx context.Context, id string) error {
-	n, err := strconv.ParseUint(id, 10, 64)
-	if err != nil || n == 0 {
-		return notFound("there is no running statement %s", id)
+	conn, stmt, ok := parseActivityID(id)
+	if !ok {
+		return notFound("there is no running statement %s", bound(id))
 	}
 	if err := ctx.Err(); err != nil {
 		return s.wrap(ctx, err)
 	}
 	// KILL QUERY ends the statement and leaves the connection and its
 	// transaction to their owner. A user may stop their own threads; others'
-	// need the CONNECTION ADMIN or SUPER right ("KILL", both manuals). An id
-	// that names no thread is refused with ER_NO_SUCH_THREAD.
-	_, err = s.control.ExecContext(ctx, "KILL QUERY "+strconv.FormatUint(n, 10))
+	// need the CONNECTION ADMIN or SUPER right ("KILL", both manuals).
+	var err error
+	if s.mariadb {
+		_, err = s.control.ExecContext(ctx, "KILL QUERY ID "+strconv.FormatUint(stmt, 10))
+	} else {
+		var running bool
+		err = s.control.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM information_schema.PROCESSLIST
+			WHERE ID = ? AND COMMAND = 'Query' AND ABS(UNIX_TIMESTAMP() - TIME - ?) <= 1`, conn, stmt).Scan(&running)
+		if err == nil && !running {
+			return notFound("there is no running statement %s", id)
+		}
+		if err == nil {
+			_, err = s.control.ExecContext(ctx, "KILL QUERY "+strconv.FormatUint(conn, 10))
+		}
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return s.wrap(ctx, err)
+		}
+		if code := errorNumber(err); code == errUnknownQuery || code == errUnknownThread {
+			return notFound("there is no running statement %s", id)
 		}
 		return s.wrap(nil, err)
 	}

@@ -262,7 +262,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	lib, g := s.watch(ctx, p.id)
 	rows, err := p.conn.QueryContext(lib, s.limited(text, req.Limits.Timeout), args...)
 	if err != nil {
-		err = s.wrap(ctx, err)
+		err = p.wrap(ctx, err)
 		g.end()
 		p.release()
 		cancel()
@@ -305,9 +305,10 @@ func (r *tableRows) Next(context.Context) bool {
 		if err == nil && r.g.killed.Load() {
 			err = r.ctx.Err()
 		}
-		r.err = r.s.wrap(r.ctx, err)
+		r.err = r.p.wrap(r.ctx, err)
 		return false
 	}
+	r.p.meter.reset()
 	if r.count == r.maxRows {
 		r.more = true
 		return false
@@ -320,7 +321,7 @@ func (r *tableRows) Next(context.Context) bool {
 		targets = append(targets, &texts[i], &sizes[i])
 	}
 	if err := r.rows.Scan(targets...); err != nil {
-		r.err = r.s.wrap(r.ctx, err)
+		r.err = r.p.wrap(r.ctx, err)
 		return false
 	}
 	r.current = make([]engine.Value, len(r.columns))
@@ -353,6 +354,7 @@ func (r *tableRows) Close() error {
 		return nil
 	}
 	r.closed = true
+	drain(r.rows, r.p.meter)
 	_ = r.rows.Close()
 	r.g.end()
 	r.p.release()

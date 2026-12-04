@@ -81,12 +81,14 @@ func classify(all []token, m mode) engine.Effect {
 	}
 	// SET STATEMENT ... FOR runs the statement after FOR, read as part of
 	// the same text under the connection's own sql_mode (checked on the
-	// lab's MariaDB 11.8). Its class is that statement's, and unknown when
-	// that statement changes data.
+	// lab's MariaDB 11.8), but run with the variables the wrapper sets. Its
+	// class is that statement's, and unknown when that statement changes
+	// data, or when the wrapper sets a variable that is not on the list of
+	// those that cannot change what the statement does (statementVariables).
 	inner := view(tokens)
 	wrapped := false
 	for len(inner) > 1 && inner.word(0) == "SET" && inner.word(1) == "STATEMENT" {
-		at := inner.top(2, "FOR")
+		at := statementSettings(inner)
 		if at < 0 || at+1 >= len(inner) {
 			return engine.EffectUnknown
 		}
@@ -97,6 +99,69 @@ func classify(all []token, m mode) engine.Effect {
 		return engine.EffectUnknown
 	}
 	return calls(tokens, words(inner, semicolons, m))
+}
+
+// statementVariables are the variables a SET STATEMENT ... FOR may set while
+// the statement after FOR keeps its class: each only bounds how long the
+// statement may run or wait, or tunes memory and the optimizer's choice of plan,
+// and none changes what the statement does to rows, accounts or files, or how
+// its text is read. From "Server System Variables", "InnoDB System Variables"
+// and "Optimizer Switch" (MariaDB 11.8):
+//   - max_statement_time: the time after which the statement is stopped;
+//     lock_wait_timeout: how long it waits for a metadata lock;
+//     innodb_lock_wait_timeout: how long it waits for a row lock. Each ends
+//     the statement with an error, which rolls the statement back as any
+//     error does.
+//   - join_buffer_size, sort_buffer_size, read_buffer_size,
+//     read_rnd_buffer_size, tmp_table_size, tmp_memory_table_size: memory the
+//     statement may use for joins, sorts, scans and internal temporary
+//     tables.
+//   - optimizer_switch, optimizer_search_depth, optimizer_prune_level,
+//     optimizer_use_condition_selectivity, join_cache_level: how the plan is
+//     chosen.
+//
+// Any other variable asks: sql_mode (the third review's H2: SET STATEMENT
+// sql_mode to an empty text FOR GRANT ... made an account with no password, the GRANT read
+// here under the connection's NO_AUTO_CREATE_USER), the character sets,
+// default_storage_engine, foreign_key_checks, unique_checks, sql_log_bin,
+// autocommit, and every variable not named here.
+var statementVariables = map[string]bool{
+	"MAX_STATEMENT_TIME": true, "LOCK_WAIT_TIMEOUT": true, "INNODB_LOCK_WAIT_TIMEOUT": true,
+	"JOIN_BUFFER_SIZE": true, "SORT_BUFFER_SIZE": true, "READ_BUFFER_SIZE": true, "READ_RND_BUFFER_SIZE": true,
+	"TMP_TABLE_SIZE": true, "TMP_MEMORY_TABLE_SIZE": true,
+	"OPTIMIZER_SWITCH": true, "OPTIMIZER_SEARCH_DEPTH": true, "OPTIMIZER_PRUNE_LEVEL": true,
+	"OPTIMIZER_USE_CONDITION_SELECTIVITY": true, "JOIN_CACHE_LEVEL": true,
+}
+
+// statementSettings reads the list of SET STATEMENT name = value [, name = value] FOR
+// ("SET STATEMENT", MariaDB) from position 2 and returns the position of FOR,
+// or -1 where a name is not in statementVariables or a value is not one plain
+// value: a number with an optional sign, a string, or a word.
+func statementSettings(v view) int {
+	i := 2
+	for {
+		if !statementVariables[v.word(i)] || !v.other(i+1, "=") {
+			return -1
+		}
+		i += 2
+		if v.other(i, "-") || v.other(i, "+") {
+			i++
+			if !v.other(i, "0") {
+				return -1
+			}
+		} else if i >= len(v) || (v[i].kind != tokString && v[i].kind != tokWord && !isOther(v[i], "0")) {
+			return -1
+		}
+		i++
+		switch {
+		case v.other(i, ","):
+			i++
+		case v.word(i) == "FOR":
+			return i
+		default:
+			return -1
+		}
+	}
 }
 
 // view is a statement's tokens, with the small questions the classes ask.
@@ -341,12 +406,7 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 			return engine.EffectRead
 		}
 	case "EXPLAIN", "DESCRIBE", "DESC":
-		// "EXPLAIN", "DESCRIBE": a table's columns, or the plan of a
-		// statement that is not run. EXPLAIN ANALYZE (MySQL) runs it.
-		if v.has("ANALYZE") || changesData(v[1:]) {
-			return engine.EffectUnknown
-		}
-		return engine.EffectRead
+		return explain(v)
 	case "ANALYZE", "OPTIMIZE":
 		// "ANALYZE TABLE", "OPTIMIZE TABLE". MariaDB's ANALYZE statement
 		// runs the statement it analyses.
@@ -374,6 +434,11 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 		}
 		return engine.EffectDestructive
 	case "TRUNCATE", "DROP":
+		// "DEALLOCATE / DROP PREPARE": DROP PREPARE s removes a prepared
+		// statement of this connection, as DEALLOCATE PREPARE does.
+		if v.word(0) == "DROP" && v.word(1) == "PREPARE" && len(v) == 3 && v.name(2) {
+			return engine.EffectSession
+		}
 		return engine.EffectDestructive
 	case "ALTER":
 		return alter(v)
@@ -427,6 +492,51 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 	// do), CALL, LOAD, LOCK, KILL, FLUSH, RESET, PURGE, INSTALL, UNINSTALL,
 	// REPAIR, BACKUP, BINLOG, CACHE INDEX, CHANGE MASTER, START and STOP of
 	// replication, SHUTDOWN, SIGNAL, and everything else.
+	return engine.EffectUnknown
+}
+
+// explain classes "EXPLAIN" and "DESCRIBE" (MariaDB 11.8; MySQL 8.4's "EXPLAIN
+// Statement"): the columns of a table (EXPLAIN t, DESCRIBE t [column]), the plan
+// of a query that is not run (EXPLAIN [EXTENDED | PARTITIONS | FORMAT = name]
+// query), or the plan of another connection's statement (EXPLAIN FOR CONNECTION
+// n). Only these forms are reads. ANALYZE anywhere (MariaDB's ANALYZE statement
+// and MySQL's EXPLAIN ANALYZE run the statement), a statement that changes data,
+// MySQL's EXPLAIN ... INTO @variable (a session change, into) and every other
+// form are not. MySQL's forms were not run: the lab has no MySQL.
+func explain(v view) engine.Effect {
+	if v.has("ANALYZE") || changesData(v[1:]) {
+		return engine.EffectUnknown
+	}
+	i := 1
+	for {
+		switch v.word(i) {
+		case "EXTENDED", "PARTITIONS":
+			i++
+			continue
+		case "FORMAT":
+			if !v.other(i+1, "=") || i+2 >= len(v) || (v[i+2].kind != tokWord && v[i+2].kind != tokString) {
+				return engine.EffectUnknown
+			}
+			i += 3
+			continue
+		}
+		break
+	}
+	switch w := v.word(i); {
+	case w == "SELECT" || w == "WITH" || w == "VALUES" || w == "TABLE":
+		if changesData(v[i:]) {
+			return engine.EffectUnknown
+		}
+		return into(v[i:])
+	case w == "FOR" && v.word(i+1) == "CONNECTION" && v.other(i+2, "0") && len(v) == i+3:
+		return engine.EffectRead
+	case i == 1 && v.object(1) > 0:
+		// EXPLAIN t, DESCRIBE t [column | 'pattern'].
+		at := v.object(1)
+		if at == len(v) || (at+1 == len(v) && (v.name(at) || v[at].kind == tokString)) {
+			return engine.EffectRead
+		}
+	}
 	return engine.EffectUnknown
 }
 
@@ -744,7 +854,7 @@ func tableAction(a view) engine.Effect {
 // grant classes "GRANT" and "REVOKE". Rights on objects (... ON object TO or
 // FROM account) are structure. Asked about: no ON (a role given or taken, or
 // REVOKE ALL PRIVILEGES, GRANT OPTION), ON *.* (rights over the whole server),
-// PROXY, and anything that sets an account's password, authentication, TLS or
+// rights on the server's own databases (systemDatabase), PROXY, and anything that sets an account's password, authentication, TLS or
 // limits (IDENTIFIED, REQUIRE, MAX_..., PASSWORD, ACCOUNT). Without the mode
 // NO_AUTO_CREATE_USER, MariaDB's GRANT makes a missing account with no
 // password, and every GRANT asks (MySQL 8.0 has no such mode and makes no
@@ -775,10 +885,33 @@ func grant(v view, m mode) engine.Effect {
 	if v.other(i, "*") && v.other(i+1, ".") && v.other(i+2, "*") {
 		return engine.EffectUnknown
 	}
-	if v.other(i, "*") || v.name(i) {
-		return engine.EffectStructure
+	if !v.other(i, "*") && !v.name(i) {
+		return engine.EffectUnknown
 	}
-	return engine.EffectUnknown
+	// Rights on the server's own databases administer accounts and the
+	// server (systemDatabase): GRANT ... ON mysql.user, ON `mysql`.*. An
+	// object without a database is in the connection's default database.
+	if v.other(i+1, ".") {
+		if v.name(i) && systemDatabase(unquoted(v[i])) {
+			return engine.EffectUnknown
+		}
+	} else if m.systemDB {
+		return engine.EffectUnknown
+	}
+	return engine.EffectStructure
+}
+
+// unquoted returns a name token's name: a word as written, a quoted name
+// without its quotes, a doubled quote inside it written once.
+func unquoted(t token) string {
+	if t.kind != tokQuoted || len(t.word) < 2 {
+		return t.word
+	}
+	q := t.word[:1]
+	if q == "[" {
+		return strings.ReplaceAll(t.word[1:len(t.word)-1], "]]", "]")
+	}
+	return strings.ReplaceAll(t.word[1:len(t.word)-1], q+q, q)
 }
 
 // acting lists built-in functions that act when they are called: taking a
@@ -788,7 +921,10 @@ func grant(v view, m mode) engine.Effect {
 // Functions", MySQL). A statement that calls one is not a read. Functions of
 // plugins and components that run statements on other servers or change the
 // server's state are unknown: SPIDER_DIRECT_SQL and its relatives (Spider,
-// MariaDB), and with the prefixes in actingPrefixes MySQL's group replication,
+// MariaDB), Mroonga's mroonga_command and its relatives (by the prefix
+// MROONGA_: mroonga_command hands a command to the Groonga library under the
+// tables' files, "Mroonga User-Defined Functions", MariaDB; not run: the lab
+// has no Mroonga), and with the prefixes in actingPrefixes MySQL's group replication,
 // asynchronous connection failover, audit log, keyring, version tokens,
 // firewall, masking dictionaries and locking service (not run: the lab has no
 // MySQL and none of these plugins). Checked on the lab's MariaDB 11.8 on
@@ -798,6 +934,16 @@ func grant(v view, m mode) engine.Effect {
 // FILE right: a read), wait (SLEEP, MASTER_POS_WAIT, MASTER_GTID_WAIT) or
 // compute (BENCHMARK runs its expression, whose own calls are looked at). A
 // stored function the person wrote may act too, and nothing in the text tells.
+//
+// A function of this list written into a definition (a view, a column's
+// DEFAULT or CHECK, a generated column, the body of a trigger, event,
+// procedure or function, which this file reads as words) is looked at once,
+// when the statement that makes the definition runs: a function of class
+// unknown makes it ask then; a write or session function leaves a structure
+// statement as it is, without a window. A later statement that only uses the
+// definition (a SELECT from the view, an INSERT that fills the default or
+// fires the trigger) names no acting function and is classed by its own words; the
+// definition's call runs then without a question.
 var acting = map[string]engine.Effect{
 	"NEXTVAL":              engine.EffectWrite,
 	"SETVAL":               engine.EffectWrite,
@@ -812,7 +958,7 @@ var acting = map[string]engine.Effect{
 }
 
 var actingPrefixes = []string{
-	"SPIDER_", "GROUP_REPLICATION_", "ASYNCHRONOUS_CONNECTION_FAILOVER_", "AUDIT_LOG_", "KEYRING_",
+	"MROONGA_", "SPIDER_", "GROUP_REPLICATION_", "ASYNCHRONOUS_CONNECTION_FAILOVER_", "AUDIT_LOG_", "KEYRING_",
 	"VERSION_TOKENS_", "MYSQL_FIREWALL_", "FIREWALL_", "SET_FIREWALL_", "MASKING_DICTIONAR", "GEN_DICTIONARY_",
 	"SERVICE_GET_", "SERVICE_RELEASE_",
 }

@@ -200,12 +200,7 @@ func words(tokens []token) engine.Effect {
 			return engine.EffectRead
 		}
 	case "EXPLAIN":
-		// "EXPLAIN" plans a statement without running it; with ANALYZE it
-		// runs it. An option list may spell ANALYZE in any place.
-		if v.has("ANALYZE", "ANALYSE") || changesData(v[1:]) {
-			return engine.EffectUnknown
-		}
-		return engine.EffectRead
+		return explain(v)
 	case "INSERT":
 		// "INSERT". An upsert (ON CONFLICT DO UPDATE) changes the rows
 		// whose keys match the rows the person gives: a write by the
@@ -283,11 +278,148 @@ func words(tokens []token) engine.Effect {
 		if w := v.word(1); w == "PLANS" || w == "SEQUENCES" {
 			return engine.EffectSession
 		}
+	case "DECLARE":
+		return declare(v)
+	case "FETCH", "MOVE":
+		// "FETCH", "MOVE": rows of a cursor of this session, and its
+		// position. What the cursor's query does was classed when it was
+		// declared (declare); a cursor opened by a function the person
+		// wrote is classed with that function (the limit stated at acting).
+		if motion(v) {
+			return engine.EffectSession
+		}
+	case "CLOSE":
+		// "CLOSE": a cursor of this session, or all of them.
+		if len(v) == 2 && v.name(1) {
+			return engine.EffectSession
+		}
 	}
 	// PREPARE (and PREPARE TRANSACTION), EXECUTE, DO, CALL, COPY, LOCK,
-	// NOTIFY, DECLARE, FETCH, MOVE, CLOSE, CHECKPOINT, LOAD, IMPORT FOREIGN
-	// SCHEMA, REASSIGN OWNED, SECURITY LABEL, and everything else.
+	// NOTIFY, CHECKPOINT, LOAD, IMPORT FOREIGN SCHEMA, REASSIGN OWNED,
+	// SECURITY LABEL, and everything else.
 	return engine.EffectUnknown
+}
+
+// explainOptions are the options of "EXPLAIN" (PostgreSQL 17) that do not run
+// the statement: VERBOSE, COSTS, SETTINGS, GENERIC_PLAN, BUFFERS, SUMMARY,
+// MEMORY and FORMAT. ANALYZE runs it; SERIALIZE, WAL and TIMING are taken only
+// with ANALYZE and are not listed either.
+var explainOptions = map[string]bool{
+	"VERBOSE": true, "COSTS": true, "SETTINGS": true, "GENERIC_PLAN": true, "BUFFERS": true,
+	"SUMMARY": true, "MEMORY": true, "FORMAT": true,
+}
+
+// explainValues are the plain values an option of EXPLAIN may take: a Boolean
+// ("TRUE, FALSE, ON, OFF", or a number) or a format.
+var explainValues = map[string]bool{
+	"TRUE": true, "FALSE": true, "ON": true, "OFF": true, "TEXT": true, "XML": true, "JSON": true, "YAML": true,
+}
+
+// explain classes "EXPLAIN", which plans a statement without running it unless
+// ANALYZE is given. A read only where every option is a plain word of
+// explainOptions, with at most a plain value (explainValues or a number), or
+// the old form EXPLAIN [VERBOSE], and the statement a query that changes no
+// data. Any other option list is unknown: the third review's L1 ran the
+// statement through EXPLAIN ("analyze") SELECT 1 INTO t and EXPLAIN
+// (U&"analyze", costs off) CREATE TABLE t AS SELECT 1, a quoted name being the
+// option ANALYZE for the server.
+func explain(v view) engine.Effect {
+	if v.has("ANALYZE", "ANALYSE") {
+		return engine.EffectUnknown
+	}
+	i := 1
+	switch {
+	case v.other(1, "("):
+		i = 2
+		for {
+			if !explainOptions[v.word(i)] {
+				return engine.EffectUnknown
+			}
+			i++
+			if explainValues[v.word(i)] || v.other(i, "0") {
+				i++
+			}
+			if v.other(i, ",") {
+				i++
+				continue
+			}
+			if !v.other(i, ")") {
+				return engine.EffectUnknown
+			}
+			i++
+			break
+		}
+	case v.word(1) == "VERBOSE":
+		i = 2
+	}
+	switch v.word(i) {
+	case "SELECT", "VALUES", "TABLE", "WITH":
+	default:
+		if !v.other(i, "(") {
+			return engine.EffectUnknown
+		}
+	}
+	if changesData(v[i:]) {
+		return engine.EffectUnknown
+	}
+	return engine.EffectRead
+}
+
+// declare classes "DECLARE" name [BINARY] [ASENSITIVE | INSENSITIVE] [[NO]
+// SCROLL] CURSOR [{WITH | WITHOUT} HOLD] FOR query: the cursor is the session's,
+// and its query, which runs as rows are fetched, is classed by the rules of a
+// query here, now. A query that only reads makes it a session statement (an
+// acting function in it lowers that, calls); any other class asks. A SELECT
+// INTO is refused by the server in a cursor and asks here.
+func declare(v view) engine.Effect {
+	if !v.name(1) {
+		return engine.EffectUnknown
+	}
+	i := 2
+	for {
+		switch v.word(i) {
+		case "BINARY", "ASENSITIVE", "INSENSITIVE", "SCROLL":
+			i++
+			continue
+		case "NO":
+			if v.word(i+1) == "SCROLL" {
+				i += 2
+				continue
+			}
+		}
+		break
+	}
+	if v.word(i) != "CURSOR" {
+		return engine.EffectUnknown
+	}
+	i++
+	if w := v.word(i); (w == "WITH" || w == "WITHOUT") && v.word(i+1) == "HOLD" {
+		i += 2
+	}
+	if v.word(i) != "FOR" || i+1 >= len(v) {
+		return engine.EffectUnknown
+	}
+	if words(v[i+1:]) != engine.EffectRead {
+		return engine.EffectUnknown
+	}
+	return engine.EffectSession
+}
+
+// motion reports whether a FETCH or MOVE reads as one ("FETCH": [direction]
+// [FROM | IN] cursor, the direction words, counts with a sign, ALL): words,
+// quoted names, numbers and signs only.
+func motion(v view) bool {
+	named := false
+	for _, t := range v[1:] {
+		switch {
+		case t.kind == tokWord || t.kind == tokQuoted:
+			named = true
+		case isOther(t, "0"), isOther(t, "-"), isOther(t, "+"):
+		default:
+			return false
+		}
+	}
+	return named
 }
 
 // merge classes a MERGE ("MERGE"). Its rows are chosen by its ON condition,

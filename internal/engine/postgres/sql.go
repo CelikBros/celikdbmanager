@@ -430,7 +430,24 @@ func semicolonsAllowed(tokens []token) bool {
 }
 
 // acting lists functions, built in or of the extensions the engine ships, that
-// act when they are called. A statement
+// act when they are called.
+//
+// The rule, since the third review's H1: every function, of the core or of
+// any extension the engine ships, that runs a query or SQL text given in an
+// argument is unknown, whether or not it runs that text read-only. A
+// read-only run is the server's promise, not this file's reading, and a
+// function the query calls can still act: crosstab ran
+// SELECT * FROM crosstab('SELECT lo_unlink(424242)::text, 1::text, 1::text') AS c(a text, b text)
+// and removed the large object (the third review, checked on the lab's
+// 17.12). The functions of this rule here: query_to_xml and its relatives,
+// cursor_to_xml (it fetches from a cursor, whose query the server runs then),
+// ts_stat, ts_rewrite (its second form), xpath_table, connectby, every
+// crosstab (by the prefix in actingCall: crosstab, crosstab2, crosstab3,
+// crosstab4 and the crosstab_hash that a person wraps around the library's
+// symbol, appendix F "tablefunc"), every dblink function (by prefix), and
+// pg_cron's and pg_background's.
+//
+// A statement
 // that calls one is not a read: one that ends, stops or signals sessions,
 // removes or changes large objects, writes or removes files, changes
 // replication state, resets statistics, changes the server's state, or runs a
@@ -468,7 +485,11 @@ func semicolonsAllowed(tokens []token) bool {
 //     written into its condition removed every row of another table (found
 //     when the second fix round was judged). Unknown.
 //   - crosstab and connectby (tablefunc) run their query read-only: the same
-//     trick ends in "DELETE is not allowed in a non-volatile function". Reads.
+//     trick ends in "DELETE is not allowed in a non-volatile function". This
+//     record first classed them reads; the third review's H1 showed that a
+//     function the query calls still acts (above). Unknown, by the rule.
+//   - isn_weak (isn) with an argument sets the session's weak mode of the
+//     isn types (appendix F "isn"). Session.
 //   - xslt_process (xml2) refused a stylesheet that writes a file (exsl:document;
 //     "failed to apply stylesheet", no file written). A read.
 //   - heap_force_kill and heap_force_freeze (pg_surgery) removed and changed a
@@ -492,12 +513,26 @@ func semicolonsAllowed(tokens []token) bool {
 //     tablefunc's normal_rand, the dictionaries, bloom, btree_gin, btree_gist,
 //     the tablesample methods).
 //
+// A function of this list written into a definition (a domain's CHECK, a
+// view, a materialized view, a column's DEFAULT, a rule's commands, a
+// trigger's WHEN) is looked at once, when the statement that makes the
+// definition runs: calls reads every word of that statement, and a function
+// of class unknown makes it ask then. A write or session function leaves a
+// structure statement as it is, without a window. A later statement that
+// only uses the definition (a SELECT from the view, an INSERT that fills the
+// default, a REFRESH) names no acting function and is classed by its own
+// words; the definition's call runs then without a question. The body of a
+// function given as a dollar-quoted or plain string is one string to this
+// file and is not read at all.
+//
 // The limit: a function of an extension that is not in the lab's packages,
 // like a function the person wrote, can act from inside a statement this file
 // classes a read, and nothing in the text tells. Only the functions named here
 // and in actingCall are known.
 var acting = map[string]engine.Effect{
 	"xpath_table":                            engine.EffectUnknown,
+	"connectby":                              engine.EffectUnknown,
+	"isn_weak":                               engine.EffectSession,
 	"heap_force_kill":                        engine.EffectUnknown,
 	"heap_force_freeze":                      engine.EffectUnknown,
 	"pg_truncate_visibility_map":             engine.EffectUnknown,
@@ -594,6 +629,12 @@ var acting = map[string]engine.Effect{
 	"pg_try_advisory_xact_lock_shared":       engine.EffectSession,
 }
 
+// actingPrefixes start the names of families of functions that run text as
+// SQL: dblink and its relatives run statements in another database (appendix
+// F "dblink"); crosstab and its numbered and hashed forms run their query
+// (appendix F "tablefunc"). Every name with one of them is unknown.
+var actingPrefixes = []string{"dblink", "crosstab"}
+
 // actingCall returns what calling the function named by token t does, if it
 // is one of the acting list: a name, plain or quoted, followed by "(". Case is
 // ignored, which may only ask more. A U&"" name may spell any name with
@@ -610,10 +651,10 @@ func actingCall(t token) (engine.Effect, bool) {
 	default:
 		return 0, false
 	}
-	if strings.HasPrefix(name, "dblink") {
-		// dblink and its relatives run statements in another database
-		// ("dblink", appendix F).
-		return engine.EffectUnknown, true
+	for _, p := range actingPrefixes {
+		if strings.HasPrefix(name, p) {
+			return engine.EffectUnknown, true
+		}
 	}
 	e, ok := acting[name]
 	return e, ok

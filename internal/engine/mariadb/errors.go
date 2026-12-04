@@ -21,6 +21,7 @@ import (
 // "MariaDB Error Code Reference" and MySQL's "Server Error Message Reference".
 const (
 	errUnknownThread     = 1094 // ER_NO_SUCH_THREAD
+	errUnknownQuery      = 1957 // ER_NO_SUCH_QUERY: KILL QUERY ID (MariaDB)
 	errQueryInterrupted  = 1317 // ER_QUERY_INTERRUPTED: KILL QUERY
 	errStatementTimeout  = 1969 // ER_STATEMENT_TIMEOUT: MariaDB's max_statement_time
 	errExecutionTimeout  = 3024 // ER_QUERY_TIMEOUT: MySQL's max_execution_time
@@ -78,6 +79,14 @@ func engineError(err error) (*mysql.MySQLError, bool) {
 	return nil, false
 }
 
+// errorNumber returns the number of the engine's error inside err, or 0.
+func errorNumber(err error) uint16 {
+	if my, ok := engineError(err); ok {
+		return my.Number
+	}
+	return 0
+}
+
 // isNumber reports whether err is the engine's error with that number.
 func isNumber(err error, number uint16) bool {
 	my, ok := engineError(err)
@@ -102,10 +111,10 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if isEngine {
 		state := string(my.SQLState[:])
 		out.Code = codeOfNumber(my.Number, state)
-		out.Message = s.scrub(my.Message)
+		out.Message = bound(s.scrub(my.Message))
 		out.State = strconv.Itoa(int(my.Number))
 	} else {
-		out.Message = s.scrub(err.Error())
+		out.Message = bound(s.scrub(err.Error()))
 	}
 
 	switch {
@@ -167,7 +176,7 @@ func isClosed(err error) bool {
 }
 
 func notFound(format string, name string) error {
-	return &engine.Error{Code: engine.CodeNotFound, Message: strings.ReplaceAll(format, "%s", strconv.Quote(name)), Position: -1}
+	return &engine.Error{Code: engine.CodeNotFound, Message: bound(strings.ReplaceAll(format, "%s", strconv.Quote(name))), Position: -1}
 }
 
 var errSessionClosed = &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}

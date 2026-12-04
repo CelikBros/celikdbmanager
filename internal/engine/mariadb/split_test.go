@@ -80,7 +80,7 @@ func TestTheReviewersInputsAsk(t *testing.T) {
 		"INSERT INTO t VALUES (NEXTVAL(s))":   engine.EffectWrite,
 		// SET STATEMENT reads the statement after FOR, and asks when it changes data.
 		"SET STATEMENT a=1 FOR SET STATEMENT b=2 FOR DELETE FROM t": engine.EffectUnknown,
-		"SET STATEMENT a=(SELECT 1 FOR UPDATE) FOR SELECT 1":        engine.EffectRead,
+		"SET STATEMENT a=(SELECT 1 FOR UPDATE) FOR SELECT 1":        engine.EffectUnknown, // a is not a listed variable
 		"SET STATEMENT a=1": engine.EffectUnknown,
 	}
 	for text, want := range cases {
@@ -99,6 +99,10 @@ func TestSettingsThatChangeReadingAsk(t *testing.T) {
 		modeOf("ORACLE"), modeOf("MSSQL"), modeOf("POSTGRESQL"), modeOf("SOMETHING_NEW"),
 		plainMode.withCharset("gbk"), plainMode.withCharset("big5"), plainMode.withCharset("sjis"),
 		plainMode.withCharset("cp932"), plainMode.withCharset("gb18030"), plainMode.withCharset("binary"),
+		// The third review's C1: latin1 reads 0xA0 as white space, and no
+		// single-byte character set is proven to read as this file does.
+		plainMode.withCharset("latin1"), plainMode.withCharset("ascii"), plainMode.withCharset("cp1252"),
+		plainMode.withCharset("koi8r"), plainMode.withCharset("utf16"), plainMode.withCharset(""),
 	} {
 		for _, text := range []string{"SELECT 1", "UPDATE t SET a = 1 WHERE id = 1"} {
 			if st := split(text, m); len(st) != 1 || st[0].Effect != engine.EffectUnknown {
@@ -106,7 +110,7 @@ func TestSettingsThatChangeReadingAsk(t *testing.T) {
 			}
 		}
 	}
-	for _, cs := range []string{"utf8mb4", "utf8mb3", "utf8", "ascii", "latin1", "UTF8MB4"} {
+	for _, cs := range []string{"utf8mb4", "utf8mb3", "utf8", "UTF8MB4"} {
 		if m := plainMode.withCharset(cs); m.opaque {
 			t.Errorf("%s reads as another character set", cs)
 		}

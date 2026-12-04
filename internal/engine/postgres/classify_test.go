@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -37,7 +38,11 @@ var recognised = []form{
 		"SELECT * INTO t2 FROM t", "WITH x AS (SELECT 1) SELECT * INTO TEMP t2 FROM x",
 	}},
 	{"SHOW", engine.EffectRead, []string{"SHOW work_mem", "SHOW ALL", `SHOW "search_path"`}},
-	{"EXPLAIN without ANALYZE", engine.EffectRead, []string{"EXPLAIN SELECT 1", "EXPLAIN (COSTS false, VERBOSE) SELECT * FROM t"}},
+	{"EXPLAIN without ANALYZE, its options plain words of the list", engine.EffectRead, []string{
+		"EXPLAIN SELECT 1", "EXPLAIN (COSTS false, VERBOSE) SELECT * FROM t", "EXPLAIN VERBOSE SELECT 1",
+		"EXPLAIN (FORMAT JSON, BUFFERS on, SETTINGS, SUMMARY 1, MEMORY off) VALUES (1)", "EXPLAIN (GENERIC_PLAN) SELECT * FROM t WHERE a = $1",
+		"explain (format yaml) TABLE t", "EXPLAIN WITH x AS (SELECT 1) SELECT * FROM x", "EXPLAIN SELECT 1 INTO t",
+	}},
 	{"INSERT, upserts included (the contract's EffectWrite)", engine.EffectWrite, []string{
 		"INSERT INTO t VALUES (1)", "INSERT INTO t (a, b) SELECT a, b FROM u WHERE c", "INSERT INTO t VALUES (1) RETURNING *",
 		"INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 0",
@@ -143,16 +148,31 @@ var recognised = []form{
 		"SET standard_conforming_strings = off", "RESET work_mem", "RESET ALL", "LISTEN c", "UNLISTEN *",
 		"DEALLOCATE ALL", "DISCARD PLANS", "DISCARD SEQUENCES",
 	}},
-	{"built-in functions that act, by what they do", engine.EffectWrite, []string{
-		"SELECT nextval('s')", "SELECT setval('s', 1)", "SELECT lo_create(0)", "SELECT pg_notify('c', 'x')",
+	{"a cursor of the session, whose query only reads", engine.EffectSession, []string{
+		"DECLARE c CURSOR FOR SELECT 1", "DECLARE c BINARY INSENSITIVE NO SCROLL CURSOR WITH HOLD FOR SELECT * FROM t",
+		"DECLARE \"c\" SCROLL CURSOR WITHOUT HOLD FOR WITH x AS (SELECT 1) SELECT * FROM x", "DECLARE c CURSOR FOR VALUES (1)",
+		"DECLARE c CURSOR FOR SELECT pg_advisory_lock(1)",
+		"FETCH c", "FETCH NEXT FROM c", "FETCH FORWARD 5 FROM c", "FETCH ABSOLUTE -1 IN c", "FETCH BACKWARD ALL IN \"c\"",
+		"MOVE LAST IN c", "MOVE -2 FROM c", "CLOSE c", "CLOSE ALL",
 	}},
-	{"built-in functions that change the session or lock", engine.EffectSession, []string{
-		"SELECT set_config('work_mem', '8MB', false)", "SELECT pg_advisory_lock(1)", "SELECT setseed(0.5)",
-		"SELECT set_limit(0.5)", "SELECT postgres_fdw_disconnect('s')", "SELECT postgres_fdw_disconnect_all()",
+	{"a cursor whose query takes a sequence's next value", engine.EffectWrite, []string{
+		"DECLARE c CURSOR FOR SELECT nextval('s')",
+	}},
+	{"acting functions: writes, each function of the list by name", engine.EffectWrite, []string{
+		"SELECT nextval()", "SELECT setval()", "SELECT lo_create()", "SELECT lo_creat()", "SELECT lo_from_bytea()",
+		"SELECT lo_import()", "SELECT pg_notify()",
+		"SELECT nextval('s')", "select NEXTVAL('s')", "SELECT \"nextval\"('s')", "SELECT pg_catalog.setval('s', 1)",
+	}},
+	{"acting functions: the session or its locks, each function of the list by name", engine.EffectSession, []string{
+		"SELECT isn_weak()", "SELECT set_limit()", "SELECT postgres_fdw_disconnect()",
+		"SELECT postgres_fdw_disconnect_all()", "SELECT setseed()", "SELECT set_config()", "SELECT pg_advisory_lock()",
+		"SELECT pg_advisory_lock_shared()", "SELECT pg_advisory_unlock()", "SELECT pg_advisory_unlock_shared()",
+		"SELECT pg_advisory_unlock_all()", "SELECT pg_advisory_xact_lock()", "SELECT pg_advisory_xact_lock_shared()",
+		"SELECT pg_try_advisory_lock()", "SELECT pg_try_advisory_lock_shared()", "SELECT pg_try_advisory_xact_lock()",
+		"SELECT pg_try_advisory_xact_lock_shared()",
+		"SELECT set_config('work_mem', '8MB', false)", "SELECT isn_weak(true)",
 	}},
 	{"functions of the engine's extensions that only read or compute, as tried on the lab", engine.EffectRead, []string{
-		"SELECT * FROM crosstab('SELECT a, b, c FROM t ORDER BY 1') AS c(a text, b text)",
-		"SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(k int, p int, l int)",
 		"SELECT xslt_process('<a/>', '<xsl:stylesheet/>')", "SELECT bt_index_check('i')", "SELECT * FROM pgstattuple('t')",
 		"SELECT gen_random_bytes(4)", "SELECT uuid_generate_v4()", "SELECT similarity('a', 'b')",
 	}},
@@ -185,6 +205,56 @@ var asking = []form{
 		"SELECT query_to_xml('DELETE FROM t RETURNING 1', true, false, '')", "SELECT cron.schedule('* * * * *', 'DELETE FROM t')",
 		"SELECT lo_unlink(1)", "SELECT pg_terminate_backend(1)", "SELECT dblink_exec('db', 'DELETE FROM t')",
 		"SELECT pg_stop_making_pinned_objects()",
+	}},
+	{"acting functions: unknown, each function and prefix of the list by name", engine.EffectUnknown, []string{
+		"SELECT xpath_table()", "SELECT connectby()", "SELECT heap_force_kill()", "SELECT heap_force_freeze()",
+		"SELECT pg_truncate_visibility_map()", "SELECT pg_buffercache_evict()", "SELECT pg_prewarm()",
+		"SELECT autoprewarm_start_worker()", "SELECT autoprewarm_dump_now()", "SELECT ts_rewrite()",
+		"SELECT pg_stop_making_pinned_objects()", "SELECT schedule()", "SELECT schedule_in_database()", "SELECT alter_job()",
+		"SELECT pg_background_launch()", "SELECT pg_cancel_backend()", "SELECT pg_terminate_backend()",
+		"SELECT pg_reload_conf()", "SELECT pg_rotate_logfile()", "SELECT pg_log_backend_memory_contexts()",
+		"SELECT pg_create_restore_point()", "SELECT pg_backup_start()", "SELECT pg_backup_stop()", "SELECT pg_switch_wal()",
+		"SELECT pg_log_standby_snapshot()", "SELECT pg_promote()", "SELECT pg_wal_replay_pause()",
+		"SELECT pg_wal_replay_resume()", "SELECT pg_create_physical_replication_slot()",
+		"SELECT pg_create_logical_replication_slot()", "SELECT pg_drop_replication_slot()",
+		"SELECT pg_copy_physical_replication_slot()", "SELECT pg_copy_logical_replication_slot()",
+		"SELECT pg_replication_slot_advance()", "SELECT pg_logical_slot_get_changes()",
+		"SELECT pg_logical_slot_get_binary_changes()", "SELECT pg_logical_emit_message()",
+		"SELECT pg_sync_replication_slots()", "SELECT pg_replication_origin_create()", "SELECT pg_replication_origin_drop()",
+		"SELECT pg_replication_origin_session_setup()", "SELECT pg_replication_origin_session_reset()",
+		"SELECT pg_replication_origin_xact_setup()", "SELECT pg_replication_origin_xact_reset()",
+		"SELECT pg_replication_origin_advance()", "SELECT brin_summarize_new_values()", "SELECT brin_summarize_range()",
+		"SELECT brin_desummarize_range()", "SELECT gin_clean_pending_list()", "SELECT pg_import_system_collations()",
+		"SELECT pg_stat_reset()", "SELECT pg_stat_reset_shared()", "SELECT pg_stat_reset_single_table_counters()",
+		"SELECT pg_stat_reset_single_function_counters()", "SELECT pg_stat_reset_slru()",
+		"SELECT pg_stat_reset_replication_slot()", "SELECT pg_stat_reset_subscription_stats()",
+		"SELECT pg_stat_statements_reset()", "SELECT lo_unlink()", "SELECT lo_put()", "SELECT lo_truncate()",
+		"SELECT lo_truncate64()", "SELECT lowrite()", "SELECT lo_export()", "SELECT pg_file_write()",
+		"SELECT pg_file_rename()", "SELECT pg_file_unlink()", "SELECT pg_file_sync()", "SELECT query_to_xml()",
+		"SELECT query_to_xmlschema()", "SELECT query_to_xml_and_xmlschema()", "SELECT cursor_to_xml()", "SELECT ts_stat()",
+		"SELECT * FROM dblink('db', 'SELECT 1') AS d(a int)", "SELECT dblink_connect('x')",
+		"SELECT * FROM crosstab('SELECT a, b, c FROM t ORDER BY 1') AS c(a text, b text)",
+		"SELECT * FROM crosstab3('SELECT 1')", "SELECT * FROM crosstab_hash('SELECT 1', 'SELECT 1') AS c(a text)",
+		"SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(k int, p int, l int)", "SELECT \"Crosstab4\"('x')",
+		"SELECT * FROM public.connectby('t', 'id', 'parent', '1', 0) AS c(k int, p int, l int)",
+	}},
+	{"H1 (third review): every function that runs a query given as text, read-only or not", engine.EffectUnknown, []string{
+		"SELECT * FROM crosstab('SELECT lo_unlink(424242)::text, 1::text, 1::text') AS c(a text, b text)",
+		"SELECT * FROM crosstab('SELECT 1', 'SELECT 1') AS c(a text, b text)", "SELECT * FROM crosstab2('SELECT 1')",
+		"SELECT * FROM connectby('t', 'id', 'parent', 'sort', '1', 0, '~') AS c(k int, p int, l int, b text, s int)",
+	}},
+	{"L1 (third review): an EXPLAIN option that is not a plain word of the list", engine.EffectUnknown, []string{
+		`EXPLAIN ("analyze") SELECT 1 INTO t`, `EXPLAIN (U&"analyze", costs off) CREATE TABLE t AS SELECT 1`,
+		`EXPLAIN ("verbose") SELECT 1`, "EXPLAIN (FORMAT 'json') SELECT 1", "EXPLAIN (SERIALIZE) SELECT 1",
+		"EXPLAIN (TIMING off) SELECT 1", "EXPLAIN (WAL) SELECT 1", "EXPLAIN (VERBOSE, WIDGET) SELECT 1", "EXPLAIN (VERBOSE",
+		"EXPLAIN (COSTS off off) SELECT 1", "EXPLAIN () SELECT 1", "EXPLAIN (SELECT 1)", "EXPLAIN CREATE TABLE t AS SELECT 1",
+		"EXPLAIN VERBOSE VERBOSE SELECT 1", "EXPLAIN (FORMAT JSON) INSERT INTO t VALUES (1)",
+	}},
+	{"a cursor whose query does more than read, or a cursor statement not read as one", engine.EffectUnknown, []string{
+		"DECLARE c CURSOR FOR DELETE FROM t RETURNING *", "DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+		"DECLARE c CURSOR FOR SELECT lo_unlink(1)", "DECLARE c CURSOR FOR SELECT 1 INTO x", "DECLARE c CURSOR FOR EXECUTE p",
+		"DECLARE c CURSOR FOR", "DECLARE c", "DECLARE 'c' CURSOR FOR SELECT 1", "DECLARE c WIDGET CURSOR FOR SELECT 1",
+		"FETCH 'c'", "FETCH", "MOVE (1) IN c", "CLOSE c, d", "CLOSE", "CLOSE 'c'",
 	}},
 	{"a query in parentheses that changes data or makes a table", engine.EffectUnknown, []string{
 		"(WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d)", "(SELECT 1 INTO x)", "((SELECT 1) UNION (SELECT 2 INTO x))",
@@ -235,7 +305,7 @@ var asking = []form{
 	}},
 	{"statements that run other statements, files or locks", engine.EffectUnknown, []string{
 		"DO $$ BEGIN DELETE FROM t; END $$", "CALL p()", "EXECUTE p", "PREPARE p AS SELECT 1", "COPY t FROM '/tmp/x'",
-		"COPY (SELECT 1) TO '/tmp/x'", "LOCK TABLE t", "NOTIFY c", "DECLARE c CURSOR FOR SELECT 1", "FETCH c", "CLOSE c",
+		"COPY (SELECT 1) TO '/tmp/x'", "LOCK TABLE t", "NOTIFY c",
 		"CHECKPOINT", "LOAD 'x'", "SECURITY LABEL ON TABLE t IS 'x'", "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'",
 		"PREPARE TRANSACTION 'x'", "DISCARD ALL", "DISCARD TEMP", "START x",
 	}},
@@ -245,6 +315,7 @@ var asking = []form{
 	}},
 	{"removal at large", engine.EffectDestructive, []string{
 		"DROP TABLE t", "TRUNCATE t", "UPDATE t SET a = 1", "DELETE FROM t", "DELETE FROM t RETURNING 1 AS where",
+		"DELETE FROM t RETURNING 1 AS where, 2",
 		"REFRESH MATERIALIZED VIEW m WITH NO DATA",
 	}},
 }
@@ -283,4 +354,59 @@ func effectOf(t *testing.T, text string) engine.Effect {
 		return engine.EffectUnknown
 	}
 	return st[0].Effect
+}
+
+// TestActingList holds the acting list (sql.go) and the specification tables to
+// each other: every name and prefix of the list is called in an example of a
+// form named "acting functions" of its class, and every example of such a form
+// calls exactly one function of the list, with the form's class. Removing an
+// entry from the list, changing its class, or adding an example the list does
+// not cover, fails here.
+func TestActingList(t *testing.T) {
+	called := map[string]engine.Effect{}
+	for _, f := range append(append([]form{}, recognised...), asking...) {
+		if !strings.HasPrefix(f.form, "acting functions") {
+			continue
+		}
+		for _, text := range f.examples {
+			tokens := lex(text, false)
+			var names []string
+			for i := 0; i+1 < len(tokens); i++ {
+				if !isOther(tokens[i+1], "(") {
+					continue
+				}
+				e, ok := actingCall(tokens[i])
+				if !ok {
+					continue
+				}
+				name := strings.ToLower(strings.Trim(tokens[i].word, `"`))
+				names = append(names, name)
+				if e != f.class {
+					t.Errorf("%s: %q calls %s, which the list has as %s", f.form, text, name, effectNames[e])
+				}
+				called[name] = f.class
+			}
+			if len(names) != 1 {
+				t.Errorf("%s: %q calls %v of the list; an example here calls one", f.form, text, names)
+			}
+		}
+	}
+	for name, class := range acting {
+		if c, ok := called[name]; !ok || c != class {
+			t.Errorf("the acting list's %s (%s) is called in no example of its class", name, effectNames[class])
+		}
+	}
+	for _, prefix := range actingPrefixes {
+		n := 0
+		for name, c := range called {
+			if strings.HasPrefix(name, prefix) && c == engine.EffectUnknown {
+				if _, listed := acting[name]; !listed {
+					n++
+				}
+			}
+		}
+		if n == 0 {
+			t.Errorf("the acting prefix %s is called in no example that asks", prefix)
+		}
+	}
 }

@@ -232,7 +232,7 @@ func (m *messages) take() []string {
 }
 
 func rejected(format string, args ...any) error {
-	return &engine.Error{Code: engine.CodeStatement, Message: fmt.Sprintf(format, args...), Position: -1}
+	return &engine.Error{Code: engine.CodeStatement, Message: bound(fmt.Sprintf(format, args...)), Position: -1}
 }
 
 // effectNames name the classes in the driver's messages.

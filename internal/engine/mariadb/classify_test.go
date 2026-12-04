@@ -41,6 +41,8 @@ var recognised = []form{
 	}},
 	{"EXPLAIN and DESCRIBE of what changes nothing", engine.EffectRead, []string{
 		"EXPLAIN SELECT 1", "DESCRIBE t", "DESC t", "EXPLAIN t", "EXPLAIN FORMAT=JSON SELECT * FROM t",
+		"EXPLAIN EXTENDED SELECT 1", "EXPLAIN PARTITIONS SELECT * FROM t", "DESCRIBE d.t c", "DESC t 'a%'",
+		"EXPLAIN FOR CONNECTION 5", "EXPLAIN WITH x AS (SELECT 1) SELECT * FROM x",
 	}},
 	{"ANALYZE TABLE, OPTIMIZE TABLE", engine.EffectStructure, []string{
 		"ANALYZE TABLE t", "ANALYZE NO_WRITE_TO_BINLOG TABLE t", "OPTIMIZE LOCAL TABLE t",
@@ -108,17 +110,31 @@ var recognised = []form{
 		"BEGIN", "BEGIN WORK", "START TRANSACTION", "START TRANSACTION READ ONLY", "COMMIT", "COMMIT WORK AND CHAIN",
 		"ROLLBACK", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE SAVEPOINT a", "XA START 'x'", "XA END 'x'",
 	}},
-	{"SET of the session, USE, DEALLOCATE PREPARE, UNLOCK TABLES", engine.EffectSession, []string{
+	{"SET of the session, USE, DEALLOCATE and DROP PREPARE, UNLOCK TABLES", engine.EffectSession, []string{
 		"SET autocommit = 0", "SET @@SESSION.sql_mode = ''", "SET SESSION max_statement_time = 5", "SET @a = 1",
 		"SET NAMES utf8mb4", "SET CHARACTER SET utf8mb4", "SET TRANSACTION ISOLATION LEVEL READ COMMITTED", "SET ROLE r",
-		"USE d", "DEALLOCATE PREPARE s", "UNLOCK TABLES",
-		"SELECT GET_LOCK('a', 1)", "SELECT RELEASE_LOCK('a')", "SELECT LAST_INSERT_ID(5)", "SELECT @a := 1",
+		"USE d", "DEALLOCATE PREPARE s", "DROP PREPARE s", "UNLOCK TABLES", "SELECT @a := 1",
+		"EXPLAIN SELECT a INTO @x FROM t",
 	}},
-	{"SET STATEMENT ... FOR a statement that changes no data: that statement's class", engine.EffectRead, []string{
-		"SET STATEMENT max_statement_time = 1 FOR SELECT 1", "SET STATEMENT a=(SELECT 1 FOR UPDATE) FOR SELECT 1",
+	{"SET STATEMENT of the listed variables FOR a statement that changes no data: that statement's class", engine.EffectRead, []string{
+		"SET STATEMENT max_statement_time = 1 FOR SELECT 1",
+		"SET STATEMENT max_statement_time = 1.5, lock_wait_timeout = 5, innodb_lock_wait_timeout = 2 FOR SELECT * FROM t",
+		"SET STATEMENT optimizer_switch = 'index_merge=off', join_cache_level = 2 FOR SELECT * FROM t",
+		"SET STATEMENT sort_buffer_size = 262144, tmp_table_size = DEFAULT FOR SELECT * FROM t ORDER BY a",
+		"set statement Join_Buffer_Size = 262144 for set statement optimizer_search_depth = 0 for select 1",
+	}},
+	{"SET STATEMENT of the listed variables FOR a change of structure", engine.EffectStructure, []string{
+		"SET STATEMENT lock_wait_timeout = 1 FOR ALTER TABLE t ADD c int",
+		"SET STATEMENT max_statement_time = 10 FOR GRANT SELECT ON d.t TO u",
 	}},
 	{"a query that takes a sequence's value", engine.EffectWrite, []string{
-		"SELECT NEXTVAL(s)", "SELECT NEXT VALUE FOR s", "SELECT SETVAL(s, 1)", "SELECT GET_LOCK('a', 1), NEXTVAL(s)",
+		"SELECT NEXT VALUE FOR s", "SELECT GET_LOCK('a', 1), NEXTVAL(s)",
+	}},
+	// The acting list (classify.go), one name per example: TestActingList
+	// holds the list and these forms to each other.
+	{"acting functions: a sequence's value", engine.EffectWrite, []string{"SELECT NEXTVAL(s)", "SELECT SETVAL(s, 1)"}},
+	{"acting functions: named locks and the session's last id", engine.EffectSession, []string{
+		"SELECT GET_LOCK('a', 1)", "SELECT RELEASE_LOCK('a')", "SELECT RELEASE_ALL_LOCKS()", "SELECT LAST_INSERT_ID(5)",
 	}},
 }
 
@@ -162,18 +178,54 @@ var asking = []form{
 		"SELECT * FROM t INTO OUTFILE '/tmp/x'", "SELECT * INTO DUMPFILE '/tmp/x' FROM t",
 		// The second review's M3 (MySQL; MariaDB refuses it).
 		"SELECT 1 UNION (SELECT 2 INTO OUTFILE '/tmp/x')",
-		"SELECT 1 /*! , (DELETE FROM t) */", "SELECT SPIDER_DIRECT_SQL('x', '', '')", "SELECT group_replication_set_as_primary('x')",
-		"SELECT delete FROM t", "(SELECT 1)",
+		"SELECT 1 /*! , (DELETE FROM t) */",
+		// A word that opens a statement which changes data, used as a name
+		// without quotes, asks: LOAD (LOAD DATA, LOAD XML), CALL, DO.
+		"SELECT delete FROM t", "SELECT load FROM t", "SELECT a FROM t WHERE call = 1", "(SELECT 1)",
 	}},
-	{"EXPLAIN that runs, ANALYZE of a statement", engine.EffectUnknown, []string{
+	{"acting functions: plugins that run statements on other servers or change the server's state", engine.EffectUnknown, []string{
+		"SELECT SPIDER_DIRECT_SQL('x', '', '')", "SELECT spider_bg_direct_sql('x', '', '')", "SELECT SPIDER_COPY_TABLES('t', '0', '1')",
+		"SELECT LOAD_REWRITE_RULES()", "SELECT spider_flush_table_mon_cache()",
+		// L4 of the third review: Mroonga's functions, by their prefix (not
+		// run: the lab has no Mroonga).
+		"SELECT mroonga_command('table_create t')", "SELECT group_replication_set_as_primary('x')",
+		"SELECT asynchronous_connection_failover_add_source('c', 'h', 3306, '', 50)", "SELECT audit_log_filter_flush()",
+		"SELECT keyring_key_remove('k', 'u')", "SELECT version_tokens_set('a=1')", "SELECT mysql_firewall_flush_status()",
+		"SELECT firewall_group_enlist('g', 'u')", "SELECT set_firewall_mode('u', 'OFF')", "SELECT masking_dictionary_remove('d')",
+		"SELECT gen_dictionary_drop('d')", "SELECT service_get_write_locks('n', 'l', 1)", "SELECT service_release_locks('n')",
+	}},
+	{"EXPLAIN that runs, ANALYZE of a statement, EXPLAIN forms not listed (L1 of the third review)", engine.EffectUnknown, []string{
 		"EXPLAIN ANALYZE SELECT 1", "EXPLAIN DELETE FROM t", "ANALYZE DELETE FROM t", "ANALYZE SELECT 1",
+		"EXPLAIN FORMAT=JSON ANALYZE SELECT 1", "DESCRIBE ANALYZE SELECT 1", "EXPLAIN /*! ANALYZE */ SELECT 1",
+		"EXPLAIN FORMAT=JSON INTO @x SELECT 1", "EXPLAIN SELECT * FROM t INTO OUTFILE '/tmp/x'", "EXPLAIN (SELECT 1)",
+		"EXPLAIN UPDATE t SET a = 1 WHERE id = 1", "EXPLAIN FORMAT=(1) SELECT 1", "EXPLAIN t c d", "EXPLAIN DELETE",
 	}},
 	{"an INSERT or REPLACE that runs another changing statement", engine.EffectUnknown, []string{
 		"INSERT INTO t SELECT * FROM u WHERE a IN (SELECT 1) RETURNING (DELETE)", "REPLACE INTO t VALUES (1) ; DELETE FROM t",
 	}},
 	{"SET STATEMENT ... FOR a statement that changes data", engine.EffectUnknown, []string{
-		"SET STATEMENT max_statement_time = 1 FOR DELETE FROM t", "SET STATEMENT a=1 FOR SET STATEMENT b=2 FOR DELETE FROM t",
-		"SET STATEMENT a=1 FOR UPDATE t SET a = 1 WHERE id = 1", "SET STATEMENT a=1",
+		"SET STATEMENT max_statement_time = 1 FOR DELETE FROM t",
+		"SET STATEMENT max_statement_time = 1 FOR SET STATEMENT lock_wait_timeout = 2 FOR DELETE FROM t",
+		"SET STATEMENT max_statement_time = 1 FOR UPDATE t SET a = 1 WHERE id = 1", "SET STATEMENT max_statement_time = 1",
+		"SET STATEMENT max_statement_time = 1 FOR LOAD DATA INFILE 'x' INTO TABLE t",
+	}},
+	{"H2 of the third review: SET STATEMENT of a variable that is not listed, or of a value that is not plain", engine.EffectUnknown, []string{
+		"SET STATEMENT sql_mode='' FOR GRANT SELECT ON d.t TO newuser@'%'", "SET STATEMENT sql_mode = 'ANSI_QUOTES' FOR SELECT 1",
+		"SET STATEMENT a=(SELECT 1 FOR UPDATE) FOR SELECT 1", "SET STATEMENT a=1 FOR SELECT 1",
+		"SET STATEMENT character_set_client = latin1 FOR SELECT 1", "SET STATEMENT default_storage_engine = BLACKHOLE FOR CREATE TABLE t (a int)",
+		"SET STATEMENT foreign_key_checks = 0 FOR ALTER TABLE t ADD c int", "SET STATEMENT unique_checks = 0 FOR SELECT 1",
+		"SET STATEMENT sql_log_bin = 0 FOR SELECT 1", "SET STATEMENT autocommit = 0 FOR SELECT 1",
+		"SET STATEMENT max_statement_time = @x FOR SELECT 1", "SET STATEMENT max_statement_time = 1 + 1 FOR SELECT 1",
+		"SET STATEMENT max_statement_time = f() FOR SELECT 1", "SET STATEMENT max_statement_time = (1) FOR SELECT 1",
+		"SET STATEMENT @@max_statement_time = 1 FOR SELECT 1", "SET STATEMENT max_statement_time 1 FOR SELECT 1",
+		"SET STATEMENT max_statement_time = 1, sql_mode = '' FOR SELECT 1", "SET STATEMENT max_statement_time = 1 sql_mode FOR SELECT 1",
+		"SET STATEMENT max_statement_time = 1 FOR", "SET STATEMENT max_statement_time = - x FOR SELECT 1",
+	}},
+	{"GRANT and REVOKE on the server's own databases", engine.EffectUnknown, []string{
+		"GRANT SELECT ON mysql.user TO u", "GRANT ALL ON `mysql`.* TO u", "REVOKE SELECT ON MySQL.user FROM u",
+		"GRANT SELECT ON TABLE mysql.db TO u", "GRANT UPDATE ON performance_schema.setup_instruments TO u",
+		"GRANT EXECUTE ON sys.* TO u", "GRANT EXECUTE ON PROCEDURE sys.ps_setup_enable_instrument TO u",
+		"GRANT INSERT ON `mysql`.`global_priv` TO u",
 	}},
 	{"PREPARE, EXECUTE, CALL, DO, LOAD, LOCK and the server's own statements", engine.EffectUnknown, []string{
 		"PREPARE s FROM 'DROP TABLE t'", "PREPARE s FROM @q", "EXECUTE s", "CALL p()", "DO SLEEP(1)",
@@ -299,6 +351,118 @@ func TestExecutedCommentsReadAsTheServer(t *testing.T) {
 		}
 		if got := strings.Join(parts, " "); got != want {
 			t.Errorf("%q reads as %q, want %q", text, got, want)
+		}
+	}
+}
+
+// TestUnderLatin1EverythingAsks: the third review's C1. Under latin1 the server
+// reads the byte 0xA0 as white space, so the second byte of U+0120 (C4 A0) ends
+// a name that this file reads whole; every text is unknown under a character
+// set other than utf8mb4 and utf8mb3, the harmless ones too. Under utf8mb4 the
+// same texts keep their class (the server reads U+0120 as part of the name).
+func TestUnderLatin1EverythingAsks(t *testing.T) {
+	latin1 := modeOf("IGNORE_BAD_TABLE_OPTIONS,NO_AUTO_CREATE_USER").withCharset("latin1")
+	utf8 := modeOf("IGNORE_BAD_TABLE_OPTIONS,NO_AUTO_CREATE_USER").withCharset("utf8mb4")
+	for text, underUTF8 := range map[string]engine.Effect{
+		"ALTER TABLE t COMMENT='x' o=xĠENGINE=BLACKHOLE":  engine.EffectStructure,
+		"SELECT 1 xĠINTO OUTFILE '/tmp/x'":                engine.EffectRead,
+		"GRANT SELECT ON db.t TO userĠIDENTIFIED BY 'pw'": engine.EffectStructure,
+		"SELECT 1":                                           engine.EffectRead,
+		"SET NAMES utf8mb4":                                  engine.EffectSession,
+		"UPDATE t SET a = 1 WHERE id = 1":                    engine.EffectWrite,
+		"DELETE FROM t WHERE xĠ= 1":                          engine.EffectWrite,
+		"SELECT * FROM t WHERE a = 'Ġ'":                      engine.EffectRead,
+		"INSERT INTO t VALUES (1)":                           engine.EffectWrite,
+		"CREATE TABLE t (a int) COMMENT 'é' ENGINE = InnoDB": engine.EffectStructure,
+	} {
+		if got := effectOf(text, latin1); got != engine.EffectUnknown {
+			t.Errorf("under latin1 %q is %d, want unknown", text, got)
+		}
+		if got := effectOf(text, utf8); got != underUTF8 {
+			t.Errorf("under utf8mb4 %q is %d, want %d", text, got, underUTF8)
+		}
+	}
+}
+
+// TestGrantInTheServersOwnDatabase: a GRANT or REVOKE on an object named without
+// its database reaches the connection's default database; where that is one of
+// the server's own, it asks.
+func TestGrantInTheServersOwnDatabase(t *testing.T) {
+	for _, db := range []string{"mysql", "MySQL", "performance_schema", "sys"} {
+		m := grantMode.inDatabase(db)
+		for _, text := range []string{"GRANT SELECT ON * TO u", "GRANT SELECT ON user TO u", "REVOKE SELECT ON `user` FROM u",
+			"GRANT EXECUTE ON PROCEDURE ps_setup_enable_instrument TO u"} {
+			if got := effectOf(text, m); got != engine.EffectUnknown {
+				t.Errorf("in %s %q is %d", db, text, got)
+			}
+		}
+		if got := effectOf("GRANT SELECT ON d.t TO u", m); got != engine.EffectStructure {
+			t.Errorf("in %s a grant on d.t is %d", db, got)
+		}
+	}
+	m := grantMode.inDatabase("d")
+	if got := effectOf("GRANT SELECT ON * TO u", m); got != engine.EffectStructure {
+		t.Errorf("in d a grant on * is %d", got)
+	}
+}
+
+// TestActingList holds the list of acting functions (classify.go) and the
+// specification tables to each other: every name and prefix of the list is
+// called in an example of a form of its class, and every example of a form
+// named "acting functions" calls a function of the list with the form's class.
+// Removing an entry from the list, or adding an example the list does not
+// cover, fails here.
+func TestActingList(t *testing.T) {
+	type example struct {
+		text  string
+		class engine.Effect
+	}
+	var all []example
+	for _, f := range append(append([]form{}, recognised...), asking...) {
+		for _, text := range f.examples {
+			all = append(all, example{text, f.class})
+			if !strings.HasPrefix(f.form, "acting functions") {
+				continue
+			}
+			tokens := whole(text, grantMode)
+			var names []string
+			for i := range tokens {
+				if name := callName(tokens, i); name != "" {
+					names = append(names, name)
+				}
+			}
+			if len(names) != 1 {
+				t.Errorf("%s: %q calls %v; an example of the acting list calls one function", f.form, text, names)
+				continue
+			}
+			if e, ok := actingCall(names[0]); !ok || e != f.class {
+				t.Errorf("%s: %q calls %s, which the list has as %d (listed %v), want %d", f.form, text, names[0], e, ok, f.class)
+			}
+		}
+	}
+	calledIn := func(name string, class engine.Effect, prefix bool) bool {
+		for _, ex := range all {
+			if ex.class != class {
+				continue
+			}
+			tokens := whole(ex.text, grantMode)
+			for i := range tokens {
+				called := callName(tokens, i)
+				if called == name || (prefix && strings.HasPrefix(called, name)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for name, class := range acting {
+		if !calledIn(name, class, false) {
+			t.Errorf("the acting list's %s (%d) is called in no example of its class", name, class)
+		}
+	}
+	for _, prefix := range actingPrefixes {
+		if !calledIn(prefix, engine.EffectUnknown, true) {
+			t.Errorf("the acting prefix %s is called in no example that asks", prefix)
 		}
 	}
 }

@@ -108,6 +108,13 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// and so does one ended by max_statement_time (checked in the lab).
 		Sleep: func(seconds int) string { return fmt.Sprintf("SELECT SLEEP(%d)", seconds) },
 		Rows:  func(n int) string { return fmt.Sprintf("SELECT seq FROM seq_1_to_%d", n) },
+		// The engine takes a table comment of at most 2048 characters and a
+		// column comment of at most 1024 ("CREATE TABLE", MariaDB).
+		LongTexts: func(n int) []string {
+			return []string{"DROP TABLE IF EXISTS long_texts", fmt.Sprintf(
+				"CREATE TABLE long_texts (c TEXT DEFAULT '%s' COMMENT '%s') COMMENT '%s'",
+				strings.Repeat("x", n), strings.Repeat("x", min(n, 1024)), strings.Repeat("x", min(n, 2048)))}
+		},
 	}
 }
 

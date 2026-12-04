@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -53,19 +54,23 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if errors.As(err, &own) {
 		return own
 	}
+	var large *pgproto3.ExceededMaxBodyLenErr
+	if errors.As(err, &large) {
+		return errRowTooLarge
+	}
 	out := &engine.Error{Code: engine.CodeEngine, Position: -1}
 
 	var pgErr *pgconn.PgError
 	isPg := errors.As(err, &pgErr)
 	if isPg {
 		out.Code = codeOfState(pgErr.Code)
-		out.Message = pgErr.Message
+		out.Message = bound(pgErr.Message)
 		out.State = pgErr.Code
 		if pgErr.Position > 0 {
 			out.Position = int(pgErr.Position) - 1
 		}
 	} else {
-		out.Message = s.scrub(err.Error())
+		out.Message = bound(s.scrub(err.Error()))
 	}
 
 	switch {

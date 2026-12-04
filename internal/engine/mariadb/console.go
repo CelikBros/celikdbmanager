@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,17 +35,14 @@ type console struct {
 
 	mu sync.Mutex
 	id uint64
-	// mode is how the connection reads a text, as last seen: its sql_mode
-	// and its character set. Split reads by it; Run reads both again
-	// before every statement.
+	// mode is how the connection reads a text, as last seen: its sql_mode,
+	// its character set and its default database. Split reads by it; Run
+	// reads them again before every statement.
 	mode    mode
 	inTx    bool
 	closed  bool
 	broken  bool
 	current *outcome
-	// serverLimit is the engine's own time limit last set on the
-	// connection; zero is none.
-	serverLimit time.Duration
 }
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
@@ -126,16 +124,17 @@ func (c *console) InTransaction() bool {
 // survives it: a SELECT that reads no table does not clear it (checked on the
 // lab's 11.8).
 func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
-	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, @@in_transaction"
+	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@in_transaction"
 	if !c.s.mariadb {
-		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, @@autocommit"
+		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@autocommit"
 	}
 	var (
 		affected, warnings, flag int64
 		sqlMode, charset         string
+		database                 sql.NullString
 	)
 	read := func() error {
-		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &flag)
+		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag)
 		return err
 	}
 	err := read()
@@ -174,7 +173,7 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 		}
 	}
 	c.mu.Lock()
-	c.mode = modeOf(sqlMode).withCharset(charset)
+	c.mode = modeOf(sqlMode).withCharset(charset).inDatabase(database.String)
 	if c.s.mariadb {
 		c.inTx = flag != 0
 	} else {
@@ -241,23 +240,51 @@ func (c *console) account(effect engine.Effect, text string, autocommitOff bool)
 	return c.inTx || autocommitOff || effect == engine.EffectTransaction || effect == engine.EffectUnknown
 }
 
-// reading asks the server how the connection reads a text now: its sql_mode
-// and its character set ("Server System Variables": sql_mode,
-// character_set_client). It is one round trip before every statement.
-func (c *console) reading(ctx context.Context) (mode, error) {
-	var sqlMode, charset string
-	if _, err := c.p.one(ctx, "SELECT @@sql_mode, @@character_set_client", nil, &sqlMode, &charset); err != nil {
-		return mode{}, c.s.wrap(ctx, err)
+// reading asks the server how the connection reads a text now: its sql_mode,
+// its character set and its default database ("Server System Variables":
+// sql_mode, character_set_client; "DATABASE"), and the engine's own time limit
+// as the connection has it now (max_statement_time, MariaDB, in seconds;
+// max_execution_time, MySQL, in milliseconds). It is one round trip before
+// every statement.
+func (c *console) reading(ctx context.Context) (mode, string, error) {
+	query := "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_statement_time"
+	if !c.s.mariadb {
+		query = "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_execution_time"
 	}
-	m := modeOf(sqlMode).withCharset(charset)
+	var (
+		sqlMode, charset, limit string
+		database                sql.NullString
+	)
+	if _, err := c.p.one(ctx, query, nil, &sqlMode, &charset, &database, &limit); err != nil {
+		return mode{}, "", c.s.wrap(ctx, err)
+	}
+	m := modeOf(sqlMode).withCharset(charset).inDatabase(database.String)
 	c.mu.Lock()
 	c.mode = m
 	c.mu.Unlock()
-	return m, nil
+	return m, limit, nil
+}
+
+// serverLimit returns the statement that sets the engine's own time limit to
+// want, or "" when the connection has that limit already. MariaDB's
+// max_statement_time is in seconds with a fraction and ends any statement;
+// MySQL's max_execution_time is in milliseconds and ends SELECT only ("Server
+// System Variables", both manuals). Zero is no limit.
+func (c *console) serverLimit(want time.Duration, now string) string {
+	if c.s.mariadb {
+		if have, err := strconv.ParseFloat(now, 64); err == nil && math.Abs(have-want.Seconds()) < 0.0005 {
+			return ""
+		}
+		return "SET SESSION max_statement_time = " + strconv.FormatFloat(want.Seconds(), 'f', 3, 64)
+	}
+	if have, err := strconv.ParseInt(now, 10, 64); err == nil && have == want.Milliseconds() {
+		return ""
+	}
+	return "SET SESSION max_execution_time = " + strconv.FormatInt(want.Milliseconds(), 10)
 }
 
 func rejected(format string, args ...any) error {
-	return &engine.Error{Code: engine.CodeStatement, Message: fmt.Sprintf(format, args...), Position: -1}
+	return &engine.Error{Code: engine.CodeStatement, Message: bound(fmt.Sprintf(format, args...)), Position: -1}
 }
 
 // effectNames name the classes in the driver's messages.
@@ -284,12 +311,12 @@ func check(stmt engine.Statement, m mode) error {
 	if len(tokens) == 0 || tokens[0].start != 0 || tokens[len(tokens)-1].end != len(stmt.Text) {
 		return rejected("nothing was run: under the connection's present settings the text does not read as " +
 			"one statement from its first character to its last. If a setting that changes how SQL text is read " +
-			"(sql_mode, the character set) was changed after the script was checked, run the rest of the script again")
+			"(sql_mode, the character set, the default database) was changed after the script was checked, run the rest of the script again")
 	}
 	if e := classifyText(stmt.Text, tokens, m); e != stmt.Effect {
 		return rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
 			"not as %s as it was checked. A setting that changes how SQL text is read (sql_mode, the character "+
-			"set) was changed after the script was checked; run the rest of the script again",
+			"set, the default database) was changed after the script was checked; run the rest of the script again",
 			effectNames[e], effectNames[stmt.Effect])
 	}
 	return nil
@@ -310,7 +337,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// The statement is read again under the connection's settings of this
 	// moment: a statement before it in the same script may have changed
 	// sql_mode or the character set after the script was split.
-	m, err := c.reading(ctx)
+	m, limit, err := c.reading(ctx)
 	if err == nil {
 		err = check(stmt, m)
 	}
@@ -322,27 +349,25 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 
 	// The engine's own time limit stands behind the tool's, a little later,
 	// for the case that the tool cannot reach the server to stop the
-	// statement. MariaDB's max_statement_time is in seconds and ends any
-	// statement; MySQL's max_execution_time is in milliseconds and ends
-	// SELECT only. It is a setting of the connection, not of the
-	// transaction, so it may be set inside one. A value the person set
-	// themselves is replaced before their next statement.
+	// statement. It is a setting of the connection, not of the transaction,
+	// so it may be set inside one. The value the connection has is read with
+	// the settings above, right before the statement, and set again when it
+	// differs: a value the person set themselves (SET max_statement_time =
+	// 0) is replaced before their next statement (the third review's L3: the
+	// driver had remembered what it set last and did not see the person's
+	// change). A SET STATEMENT max_statement_time = ... FOR the person writes
+	// holds for that one statement; the tool's own limit still stops it.
 	want := time.Duration(0)
 	if limits.Timeout > 0 {
 		want = limits.Timeout + 2*time.Second
 	}
-	if want != c.serverLimit {
-		set := "SET SESSION max_statement_time = " + strconv.FormatFloat(want.Seconds(), 'f', 3, 64)
-		if !c.s.mariadb {
-			set = "SET SESSION max_execution_time = " + strconv.FormatInt(want.Milliseconds(), 10)
-		}
+	if set := c.serverLimit(want, limit); set != "" {
 		if err := c.p.each(ctx, set, nil, ignoreRows); err != nil {
 			err = c.s.wrap(ctx, err)
 			cancel()
 			c.run.Unlock()
 			return nil, err
 		}
-		c.serverLimit = want
 	}
 
 	o := &outcome{c: c, ctx: ctx, cancel: cancel, limits: limits, stmt: stmt, affected: -1}
@@ -446,6 +471,12 @@ func (o *outcome) finish(err error) error {
 	}
 	o.done = true
 	if o.rows != nil {
+		for {
+			drain(o.rows, o.c.p.meter)
+			if !o.rows.NextResultSet() {
+				break
+			}
+		}
 		if cerr := o.rows.Close(); err == nil {
 			err = cerr
 		}
@@ -462,7 +493,7 @@ func (o *outcome) finish(err error) error {
 		err = o.ctx.Err()
 	}
 	if err != nil {
-		err = o.c.s.wrap(o.ctx, err)
+		err = o.c.p.wrap(o.ctx, err)
 	}
 	o.g.end()
 	o.cancel()
@@ -513,6 +544,7 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 			}
 			return o.Next(context.Background())
 		}
+		drain(o.rows, o.c.p.meter)
 		if !o.rows.NextResultSet() {
 			if err := o.finish(nil); err != nil {
 				return engine.Result{}, err
@@ -601,10 +633,11 @@ func (r *consoleRows) Next(context.Context) bool {
 	if !o.rows.Next() {
 		r.closed = true
 		if err := o.rows.Err(); err != nil && !(o.stopped && isNumber(err, errQueryInterrupted)) {
-			r.err = o.c.s.wrap(o.ctx, err)
+			r.err = o.c.p.wrap(o.ctx, err)
 		}
 		return false
 	}
+	o.c.p.meter.reset()
 	if r.count == r.maxRows {
 		r.cut()
 		return false
@@ -616,7 +649,7 @@ func (r *consoleRows) Next(context.Context) bool {
 		targets[i] = &raw[i]
 	}
 	if err := o.rows.Scan(targets...); err != nil {
-		r.err = o.c.s.wrap(o.ctx, err)
+		r.err = o.c.p.wrap(o.ctx, err)
 		return false
 	}
 	r.current = make([]engine.Value, len(raw))
@@ -686,9 +719,10 @@ func (r *consoleRows) Close() error {
 		// Whether rows the caller did not read were there is learnt from
 		// one more row.
 		if r.o.rows.Next() {
+			r.o.c.p.meter.reset()
 			r.cut()
 		} else if err := r.o.rows.Err(); err != nil && !(r.o.stopped && isNumber(err, errQueryInterrupted)) {
-			r.err = r.o.c.s.wrap(r.o.ctx, err)
+			r.err = r.o.c.p.wrap(r.o.ctx, err)
 		}
 	}
 	r.closed = true

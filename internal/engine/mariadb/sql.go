@@ -66,11 +66,8 @@ import (
 //
 // Under the ORACLE and MSSQL modes (MariaDB), DB2, MAXDB and POSTGRESQL, under
 // a mode this file does not know, and when the connection reads its text in a
-// character set other than utf8mb4, utf8mb3, ascii or latin1, every statement is
-// classed unknown. In a multi-byte character set such as gbk, big5, sjis,
-// cp932 or gb18030 the second byte of a character may be a backslash, so the
-// UTF-8 text the tool sends is read differently from here ("Supported
-// Character Sets and Collations").
+// character set other than utf8mb4, utf8mb3 (and its old name utf8), every
+// statement is classed unknown (withCharset).
 
 // mode is what the connection's settings change about reading a statement.
 type mode struct {
@@ -85,6 +82,33 @@ type mode struct {
 	// password ("SQL_MODE"; checked on the lab's MariaDB 11.8 with an empty
 	// sql_mode: the account was made with an empty authentication string).
 	noAutoCreate bool
+	// systemDB: the connection's default database is one of the server's
+	// own (systemDatabase), so a GRANT or REVOKE on an unqualified object
+	// reaches it.
+	systemDB bool
+}
+
+// systemDatabase reports whether a database is one of the server's own, whose
+// tables hold the accounts and rights (mysql), the server's instrumentation and
+// its switches (performance_schema, whose setup tables any holder of UPDATE may
+// change for every session), and routines that change those switches (sys):
+// "The mysql Database Tables", "Performance Schema", "Sys Schema" (MariaDB);
+// "The mysql System Schema", "MySQL Performance Schema", "MySQL sys Schema"
+// (MySQL). Rights on them administer the server; a GRANT or REVOKE on them
+// asks. Names of databases compare with case here, which may only ask more
+// often (lower_case_table_names).
+func systemDatabase(name string) bool {
+	switch strings.ToLower(name) {
+	case "mysql", "performance_schema", "sys":
+		return true
+	}
+	return false
+}
+
+// inDatabase narrows a mode by the connection's default database, DATABASE().
+func (m mode) inDatabase(name string) mode {
+	m.systemDB = systemDatabase(name)
+	return m
 }
 
 // knownModes are the names @@sql_mode may hold whose effect on reading a text
@@ -131,10 +155,49 @@ func modeOf(sqlMode string) mode {
 	return m
 }
 
-// withCharset narrows a mode by the connection's @@character_set_client.
+// withCharset narrows a mode by the connection's @@character_set_client. Only a
+// character set whose reading this file has been proven to share stays
+// readable: utf8mb4, and utf8mb3 with its old name utf8. Under any other one,
+// latin1 and ascii included, every statement is unknown; the person can still
+// run anything after confirming.
+//
+// The server cuts a text into words by the character set the client says it
+// writes in, character_set_client: the lexer (sql/sql_lex.cc, Lex_input_stream)
+// reads by thd->charset(), which is that variable ("Setting Character Sets and
+// Collations", "character_set_client"). In a single-byte character set the
+// server takes some bytes from 0x80 up as white space; this file takes every
+// such byte as part of a name (isWordStart). The third review of 4 December
+// 2026 (its C1) found that under latin1 the server reads the byte 0xA0 as white
+// space, so that the second byte of a UTF-8 character such as U+0120 (C4 A0)
+// ended a name: ALTER TABLE t COMMENT='x' o=xĠENGINE=BLACKHOLE emptied a table,
+// SELECT 1 xĠINTO OUTFILE wrote a file and GRANT ... TO userĠIDENTIFIED BY made
+// an account, each read here as one name. In a multi-byte character set such as
+// gbk, big5, sjis, cp932 or gb18030 the second byte of a character may be a
+// backslash or a quote, with the same effect ("Supported Character Sets and
+// Collations").
+//
+// character_set_connection and collation_connection do not change how a text
+// is cut: the server converts string literals to them after reading. An
+// introducer (_latin1'...') names the character set of one literal, which is
+// still read by character_set_client and converted afterwards ("Character Set
+// Introducers"): _big5'é' AS a, 'b' AS q, which big5 would read as two
+// columns (A9 5C is one big5 character), is refused, the backslash escaping
+// the quote as under utf8mb4.
+//
+// Probed on the lab's MariaDB 11.8 on 4 December 2026 (TestOnlyUTF8IsRead,
+// review3_test.go). The bytes 80 to FF that a character set of one byte reads
+// as white space: A0 under dec8, latin1, latin2, hebrew, greek, cp1250,
+// latin5, armscii8, latin7 and geostd8; FF under cp866, keybcs2 and cp852;
+// none under the others. Every character from U+0080 to U+FFFF but the
+// surrogates (63,360) in a name, x<c>y: under utf8mb4, under utf8mb3, and
+// under utf8mb4 with latin1 as the connection's character set, the server
+// names the column with the whole name, as this file reads it, and none of
+// them stands for white space ('z'<c>AS q never names a column q); four
+// characters beyond U+FFFF (U+10000, U+1F600, U+10FFFD, U+E0001) are refused
+// in a name ("Identifier Names": U+0080 to U+FFFF only), which runs nothing.
 func (m mode) withCharset(charset string) mode {
 	switch strings.ToLower(charset) {
-	case "utf8mb4", "utf8mb3", "utf8", "ascii", "latin1":
+	case "utf8mb4", "utf8mb3", "utf8":
 	default:
 		m.opaque = true
 	}
@@ -170,6 +233,9 @@ type token struct {
 	opener bool
 }
 
+// isWordStart takes every byte from 0x80 up as part of a name: so the server
+// reads a UTF-8 text under utf8mb4 and utf8mb3, the only character sets under
+// which a statement is classed (withCharset).
 func isWordStart(c byte) bool {
 	return c == '_' || c == '$' || c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }

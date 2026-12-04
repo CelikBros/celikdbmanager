@@ -96,6 +96,11 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Prepare:     prepare,
 		Sleep:       func(seconds int) string { return fmt.Sprintf("SELECT pg_sleep(%d)", seconds) },
 		Rows:        func(n int) string { return fmt.Sprintf("SELECT generate_series(1, %d)", n) },
+		LongTexts: func(n int) []string {
+			x := strings.Repeat("x", n)
+			return []string{"DROP TABLE IF EXISTS long_texts", "CREATE TABLE long_texts (c text DEFAULT '" + x + "')",
+				"COMMENT ON TABLE long_texts IS '" + x + "'", "COMMENT ON COLUMN long_texts.c IS '" + x + "'"}
+		},
 	}
 }
 
