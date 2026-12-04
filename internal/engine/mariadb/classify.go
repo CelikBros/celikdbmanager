@@ -360,6 +360,24 @@ func head(v view) headOf {
 	}
 }
 
+// sqlSecurity reports whether a statement holds SQL SECURITY. In an ALTER it
+// asks, with either value and for every kind that takes it (ALTER VIEW,
+// ALTER FUNCTION, ALTER PROCEDURE: "ALTER VIEW", "ALTER FUNCTION", "ALTER
+// PROCEDURE"): it changes whose rights an existing view or routine runs with
+// for everyone who uses it (the seventh review's finding 5: after ALTER
+// PROCEDURE p SQL SECURITY DEFINER an account refused the SELECT the
+// procedure makes read the value through it; checked on the lab's 11.8,
+// TestSQLSecurityOfAnExistingRoutineAsks). A CREATE that writes it keeps its
+// class (head): DEFINER is the engine's default for a new definition.
+func sqlSecurity(v view) bool {
+	for i := range v {
+		if v.word(i) == "SQL" && v.word(i+1) == "SECURITY" {
+			return true
+		}
+	}
+	return false
+}
+
 // changing are the words that open a statement which changes data or runs
 // another statement.
 var changing = map[string]bool{
@@ -641,6 +659,15 @@ func show(v view) engine.Effect {
 //     stored), skip_replication (the session's changes are marked to be
 //     skipped by replicas), log_slow_query (the session's slow statements
 //     leave the slow log).
+//   - history: system_versioning_insert_history lets an INSERT write the
+//     ROW_START and ROW_END of a system-versioned table, so that rows the
+//     table's history never held appear in it (the seventh review's finding
+//     8, checked on the lab's 11.8 with an account without rights,
+//     TestInsertHistoryAsks: "System-Versioned Tables", "Loading Existing
+//     History"). timestamp, which sets the session's clock, is not held:
+//     any account may set it while secure_timestamp is NO, the default
+//     ("Server System Variables": "NO - historical behavior, anyone can
+//     modify session timestamp"), as on the lab.
 //   - later statements: default_storage_engine (with its old name
 //     storage_engine) and default_tmp_storage_engine choose the engine of a
 //     table made without ENGINE, BLACKHOLE among them, which keeps no row;
@@ -655,6 +682,7 @@ var laterVariables = []string{
 	"PSEUDO_THREAD_ID", "SERVER_ID", "SQL_LOG_BIN", "SQL_LOG_OFF", "WSREP_ON",
 	"FOREIGN_KEY_CHECKS", "UNIQUE_CHECKS", "CHECK_CONSTRAINT_CHECKS", "SKIP_REPLICATION", "LOG_SLOW_QUERY",
 	"DEFAULT_STORAGE_ENGINE", "STORAGE_ENGINE", "DEFAULT_TMP_STORAGE_ENGINE", "COMPLETION_TYPE",
+	"SYSTEM_VERSIONING_INSERT_HISTORY",
 }
 
 // names reports whether the statement holds one of the names, as a word or
@@ -927,7 +955,7 @@ func create(v view, semicolons bool) engine.Effect {
 
 func alter(v view) engine.Effect {
 	h := head(v)
-	if h.kind < 0 || h.definer {
+	if h.kind < 0 || h.definer || sqlSecurity(v) {
 		return engine.EffectUnknown
 	}
 	switch v.word(h.kind) {

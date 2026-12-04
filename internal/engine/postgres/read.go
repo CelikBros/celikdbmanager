@@ -27,9 +27,98 @@ func likeEscape(text string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(text)
 }
 
+// textOf is the text of a column's value as the server itself writes it: the
+// output function of the column's type, as a console's result shows it.
+//
+// format's %s converts its argument with the output function of the
+// argument's type (text_format and text_format_string_conversion,
+// src/backend/utils/adt/varlena.c, PostgreSQL 17: getTypeOutputInfo, then
+// OutputFunctionCall), never through pg_cast. A cast to text is looked up in
+// pg_cast by its types ("CREATE CAST": the owner of a type may make a cast
+// from it to text, in any context, with a function of their own), whatever
+// the search path, and the server's own casts to text write some values
+// otherwise than their output does: char(n) without its trailing blanks, inet
+// with its netmask, boolean as true and false ("Type Conversion", "Data Type
+// Formatting Functions"; the seventh review's findings 1 and 9). The output
+// function comes from pg_type.typoutput, which only a superuser can set: a
+// type a role that is not a superuser may make (composite, enum, range,
+// domain, an array of one) is written by the server's own record_out,
+// enum_out, range_out, array_out and its base type's output, each calling
+// the output of the types inside it. A value of text and varchar is its own
+// text (textout, varcharout), and is taken as it is, so that its length is
+// read without copying it. format is resolved in pg_catalog: the search path
+// of the session's pool names nothing else a database user can write to
+// (ownSearchPath).
+func textOf(rel relation, column string) string {
+	col := quote(column)
+	switch rel.types[column].oid {
+	case 25, 1043: // text, varchar ("pg_type", src/include/catalog/pg_type.dat)
+		return col
+	}
+	return "format('%s', " + col + ")"
+}
+
+// nullOf is true where a column's value is NULL. num_nulls counts the
+// arguments that are NULL ("Comparison Functions"); unlike IS NULL it does
+// not look inside a composite value, which IS NULL calls NULL when every
+// field of it is ("Comparison Functions and Operators"), and it calls no
+// function of the value's type.
+func nullOf(column string) string {
+	return "num_nulls(" + quote(column) + ") = 1"
+}
+
+// errNoComparison refuses a comparison on a column of a type that is not
+// the server's own (compared).
+func errNoComparison(column string) error {
+	return &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: bound(fmt.Sprintf("the column %s is "+
+		"of a type a database user made; it is compared only by its text (contains, starts with) and by whether it is "+
+		"empty, so that reading it runs nothing of that user's", column))}
+}
+
+// compared writes a comparison of a column with a parameter, or refuses it.
+//
+// An operator is chosen by the types of both sides, among the operators the
+// search path shows (pg_catalog alone, ownSearchPath), but when no operator
+// takes the column's type exactly the server also looks at the casts the
+// column's type may be implicitly converted by ("Operator Type Resolution"),
+// and the owner of a type may make such casts with a function of their own;
+// and a parameter takes the column's type, whose input runs a domain's CHECK
+// (an array of a domain, a composite holding one). So a comparison is written
+// only where the server itself decides it:
+//   - a column of one of the server's own types: the operator of that type
+//     (OPERATOR(pg_catalog.op), "Operator Invocation"), the parameter read by
+//     the type's own input. A user cannot make a cast between two of the
+//     server's types ("CREATE CAST": the maker must own one of them), so a
+//     cast of theirs can only lead to a type of theirs, which no operator of
+//     pg_catalog takes but the polymorphic ones, which are matched by the
+//     type itself, never through a cast ("Polymorphic Types");
+//   - a domain over one of the server's own types: the column as its base
+//     type (a domain is always converted to its base without a cast:
+//     "Domain Types"; a cast from a domain is ignored, "CREATE CAST") and
+//     the parameter read as the base type, so the domain's CHECK does not run;
+//   - an enum: the enum's own comparison functions (enum_eq and the others,
+//     "Enum Support Functions"), which take any enum and nothing else, so no
+//     cast is looked for, and the parameter read by enum_in;
+//
+// anything else (a composite, a range, an array of a user's type, a type of
+// an extension) is refused (errNoComparison): its comparison would call the
+// comparisons of the types inside it, and its input their input functions.
+func compared(rel relation, column, op, param string) (string, error) {
+	ct := rel.types[column]
+	col := quote(column)
+	switch {
+	case ct.own:
+		return col + " OPERATOR(pg_catalog." + op + ") " + param, nil
+	case ct.kind == "d" && ct.baseOwn:
+		return "(" + col + ")::" + ct.baseName + " OPERATOR(pg_catalog." + op + ") " + param + "::" + ct.baseName, nil
+	case ct.kind == "e":
+		fn := map[string]string{"=": "enum_eq", "<>": "enum_ne", "<": "enum_lt", "<=": "enum_le", ">": "enum_gt", ">=": "enum_ge"}[op]
+		return "pg_catalog." + fn + "(" + col + ", " + param + ")", nil
+	}
+	return "", errNoComparison(column)
+}
+
 // where builds the conditions of a filter. Every value travels as a parameter.
-// A text parameter compared with a column takes the column's type on the
-// server, which is how a typed text finds a number or a date.
 func where(rel relation, filter []engine.Condition, args *[]any) (string, error) {
 	if len(filter) == 0 {
 		return "", nil
@@ -47,30 +136,37 @@ func where(rel relation, filter []engine.Condition, args *[]any) (string, error)
 		if !known[cond.Column] {
 			return "", notFound("there is no column %s", cond.Column)
 		}
-		col := quote(cond.Column)
+		op := map[engine.Operator]string{engine.OpEqual: "=", engine.OpNotEqual: "<>", engine.OpLess: "<",
+			engine.OpLessOrEqual: "<=", engine.OpGreater: ">", engine.OpGreaterOrEqual: ">="}[cond.Op]
 		switch cond.Op {
-		case engine.OpEqual:
-			parts = append(parts, col+" = "+param(cond.Value))
-		case engine.OpNotEqual:
-			parts = append(parts, col+" <> "+param(cond.Value))
-		case engine.OpLess:
-			parts = append(parts, col+" < "+param(cond.Value))
-		case engine.OpLessOrEqual:
-			parts = append(parts, col+" <= "+param(cond.Value))
-		case engine.OpGreater:
-			parts = append(parts, col+" > "+param(cond.Value))
-		case engine.OpGreaterOrEqual:
-			parts = append(parts, col+" >= "+param(cond.Value))
+		case engine.OpEqual, engine.OpNotEqual, engine.OpLess, engine.OpLessOrEqual, engine.OpGreater, engine.OpGreaterOrEqual:
+			part, err := compared(rel, cond.Column, op, param(cond.Value))
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, part)
 		case engine.OpContains:
 			// E'\\' is one backslash whatever the server's setting for
 			// backslashes in plain strings is.
-			parts = append(parts, col+"::text LIKE "+param("%"+likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
+			parts = append(parts, textOf(rel, cond.Column)+" LIKE "+param("%"+likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
 		case engine.OpStartsWith:
-			parts = append(parts, col+"::text LIKE "+param(likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
-		case engine.OpIsNull:
-			parts = append(parts, col+" IS NULL")
-		case engine.OpIsNotNull:
-			parts = append(parts, col+" IS NOT NULL")
+			parts = append(parts, textOf(rel, cond.Column)+" LIKE "+param(likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
+		case engine.OpIsNull, engine.OpIsNotNull:
+			// A composite whose every field is NULL IS NULL, yet the grid
+			// shows it, as the server writes it, "(,)" (nullOf); so a
+			// composite, or a domain over one (or over another domain), is
+			// empty where its value is NULL. Any other column keeps IS NULL,
+			// which an index can answer.
+			ct := rel.types[cond.Column]
+			isNull, notNull := quote(cond.Column)+" IS NULL", quote(cond.Column)+" IS NOT NULL"
+			if ct.baseKind == "c" || ct.baseKind == "d" {
+				isNull, notNull = nullOf(cond.Column), "NOT "+nullOf(cond.Column)
+			}
+			if cond.Op == engine.OpIsNull {
+				parts = append(parts, isNull)
+			} else {
+				parts = append(parts, notNull)
+			}
 		default:
 			return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
 		}
@@ -125,12 +221,17 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	for _, c := range columns {
 		col := quote(c.Name)
 		if c.Class == engine.ClassBinary {
+			// bytea, or a domain over it (classOf names only the server's
+			// own types), whose octet_length is pg_catalog's.
 			selects = append(selects, "NULL::bytea", "octet_length("+col+")::bigint", "false")
 		} else {
+			// The text the server writes for the value (textOf), its
+			// length where the value is not NULL (nullOf).
+			text := textOf(rel, c.Name)
 			selects = append(selects,
-				fmt.Sprintf("convert_to(left(%s::text, %d), %s)", col, maxCell, readEncoding),
-				"octet_length("+col+"::text)::bigint",
-				fmt.Sprintf("coalesce(char_length(%s::text) > %d, false)", col, maxCell))
+				fmt.Sprintf("convert_to(left(%s, %d), %s)", text, maxCell, readEncoding),
+				fmt.Sprintf("CASE WHEN NOT %s THEN octet_length(%s)::bigint END", nullOf(c.Name), text),
+				fmt.Sprintf("coalesce(char_length(%s) > %d, false)", text, maxCell))
 		}
 	}
 	sql := "SELECT " + strings.Join(selects, ", ") + " FROM " + qualified(rel.Ref)

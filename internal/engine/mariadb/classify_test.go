@@ -26,7 +26,7 @@ var grantMode = modeOf("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_C
 var recognised = []form{
 	{"C (sixth review): SQL SECURITY without DEFINER keeps its class", engine.EffectStructure, []string{
 		"CREATE SQL SECURITY DEFINER VIEW v AS SELECT 1", "CREATE SQL SECURITY INVOKER VIEW v AS SELECT 1",
-		"CREATE PROCEDURE p() SQL SECURITY DEFINER SELECT 1", "ALTER SQL SECURITY INVOKER VIEW v AS SELECT 2",
+		"CREATE PROCEDURE p() SQL SECURITY DEFINER SELECT 1", "CREATE OR REPLACE FUNCTION f() RETURNS INT SQL SECURITY DEFINER RETURN 1",
 		"CREATE ALGORITHM = MERGE VIEW v AS SELECT 1",
 	}},
 	{"SELECT, VALUES, TABLE, WITH ... SELECT", engine.EffectRead, []string{
@@ -104,7 +104,7 @@ var recognised = []form{
 	{"ALTER DATABASE options, VIEW, FUNCTION, PROCEDURE, SEQUENCE", engine.EffectStructure, []string{
 		"ALTER DATABASE d CHARACTER SET utf8mb4", "ALTER SCHEMA DEFAULT COLLATE utf8mb4_bin", "ALTER DATABASE d COMMENT = 'x'",
 		"ALTER VIEW v AS SELECT 2", "ALTER PROCEDURE p COMMENT 'x'",
-		"ALTER FUNCTION f SQL SECURITY INVOKER", "ALTER SEQUENCE s RESTART WITH 5",
+		"ALTER FUNCTION f COMMENT 'x' CONTAINS SQL", "ALTER SEQUENCE s RESTART WITH 5",
 	}},
 	{"RENAME TABLE", engine.EffectStructure, []string{"RENAME TABLE t TO u", "RENAME TABLES t TO u, v TO w"}},
 	{"transactions", engine.EffectTransaction, []string{
@@ -176,6 +176,16 @@ var recognised = []form{
 
 // asking are the forms that ask: destructive ones and unknown ones.
 var asking = []form{
+	{"5 (seventh review): an ALTER that sets SQL SECURITY", engine.EffectUnknown, []string{
+		"ALTER PROCEDURE m.p SQL SECURITY DEFINER", "ALTER FUNCTION f SQL SECURITY INVOKER", "ALTER SQL SECURITY INVOKER VIEW v AS SELECT 2",
+		"ALTER ALGORITHM = MERGE SQL SECURITY DEFINER VIEW v AS SELECT 1", "ALTER PROCEDURE p COMMENT 'x' SQL SECURITY DEFINER",
+		"alter function `f` sql security definer",
+	}},
+	{"8 (seventh review): writing the history of a system-versioned table", engine.EffectUnknown, []string{
+		"SET system_versioning_insert_history = 1", "SET SESSION system_versioning_insert_history = ON",
+		"SET @@system_versioning_insert_history = 1", "SET @@session.`system_versioning_insert_history` = 1",
+		"SET a = 1, system_versioning_insert_history = 1",
+	}},
 	{"J (sixth review): privileged variables and variables that switch a check off", engine.EffectUnknown, []string{
 		"SET sql_log_off = 1", "SET SESSION skip_replication = 1", "SET @@server_id = 7", "SET gtid_domain_id = 1",
 		"SET @@session.gtid_seq_no = 100", "SET binlog_format = 'STATEMENT'", "SET log_slow_query = 0",

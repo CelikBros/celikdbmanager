@@ -20,7 +20,7 @@ type form struct {
 // recognised are the forms that run without the confirmation window.
 var recognised = []form{
 	{"C (sixth review): the same kinds without a clause that changes rights", engine.EffectStructure, []string{
-		"ALTER FUNCTION f(int) SECURITY INVOKER", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY INVOKER AS 'SELECT 1'",
+		"ALTER FUNCTION s.f(int) SECURITY INVOKER", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY INVOKER AS 'SELECT 1'",
 		"ALTER VIEW v SET (check_option = local)", "CREATE VIEW v WITH (check_option = cascaded) AS SELECT 1",
 		"ALTER TABLE t ADD COLUMN owner int", "CREATE SCHEMA s",
 		"ALTER TRIGGER g ON t RENAME TO h", "COMMENT ON POLICY p ON t IS 'x'",
@@ -112,10 +112,9 @@ var recognised = []form{
 		"ALTER TABLE t CLUSTER ON i",
 		"ALTER TABLE t SET WITHOUT CLUSTER", "ALTER TABLE t SET ACCESS METHOD heap", "ALTER TABLE t SET TABLESPACE x",
 		"ALTER TABLE t SET LOGGED", "ALTER TABLE t SET (fillfactor = 70)", "ALTER TABLE t RESET (fillfactor)",
-		"ALTER TABLE t INHERIT u", "ALTER TABLE t NO INHERIT u", "ALTER TABLE t OF ty", "ALTER TABLE t NOT OF",
+		"ALTER TABLE t OF ty", "ALTER TABLE t NOT OF",
 		"ALTER TABLE t REPLICA IDENTITY FULL", "ALTER TABLE t RENAME TO u",
 		"ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE t SET SCHEMA s",
-		"ALTER TABLE t ATTACH PARTITION p FOR VALUES IN (1)", "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
 	}},
 	{"ALTER INDEX, VIEW, MATERIALIZED VIEW, SEQUENCE, SCHEMA, DATABASE (name and owner)", engine.EffectStructure, []string{
 		"ALTER INDEX i RENAME TO j", "ALTER INDEX i SET TABLESPACE x", "ALTER INDEX i ALTER COLUMN 1 SET STATISTICS 100",
@@ -123,15 +122,28 @@ var recognised = []form{
 		"ALTER SEQUENCE s RESTART WITH 1", "ALTER SEQUENCE s INCREMENT BY 2 MAXVALUE 100", "ALTER SEQUENCE s OWNED BY t.id",
 		"ALTER SEQUENCE s SET LOGGED", "ALTER SCHEMA s RENAME TO s2", "ALTER DATABASE d RENAME TO e"}},
 	{"ALTER TYPE, DOMAIN, FUNCTION, PROCEDURE, ROUTINE, AGGREGATE, TRIGGER, RULE, POLICY, STATISTICS, COLLATION, OPERATOR, TEXT SEARCH", engine.EffectStructure, []string{
-		"ALTER TYPE e ADD VALUE 'c' BEFORE 'b'", "ALTER TYPE e RENAME VALUE 'a' TO 'z'", "ALTER TYPE c ADD ATTRIBUTE x int",
-		"ALTER TYPE c SET SCHEMA s", "ALTER DOMAIN d SET DEFAULT 1", "ALTER DOMAIN d ADD CONSTRAINT k CHECK (VALUE > 1)",
-		"ALTER DOMAIN d VALIDATE CONSTRAINT k", "ALTER FUNCTION f(int) IMMUTABLE", "ALTER FUNCTION f SET search_path = s",
-		"ALTER FUNCTION f(int, text) RENAME TO g", "ALTER AGGREGATE a(int) RENAME TO b", "ALTER TRIGGER g ON t RENAME TO h", "ALTER RULE r ON t RENAME TO q",
-		"ALTER STATISTICS s SET STATISTICS 100", "ALTER COLLATION c REFRESH VERSION",
-		"ALTER TEXT SEARCH DICTIONARY d (StopWords = english)",
+		"ALTER TYPE s.e ADD VALUE 'c' BEFORE 'b'", "ALTER TYPE s.c ADD ATTRIBUTE x int",
+		"ALTER TYPE s.c SET SCHEMA s", "ALTER DOMAIN s.d SET DEFAULT 1", "ALTER DOMAIN s.d ADD CONSTRAINT k CHECK (VALUE > 1)",
+		"ALTER DOMAIN s.d VALIDATE CONSTRAINT k", "ALTER FUNCTION s.f(int) IMMUTABLE", "ALTER FUNCTION s.f SET search_path = s",
+		"ALTER FUNCTION s.f(int, text) RENAME TO g", "ALTER AGGREGATE s.a(int) RENAME TO b", "ALTER TRIGGER g ON t RENAME TO h", "ALTER RULE r ON t RENAME TO q",
+		"ALTER STATISTICS s SET STATISTICS 100", "ALTER COLLATION s.c REFRESH VERSION",
+		"ALTER TEXT SEARCH DICTIONARY s.d (StopWords = english)", `ALTER FUNCTION "My Schema".f() STABLE`,
+		"ALTER PROCEDURE s.p() RENAME TO q", "ALTER ROUTINE s.r() COST 10", "ALTER CONVERSION s.c RENAME TO d",
+		"ALTER OPERATOR s.=== (int, int) SET (RESTRICT = eqsel)",
+	}},
+	{"a routine's own search path, the recommended hardening (seventh review, 2)", engine.EffectStructure, []string{
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = pg_catalog, pg_temp AS 'SELECT 1'",
+		"ALTER FUNCTION s.f() SET search_path = pg_catalog, pg_temp", "ALTER FUNCTION s.f() SET search_path FROM CURRENT",
+		"CREATE PROCEDURE p() LANGUAGE sql SET work_mem = '8MB' AS 'SELECT 1'", "ALTER FUNCTION s.f() RESET session_replication_role",
+	}},
+	{"a search path without a system schema (seventh review, 2)", engine.EffectSession, []string{
+		"SET search_path = public", "SET search_path TO \"$user\", public, pg_temp", "SET LOCAL search_path TO s",
+		"SET SCHEMA 'app'", "RESET search_path", "SET search_path TO DEFAULT",
+		"SELECT set_config('search_path', 'app, public', false)",
 	}},
 	{"COMMENT ON an object", engine.EffectStructure, []string{
-		"COMMENT ON TABLE t IS 'x'", "COMMENT ON COLUMN t.c IS NULL", "COMMENT ON FUNCTION f(int) IS 'x'", "COMMENT ON ROLE r IS 'x'",
+		"COMMENT ON TABLE t IS 'x'", "COMMENT ON COLUMN t.c IS NULL", "COMMENT ON FUNCTION s.f(int) IS 'x'", "COMMENT ON ROLE r IS 'x'",
+		"COMMENT ON TYPE s.t IS 'x'", "COMMENT ON TEXT SEARCH CONFIGURATION s.c IS 'x'", "COMMENT ON OPERATOR s.+ (int, int) IS 'x'",
 		"COMMENT ON MATERIALIZED VIEW m IS 'x'",
 	}},
 	{"REFRESH MATERIALIZED VIEW, REINDEX, CLUSTER, VACUUM, ANALYZE", engine.EffectStructure, []string{
@@ -204,11 +216,11 @@ var recognised = []form{
 		"CREATE OR REPLACE RULE r AS ON INSERT TO t DO ALSO (NOTIFY c; NOTIFY d)",
 	}},
 	{"ALTER TEXT SEARCH CONFIGURATION that adds or changes a mapping", engine.EffectStructure, []string{
-		"ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple",
-		"ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word WITH english_stem",
+		"ALTER TEXT SEARCH CONFIGURATION s.c ADD MAPPING FOR word WITH simple",
+		"ALTER TEXT SEARCH CONFIGURATION s.c ALTER MAPPING FOR word WITH english_stem",
 	}},
 	{"the completeness audit (fifth review): kinds that change structure only", engine.EffectStructure, []string{
-		"ALTER FUNCTION f(int) DEPENDS ON EXTENSION e", "ALTER OPERATOR === (int, int) SET (RESTRICT = eqsel)",
+		"ALTER FUNCTION s.f(int) DEPENDS ON EXTENSION e", "ALTER OPERATOR s.=== (int, int) SET (RESTRICT = eqsel)",
 		"CREATE TEXT SEARCH DICTIONARY d (TEMPLATE = simple)",
 	}},
 	{"the completeness audit (fifth review): SET SESSION AUTHORIZATION, the person's own act", engine.EffectSession, []string{
@@ -218,6 +230,52 @@ var recognised = []form{
 
 // asking are the forms that open the confirmation window, with their class.
 var asking = []form{
+	{"2 (seventh review): an ALTER or COMMENT ON of a kind the server has its own of, without a schema", engine.EffectUnknown, []string{
+		"ALTER FUNCTION lower(text) RENAME TO x", "ALTER AGGREGATE count(*) RENAME TO x", "ALTER TYPE int4 RENAME TO x",
+		`ALTER COLLATION "C" RENAME TO x`, "ALTER TEXT SEARCH CONFIGURATION english ALTER MAPPING FOR asciiword WITH simple",
+		"ALTER CONVERSION big5_to_euc_tw RENAME TO x", "ALTER OPERATOR + (int, int) SET (RESTRICT = eqsel)",
+		"ALTER PROCEDURE p() RENAME TO q", "ALTER ROUTINE r() COST 10", "ALTER DOMAIN cardinal_number SET DEFAULT 1",
+		"ALTER TEXT SEARCH DICTIONARY english_stem (StopWords = english)", "ALTER TEXT SEARCH PARSER \"default\" RENAME TO x",
+		"ALTER TEXT SEARCH TEMPLATE simple RENAME TO x", "ALTER FUNCTION f(int) IMMUTABLE", "ALTER TYPE e ADD VALUE 'c'",
+		"ALTER FUNCTION pg_catalog.lower(text) RENAME TO x", "ALTER FUNCTION information_schema._pg_truetypid(pg_attribute, pg_type) STABLE",
+		`ALTER FUNCTION U&"\0070ublic".f() STABLE`, "ALTER FUNCTION f(int) DEPENDS ON EXTENSION e",
+		"COMMENT ON FUNCTION upper(text) IS 'x'", "COMMENT ON TYPE int4 IS 'x'", "COMMENT ON AGGREGATE count(*) IS 'x'",
+		"COMMENT ON TEXT SEARCH CONFIGURATION english IS 'x'", "COMMENT ON OPERATOR + (int, int) IS 'x'",
+		"COMMENT ON OPERATOR CLASS int4_ops USING btree IS 'x'", "COMMENT ON COLLATION \"C\" IS 'x'",
+		"COMMENT ON CAST (int AS text) IS 'x'", "COMMENT ON LANGUAGE plpgsql IS 'x'", "COMMENT ON PROCEDURAL LANGUAGE sql IS 'x'",
+		"COMMENT ON ACCESS METHOD btree IS 'x'", "COMMENT ON EXTENSION plpgsql IS 'x'",
+		"ALTER SCHEMA information_schema RENAME TO x", "COMMENT ON SCHEMA information_schema IS 'x'",
+	}},
+	{"2 (seventh review): a search path that names a system schema, or that cannot be read", engine.EffectUnknown, []string{
+		"SET search_path = pg_catalog", "SET search_path TO information_schema", "SET search_path = public, pg_toast",
+		"SET SESSION search_path = pg_catalog", "SET LOCAL search_path TO information_schema", `SET search_path = "pg_catalog"`,
+		`SET "search_path" = pg_catalog`, "SET search_path = 'pg_catalog, public'", "SET search_path = 'Information_Schema'",
+		"SET SCHEMA 'pg_catalog'", "SET LOCAL SCHEMA 'information_schema'", `SET search_path = U&"\0070g_catalog"`,
+		"SET search_path = E'pg\\137catalog'", "SET search_path = $$pg_catalog$$",
+		"SELECT set_config('search_path', 'pg_catalog', false)", "SELECT set_config('Search_Path', 'public, information_schema', true)",
+		"SELECT set_config('search_path', current_setting('search_path'), false)", "SELECT set_config('search_path', E'x', false)",
+	}},
+	{"3 (seventh review): INHERIT, NO INHERIT, ATTACH and DETACH PARTITION", engine.EffectUnknown, []string{
+		"ALTER TABLE t INHERIT u", "ALTER TABLE t NO INHERIT u", "ALTER TABLE t ATTACH PARTITION p FOR VALUES IN (1)",
+		"ALTER TABLE t DETACH PARTITION p CONCURRENTLY", "ALTER TABLE t DETACH PARTITION p FINALIZE",
+		"ALTER TABLE IF EXISTS ONLY t ADD COLUMN c int, INHERIT u", "ALTER TABLE t ATTACH PARTITION p DEFAULT",
+	}},
+	{"4 (seventh review): RENAME VALUE of an enum", engine.EffectDestructive, []string{
+		"ALTER TYPE s.mood RENAME VALUE 'happy' TO 'sad2'", "ALTER TYPE mood RENAME VALUE 'a' TO 'b'",
+	}},
+	{"6 (seventh review): a routine's SET of a setting of laterSettings", engine.EffectUnknown, []string{
+		"ALTER FUNCTION s.orphan() SET session_replication_role = replica",
+		"ALTER FUNCTION s.f() SET session_replication_role TO replica", `ALTER FUNCTION s.f() SET "session_replication_role" = replica`,
+		`ALTER FUNCTION s.f() SET U&"\0073ession_replication_role" = replica`, "ALTER FUNCTION s.f() SET zero_damaged_pages FROM CURRENT",
+		"ALTER PROCEDURE s.p() SET session_replication_role = replica", "ALTER ROUTINE s.r() SET allow_system_table_mods = on",
+		"ALTER FUNCTION s.f() STABLE SET check_function_bodies = off",
+		"CREATE FUNCTION orphan2() RETURNS void LANGUAGE sql SET session_replication_role = replica AS 'SELECT 1'",
+		"CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql SET log_statement = none AS $$BEGIN END$$",
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql SET session_replication_role FROM CURRENT RETURN 1",
+		"ALTER ROLE r SET session_replication_role = replica", "ALTER DATABASE d SET session_replication_role = replica",
+		"ALTER ROLE r SET search_path = pg_catalog", "ALTER DATABASE d SET search_path = information_schema",
+		"ALTER ROLE r IN DATABASE d SET search_path = public",
+	}},
 	{"B (sixth review): a setting whose name is not read exactly", engine.EffectUnknown, []string{
 		`SET U&"sessionfreplicationfrole" = replica`, `SET LOCAL U&"sessionfreplicationfrole" TO replica`,
 		`SET SESSION U&"x" = 1`, `RESET U&"sessionfreplicationfrole"`, `SET U&"a!0062c" UESCAPE '!' = 1`,

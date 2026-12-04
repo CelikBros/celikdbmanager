@@ -207,7 +207,27 @@ func kindOf(relkind string) engine.Kind {
 type relation struct {
 	engine.Relation
 	oid uint32
+	// types holds, by column name, what the grid's SQL needs to know of the
+	// column's type (columnType).
+	types map[string]columnType
 }
+
+// columnType is what the grid's SQL needs to know of a column's type: the
+// type, and the type a domain is built on (the type itself otherwise), each
+// with its kind (pg_type.typtype) and whether it is one of the server's own.
+type columnType struct {
+	oid, base      uint32
+	kind, baseKind string
+	baseName       string
+	own, baseOwn   bool
+}
+
+// firstNormalObjectId is the first OID the server gives to an object made
+// after initdb ("System Catalog Initial Data", "OID Assignment": OIDs below
+// it are assigned to the objects initdb makes, those of normal operation are
+// 16384 or higher). A type below it is one of the server's own: no database
+// user made it, and nobody who is not a superuser can change it.
+const firstNormalObjectId = 16384
 
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
 	rel, err := s.describe(ctx, ref)
@@ -247,10 +267,12 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		       left(pg_get_expr(d.adbin, d.adrelid), `+textCut+`),
 		       a.attgenerated::text <> '',
 		       coalesce(left(col_description(a.attrelid, a.attnum), `+textCut+`), ''),
-		       b.typname::text, b.typtype::text, b.typcategory::text,
+		       CASE WHEN b.oid < 16384 OR b.typname = 'citext' THEN b.typname::text ELSE '' END,
+		       b.typtype::text, b.typcategory::text,
 		       CASE WHEN b.typtype = 'e' THEN ARRAY(
 		           SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder)
-		       END
+		       END,
+		       t.oid, t.typtype::text, b.oid, format_type(b.oid, NULL)
 		FROM pg_attribute a
 		JOIN pg_type t ON t.oid = a.atttypid
 		JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
@@ -267,9 +289,10 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 			expr                       *string
 			typname, typtype, category string
 			labels                     []string
+			ct                         columnType
 		)
 		if err := rows.Scan(&col.Name, &col.Type, &col.Nullable, &expr, &col.Generated, &col.Comment,
-			&typname, &typtype, &category, &labels); err != nil {
+			&typname, &typtype, &category, &labels, &ct.oid, &ct.kind, &ct.base, &ct.baseName); err != nil {
 			return rel, s.wrap(ctx, err)
 		}
 		if !col.Generated && expr != nil {
@@ -279,6 +302,12 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		col.Type, col.Comment = bound(col.Type), bound(col.Comment)
 		col.Class = classOf(typname, typtype, category)
 		col.Choices = labels
+		ct.baseKind = typtype
+		ct.own, ct.baseOwn = ct.oid < firstNormalObjectId, ct.base < firstNormalObjectId
+		if rel.types == nil {
+			rel.types = make(map[string]columnType)
+		}
+		rel.types[col.Name] = ct
 		rel.Columns = append(rel.Columns, col)
 	}
 	if err := rows.Err(); err != nil {

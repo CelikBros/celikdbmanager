@@ -269,8 +269,9 @@ func words(tokens []token) engine.Effect {
 		// this session or of its transaction. A setting of the server is
 		// ALTER SYSTEM, of a database or a role ALTER DATABASE and ALTER
 		// ROLE, all unknown below. A setting of laterSettings asks, in SET,
-		// SET SESSION, SET LOCAL and RESET alike.
-		if v.name(1) && !laterSetting(v) {
+		// SET SESSION, SET LOCAL and RESET alike, and so does a search path
+		// that names a system schema (systemPath).
+		if v.name(1) && !laterSetting(v) && !systemPath(v) {
 			return engine.EffectSession
 		}
 	case "LISTEN", "UNLISTEN", "DEALLOCATE":
@@ -639,6 +640,9 @@ var safeLanguages = map[string]bool{"sql": true, "plpgsql": true}
 // body is written in SQL itself (BEGIN ATOMIC ... END, or RETURN expression),
 // which is LANGUAGE sql by the grammar. Any other form asks.
 func routineDefinition(v view, i int) engine.Effect {
+	if routineSetting(v, i) {
+		return engine.EffectUnknown
+	}
 	named, sqlBody := false, false
 	depth := 0
 	for j := i; j < len(v); j++ {
@@ -698,13 +702,27 @@ func madeFrom(q view) engine.Effect {
 	return engine.EffectUnknown
 }
 
+// alter classes ALTER by its kind (alterKind). A change of structure of an
+// object of serverKinds named without a schema asks (serverKinds); one that
+// removes or rewrites is destructive whatever its name.
 func alter(v view) engine.Effect {
+	e := alterKind(v)
+	if at := serverKindName(v, 1); e == engine.EffectStructure && at >= 0 && !inSchema(v, at) {
+		return engine.EffectUnknown
+	}
+	return e
+}
+
+func alterKind(v view) engine.Effect {
 	switch v.word(1) {
 	case "TABLE", "INDEX", "VIEW":
 		// "ALTER TABLE", "ALTER INDEX", "ALTER VIEW". ALL IN TABLESPACE
 		// moves every relation of the database's tablespace.
 		if v.word(2) == "ALL" {
 			return engine.EffectUnknown
+		}
+		if v.word(1) == "INDEX" {
+			return actions(v, v.relation(2), indexAction)
 		}
 		return actions(v, v.relation(2), relationAction)
 	case "MATERIALIZED":
@@ -754,6 +772,9 @@ func alter(v view) engine.Effect {
 					}
 				}
 			}
+		}
+		if routineSetting(v, at) {
+			return engine.EffectUnknown
 		}
 		switch v.word(at) {
 		case "CALLED", "RETURNS", "STRICT", "IMMUTABLE", "STABLE", "VOLATILE", "NOT", "LEAKPROOF",
@@ -822,13 +843,21 @@ func actions(v view, at int, action func(view) engine.Effect) engine.Effect {
 // UNLOGGED).
 func relationAction(a view) engine.Effect {
 	switch a.word(0) {
-	case "ADD", "VALIDATE", "DISABLE", "ENABLE", "FORCE", "CLUSTER", "RESET", "INHERIT", "OF",
-		"OWNER", "REPLICA", "RENAME", "ATTACH", "DETACH", "DEPENDS":
+	case "ADD", "VALIDATE", "DISABLE", "ENABLE", "FORCE", "CLUSTER", "RESET", "OF",
+		"OWNER", "REPLICA", "RENAME", "DEPENDS":
 		// ADD COLUMN or a constraint, VALIDATE CONSTRAINT, DISABLE and
 		// ENABLE a trigger, a rule or row level security, FORCE row level
-		// security, CLUSTER ON, RESET (...), INHERIT, OF, OWNER TO, REPLICA
-		// IDENTITY, RENAME, ATTACH and DETACH PARTITION, DEPENDS ON
-		// EXTENSION.
+		// security, CLUSTER ON, RESET (...), OF, OWNER TO, REPLICA
+		// IDENTITY, RENAME, DEPENDS ON EXTENSION.
+		//
+		// INHERIT, NO INHERIT, ATTACH PARTITION and DETACH PARTITION ask
+		// (the seventh review's finding 3): a query of a parent reads the
+		// rows of its children and partitions under the parent's row level
+		// security, not theirs ("Row Security Policies"; checked on the
+		// lab's 17.12, TestTheSeventhReviewsChangesAsk: a role that row level
+		// security kept from every row of a table read them through a parent
+		// after INHERIT and after ATTACH PARTITION), and NO INHERIT and
+		// DETACH PARTITION take a table's rows out of the parent's.
 		return engine.EffectStructure
 	case "NOT":
 		if a.word(1) == "OF" {
@@ -836,7 +865,7 @@ func relationAction(a view) engine.Effect {
 		}
 	case "NO":
 		switch a.word(1) {
-		case "FORCE", "INHERIT", "DEPENDS":
+		case "FORCE", "DEPENDS":
 			return engine.EffectStructure
 		}
 	case "DROP":
@@ -856,6 +885,16 @@ func relationAction(a view) engine.Effect {
 		return columnAction(a[1:])
 	}
 	return engine.EffectUnknown
+}
+
+// indexAction classes one action of "ALTER INDEX": ATTACH PARTITION of an
+// index attaches the index of a partition to the parent's index and moves no
+// row; the other actions are read as ALTER TABLE's.
+func indexAction(a view) engine.Effect {
+	if a.word(0) == "ATTACH" && a.word(1) == "PARTITION" {
+		return engine.EffectStructure
+	}
+	return relationAction(a)
 }
 
 // columnAction classes ALTER [COLUMN] name ... and ALTER CONSTRAINT of ALTER
@@ -909,7 +948,15 @@ func columnAction(a view) engine.Effect {
 // (create), and asks too (the fifth review's completeness audit).
 func typeAction(a view) engine.Effect {
 	switch a.word(0) {
-	case "ADD", "OWNER", "RENAME":
+	case "RENAME":
+		// RENAME VALUE changes what every stored value of the enum reads
+		// as, in every table ("ALTER TYPE"; the seventh review's finding 4,
+		// checked on the lab's 17.12).
+		if a.word(1) == "VALUE" {
+			return engine.EffectDestructive
+		}
+		return engine.EffectStructure
+	case "ADD", "OWNER":
 		return engine.EffectStructure
 	case "SET":
 		if a.word(1) == "SCHEMA" {
@@ -954,10 +1001,149 @@ var commentKinds = map[string]bool{
 }
 
 func comment(v view) engine.Effect {
-	if v.word(1) == "ON" && commentKinds[v.word(2)] && v.top(3, "IS") >= 0 {
-		return engine.EffectStructure
+	if v.word(1) != "ON" || !commentKinds[v.word(2)] || v.top(3, "IS") < 0 {
+		return engine.EffectUnknown
 	}
-	return engine.EffectUnknown
+	if at := serverKindName(v, 2); at >= 0 && !inSchema(v, at) {
+		return engine.EffectUnknown
+	}
+	switch v.word(2) {
+	case "CAST", "LANGUAGE", "PROCEDURAL", "ACCESS", "EXTENSION":
+		// Objects without a schema of which the server has its own: the
+		// casts between its types, the languages internal, c, sql and
+		// plpgsql, its access methods, the extension plpgsql (on the lab's
+		// 17.12). A comment names them by name alone.
+		return engine.EffectUnknown
+	}
+	return engine.EffectStructure
+}
+
+// serverKinds are the kinds of object whose ALTER or COMMENT ON names the
+// object by a name that may be the server's own: kinds of which pg_catalog
+// holds objects whose names do not start with pg_ (on the lab's 17.12:
+// pg_proc, functions, procedures and aggregates, 2896; pg_type, types, 318,
+// and information_schema's domains; pg_collation 878; pg_operator 799;
+// pg_conversion 128; text search configurations 29, dictionaries 29, parsers
+// 1 and templates 5; operator classes 172 and families 141, whose ALTER asks
+// already). Relations of pg_catalog and pg_toast all start with pg_ (none
+// that does not, on the lab's 17.12), and systemObjects counts those. An
+// unqualified name is looked up in pg_catalog first ("The System Catalog
+// Schema"), so ALTER FUNCTION lower(text) RENAME, ALTER AGGREGATE count(*),
+// ALTER TYPE int4, ALTER COLLATION "C" and ALTER TEXT SEARCH CONFIGURATION
+// english changed the server's own objects as changes of structure (the
+// seventh review's finding 2, checked on the lab's 17.12). No list of the
+// server's names is kept, as it would belong to one version: such a
+// statement asks unless the name is qualified with a schema that is not a
+// system schema (inSchema).
+var serverKinds = map[string]bool{
+	"FUNCTION": true, "PROCEDURE": true, "ROUTINE": true, "AGGREGATE": true, "TYPE": true, "DOMAIN": true,
+	"COLLATION": true, "CONVERSION": true, "OPERATOR": true,
+}
+
+// serverKindName returns the position of the object's name in an ALTER or
+// COMMENT ON whose kind, at position i, is one of serverKinds or a TEXT
+// SEARCH kind, or -1.
+func serverKindName(v view, i int) int {
+	switch {
+	case v.word(i) == "TEXT" && v.word(i+1) == "SEARCH":
+		return i + 3
+	case v.word(i) == "OPERATOR" && (v.word(i+1) == "CLASS" || v.word(i+1) == "FAMILY"):
+		return i + 2
+	case serverKinds[v.word(i)]:
+		return i + 1
+	}
+	return -1
+}
+
+// inSchema reports whether the name at position i is qualified with a schema
+// that is not a system schema: schema.name, or schema.operator.
+func inSchema(v view, i int) bool {
+	return v.name(i) && !v[i].unicode && v.other(i+1, ".") && i+2 < len(v) && !systemSchemas[unquotedName(v[i])]
+}
+
+// systemPath reports whether a SET (SET SESSION, SET LOCAL) of search_path, or
+// SET SCHEMA, its other spelling ("SET"), names a system schema, or a value
+// this file cannot read as plain names (systemPathText). With a system schema
+// in the search path an unqualified name that is new is made there and one
+// that exists is found there first: after SET search_path = pg_catalog a
+// CREATE OR REPLACE FUNCTION upper(text) replaced the built-in function, and
+// after SET search_path = information_schema an ALTER VIEW tables RENAME and a
+// DELETE FROM sql_features changed the information schema (the seventh
+// review's finding 2, checked on the lab's 17.12). pg_temp is not a system
+// schema. A routine's own SET search_path (CREATE FUNCTION ... SET
+// search_path = pg_catalog, pg_temp, the recommended hardening: "CREATE
+// FUNCTION", "Writing SECURITY DEFINER Functions Safely") is not a SET
+// statement and does not ask for that.
+func systemPath(v view) bool {
+	i := 1
+	if w := v.word(1); w == "SESSION" || w == "LOCAL" {
+		i = 2
+	}
+	switch {
+	case v.word(i) == "SCHEMA":
+	case v.name(i) && unquotedName(v[i]) == "search_path":
+	default:
+		return false
+	}
+	for _, t := range v[i+1:] {
+		switch {
+		case t.unicode:
+			return true
+		case t.kind == tokWord || t.kind == tokQuoted:
+			if systemSchemas[unquotedName(t)] {
+				return true
+			}
+		case t.kind == tokString:
+			if systemPathText(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// systemPathText reports whether a string given as a search path may name a
+// system schema: a plain '...' string whose text holds the name of one in any
+// case, or any other string (E'...', $$...$$, or one with a backslash, which
+// an escape may turn into any letter), which this file does not read.
+func systemPathText(t token) bool {
+	if len(t.word) < 2 || t.word[0] != '\'' || strings.ContainsRune(t.word, '\\') {
+		return true
+	}
+	text := strings.ToLower(t.word)
+	for name := range systemSchemas {
+		if strings.Contains(text, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// routineSetting reports whether a CREATE or ALTER of a function, procedure or
+// routine, from position from on, holds a SET clause of a setting of
+// laterSettings, or of a name this file cannot read (U&"..."), in any of its
+// forms, quoted or not: SET name {TO | =} value, SET name FROM CURRENT
+// ("CREATE FUNCTION", "ALTER FUNCTION"). The setting holds while the routine
+// runs, for whoever calls it: a routine with SET session_replication_role =
+// replica let a SELECT that called it insert a row that broke a foreign key
+// (the seventh review's finding 6, checked on the lab's 17.12).
+func routineSetting(v view, from int) bool {
+	depth := 0
+	for j := max(from, 0); j < len(v); j++ {
+		switch {
+		case isOther(v[j], "("):
+			depth++
+		case isOther(v[j], ")"):
+			if depth > 0 {
+				depth--
+			}
+		case depth == 0 && isWord(v[j], "SET") && j+1 < len(v):
+			if n := v[j+1]; n.unicode || (v.name(j+1) && laterSettings[unquotedName(n)]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // unquotedName returns a name token's name in lower case: a word as written, a
@@ -1005,7 +1191,11 @@ var objectBefore = map[string]bool{
 // limit: an update through a view made earlier names only the view, and
 // nothing in its text tells.
 func systemObjects(v view) bool {
+	own := routinePath(v)
 	for i, t := range v {
+		if own[i] {
+			continue
+		}
 		if t.kind == tokQuoted && t.unicode {
 			return true
 		}
@@ -1021,6 +1211,11 @@ func systemObjects(v view) bool {
 			}
 			continue
 		}
+		if systemSchemas[name] && !v.other(i-1, ".") {
+			// The schema itself (ALTER SCHEMA information_schema RENAME,
+			// COMMENT ON SCHEMA information_schema).
+			return true
+		}
 		if !strings.HasPrefix(name, "pg_") || v.other(i-1, ".") {
 			continue
 		}
@@ -1030,6 +1225,36 @@ func systemObjects(v view) bool {
 		return true
 	}
 	return false
+}
+
+// routinePath returns the positions of the schemas a CREATE or ALTER of a
+// function, procedure or routine names in its own SET search_path clause:
+// SET search_path = pg_catalog, pg_temp is the recommended hardening of a
+// routine ("CREATE FUNCTION", "Writing SECURITY DEFINER Functions Safely"),
+// holds only while the routine runs, and does not count as naming the
+// server's objects (the seventh review's decision on finding 2).
+func routinePath(v view) map[int]bool {
+	first, kind := v.word(0), v.word(1)
+	if first == "CREATE" && kind == "OR" {
+		kind = v.word(3)
+	}
+	if (first != "CREATE" && first != "ALTER") || (kind != "FUNCTION" && kind != "PROCEDURE" && kind != "ROUTINE") {
+		return nil
+	}
+	out := map[int]bool{}
+	for j := 0; j+2 < len(v); j++ {
+		if !isWord(v[j], "SET") || !v.name(j+1) || v[j+1].unicode || unquotedName(v[j+1]) != "search_path" ||
+			!(v.word(j+2) == "TO" || v.other(j+2, "=")) {
+			continue
+		}
+		for k := j + 3; k < len(v) && (v.name(k) || v[k].kind == tokString); k += 2 {
+			out[k] = true
+			if !v.other(k+1, ",") {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // laterSettings are the settings whose change asks (the sixth review's J, a
@@ -1111,6 +1336,14 @@ func setConfig(tokens []token, i int) engine.Effect {
 	}
 	if laterSettings[strings.ToLower(name)] {
 		return engine.EffectUnknown
+	}
+	if strings.EqualFold(name, "search_path") {
+		// The value must be a plain string that names no system schema
+		// (systemPath): an expression may compute any path.
+		if i+5 >= len(tokens) || !isOther(tokens[i+3], ",") || tokens[i+4].kind != tokString ||
+			!(isOther(tokens[i+5], ",") || isOther(tokens[i+5], ")")) || systemPathText(tokens[i+4]) {
+			return engine.EffectUnknown
+		}
 	}
 	return engine.EffectSession
 }
