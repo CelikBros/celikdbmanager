@@ -891,6 +891,26 @@ func create(v view, semicolons bool) engine.Effect {
 	}
 	kind := v.word(h.kind)
 	routine := kind == "PROCEDURE" || kind == "FUNCTION" || kind == "TRIGGER" || kind == "PACKAGE"
+	if h.replace && (routine || kind == "VIEW") {
+		// OR REPLACE drops what is there and makes it anew ("CREATE OR
+		// REPLACE"): the definer becomes the account that runs the
+		// statement and SQL SECURITY becomes what the statement says, by
+		// default DEFINER ("CREATE VIEW", "CREATE PROCEDURE"), while the
+		// rights others were given on a routine stay. On the lab's 11.8
+		// (TestOrReplaceResetsWhoseRightsADefinitionRunsWith): a view, a
+		// procedure, a function and a package of SQL SECURITY INVOKER
+		// became DEFINER and changed definer, and an account refused the
+		// table read it through the view, the procedure and the function
+		// (the eighth review's H2); a trigger changed definer, so its body
+		// runs with another account's rights for every writer of the
+		// table. The statement cannot say what it replaces: each asks,
+		// always. An event (also switched from DISABLE to ENABLE), a user,
+		// a role and a server ask already; a table, a sequence, an index
+		// and a database are destructive (below). ALTER VIEW keeps the
+		// definer and SQL SECURITY (on the lab's 11.8; another account is
+		// refused it without SET USER).
+		return engine.EffectUnknown
+	}
 	if semicolons && !routine {
 		return engine.EffectUnknown
 	}

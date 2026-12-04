@@ -180,12 +180,22 @@ var allOps = []struct {
 	{"starts with", engine.OpStartsWith}, {"is null", engine.OpIsNull}, {"is not null", engine.OpIsNotNull},
 }
 
-// TestTheGridRunsNothingOfATypesOwner proves the seventh review's finding 1
-// (and 9) closed, on a private cluster: whatever the grid, Count, Describe and
-// List do over the columns of hostileSchema, as a superuser and as a role that
-// is not one, none of the owner's code runs, and every value the grid shows is
-// the text the server itself writes for it, as a console shows it.
-func TestTheGridRunsNothingOfATypesOwner(t *testing.T) {
+// TestTheGridsSQLCallsNothingOfATypesOwner proves the seventh review's finding
+// 1 (and 9) closed, on a private cluster: whatever the grid, Count, Describe
+// and List do over the columns of hostileSchema, as a superuser and as a role
+// that is not one, the driver's SQL calls no function, operator, cast or
+// domain check of the owner's types, none of them runs, and every value the
+// grid shows is the text the server itself writes for it, as a console shows
+// it.
+//
+// It does not prove that reading a table runs nothing of its owner's: the
+// server's planner runs an owner's IMMUTABLE function with constant
+// arguments wherever the relation's definition holds one, as in an index
+// expression, while it plans any query of the table ("Function Volatility
+// Categories": such a function may be pre-evaluated by the optimizer). That
+// is the server's planning, not the driver's SQL, and a known limit (the
+// eighth review's C1); the last part of this test shows it.
+func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 	cl := startCluster(t, "cdmtest_fix7e_", fix7Port, "UTF8")
 	super := cl.open(t)
 	ctx := context.Background()
@@ -325,6 +335,46 @@ func TestTheGridRunsNothingOfATypesOwner(t *testing.T) {
 			t.Errorf("%s: Count ran the owner's code: %s", who.name, log)
 		}
 		t.Logf("%s: refused: %v", who.name, refused)
+	}
+
+	// The known limit: an owner's IMMUTABLE function in an index expression
+	// runs, as the reader, when the planner folds it for any query of the
+	// table, the grid's included. The catalogue reads of Describe and List
+	// do not run it.
+	for _, st := range []string{
+		"SET ROLE cdmtest_fix7e_owner",
+		`CREATE FUNCTION hostile.k(v integer) RETURNS integer LANGUAGE plpgsql IMMUTABLE AS
+			$$BEGIN PERFORM hostile.note('index expression'); RETURN v; END$$`,
+		"CREATE TABLE hostile.ix (id integer PRIMARY KEY)",
+		"CREATE INDEX ON hostile.ix ((id + hostile.k(0)))",
+		"INSERT INTO hostile.ix VALUES (1)",
+		"GRANT SELECT ON hostile.ix TO PUBLIC",
+		"RESET ROLE",
+		"DELETE FROM hostile.log",
+	} {
+		must(t, admin, st)
+	}
+	carrier := engine.Ref{Path: engine.Path{"postgres", "hostile"}, Kind: engine.KindTable, Name: "ix"}
+	if _, err := super.Describe(ctx, carrier); err != nil {
+		t.Errorf("Describe: %v", err)
+	}
+	if _, err := super.List(ctx, engine.Path{"postgres", "hostile"}); err != nil {
+		t.Errorf("List: %v", err)
+	}
+	if got := hostileLog(t, admin); got != "" {
+		t.Errorf("Describe and List of a table whose index calls the owner's function ran it: %s", got)
+	}
+	rows, err := super.Read(ctx, engine.ReadRequest{Relation: carrier, Limits: fix7Limits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next(ctx) {
+	}
+	_ = rows.Close()
+	if got := hostileLog(t, admin); !strings.Contains(got, "index expression") {
+		t.Errorf("the planner did not run the owner's function in the index expression (%q): the known limit has moved", got)
+	} else {
+		t.Logf("the known limit, the server's planning: a superuser's read of the table ran %s", got)
 	}
 }
 

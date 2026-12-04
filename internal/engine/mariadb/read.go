@@ -229,6 +229,18 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 
 	// The key's columns end every order, so that pages do not overlap when
 	// the chosen order leaves rows tied.
+	//
+	// Each is named with its relation. ORDER BY may name a select
+	// expression by its alias, and where an alias is also the name of a
+	// column of the FROM clause it takes the alias, without a warning; a
+	// column is reached for certain by qualifying it with its table ("ORDER
+	// BY", section "Aliases in ORDER BY"). A select expression without an
+	// alias is named by its own text: on MariaDB 11.8.9 in the lab, a column
+	// named OCTET_LENGTH(`b`) beside a binary column b, and one named NULL,
+	// sorted by the driver's own select expressions of those texts, and in
+	// the qualified form by their values (the eighth review's L1, found on
+	// PostgreSQL; TestTheSortNamesTheTablesColumn).
+	column := func(name string) string { return qualified(rel.Ref) + "." + quote(name) }
 	var orders []string
 	ordered := make(map[string]bool)
 	for _, o := range req.Sort {
@@ -239,12 +251,12 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 		if o.Descending {
 			dir = " DESC"
 		}
-		orders = append(orders, quote(o.Column)+dir)
+		orders = append(orders, column(o.Column)+dir)
 		ordered[o.Column] = true
 	}
 	for _, k := range rel.Key {
 		if !ordered[k] {
-			orders = append(orders, quote(k)+" ASC")
+			orders = append(orders, column(k)+" ASC")
 		}
 	}
 	if len(orders) > 0 {

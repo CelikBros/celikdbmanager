@@ -78,7 +78,7 @@ var recognised = []form{
 		"CREATE MATERIALIZED VIEW m AS SELECT * FROM t", "CREATE MATERIALIZED VIEW IF NOT EXISTS m AS SELECT 1 WITH NO DATA",
 	}},
 	{"CREATE of a view, index, schema, sequence, type, domain", engine.EffectStructure, []string{
-		"CREATE VIEW v AS SELECT 1", "CREATE OR REPLACE VIEW v AS SELECT a FROM t", "CREATE RECURSIVE VIEW v (n) AS VALUES (1)",
+		"CREATE VIEW v AS SELECT 1", "CREATE RECURSIVE VIEW v (n) AS VALUES (1)",
 		"CREATE TEMP VIEW v AS SELECT 1", "CREATE INDEX ON t (a)", "CREATE UNIQUE INDEX CONCURRENTLY i ON t (a) WHERE b",
 		"CREATE SCHEMA s", "CREATE SEQUENCE s START 10", "CREATE TYPE e AS ENUM ('a', 'b')", "CREATE TYPE c AS (a int, b text)",
 		"CREATE TYPE sh", "CREATE TYPE r AS RANGE (SUBTYPE = int)",
@@ -93,6 +93,7 @@ var recognised = []form{
 		"CREATE FUNCTION f() RETURNS int RETURN 1", "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END",
 		"CREATE PROCEDURE p() BEGIN ATOMIC INSERT INTO t VALUES (1); END",
 		"CREATE TRIGGER g BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+		"CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$", "CREATE OR REPLACE AGGREGATE s.a(int) (SFUNC = int4pl, STYPE = int)",
 		"CREATE CONSTRAINT TRIGGER g AFTER INSERT ON t FOR EACH ROW EXECUTE PROCEDURE f()",
 		"CREATE RULE r AS ON DELETE TO t DO INSTEAD NOTHING"}},
 	{"CREATE of a database, aggregate, collation, statistics, cast, conversion, operator, text search object", engine.EffectStructure, []string{
@@ -130,6 +131,20 @@ var recognised = []form{
 		"ALTER TEXT SEARCH DICTIONARY s.d (StopWords = english)", `ALTER FUNCTION "My Schema".f() STABLE`,
 		"ALTER PROCEDURE s.p() RENAME TO q", "ALTER ROUTINE s.r() COST 10", "ALTER CONVERSION s.c RENAME TO d",
 		"ALTER OPERATOR s.=== (int, int) SET (RESTRICT = eqsel)",
+	}},
+	{"calls of the server's functions, however qualified, and names of a schema of one's own (eighth review, C2)", engine.EffectWrite, []string{
+		"INSERT INTO t VALUES (pg_catalog.now())", "UPDATE t SET a = pg_catalog.lower(b) WHERE id = 1",
+		"UPDATE t SET a = postgres.pg_catalog.lower(b) WHERE id = 1", "INSERT INTO t SELECT * FROM pg_catalog.generate_series(1, 3)",
+		"INSERT INTO t SELECT g FROM postgres.pg_catalog.generate_series(1, 3) g WHERE pg_catalog.abs(g) > 1",
+		"DELETE FROM t WHERE a IN (SELECT pg_catalog.abs(1)) AND b = pg_catalog.lower('x')",
+		"INSERT INTO postgres.s.t (a) VALUES (1)", `UPDATE "postgres"."s"."t" SET a = 1 WHERE id = 1`,
+		"DELETE FROM t USING pg_catalog.unnest(ARRAY[1]) u WHERE t.id = u",
+		"MERGE INTO t USING pg_catalog.unnest(ARRAY[1]) u ON t.id = u WHEN MATCHED THEN DO NOTHING",
+	}},
+	{"definitions in a schema of one's own, however qualified (eighth review, C2)", engine.EffectStructure, []string{
+		"CREATE TABLE t (a timestamptz DEFAULT pg_catalog.now())", "CREATE TABLE IF NOT EXISTS s.t (a int)",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON postgres.s.t (a)", "ALTER FUNCTION postgres.s.f(int) STABLE",
+		"COMMENT ON FUNCTION postgres.s.f(int) IS 'x'", "CREATE TABLE postgres.s.t (a int)",
 	}},
 	{"a routine's own search path, the recommended hardening (seventh review, 2)", engine.EffectStructure, []string{
 		"CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = pg_catalog, pg_temp AS 'SELECT 1'",
@@ -230,6 +245,40 @@ var recognised = []form{
 
 // asking are the forms that open the confirmation window, with their class.
 var asking = []form{
+	{"H2 (eighth review): CREATE OR REPLACE of a view or a trigger", engine.EffectUnknown, []string{
+		"CREATE OR REPLACE VIEW v AS SELECT a FROM t", "CREATE OR REPLACE VIEW public.v AS SELECT v FROM public.secret",
+		"CREATE OR REPLACE TEMP VIEW v AS SELECT 1", "CREATE OR REPLACE RECURSIVE VIEW v (n) AS VALUES (1)",
+		"CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+		"CREATE OR REPLACE CONSTRAINT TRIGGER g AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+	}},
+	{"C2 and H1 (eighth review): a system schema in any part of a name, wherever the name stands", engine.EffectUnknown, []string{
+		"INSERT INTO postgres.pg_catalog.pg_auth_members (oid, roleid, member, grantor, admin_option, inherit_option, set_option) VALUES (1, 2, 3, 4, false, true, true)",
+		"INSERT INTO postgres.information_schema.sql_features VALUES ('X', 'x', '', '', 'NO', NULL, NULL)",
+		"ALTER FUNCTION postgres.pg_catalog.lower(text) RENAME TO x", "ALTER FUNCTION postgres.pg_catalog.length(text) SET SCHEMA public",
+		"CREATE OR REPLACE FUNCTION postgres.pg_catalog.upper(text) RETURNS text LANGUAGE sql AS 'SELECT 1'",
+		"COMMENT ON FUNCTION postgres.pg_catalog.abs(int4) IS 'x'", "CREATE TABLE postgres.information_schema.t (a int)",
+		`UPDATE "postgres"."pg_catalog"."pg_authid" SET rolsuper = true WHERE rolname = 'r'`,
+		`INSERT INTO "postgres"."pg_catalog"."pg_authid" (oid) VALUES (1)`,
+		"INSERT INTO postgres.pg_catalog.pg_authid (oid) VALUES (1)", "INSERT INTO postgres.pg_catalog.pg_db_role_setting (setdatabase) VALUES (1)",
+		"INSERT INTO postgres.pg_catalog.pg_class (oid) VALUES (1)", "INSERT INTO postgres.pg_toast.pg_toast_1 (chunk_id) VALUES (1)",
+		"ALTER AGGREGATE postgres.pg_catalog.count(*) RENAME TO x", "ALTER ROUTINE postgres.pg_catalog.lower(text) STABLE",
+		"CREATE FUNCTION postgres.pg_catalog.newf() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+		"CREATE PROCEDURE postgres.pg_catalog.newp() LANGUAGE sql AS 'SELECT 1'",
+		"CREATE AGGREGATE postgres.pg_catalog.newa(int) (SFUNC = int4pl, STYPE = int)",
+		"CREATE TABLE IF NOT EXISTS information_schema.x (a int)", "CREATE MATERIALIZED VIEW IF NOT EXISTS information_schema.mv AS SELECT 1",
+		"CREATE TABLE IF NOT EXISTS pg_catalog.x (a int)", "CREATE UNLOGGED TABLE IF NOT EXISTS postgres.pg_catalog.x (a int)",
+		"CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON postgres.pg_catalog.pg_class (oid)",
+		"ALTER TABLE IF EXISTS ONLY postgres.pg_catalog.pg_class ADD COLUMN c int",
+		"UPDATE t SET a = 1 FROM postgres.pg_catalog.pg_authid WHERE t.id = 1",
+		"DELETE FROM t USING postgres.pg_catalog.pg_authid a WHERE t.id = 1",
+		"MERGE INTO t USING postgres.pg_catalog.pg_class c ON t.id = c.oid WHEN MATCHED THEN DO NOTHING",
+		"MERGE INTO postgres.pg_catalog.pg_class c USING t ON t.id = c.oid WHEN MATCHED THEN DO NOTHING",
+		"TRUNCATE t, postgres.pg_catalog.pg_x", "INSERT INTO t SELECT rolname FROM postgres.pg_catalog.pg_authid",
+		`CREATE VIEW v AS SELECT * FROM "postgres"."pg_catalog"."pg_authid"`, "COMMENT ON TABLE postgres.information_schema.sql_features IS 'x'",
+		"UPDATE t SET a = postgres.pg_catalog.pg_authid.rolname FROM pg_authid WHERE t.id = 1",
+		"ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES postgres.pg_catalog.pg_class (oid)",
+		"CREATE TABLE t (a int) INHERITS (postgres.pg_catalog.pg_class)",
+	}},
 	{"2 (seventh review): an ALTER or COMMENT ON of a kind the server has its own of, without a schema", engine.EffectUnknown, []string{
 		"ALTER FUNCTION lower(text) RENAME TO x", "ALTER AGGREGATE count(*) RENAME TO x", "ALTER TYPE int4 RENAME TO x",
 		`ALTER COLLATION "C" RENAME TO x`, "ALTER TEXT SEARCH CONFIGURATION english ALTER MAPPING FOR asciiword WITH simple",

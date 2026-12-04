@@ -272,7 +272,7 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		       CASE WHEN b.typtype = 'e' THEN ARRAY(
 		           SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder)
 		       END,
-		       t.oid, t.typtype::text, b.oid, format_type(b.oid, NULL)
+		       t.oid, t.typtype::text, b.oid, format_type(b.oid, -1)
 		FROM pg_attribute a
 		JOIN pg_type t ON t.oid = a.atttypid
 		JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END

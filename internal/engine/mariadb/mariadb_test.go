@@ -501,7 +501,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"CREATE TABLE t (a int)":                                 engine.EffectStructure,
 		"CREATE OR REPLACE TABLE t (a int)":                      engine.EffectDestructive,
 		"CREATE OR REPLACE DATABASE d":                           engine.EffectDestructive,
-		"CREATE OR REPLACE VIEW v AS SELECT 1":                   engine.EffectStructure,
+		"CREATE OR REPLACE VIEW v AS SELECT 1":                   engine.EffectUnknown,
 		"CREATE PROCEDURE p() BEGIN DELETE FROM t; END":          engine.EffectStructure,
 		"CREATE TABLE begin (a int); DROP TABLE x":               engine.EffectUnknown,
 		"BEGIN NOT ATOMIC DELETE FROM t; END":                    engine.EffectUnknown,

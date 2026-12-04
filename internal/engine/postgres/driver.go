@@ -100,7 +100,7 @@ func (Driver) ConnectionForm() []engine.Field {
 				{Value: tlsOff, Label: "postgresql.form.tls.off"},
 			}},
 		{Key: fieldUser, Kind: engine.FieldText, Label: "postgresql.form.user", Required: true},
-		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "postgresql.form.password"},
+		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "postgresql.form.password", Required: true},
 		{Key: fieldDatabase, Kind: engine.FieldText, Label: "postgresql.form.database", Help: "postgresql.form.database.help",
 			Required: true, Default: "postgres"},
 	}
@@ -114,6 +114,16 @@ type settings struct {
 	user     string
 	password engine.Secret
 	tls      *tls.Config
+}
+
+// protected reports whether nobody between the tool and the server can read
+// what the connection carries, nor stand in for the server: a local socket
+// (a host that starts with a slash), or TLS that verifies the server's
+// certificate against the system's authorities and the host name (the form's
+// choice "verify"). The choice "encrypt" protects against a reader but not
+// against a stand-in, and "off" against neither.
+func (st settings) protected() bool {
+	return strings.HasPrefix(st.host, "/") || (st.tls != nil && !st.tls.InsecureSkipVerify)
 }
 
 func invalid(format string, args ...any) error {
@@ -270,7 +280,22 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	// lab's 17 for trust (socket and TCP), peer, scram-sha-256, md5 and
 	// password (TestASignInWithoutAPasswordIsRefused); ident, cert, gss,
 	// sspi, pam, ldap and radius are not run.
-	cfg.RequireAuth = "password,md5,scram-sha-256"
+	//
+	// The cleartext exchange (password, and pam, ldap and radius) sends the
+	// password itself ("Password Authentication": "the password is sent in
+	// clear-text ... over an unprotected connection it can be sniffed"; a
+	// server standing in for the real one gets it by asking). It is
+	// accepted only where the connection is protected (protected): a local
+	// socket, or TLS with the server's certificate verified. Elsewhere, on a
+	// network connection without TLS or with TLS whose certificate is not
+	// verified, only md5 and scram-sha-256 are accepted, and a request for
+	// the password in clear text is refused before it is sent (the eighth
+	// review's L3, run with a stand-in server;
+	// TestACleartextPasswordGoesOnlyOverAProtectedConnection).
+	cfg.RequireAuth = "md5,scram-sha-256"
+	if st.protected() {
+		cfg.RequireAuth = "password,md5,scram-sha-256"
+	}
 	cfg.OAuthTokenProvider = nil
 	cfg.KerberosSrvName = ""
 	cfg.KerberosSpn = ""

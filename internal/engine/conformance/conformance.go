@@ -193,6 +193,14 @@ func signIn(t *testing.T, h Harness, s engine.Session) {
 		if h.NoPasswordCheck == nil {
 			t.Skip("the engine does not sign in with a password")
 		}
+		// A sign-in without a password is refused before any connection
+		// is made, so the form says beforehand that the password is
+		// needed: every secret field is required.
+		for _, f := range h.Driver.ConnectionForm() {
+			if f.Kind == engine.FieldSecret && !f.Required {
+				t.Errorf("the secret field %q of the connection form is not required, yet a sign-in without it is refused", f.Key)
+			}
+		}
 		logins := h.NoPasswordCheck(t)
 		if len(logins) == 0 {
 			t.Fatal("the harness offers no sign-in to refuse")

@@ -105,6 +105,30 @@ func (v view) segments(from int) []view {
 	return append(out, v[start:])
 }
 
+// qualified reads a name of one or more parts from position i: part {. part},
+// each part a word or a quoted name. A name is qualified by its schema, and
+// may be by its database too, database.schema.name, for a relation, a column's
+// relation, a function or a type ("Identifiers and Key Words", "Column
+// References", "Function Calls"; the database must be the one connected to).
+// It returns the positions of the parts, none when no name stands at i, and
+// the position after the name. A name that ends in a point followed by
+// something else (schema.+, an operator qualified by its schema, "Operator
+// Invocation") ends before that point. It is the one place this file reads a
+// qualified name (the eighth review's C2 and H1: the database part of
+// postgres.pg_catalog.pg_authid let a catalogue through as a write).
+func (v view) qualified(i int) (parts []int, end int) {
+	if !v.name(i) {
+		return nil, i
+	}
+	parts = []int{i}
+	i++
+	for v.other(i, ".") && v.name(i+1) {
+		parts = append(parts, i+1)
+		i += 2
+	}
+	return parts, i
+}
+
 // relation passes over [IF EXISTS] [ONLY] name[.name ...] [*] from position i
 // and returns the position after it, or -1.
 func (v view) relation(i int) int {
@@ -114,17 +138,14 @@ func (v view) relation(i int) int {
 	if v.word(i) == "ONLY" {
 		i++
 	}
-	if !v.name(i) {
+	parts, end := v.qualified(i)
+	if len(parts) == 0 {
 		return -1
 	}
-	i++
-	for v.other(i, ".") && v.name(i+1) {
-		i += 2
+	if v.other(end, "*") {
+		end++
 	}
-	if v.other(i, "*") {
-		i++
-	}
-	return i
+	return end
 }
 
 // changing are the words that open a statement which changes data or runs
@@ -518,11 +539,34 @@ var createdKinds = map[string]bool{
 //     (calls), and data-changing queries inside them (changesData).
 func create(v view) engine.Effect {
 	i := 1
-	if v.word(1) == "OR" && v.word(2) == "REPLACE" {
+	replace := v.word(1) == "OR" && v.word(2) == "REPLACE"
+	if replace {
 		i = 3
 	}
 	for createModifiers[v.word(i)] {
 		i++
+	}
+	if replace && (v.word(i) == "VIEW" || v.word(i) == "TRIGGER") {
+		// CREATE OR REPLACE VIEW sets the view's options and check option
+		// to what the statement says, and none when it says none ("CREATE
+		// VIEW": the new definition replaces the old): the eighth review's
+		// H2 dropped security_invoker that way, and a role refused the
+		// table read it through the view; on the lab's 17.12
+		// security_barrier and WITH CHECK OPTION went too. CREATE OR REPLACE
+		// TRIGGER switched a disabled trigger on (pg_trigger.tgenabled D to
+		// O, on the lab's 17.12), which ALTER TABLE ... ENABLE TRIGGER asks
+		// for (changesRights). Neither statement can say what it replaces,
+		// so both ask, always. CREATE OR REPLACE FUNCTION, PROCEDURE and
+		// AGGREGATE keep the owner, the rights and the comment and reset the
+		// rest to what the statement says ("CREATE FUNCTION": "the ownership
+		// and permissions of the function do not change. All other function
+		// properties are assigned the values specified or implied in the
+		// command"): SECURITY DEFINER and the routine's SET clauses went when
+		// not written again, which narrows, and writing them again asks
+		// already (changesRights, routineSetting). CREATE OR REPLACE RULE
+		// kept a disabled rule disabled. Checked on the lab's 17.12
+		// (TestTheEighthReviewsStatementsAsk).
+		return engine.EffectUnknown
 	}
 	switch kind := v.word(i); {
 	case kind == "TABLE":
@@ -1055,10 +1099,28 @@ func serverKindName(v view, i int) int {
 	return -1
 }
 
-// inSchema reports whether the name at position i is qualified with a schema
-// that is not a system schema: schema.name, or schema.operator.
+// inSchema reports whether the name at position i is qualified, and none of
+// its qualifiers (the schema, and the database before it) is a system schema
+// or a name this file cannot read: schema.name, database.schema.name, or
+// schema.operator (qualified).
 func inSchema(v view, i int) bool {
-	return v.name(i) && !v[i].unicode && v.other(i+1, ".") && i+2 < len(v) && !systemSchemas[unquotedName(v[i])]
+	parts, end := v.qualified(i)
+	qualifiers := parts
+	if !v.other(end, ".") || end+1 >= len(v) {
+		if len(parts) < 2 {
+			return false
+		}
+		qualifiers = parts[:len(parts)-1]
+	}
+	if len(qualifiers) == 0 {
+		return false
+	}
+	for _, p := range qualifiers {
+		if v[p].unicode || systemSchemas[unquotedName(v[p])] {
+			return false
+		}
+	}
+	return true
 }
 
 // systemPath reports whether a SET (SET SESSION, SET LOCAL) of search_path, or
@@ -1162,27 +1224,65 @@ func unquotedName(t token) string {
 // Catalog Schema", "The Information Schema", "TOAST").
 var systemSchemas = map[string]bool{"pg_catalog": true, "information_schema": true, "pg_toast": true}
 
-// objectBefore are the words before a name followed by "(" that make it an
-// object and not a call: a routine named as an object (ALTER FUNCTION f(...),
-// COMMENT ON FUNCTION, DROP AGGREGATE), and a relation followed by a list of
-// columns (INSERT INTO t (a), CREATE INDEX ON t (a), REFERENCES t (a), CREATE
-// TABLE t (a int), CREATE VIEW v (a), UPDATE t SET (a) =, ONLY t (a)).
-var objectBefore = map[string]bool{
-	"FUNCTION": true, "PROCEDURE": true, "ROUTINE": true, "AGGREGATE": true,
-	"INTO": true, "ON": true, "REFERENCES": true, "TABLE": true, "VIEW": true, "UPDATE": true, "ONLY": true,
+// callBefore are the words after which a name followed by "(" is a call of a
+// function, in a query or an expression ("Value Expressions", "Function
+// Calls", "SELECT"): the lists of a SELECT and of RETURNING, FROM and JOIN (a
+// function in FROM), USING (a function as the source of DELETE and MERGE, an
+// expression in ALTER COLUMN TYPE; an index's method is a name of one part,
+// "CREATE INDEX"), the conditions (WHERE, HAVING, the words of CASE and of the
+// predicates), ORDER BY and GROUP BY, LIMIT and OFFSET, a column's DEFAULT and
+// a function body's RETURN. ON is not one of them: CREATE INDEX i ON s.t (a)
+// names a table and its columns. After any other word a name followed by "(" is
+// taken for an object followed by a list (INSERT INTO t (a), CREATE TABLE IF
+// NOT EXISTS t (a int), ALTER FUNCTION f(int), REFERENCES t (a)), which may
+// only ask more: the eighth review's C2 found CREATE TABLE IF NOT EXISTS
+// information_schema.x (a int) taken for a call, when the list held the words
+// before an object instead.
+var callBefore = map[string]bool{
+	"SELECT": true, "RETURNING": true, "FROM": true, "JOIN": true, "LATERAL": true, "WHERE": true, "HAVING": true,
+	"AND": true, "OR": true, "NOT": true, "CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "IN": true,
+	"IS": true, "BETWEEN": true, "LIKE": true, "ILIKE": true, "SIMILAR": true, "ESCAPE": true, "DISTINCT": true,
+	"ALL": true, "ANY": true, "SOME": true, "BY": true, "LIMIT": true, "OFFSET": true, "DEFAULT": true,
+	"RETURN": true, "USING": true,
+}
+
+// isCall reports whether the name from start to end is called: followed by
+// "(", after a word of callBefore or after an operator, a comma or an opening
+// parenthesis. A point before it makes it a part of a longer name; a closing
+// parenthesis, a number or a string before it is not where a call stands.
+func isCall(v view, start, end int) bool {
+	if !v.other(end, "(") || start == 0 {
+		return false
+	}
+	switch prev := v[start-1]; prev.kind {
+	case tokOther:
+		switch prev.word {
+		case ".", ")", "]", "0", ";":
+			return false
+		}
+		return true
+	case tokWord:
+		return callBefore[prev.word]
+	}
+	return false
 }
 
 // systemObjects reports whether a statement names an object of the server's
-// own catalogues anywhere in its text, a query inside it included: one
-// qualified with a schema of systemSchemas, or one written without a schema
-// whose name starts with pg_, which the server looks up in pg_catalog first
-// ("The System Catalog Schema": pg_catalog is searched before the schemas of
-// search_path unless it is named in it). A U&"" name may spell any name and
-// counts too. A name of the form pg_ that is called (followed by "(", and not
-// after a word of objectBefore), qualified with pg_catalog or not, is a call
-// of a built-in function, which acting classes, and does not count; a schema so named
-// (pg_temp.t) does not count; a column or a type so named (pg_lsn) does, which
-// may only ask more.
+// own catalogues anywhere in its text, a query inside it included: a name of
+// which any part, the database's, the schema's or the object's, however
+// quoted, is a schema of systemSchemas (pg_catalog.pg_authid,
+// postgres.pg_catalog.pg_authid, "postgres"."information_schema"."t", the
+// schema itself in ALTER SCHEMA information_schema), or a name of one part
+// that starts with pg_, which the server looks up in pg_catalog first ("The
+// System Catalog Schema": pg_catalog is searched before the schemas of
+// search_path unless it is named in it). Every name is read whole by
+// qualified, wherever it stands: after IF [NOT] EXISTS, ONLY, CONCURRENTLY or
+// any other word, inside a list of names, as the relation of a column. A
+// U&"" name may spell any name and counts too. A name that is called
+// (isCall), qualified with pg_catalog or not, is a call of a built-in
+// function, which acting classes, and does not count; a schema named pg_
+// (pg_temp.t) does not count; a column or a type so named (pg_lsn) does,
+// which may only ask more.
 //
 // classify makes every statement of class write, structure or destructive
 // that names one ask (the fifth review's M3 and L1): RENAME and ALTER of a
@@ -1193,36 +1293,24 @@ var objectBefore = map[string]bool{
 func systemObjects(v view) bool {
 	own := routinePath(v)
 	for i, t := range v {
-		if own[i] {
-			continue
-		}
 		if t.kind == tokQuoted && t.unicode {
 			return true
 		}
-		if !v.name(i) {
+		if own[i] || !v.name(i) || v.other(i-1, ".") {
 			continue
 		}
-		name := unquotedName(t)
-		if v.other(i+1, ".") {
-			// pg_catalog.f( is a call, as f( is.
-			call := v.name(i+2) && v.other(i+3, "(") && !objectBefore[v.word(i-1)]
-			if systemSchemas[name] && !call {
+		parts, end := v.qualified(i)
+		if isCall(v, i, end) {
+			continue
+		}
+		for _, p := range parts {
+			if systemSchemas[unquotedName(v[p])] {
 				return true
 			}
-			continue
 		}
-		if systemSchemas[name] && !v.other(i-1, ".") {
-			// The schema itself (ALTER SCHEMA information_schema RENAME,
-			// COMMENT ON SCHEMA information_schema).
+		if len(parts) == 1 && !v.other(end, ".") && strings.HasPrefix(unquotedName(t), "pg_") {
 			return true
 		}
-		if !strings.HasPrefix(name, "pg_") || v.other(i-1, ".") {
-			continue
-		}
-		if v.other(i+1, "(") && !objectBefore[v.word(i-1)] {
-			continue
-		}
-		return true
 	}
 	return false
 }

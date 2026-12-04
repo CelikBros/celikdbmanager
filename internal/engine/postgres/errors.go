@@ -58,6 +58,9 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if errors.As(err, &large) {
 		return errRowTooLarge
 	}
+	if cleartextRefused(err) {
+		return errCleartext
+	}
 	if noPasswordCheck(err) {
 		return errNoPasswordCheck
 	}
@@ -199,6 +202,22 @@ var errNoPasswordCheck = &engine.Error{Code: engine.CodeNoPasswordCheck, Positio
 var errNoPassword = &engine.Error{Code: engine.CodeNoPasswordCheck, Position: -1, Message: "no password was given. This " +
 	"tool signs in only with a password the server checks: the server's rule for this user, database and address " +
 	"(pg_hba.conf) must name scram-sha-256, md5 or password, and the role must have a password"}
+
+// errCleartext answers a server that asked for the password in clear text over
+// a connection that is not protected (fill, RequireAuth): nothing was sent.
+var errCleartext = &engine.Error{Code: engine.CodeTLS, Position: -1, Message: "the server asked for the password in clear " +
+	"text over a connection that is not protected, and it was not sent: whoever answers on the way, or a server standing " +
+	"in for this one, would read it. This tool sends the password in clear text only through a local socket or over TLS " +
+	"with the server's certificate verified. Choose TLS with the certificate verified, or have the server's rule for this " +
+	"user and address (pg_hba.conf) name scram-sha-256 instead of password"}
+
+// cleartextRefused reports the library's refusal under RequireAuth of a
+// request for the password in clear text ("authentication method requirement
+// ... failed: server requested password authentication", require_auth.go,
+// pgx v5.13.0), pinned by TestACleartextPasswordGoesOnlyOverAProtectedConnection.
+func cleartextRefused(err error) bool {
+	return noPasswordCheck(err) && strings.Contains(err.Error(), "server requested password authentication")
+}
 
 // noPasswordCheck reports the library's refusal under RequireAuth: its
 // connect loop closes the connection and wraps the reason as "require_auth

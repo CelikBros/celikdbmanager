@@ -72,7 +72,7 @@ func nullOf(column string) string {
 func errNoComparison(column string) error {
 	return &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: bound(fmt.Sprintf("the column %s is "+
 		"of a type a database user made; it is compared only by its text (contains, starts with) and by whether it is "+
-		"empty, so that reading it runs nothing of that user's", column))}
+		"empty, so that the comparison calls nothing of that user's", column))}
 }
 
 // compared writes a comparison of a column with a parameter, or refuses it.
@@ -95,7 +95,20 @@ func errNoComparison(column string) error {
 //   - a domain over one of the server's own types: the column as its base
 //     type (a domain is always converted to its base without a cast:
 //     "Domain Types"; a cast from a domain is ignored, "CREATE CAST") and
-//     the parameter read as the base type, so the domain's CHECK does not run;
+//     the parameter read as the base type, so the domain's CHECK does not run.
+//     The base type is written without a type modifier, format_type(oid,
+//     -1): bpchar, "bit", numeric, character varying ("System Information
+//     Functions": format_type; a modifier of -1 is "none", where the name
+//     alone, character or bit, means a length of one). Its own modifier
+//     would make the parameter what the domain makes of it, a numeric(5,2)
+//     rounded, a char(5) or varchar(5) cut, so a filter on a domain would
+//     match rows a filter on a column of the base type does not (= 1.239
+//     matching 1.24, = 'abcdefg' matching 'abcde'). The eighth review's
+//     M2: format_type(oid, NULL) wrote character and bit, so a domain over
+//     char(5) or bit(8) was compared by its first character or bit only;
+//     TestADomainIsComparedAsAColumnOfItsBase holds every base type that
+//     takes a modifier to what the same filter on a column of the base
+//     type answers;
 //   - an enum: the enum's own comparison functions (enum_eq and the others,
 //     "Enum Support Functions"), which take any enum and nothing else, so no
 //     cast is looked for, and the parameter read by enum_in;
@@ -103,6 +116,14 @@ func errNoComparison(column string) error {
 // anything else (a composite, a range, an array of a user's type, a type of
 // an extension) is refused (errNoComparison): its comparison would call the
 // comparisons of the types inside it, and its input their input functions.
+//
+// This holds for the SQL the driver writes. What the server runs while it
+// plans that SQL is not written by the driver: an IMMUTABLE function with
+// constant arguments may be pre-evaluated by the planner ("Function
+// Volatility Categories"), so the owner's such function in an index
+// expression of the table runs, as the reader, for any query of the table.
+// That is a known limit (the eighth review's C1), shown by
+// TestTheGridsSQLCallsNothingOfATypesOwner.
 func compared(rel relation, column, op, param string) (string, error) {
 	ct := rel.types[column]
 	col := quote(column)
@@ -245,6 +266,17 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 
 	// The key's columns end every order, so that pages do not overlap when
 	// the chosen order leaves rows tied.
+	//
+	// Each is named with its relation. A plain name in ORDER BY is first
+	// looked for among the names of the select list ("SELECT", ORDER BY
+	// Clause: "an output column's name ... In case of ambiguity, an ORDER BY
+	// name will be interpreted as an output-column name"), and the select
+	// list's columns are named after their outer function or type (case,
+	// convert_to, coalesce, bytea, int8, bool); a qualified name is always a
+	// column of the relation. The eighth review's L1: a table ("case" int
+	// PRIMARY KEY) was sorted by a length, and with a second column the read
+	// failed, "ORDER BY "case" is ambiguous".
+	column := func(name string) string { return qualified(rel.Ref) + "." + quote(name) }
 	var orders []string
 	ordered := make(map[string]bool)
 	for _, o := range req.Sort {
@@ -256,12 +288,12 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 		if o.Descending {
 			dir = " DESC"
 		}
-		orders = append(orders, quote(o.Column)+dir)
+		orders = append(orders, column(o.Column)+dir)
 		ordered[o.Column] = true
 	}
 	for _, k := range rel.Key {
 		if !ordered[k] {
-			orders = append(orders, quote(k)+" ASC")
+			orders = append(orders, column(k)+" ASC")
 		}
 	}
 	if len(orders) > 0 {

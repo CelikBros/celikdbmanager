@@ -96,17 +96,22 @@ func typeName(m pgproto3.FrontendMessage) string {
 // side of the rule that a sign-in must rest on the person's password: a
 // server that sends AuthenticationOk at once is refused with
 // CodeNoPasswordCheck, and nothing at all is sent after it; a server that
-// asks for the password lets the connection stand. The lab's servers prove
-// the methods themselves (TestASignInWithoutAPasswordIsRefused).
+// asks for the password by md5 lets the connection stand. A request for the
+// password in clear text over a connection without TLS is refused with
+// CodeTLS and the password is not sent (the eighth review's L3;
+// TestACleartextPasswordGoesOnlyOverAProtectedConnection holds the other
+// choices). The lab's servers prove the methods themselves
+// (TestASignInWithoutAPasswordIsRefused).
 func TestTheLibrarysRefusalIsRecognised(t *testing.T) {
 	for _, cs := range []struct {
 		name    string
 		ask     pgproto3.BackendMessage
-		refused bool
+		refused engine.Code
 	}{
-		{"AuthenticationOk at once (trust, peer, ident, cert)", nil, true},
-		{"a request for GSS", &pgproto3.AuthenticationGSS{}, true},
-		{"a request for the cleartext password", &pgproto3.AuthenticationCleartextPassword{}, false},
+		{"AuthenticationOk at once (trust, peer, ident, cert)", nil, engine.CodeNoPasswordCheck},
+		{"a request for GSS", &pgproto3.AuthenticationGSS{}, engine.CodeNoPasswordCheck},
+		{"a request for the cleartext password without TLS", &pgproto3.AuthenticationCleartextPassword{}, engine.CodeTLS},
+		{"a request for the md5 password", &pgproto3.AuthenticationMD5Password{Salt: [4]byte{1, 2, 3, 4}}, ""},
 	} {
 		port, after := fakeSignIn(t, cs.ask)
 		st, err := readTarget(engine.Target{Driver: ID, Values: map[string]string{
@@ -124,9 +129,9 @@ func TestTheLibrarysRefusalIsRecognised(t *testing.T) {
 		conn, err := pgconn.ConnectConfig(ctx, &cfg.Config)
 		cancel()
 		s := newSession(st)
-		if cs.refused {
-			if engine.CodeOf(s.wrap(nil, err)) != engine.CodeNoPasswordCheck {
-				t.Errorf("%s: %v, want code %q", cs.name, err, engine.CodeNoPasswordCheck)
+		if cs.refused != "" {
+			if engine.CodeOf(s.wrap(nil, err)) != cs.refused {
+				t.Errorf("%s: %v, want code %q", cs.name, err, cs.refused)
 			}
 			if got := <-after; len(got) != 0 {
 				t.Errorf("%s: the client sent %v after the refusal", cs.name, got)
@@ -155,7 +160,7 @@ const nopwPort = 55471
 //	cdmtest_nopw_admin  the superuser, scram-sha-256
 //	cdmtest_nopw_user   scram-sha-256 on the socket and on 127.0.0.1
 //	cdmtest_nopw_md5    a password stored as MD5, rule md5 on the socket
-//	cdmtest_nopw_pw     rule password on the socket
+//	cdmtest_nopw_pw     rule password on the socket and on 127.0.0.1
 //	cdmtest_nopw_trust  a password, but rule trust on the socket and on 127.0.0.1
 //	root                the test's system user, rule peer on the socket
 //	cdmtest_nopw_empty  created with the password '', rule scram-sha-256
@@ -176,6 +181,7 @@ local all cdmtest_nopw_trust trust
 host all cdmtest_nopw_trust 127.0.0.1/32 trust
 local all cdmtest_nopw_md5 md5
 local all cdmtest_nopw_pw password
+host all cdmtest_nopw_pw 127.0.0.1/32 password
 local all all scram-sha-256
 host all all 127.0.0.1/32 scram-sha-256
 `
@@ -414,6 +420,27 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 			}
 		}
 	}
+
+	// The eighth review's L3: the password is sent in clear text only over
+	// a protected connection (the socket, above); over 127.0.0.1 without
+	// TLS the request is refused and the server authenticates no one.
+	t.Run("the password in clear text without TLS is not sent", func(t *testing.T) {
+		from := cl.mark(t)
+		s, err := d.Open(ctx, cl.network("cdmtest_nopw_pw", "cdmtest_nopw_a"), password(cl.pw["cdmtest_nopw_pw"]))
+		if s != nil {
+			_ = s.Close()
+			t.Fatal("a session came back")
+		}
+		if engine.CodeOf(err) != engine.CodeTLS || !strings.Contains(err.Error(), "clear text") {
+			t.Errorf("%v, want code %q and a word about the clear text", err, engine.CodeTLS)
+		}
+		time.Sleep(200 * time.Millisecond)
+		b, _ := os.ReadFile(cl.log)
+		if strings.Contains(string(b[from:]), "authorized: user=cdmtest_nopw_pw") {
+			t.Errorf("the server authorized the connection:\n%s", b[from:])
+		}
+		t.Logf("refused: %v", err)
+	})
 
 	t.Run("no password is refused before any connection", func(t *testing.T) {
 		from := cl.mark(t)

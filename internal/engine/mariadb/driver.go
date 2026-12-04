@@ -119,7 +119,7 @@ func (Driver) ConnectionForm() []engine.Field {
 				{Value: tlsOff, Label: "mariadb.form.tls.off"},
 			}},
 		{Key: fieldUser, Kind: engine.FieldText, Label: "mariadb.form.user", Required: true},
-		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "mariadb.form.password"},
+		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "mariadb.form.password", Required: true},
 	}
 }
 
