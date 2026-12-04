@@ -1,0 +1,202 @@
+import { useCallback, useEffect, useState } from 'react';
+
+import { useI18n } from '../i18n/context.tsx';
+import { connectionPath, type Client } from '../lib/api.ts';
+import { changesStructure } from '../lib/run.ts';
+import { FEATURE, has } from '../lib/features.ts';
+import type { Connection, Driver, Opened, Ref, RunAnswer } from '../lib/wire.ts';
+import { ConfirmDialog } from '../ui/Dialog.tsx';
+import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { Activity } from './Activity.tsx';
+import { Grid } from './Grid.tsx';
+import { scopeText, SqlConsole } from './SqlConsole.tsx';
+import { Tree } from './Tree.tsx';
+import { useConsole } from './useConsole.ts';
+
+// An open connection: the tree on one side, and on the other the one view the
+// person picked: the table they opened, the SQL console, or the running
+// statements. What is offered comes from the session's features as the
+// program reports them when the connection opens.
+
+type ViewName = 'table' | 'sql' | 'activity';
+
+export function Workspace({ client, connection, driver, onLeave }: { client: Client; connection: Connection; driver: Driver | null; onLeave: () => void }) {
+  const { t } = useI18n();
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const [openError, setOpenError] = useState<unknown>(null);
+  const [relation, setRelation] = useState<Ref | null>(null);
+  const [container, setContainer] = useState<string[]>([]);
+  const [view, setView] = useState<ViewName>('sql');
+  const [treeVersion, setTreeVersion] = useState(0);
+  const [script, setScript] = useState('');
+  const [askClose, setAskClose] = useState(false);
+  const [closing, setClosing] = useState(false);
+
+  const open = useCallback(async () => {
+    setOpenError(null);
+    try {
+      const o = await client.post<Opened>(connectionPath(connection.id, '/open'));
+      setOpened(o);
+    } catch (err) {
+      setOpenError(err);
+      throw err;
+    }
+  }, [client, connection.id]);
+
+  useEffect(() => {
+    void open().catch(() => undefined);
+  }, [open]);
+
+  const onFinished = useCallback((answer: RunAnswer) => {
+    if (changesStructure(answer)) setTreeVersion((v) => v + 1);
+  }, []);
+  const sql = useConsole(client, connection.id, onFinished);
+
+  const close = async () => {
+    setClosing(true);
+    try {
+      await client.post(connectionPath(connection.id, '/close'));
+    } catch {
+      // Closed already, or the sign-in ended: either way the page leaves.
+    }
+    setClosing(false);
+    onLeave();
+  };
+
+  const leave = () => {
+    if (sql.view.inTransaction || sql.view.running) setAskClose(true);
+    else void close();
+  };
+
+  const features = opened?.features ?? [];
+  const canSql = has(features, FEATURE.sqlRun);
+  const canActivity = has(features, FEATURE.activityList);
+  const canBrowse = has(features, FEATURE.treeBrowse);
+  const canRead = has(features, FEATURE.dataRead);
+  const scopeFallback = t('sql.scope.default');
+  const runScope = sql.view.inTransaction && sql.view.scope ? sql.view.scope : container;
+
+  return (
+    <div className="workspace" data-testid="workspace">
+      <div className="ws-head">
+        <div>
+          <h1 className="ws-title">
+            <span className="name">{connection.name}</span>
+          </h1>
+          {opened && (
+            <p className="muted small" data-testid="server">
+              {t('ws.server', { product: opened.server.product, version: opened.server.version, user: opened.server.user })}
+            </p>
+          )}
+          {!opened && driver && <p className="muted small">{driver.name}</p>}
+        </div>
+        <div className="ws-status">
+          {sql.view.inTransaction && (
+            <span className="badge badge-warn" data-testid="tx-badge">
+              {t('ws.tx_badge')}
+            </span>
+          )}
+          {sql.view.running && view !== 'sql' && (
+            <span className="badge" data-testid="run-badge">
+              {t('ws.run_badge')}
+            </span>
+          )}
+          <button type="button" className="btn" onClick={leave} disabled={closing} data-testid="ws-close">
+            {closing ? t('ws.closing') : t('ws.close')}
+          </button>
+        </div>
+      </div>
+
+      {!opened && openError === null && <Busy testId="ws-opening">{t('ws.opening')}</Busy>}
+      {!opened && openError !== null && (
+        <div className="narrow">
+          <ErrorGuide
+            error={openError}
+            testId="ws-open-failed"
+            action={
+              <button type="button" className="btn btn-primary" onClick={() => void open().catch(() => undefined)}>
+                {t('action.try_again')}
+              </button>
+            }
+          >
+            <p>{t('ws.open_failed_edit')}</p>
+          </ErrorGuide>
+        </div>
+      )}
+
+      {opened && (
+        <div className="ws-body">
+          {canBrowse && (
+            <aside className="ws-side">
+              <Tree
+                client={client}
+                connId={connection.id}
+                levels={opened.levels}
+                version={treeVersion}
+                selectedRelation={relation}
+                selectedContainer={container}
+                onContainer={setContainer}
+                onRelation={(ref) => {
+                  setRelation(ref);
+                  setContainer(ref.path);
+                  if (canRead) setView('table');
+                }}
+              />
+            </aside>
+          )}
+          <div className="ws-main">
+            <div className="view-switch" role="group" aria-label={t('ws.views')}>
+              {relation && canRead && (
+                <button type="button" className="switch-button" aria-pressed={view === 'table'} onClick={() => setView('table')} data-testid="view-table">
+                  {t('ws.view.table')} <span className="name">{relation.name}</span>
+                </button>
+              )}
+              {canSql && (
+                <button type="button" className="switch-button" aria-pressed={view === 'sql'} onClick={() => setView('sql')} data-testid="view-sql">
+                  {t('ws.view.sql')}
+                </button>
+              )}
+              {canActivity && (
+                <button type="button" className="switch-button" aria-pressed={view === 'activity'} onClick={() => setView('activity')} data-testid="view-activity">
+                  {t('ws.view.activity')}
+                </button>
+              )}
+            </div>
+            {view === 'table' && relation && canRead && <Grid key={JSON.stringify(relation)} client={client} connId={connection.id} relation={relation} features={features} />}
+            {view === 'table' && !relation && <p className="muted">{t('ws.pick_table')}</p>}
+            {view === 'sql' && canSql && (
+              <SqlConsole
+                view={sql.view}
+                script={script}
+                setScript={setScript}
+                scope={runScope}
+                selected={container}
+                scopeFallback={scopeFallback}
+                onRun={() => sql.run(script, runScope)}
+                onStop={() => void sql.stop()}
+                onConfirm={sql.confirmRun}
+                onCancelConfirm={sql.cancelConfirm}
+              />
+            )}
+            {view === 'activity' && canActivity && <Activity client={client} connId={connection.id} onReopen={open} />}
+            {view === 'sql' && !canSql && <p className="muted">{t('ws.pick_table')}</p>}
+          </div>
+        </div>
+      )}
+
+      {askClose && (
+        <ConfirmDialog
+          title={t('ws.close_confirm.title')}
+          confirmLabel={t('ws.close_confirm.yes')}
+          danger
+          busy={closing}
+          onConfirm={() => void close()}
+          onCancel={() => setAskClose(false)}
+        >
+          <p>{sql.view.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
+          {sql.view.scope && <p className="muted small">{scopeText(sql.view.scope, scopeFallback)}</p>}
+        </ConfirmDialog>
+      )}
+    </div>
+  );
+}

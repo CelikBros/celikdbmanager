@@ -1,0 +1,454 @@
+import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+
+import { useI18n } from '../i18n/context.tsx';
+import { ApiError, connectionPath, type Client } from '../lib/api.ts';
+import {
+  buildBody,
+  buildTestBody,
+  changed,
+  check,
+  initialSecrets,
+  initialValues,
+  isShown,
+  NAME_LENGTH,
+  secretsToRetype,
+  testNeedsRetype,
+  type FieldProblem,
+  type Secrets,
+  type Values,
+} from '../lib/form.ts';
+import type { Connection, Driver, Field, Server } from '../lib/wire.ts';
+import { ConfirmDialog } from '../ui/Dialog.tsx';
+import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+
+// The connection form is drawn from the driver's own fields: their kinds,
+// defaults, choices, conditions and secrets come from GET /drivers. The screen
+// knows how to draw a kind and nothing about what a field means.
+
+export function ConnectionForm({ client, drivers, stored, onDone }: {
+  client: Client;
+  drivers: Driver[];
+  stored?: Connection;
+  onDone: (saved: Connection | null) => void;
+}) {
+  const { t, dt } = useI18n();
+  const firstDriver = stored ? drivers.find((d) => d.id === stored.driver) : drivers[0];
+  const [driverId, setDriverId] = useState(firstDriver?.id ?? '');
+  const driver = drivers.find((d) => d.id === driverId);
+  const fields = useMemo(() => driver?.form ?? [], [driver]);
+
+  const start = useMemo(
+    () => ({
+      name: stored?.name ?? '',
+      values: initialValues(fields, stored && stored.driver === driverId ? stored : undefined),
+      secrets: initialSecrets(fields, stored && stored.driver === driverId ? stored : undefined),
+    }),
+    // The starting point changes only with the driver.
+    [driverId],
+  );
+  const [name, setName] = useState(start.name);
+  const [values, setValues] = useState<Values>(start.values);
+  const [secrets, setSecrets] = useState<Secrets>(start.secrets);
+  const [problems, setProblems] = useState<Record<string, FieldProblem>>({});
+  const [testing, setTesting] = useState(false);
+  const [tested, setTested] = useState<{ ok: true; server: Server } | { ok: false; error: unknown } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const [askDiscard, setAskDiscard] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const testReasonId = useId();
+
+  const switchDriver = (id: string) => {
+    const d = drivers.find((x) => x.id === id);
+    if (!d) return;
+    setDriverId(id);
+    setValues(initialValues(d.form));
+    setSecrets(initialSecrets(d.form));
+    setProblems({});
+    setTested(null);
+  };
+
+  const setValue = (key: string, value: string) => {
+    setValues((v) => ({ ...v, [key]: value }));
+    setTested(null);
+    setProblems((p) => {
+      const { [key]: _gone, ...rest } = p;
+      return rest;
+    });
+  };
+
+  const setSecret = (key: string, state: Secrets[string]) => {
+    setSecrets((s) => ({ ...s, [key]: state }));
+    setTested(null);
+    setProblems((p) => {
+      const { [key]: _gone, ...rest } = p;
+      return rest;
+    });
+  };
+
+  const retype = testNeedsRetype(fields, values, secrets);
+  const mustRetype = secretsToRetype(fields, stored, driverId, values, secrets);
+
+  const test = async () => {
+    if (!driver) return;
+    const found = check(fields, 'x', values, secrets);
+    if (Object.keys(found).length > 0) {
+      setProblems(found);
+      focusFirstProblem(found);
+      return;
+    }
+    setTesting(true);
+    setTested(null);
+    try {
+      const answer = await client.post<{ server: Server }>('/api/v1/connections/test', buildTestBody(fields, driver.id, values, secrets));
+      setTested({ ok: true, server: answer.server });
+    } catch (err) {
+      setTested({ ok: false, error: err });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const focusFirstProblem = (found: Record<string, FieldProblem>) => {
+    const order = ['name', ...fields.map((f) => f.key)];
+    const first = order.find((k) => found[k]);
+    if (first) formRef.current?.querySelector<HTMLElement>(`[data-field="${first}"]`)?.focus();
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!driver || saving) return;
+    const found = check(fields, name, values, secrets, mustRetype);
+    setProblems(found);
+    if (Object.keys(found).length > 0) {
+      focusFirstProblem(found);
+      return;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const body = buildBody(fields, driver.id, name, values, secrets, mustRetype);
+      const saved = stored
+        ? await client.put<Connection>(connectionPath(stored.id), body)
+        : await client.post<Connection>('/api/v1/connections', body);
+      onDone(saved);
+    } catch (err) {
+      // The program names the field it refused, when it is about one: a
+      // stored secret it will not keep is said at that secret, like the
+      // page's own checks; any other refusal is explained below the form and
+      // the field it names gets the focus.
+      const field = err instanceof ApiError && fields.some((f) => f.key === err.field) ? err.field : '';
+      if (field && err instanceof ApiError && err.code === 'secret_required') {
+        const found: Record<string, FieldProblem> = { [field]: 'form.problem.retype' };
+        setProblems(found);
+        focusFirstProblem(found);
+      } else {
+        setSaveError(err);
+        if (field) formRef.current?.querySelector<HTMLElement>(`[data-field="${field}"]`)?.focus();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const cancel = () => {
+    if (changed(start, { name, values, secrets })) setAskDiscard(true);
+    else onDone(null);
+  };
+
+  return (
+    <div className="page narrow-form" data-testid="conn-form">
+      <h1>{stored ? t('form.edit_title', { name: stored.name }) : t('form.new_title')}</h1>
+      <form ref={formRef} className="form" onSubmit={(e) => void save(e)} noValidate>
+        {!stored && drivers.length > 1 && (
+          <fieldset className="field">
+            <legend>{t('form.engine')}</legend>
+            <div className="choices">
+              {drivers.map((d) => (
+                <label key={d.id} className="choice">
+                  <input type="radio" name="driver" value={d.id} checked={driverId === d.id} onChange={() => switchDriver(d.id)} data-testid={`driver-${d.id}`} />
+                  <span>{d.name}</span>
+                </label>
+              ))}
+            </div>
+          </fieldset>
+        )}
+        {stored && driver && (
+          <p className="lead">
+            {t('form.engine_fixed')} <strong>{driver.name}</strong>
+          </p>
+        )}
+
+        <div className="field">
+          <label htmlFor="conn-name">{t('form.name')}</label>
+          <p className="help" id="conn-name-help">
+            {t('form.name_help')}
+          </p>
+          <input
+            id="conn-name"
+            data-field="name"
+            type="text"
+            value={name}
+            maxLength={NAME_LENGTH * 2}
+            autoComplete="off"
+            aria-invalid={problems.name ? true : undefined}
+            aria-describedby={`conn-name-help${problems.name ? ' conn-name-problem' : ''}`}
+            onChange={(e) => {
+              setName(e.target.value);
+              setProblems((p) => {
+                const { name: _gone, ...rest } = p;
+                return rest;
+              });
+            }}
+          />
+          {problems.name && (
+            <p id="conn-name-problem" className="field-problem">
+              {t(problems.name, { max: NAME_LENGTH })}
+            </p>
+          )}
+        </div>
+
+        {fields.map((f) =>
+          isShown(f, values, fields) ? (
+            <FieldInput
+              key={`${driverId}.${f.key}`}
+              field={f}
+              value={values[f.key] ?? ''}
+              secret={secrets[f.key]}
+              problem={problems[f.key]}
+              onValue={(v) => setValue(f.key, v)}
+              onSecret={(s) => setSecret(f.key, s)}
+              retypeNotice={mustRetype.includes(f.key)}
+              label={dt(f.label)}
+              help={f.help ? dt(f.help) : ''}
+              choiceLabel={dt}
+            />
+          ) : null,
+        )}
+
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void test()}
+            disabled={testing || retype.length > 0}
+            aria-describedby={retype.length > 0 ? testReasonId : undefined}
+            data-testid="conn-test"
+          >
+            {t('form.test')}
+          </button>
+          {retype.length > 0 && (
+            <span id={testReasonId} className="reason">
+              {t('form.test_retype')}
+            </span>
+          )}
+        </div>
+        {testing && <Busy testId="conn-testing">{t('form.testing')}</Busy>}
+        {tested?.ok === true && (
+          <Guidance
+            tone="success"
+            testId="conn-test-ok"
+            title={t('form.test_ok', { product: tested.server.product, version: tested.server.version, user: tested.server.user })}
+            next={t('form.test_ok_next')}
+          />
+        )}
+        {tested?.ok === false && <ErrorGuide error={tested.error} testId="conn-test-failed" />}
+
+        {saveError !== null && <ErrorGuide error={saveError} testId="conn-save-failed" />}
+        <div className="actions actions-main">
+          <button type="submit" className="btn btn-primary" disabled={saving} data-testid="conn-save">
+            {saving ? t('form.saving') : t('action.save')}
+          </button>
+          <button type="button" className="btn" onClick={cancel} disabled={saving}>
+            {t('action.cancel')}
+          </button>
+        </div>
+      </form>
+      {askDiscard && (
+        <ConfirmDialog
+          title={t('form.discard.title')}
+          confirmLabel={t('form.discard.yes')}
+          danger
+          onConfirm={() => onDone(null)}
+          onCancel={() => setAskDiscard(false)}
+        >
+          <p>{t('form.discard.body')}</p>
+        </ConfirmDialog>
+      )}
+    </div>
+  );
+}
+
+function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSecret, label, help, choiceLabel }: {
+  field: Field;
+  /** The stored secret will not be kept because another field changed. */
+  retypeNotice: boolean;
+  value: string;
+  secret: Secrets[string] | undefined;
+  problem: FieldProblem | undefined;
+  onValue: (v: string) => void;
+  onSecret: (s: Secrets[string]) => void;
+  label: string;
+  help: string;
+  choiceLabel: (key: string) => string;
+}) {
+  const { t } = useI18n();
+  const id = `f-${field.key}`;
+  const helpId = `${id}-help`;
+  const problemId = `${id}-problem`;
+  const described = [help ? helpId : '', problem ? problemId : ''].filter(Boolean).join(' ') || undefined;
+  const optional = !field.required && field.kind !== 'toggle' ? <span className="muted"> {t('form.optional')}</span> : null;
+  const problemLine = problem ? (
+    <p id={problemId} className="field-problem">
+      {t(problem, { max: NAME_LENGTH })}
+    </p>
+  ) : null;
+  const helpLine = help ? (
+    <p id={helpId} className="help">
+      {help}
+    </p>
+  ) : null;
+
+  if (field.kind === 'choice' && field.choices.length <= 4) {
+    return (
+      <fieldset className="field" data-testid={`field-${field.key}`}>
+        <legend>
+          {label}
+          {optional}
+        </legend>
+        {helpLine}
+        <div className="choices" role="radiogroup" aria-describedby={described}>
+          {field.choices.map((c, i) => (
+            <label key={c.value} className="choice">
+              <input
+                type="radio"
+                name={field.key}
+                value={c.value}
+                checked={value === c.value}
+                onChange={() => onValue(c.value)}
+                data-field={i === 0 ? field.key : undefined}
+                data-choice={`${field.key}=${c.value}`}
+              />
+              <span>{choiceLabel(c.label)}</span>
+            </label>
+          ))}
+        </div>
+        {problemLine}
+      </fieldset>
+    );
+  }
+
+  if (field.kind === 'toggle') {
+    return (
+      <div className="field field-check" data-testid={`field-${field.key}`}>
+        <input id={id} data-field={field.key} type="checkbox" checked={value === 'true'} aria-describedby={described} onChange={(e) => onValue(e.target.checked ? 'true' : 'false')} />
+        <label htmlFor={id}>{label}</label>
+        {helpLine}
+        {problemLine}
+      </div>
+    );
+  }
+
+  if (field.kind === 'secret') {
+    const s = secret ?? { mode: 'new', value: '' };
+    return (
+      <div className="field" data-testid={`field-${field.key}`}>
+        <label htmlFor={id}>
+          {label}
+          {optional}
+        </label>
+        {helpLine}
+        {s.mode === 'keep' && retypeNotice && !problem && (
+          <p className="field-warning" data-testid={`secret-${field.key}-retype`}>
+            {t('form.secret_not_kept')}
+          </p>
+        )}
+        {s.mode === 'keep' && (
+          <div className="secret-state" data-testid={`secret-${field.key}-set`}>
+            <span>{t('form.secret_set')}</span>
+            <button type="button" className="btn btn-small" id={id} data-field={field.key} onClick={() => onSecret({ mode: 'replace', value: '' })}>
+              {t('form.secret_replace')}
+            </button>
+            <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'clear', value: '' })}>
+              {t('form.secret_clear')}
+            </button>
+          </div>
+        )}
+        {s.mode === 'clear' && (
+          <div className="secret-state" data-testid={`secret-${field.key}-clear`}>
+            <span>{t('form.secret_cleared')}</span>
+            <button type="button" className="btn btn-small" id={id} data-field={field.key} onClick={() => onSecret({ mode: 'keep', value: '' })}>
+              {t('form.secret_undo')}
+            </button>
+          </div>
+        )}
+        {(s.mode === 'new' || s.mode === 'replace') && (
+          <div className="secret-input">
+            <input
+              id={id}
+              data-field={field.key}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              value={s.value}
+              aria-invalid={problem ? true : undefined}
+              aria-describedby={described}
+              onChange={(e) => onSecret({ mode: s.mode, value: e.target.value })}
+            />
+            {s.mode === 'replace' && (
+              <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'keep', value: '' })}>
+                {t('form.secret_keep')}
+              </button>
+            )}
+          </div>
+        )}
+        {problemLine}
+      </div>
+    );
+  }
+
+  if (field.kind === 'choice') {
+    return (
+      <div className="field" data-testid={`field-${field.key}`}>
+        <label htmlFor={id}>
+          {label}
+          {optional}
+        </label>
+        {helpLine}
+        <select id={id} data-field={field.key} value={value} aria-invalid={problem ? true : undefined} aria-describedby={described} onChange={(e) => onValue(e.target.value)}>
+          {!field.choices.some((c) => c.value === value) && <option value={value}>{value === '' ? '—' : value}</option>}
+          {field.choices.map((c) => (
+            <option key={c.value} value={c.value}>
+              {choiceLabel(c.label)}
+            </option>
+          ))}
+        </select>
+        {problemLine}
+      </div>
+    );
+  }
+
+  return (
+    <div className="field" data-testid={`field-${field.key}`}>
+      <label htmlFor={id}>
+        {label}
+        {optional}
+      </label>
+      {helpLine}
+      <input
+        id={id}
+        data-field={field.key}
+        type="text"
+        inputMode={field.kind === 'number' ? 'numeric' : undefined}
+        className={field.kind === 'path' ? 'mono' : field.kind === 'number' ? 'short' : undefined}
+        autoComplete="off"
+        spellCheck={false}
+        value={value}
+        aria-invalid={problem ? true : undefined}
+        aria-describedby={described}
+        onChange={(e) => onValue(e.target.value)}
+      />
+      {problemLine}
+    </div>
+  );
+}

@@ -1,0 +1,69 @@
+/* The look as named tokens: one layout (app.css), two token sets chosen by
+   data-look on <html> (set before the first paint by public/look.js).
+   Components never use a literal colour; every set defines every token
+   (src/lib/look.test.ts checks both, and the text contrast of each pair the
+   layout uses).
+
+   Pattern from the owner's catalogue, entry M (bioexamine, gorunum.css):
+   token sets over one layout, the same names in every set, no rounded boxes. */
+
+:root,
+html[data-look='light'] {
+  color-scheme: light;
+  --bg: #f3f4f6;
+  --surface: #ffffff;
+  --surface-2: #eceef1;
+  --border: #c5cad2;
+  --border-strong: #7b8491;
+  --text: #15181c;
+  --text-muted: #4a5260;
+  --accent: #0b57a4;
+  --accent-text: #ffffff;
+  --accent-soft: #e2edf9;
+  --selected: #d6e6f8;
+  --focus: #0b57a4;
+  --danger: #a3221a;
+  --danger-text: #ffffff;
+  --danger-soft: #fbe8e6;
+  --warn: #6f4400;
+  --warn-soft: #fff1d6;
+  --ok: #1b6538;
+  --ok-soft: #e2f2e7;
+  --null-text: #6a3c9e;
+  --null-bg: #f1eafa;
+  --code-bg: #f6f7f9;
+  --backdrop: rgb(10 14 20 / 55%);
+}
+
+html[data-look='dark'] {
+  color-scheme: dark;
+  --bg: #111315;
+  --surface: #1a1d21;
+  --surface-2: #23272c;
+  --border: #3b4149;
+  --border-strong: #7d8794;
+  --text: #e8eaed;
+  --text-muted: #b2b9c2;
+  --accent: #82bcf5;
+  --accent-text: #0b1824;
+  --accent-soft: #1b2e44;
+  --selected: #223a57;
+  --focus: #9ccbf8;
+  --danger: #f39a90;
+  --danger-text: #2a0f0c;
+  --danger-soft: #3a1c19;
+  --warn: #f0c46e;
+  --warn-soft: #362a12;
+  --ok: #86d29f;
+  --ok-soft: #163222;
+  --null-text: #cfaef7;
+  --null-bg: #2c2339;
+  --code-bg: #15181b;
+  --backdrop: rgb(0 0 0 / 65%);
+}
+
+:root {
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', 'Liberation Sans', Arial, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', Consolas, 'Liberation Mono', Menlo, monospace;
+  --radius: 0;
+}

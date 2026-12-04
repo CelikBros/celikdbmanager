@@ -1,0 +1,320 @@
+// The browser run's harness: it builds and starts the REAL program, makes
+// throwaway users and databases in the lab machine's real engines, and drives
+// an installed browser (Edge, or Chrome) with playwright-core. Nothing is
+// mocked.
+//
+// Guards, after the owner's catalogue entry J (bioexamine
+// frontend/e2e/disari-istek-yok.spec.ts at commit 13dee051, read here at
+// 8a025f26 on 2026-12-04): the run fails on any request to a host other than
+// the program's own. Added here: any Content-Security-Policy violation, any
+// error in the browser console except the program's own 4xx answers to API
+// requests (the browser logs those by itself), any uncaught page error, and any
+// browser dialog.
+//
+// Where things go:
+//   CDM_WEB_WORK   scratch folder for the built program, data folders and logs
+//   CDM_WEB_SHOTS  folder for the screenshots
+//   CDM_WEB_BROWSER  msedge (default) or chrome
+// The lab's own passwords are never read: the run makes its own users with a
+// password generated here, which goes to the engines through standard input
+// only and is never written to a file.
+
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createWriteStream, mkdirSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { chromium, type Browser, type BrowserContext, type Locator, type Page } from 'playwright-core';
+
+export const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const work = process.env.CDM_WEB_WORK ?? join(tmpdir(), 'cdm-web-work');
+export const shots = process.env.CDM_WEB_SHOTS ?? join(work, 'shots');
+const LAB = 'CelikDBManager-Lab';
+export const PG_PORT = '55432';
+export const MARIADB_PORT = '53306';
+
+mkdirSync(work, { recursive: true });
+mkdirSync(shots, { recursive: true });
+
+// --- the program ------------------------------------------------------------
+
+let built: string | null = null;
+
+export function buildProgram(): string {
+  if (built) return built;
+  // One program file per run: two runs at once (the walk and the idle wait)
+  // must not overwrite a program that is running.
+  const exe = join(work, `celikdbmanager-${process.pid}${process.platform === 'win32' ? '.exe' : ''}`);
+  const r = spawnSync('go', ['build', '-o', exe, './cmd/celikdbmanager'], { cwd: repo, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`go build failed: ${r.stderr}`);
+  built = exe;
+  return exe;
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const addr = s.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      s.close(() => resolve(port));
+    });
+    s.on('error', reject);
+  });
+}
+
+export interface Program {
+  base: string;
+  port: number;
+  /** Everything the program wrote to its output so far. */
+  output: () => string;
+  /** The one-time setup code the program printed, if it printed one. */
+  setupCode: () => string | null;
+  stop: () => Promise<void>;
+}
+
+export async function startProgram(name: string): Promise<Program> {
+  const exe = buildProgram();
+  const port = await freePort();
+  const data = join(work, `data-${name}-${Date.now()}`);
+  mkdirSync(data, { recursive: true });
+  const log = createWriteStream(join(work, `program-${name}.log`));
+  let out = '';
+  const child: ChildProcess = spawn(exe, ['-listen', `127.0.0.1:${port}`, '-data', data], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const take = (b: Buffer) => {
+    out += b.toString('utf8');
+    log.write(b);
+  };
+  child.stdout?.on('data', take);
+  child.stderr?.on('data', take);
+  const deadline = Date.now() + 30_000;
+  while (!/is running at/.test(out)) {
+    if (child.exitCode !== null) throw new Error(`the program ended at start: ${out}`);
+    if (Date.now() > deadline) throw new Error(`the program did not start: ${out}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return {
+    base: `http://127.0.0.1:${port}`,
+    port,
+    output: () => out,
+    setupCode: () => {
+      for (const line of out.split(/\r?\n/)) {
+        if (!/setup code/i.test(line)) continue;
+        const tokens = line.trim().split(/\s+/);
+        const last = tokens[tokens.length - 1] ?? '';
+        if (/^[A-Za-z0-9_-]{6,}$/.test(last)) return last;
+      }
+      return null;
+    },
+    stop: async () => {
+      if (child.exitCode !== null) return;
+      const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+      child.kill();
+      await Promise.race([ended, new Promise((r) => setTimeout(r, 15_000))]);
+      log.end();
+      rmSync(data, { recursive: true, force: true });
+    },
+  };
+}
+
+// --- the lab's engines ------------------------------------------------------
+
+function lab(args: string[], input: string): string {
+  const r = spawnSync('wsl', ['-d', LAB, '-u', 'root', '--exec', ...args], { input, encoding: 'utf8', timeout: 120_000 });
+  if (r.status !== 0) throw new Error(`lab command failed (${args[0]}): ${r.stderr || r.stdout}`);
+  return r.stdout;
+}
+
+const psql = (sql: string) => lab(['/usr/sbin/runuser', '-u', 'postgres', '--', 'psql', '-X', '-p', PG_PORT, '-v', 'ON_ERROR_STOP=1', '-q'], sql);
+const mariadb = (sql: string) => lab(['/usr/bin/mariadb', '--default-character-set=utf8mb4'], sql);
+
+export interface Fixture {
+  /** The user name and the database name, the same on both engines. */
+  name: string;
+  password: string;
+}
+
+/** Names with spaces, quotes, upper case and other alphabets, as the engines store them. */
+export const ODD = {
+  schema: 'Özel Şema',
+  table: 'Müşteri "Kayıt" Tablosu',
+  mixed: 'Mixed Case  Table',
+  columns: ['Kimlik', 'Ad Soyad', 'Şehir', "it's", '日本語', 'Ελληνικά'],
+};
+
+export function makeFixture(): Fixture {
+  const name = `cdmtest_web_${randomBytes(4).toString('hex')}`;
+  const password = randomBytes(18).toString('hex');
+  psql(`SET client_encoding = 'UTF8';
+CREATE ROLE ${name} LOGIN PASSWORD '${password}';
+CREATE DATABASE ${name} OWNER ${name} ENCODING 'UTF8' TEMPLATE template0;
+\\c ${name}
+SET client_encoding = 'UTF8';
+SET ROLE ${name};
+CREATE TABLE public.items (id integer PRIMARY KEY, name text NOT NULL, note text, big text, data bytea);
+INSERT INTO public.items
+  SELECT g, 'item ' || lpad(g::text, 3, '0'),
+    CASE WHEN g % 5 = 0 THEN NULL WHEN g % 5 = 1 THEN '' ELSE 'note ' || g END,
+    CASE WHEN g = 1 THEN repeat('long value ', 600) END,
+    CASE WHEN g <= 3 THEN decode(repeat('00ff', 600), 'hex') END
+  FROM generate_series(1, 250) AS g;
+CREATE VIEW public.items_view AS SELECT id, name FROM public.items WHERE id <= 20;
+CREATE SCHEMA "Özel Şema";
+CREATE TABLE "Özel Şema"."Müşteri ""Kayıt"" Tablosu" ("Kimlik" integer PRIMARY KEY, "Ad Soyad" text, "Şehir" text, "it's" text, "日本語" text, "Ελληνικά" text);
+INSERT INTO "Özel Şema"."Müşteri ""Kayıt"" Tablosu" VALUES (1, 'Ayşe Yılmaz', 'İstanbul', 'O''Brien', 'こんにちは', 'Καλημέρα'), (2, 'Çağrı Öztürk', 'Iğdır', NULL, '', 'Γειά');
+CREATE TABLE public."Mixed Case  Table" ("Two  Spaces" text);
+INSERT INTO public."Mixed Case  Table" VALUES ('  leading and trailing  ');
+ANALYZE public.items;
+`);
+  mariadb(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER '${name}'@'%' IDENTIFIED BY '${password}';
+GRANT ALL PRIVILEGES ON \`${name}\`.* TO '${name}'@'%';
+USE \`${name}\`;
+CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR(100) NOT NULL, note VARCHAR(100) NULL, big TEXT NULL, data BLOB NULL);
+INSERT INTO items (id, name, note, big, data)
+  SELECT seq, CONCAT('item ', LPAD(seq, 3, '0')),
+    CASE WHEN seq % 5 = 0 THEN NULL WHEN seq % 5 = 1 THEN '' ELSE CONCAT('note ', seq) END,
+    CASE WHEN seq = 1 THEN REPEAT('long value ', 600) END,
+    CASE WHEN seq <= 3 THEN UNHEX(REPEAT('00FF', 600)) END
+  FROM seq_1_to_250;
+CREATE VIEW items_view AS SELECT id, name FROM items WHERE id <= 20;
+CREATE TABLE \`Müşteri "Kayıt" Tablosu\` (\`Kimlik\` INT PRIMARY KEY, \`Ad Soyad\` VARCHAR(100), \`Şehir\` VARCHAR(100), \`it's\` VARCHAR(100), \`日本語\` VARCHAR(100), \`Ελληνικά\` VARCHAR(100));
+INSERT INTO \`Müşteri "Kayıt" Tablosu\` VALUES (1, 'Ayşe Yılmaz', 'İstanbul', 'O''Brien', 'こんにちは', 'Καλημέρα'), (2, 'Çağrı Öztürk', 'Iğdır', NULL, '', 'Γειά');
+CREATE TABLE \`Mixed Case  Table\` (\`Two  Spaces\` VARCHAR(50));
+INSERT INTO \`Mixed Case  Table\` VALUES ('  leading and trailing  ');
+ANALYZE TABLE items;
+`);
+  return { name, password };
+}
+
+/** Drops what makeFixture made, and only that; safe to call twice. */
+export function dropFixture(f: Fixture | null): string[] {
+  const problems: string[] = [];
+  if (!f || !/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) return problems;
+  try {
+    psql(`DROP DATABASE IF EXISTS ${f.name} WITH (FORCE);\nDROP ROLE IF EXISTS ${f.name};\n`);
+  } catch (e) {
+    problems.push(String(e));
+  }
+  try {
+    mariadb(`DROP DATABASE IF EXISTS \`${f.name}\`;\nDROP USER IF EXISTS '${f.name}'@'%';\n`);
+  } catch (e) {
+    problems.push(String(e));
+  }
+  return problems;
+}
+
+/** What the lab still holds under the run's prefix (for the final check). */
+export function leftovers(): string {
+  const pg = lab(['/usr/sbin/runuser', '-u', 'postgres', '--', 'psql', '-X', '-p', PG_PORT, '-qAt'],
+    "SELECT 'pg db ' || datname FROM pg_database WHERE datname LIKE 'cdmtest\\_web\\_%' UNION ALL SELECT 'pg role ' || rolname FROM pg_roles WHERE rolname LIKE 'cdmtest\\_web\\_%';\n");
+  const my = lab(['/usr/bin/mariadb', '-N'], "SELECT CONCAT('mariadb db ', schema_name) FROM information_schema.schemata WHERE schema_name LIKE 'cdmtest\\_web\\_%' UNION ALL SELECT CONCAT('mariadb user ', user) FROM mysql.user WHERE user LIKE 'cdmtest\\_web\\_%';\n");
+  return `${pg}${my}`.trim();
+}
+
+// --- the browser and its guards -------------------------------------------
+
+export interface Guarded {
+  browser: Browser;
+  context: BrowserContext;
+  page: Page;
+  /** Problems seen so far: requests elsewhere, console errors, dialogs, CSP violations. */
+  problems: string[];
+  /** Times (ms) at which the page reported presence. */
+  presence: number[];
+  /** Times (ms) of the person's own input, as the spec made it. */
+  close: () => Promise<void>;
+}
+
+export async function openBrowser(program: Program, options: { locale?: string; colorScheme?: 'light' | 'dark'; width?: number; height?: number } = {}): Promise<Guarded> {
+  const channel = process.env.CDM_WEB_BROWSER ?? 'msedge';
+  const browser = await chromium.launch({ channel, headless: true });
+  const context = await browser.newContext({
+    viewport: { width: options.width ?? 1366, height: options.height ?? 768 },
+    locale: options.locale ?? 'en-GB',
+    colorScheme: options.colorScheme ?? 'light',
+    baseURL: program.base,
+  });
+  const problems: string[] = [];
+  const presence: number[] = [];
+  const own = new URL(program.base).host;
+
+  context.on('request', (r) => {
+    const u = new URL(r.url());
+    if (u.protocol === 'data:' || u.protocol === 'blob:') return;
+    if (u.host !== own) problems.push(`request to another host: ${r.method()} ${r.url()}`);
+    if (u.pathname === '/api/v1/presence') presence.push(Date.now());
+    for (const [k, v] of Object.entries(r.headers())) {
+      if (k.toLowerCase() === 'x-cdm-key' && r.url().includes(v)) problems.push('the page key appears in an address');
+    }
+  });
+  // Seen by the page itself: a violation of the program's Content-Security-Policy.
+  await context.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => {
+      const w = window as unknown as { __csp?: string[] };
+      (w.__csp ??= []).push(`${e.violatedDirective} ${e.blockedURI}`);
+    });
+  });
+  const page = await context.newPage();
+  page.on('console', (m) => {
+    if (m.type() !== 'error' && m.type() !== 'warning') return;
+    const text = m.text();
+    const url = m.location().url ?? '';
+    // The browser logs every 4xx answer of fetch by itself; the program
+    // answers 4xx on purpose (a wrong password, a confirmation, an engine's
+    // refusal). Only those, and only for the API, are expected.
+    if (m.type() === 'error' && /status of 4\d\d/.test(text) && url.includes('/api/v1/')) return;
+    problems.push(`console ${m.type()}: ${text} ${url}`);
+  });
+  page.on('pageerror', (e) => problems.push(`page error: ${e.message}`));
+  page.on('dialog', (d) => {
+    problems.push(`browser dialog: ${d.type()} ${d.message()}`);
+    void d.dismiss();
+  });
+  return {
+    browser,
+    context,
+    page,
+    problems,
+    presence,
+    close: async () => {
+      await context.close().catch(() => undefined);
+      await browser.close().catch(() => undefined);
+    },
+  };
+}
+
+/** The violations the page saw itself; call before the page goes away. */
+export async function cspViolations(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as unknown as { __csp?: string[] }).__csp ?? []).catch(() => []);
+}
+
+// --- small helpers ------------------------------------------------------------
+
+export async function shot(page: Page, name: string): Promise<void> {
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: join(shots, `${name}.png`) });
+}
+
+/** A CSS string for an attribute selector, any characters included. */
+export const css = (value: string) => JSON.stringify(value);
+
+export async function visible(l: Locator, timeout = 20_000): Promise<Locator> {
+  await l.first().waitFor({ state: 'visible', timeout });
+  return l.first();
+}
+
+/** Waits until the locator's text matches. */
+export async function textMatches(l: Locator, re: RegExp, timeout = 20_000): Promise<string> {
+  const deadline = Date.now() + timeout;
+  let last = '';
+  while (Date.now() < deadline) {
+    last = (await l.first().textContent({ timeout: 2_000 }).catch(() => null)) ?? '';
+    if (re.test(last)) return last;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`text ${JSON.stringify(last)} never matched ${re}`);
+}

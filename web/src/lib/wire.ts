@@ -1,0 +1,200 @@
+// The JSON shapes of the program's API, as internal/core/httpapi/wire.go and
+// routes.go write and read them. Field names are part of the API.
+
+export interface State {
+  product: string;
+  version: string;
+  setup_required: boolean;
+  signed_in: boolean;
+  languages: string[];
+  /** Seconds the sign-in lasts without a presence report; 0 when not signed in. */
+  idle_remaining_seconds: number;
+}
+
+export type FieldKind = 'text' | 'number' | 'secret' | 'choice' | 'toggle' | 'path';
+
+export interface Choice {
+  value: string;
+  /** A key into the drivers' texts. */
+  label: string;
+}
+
+export interface Field {
+  key: string;
+  kind: FieldKind;
+  /** Keys into the drivers' texts. */
+  label: string;
+  help: string;
+  required: boolean;
+  default: string;
+  choices: Choice[];
+  shown_when: { key: string; values: string[] } | null;
+}
+
+export type Support = 'supported' | 'not_supported' | 'differs';
+
+export interface Feature {
+  id: string;
+  support: Support;
+  note: string;
+}
+
+export interface Level {
+  kind: string;
+  /** A key into the drivers' texts. */
+  title: string;
+}
+
+export interface Driver {
+  id: string;
+  name: string;
+  levels: Level[];
+  form: Field[];
+  features: Feature[];
+  own_features: { id: string; title: string; note: string }[];
+}
+
+export interface Connection {
+  id: string;
+  name: string;
+  driver: string;
+  values: Record<string, string>;
+  secrets_set: string[];
+}
+
+export interface Server {
+  product: string;
+  version: string;
+  user: string;
+}
+
+export interface Opened {
+  server: Server;
+  features: Feature[];
+  levels: Level[];
+}
+
+export interface DbObject {
+  name: string;
+  kind: string;
+  container: boolean;
+  comment: string;
+}
+
+export interface Ref {
+  path: string[];
+  kind: string;
+  name: string;
+}
+
+export type TypeClass =
+  | 'other' | 'text' | 'integer' | 'decimal' | 'float' | 'boolean' | 'date' | 'time' | 'datetime'
+  | 'datetime_zone' | 'interval' | 'binary' | 'json' | 'uuid' | 'enum' | 'set' | 'array';
+
+export interface Column {
+  name: string;
+  type: string;
+  class: TypeClass;
+  nullable: boolean;
+  default: string | null;
+  generated: boolean;
+  choices: string[];
+  comment: string;
+}
+
+export interface Cell {
+  null: boolean;
+  text: string;
+  binary: boolean;
+  /** The full length of the value in bytes. */
+  size: number;
+  truncated: boolean;
+}
+
+export interface Described {
+  columns: Column[];
+  key: string[];
+  comment: string;
+}
+
+export interface ReadAnswer {
+  columns: Column[];
+  rows: Cell[][];
+  more: boolean;
+  /** Where the next page starts: the offset asked plus the rows received. */
+  next_offset?: number;
+  /** The page holds fewer rows than asked because their data is large. */
+  size_limited?: boolean;
+}
+
+export type Operator =
+  | 'eq' | 'ne' | 'lt' | 'le' | 'gt' | 'ge' | 'contains' | 'starts_with' | 'is_null' | 'is_not_null';
+
+export interface Condition {
+  column: string;
+  op: Operator;
+  value: string;
+}
+
+export interface Order {
+  column: string;
+  descending: boolean;
+}
+
+export interface CountAnswer {
+  rows: number;
+  estimated: boolean;
+}
+
+export interface ActivityEntry {
+  id: string;
+  user: string;
+  container: string;
+  statement: string;
+  since: string;
+  own: boolean;
+}
+
+export type Effect = 'unknown' | 'read' | 'write' | 'structure' | 'destructive' | 'transaction' | 'session';
+
+export interface Statement {
+  text: string;
+  offset: number;
+  effect: Effect;
+}
+
+export interface ErrorBody {
+  code: string;
+  message: string;
+  state: string;
+  position: number;
+  /** The request field the error is about (invalid_request, secret_required). */
+  field?: string;
+  retry_after_seconds?: number;
+}
+
+export interface ResultSet {
+  /** null for a result that carries no rows. */
+  columns: Column[] | null;
+  rows: Cell[][];
+  more: boolean;
+  /** -1 when the engine does not say. */
+  affected: number;
+  messages: string[];
+}
+
+export interface StatementResult {
+  statement: Statement;
+  sets: ResultSet[];
+  error: ErrorBody | null;
+}
+
+export interface RunAnswer {
+  results: StatementResult[];
+  in_transaction: boolean;
+}
+
+export interface ConsoleStatus {
+  running: boolean;
+  in_transaction: boolean;
+}

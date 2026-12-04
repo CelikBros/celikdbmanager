@@ -1,0 +1,200 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+
+import { I18nProvider } from '../i18n/context.tsx';
+import { clockText, translate, type TextKey } from '../i18n/i18n.ts';
+import { ApiError, Client, NO_ANSWER } from '../lib/api.ts';
+import type { EndReason } from '../lib/idle.ts';
+import { applyLook, chooseLang, chooseLook, followDevice, storedLang, storedLookChoice, type Lang, type LookChoice } from '../lib/look.ts';
+import type { Connection, Driver, State } from '../lib/wire.ts';
+import { Connections } from '../screens/Connections.tsx';
+import { SignIn, type EndNote } from '../screens/SignIn.tsx';
+import { Workspace } from '../screens/Workspace.tsx';
+import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { useSessionWatch } from './session.ts';
+
+type Phase = 'loading' | 'no_answer' | 'setup' | 'signin' | 'app';
+
+export function App() {
+  const client = useMemo(() => new Client(), []);
+  const [lang, setLang] = useState<Lang>(storedLang);
+  const [look, setLook] = useState<LookChoice>(storedLookChoice);
+  const [state, setState] = useState<State | null>(null);
+  const [phase, setPhase] = useState<Phase>('loading');
+  const [endNote, setEndNote] = useState<EndNote | null>(null);
+  const [drivers, setDrivers] = useState<Driver[] | null>(null);
+  const [driverTexts, setDriverTexts] = useState<Record<string, string>>({});
+  const [setupError, setSetupError] = useState<unknown>(null);
+  const [open, setOpen] = useState<Connection | null>(null);
+
+  useEffect(() => followDevice(), []);
+  useEffect(() => {
+    document.title = translate(lang, 'app.title');
+  }, [lang]);
+
+  const loadState = useCallback(async () => {
+    setPhase('loading');
+    try {
+      const s = await client.get<State>('/api/v1/state');
+      setState(s);
+      setPhase(s.setup_required ? 'setup' : s.signed_in ? 'app' : 'signin');
+      if (!s.signed_in) client.forgetKey();
+    } catch {
+      setPhase('no_answer');
+    }
+  }, [client]);
+
+  useEffect(() => {
+    void loadState();
+  }, [loadState]);
+
+  // The drivers and their texts in the chosen language, once signed in.
+  useEffect(() => {
+    if (phase !== 'app') return;
+    let gone = false;
+    setSetupError(null);
+    Promise.all([client.get<Driver[]>('/api/v1/drivers'), client.get<Record<string, string>>(`/api/v1/texts/${lang}`)])
+      .then(([d, texts]) => {
+        if (gone) return;
+        setDrivers(d);
+        setDriverTexts(texts);
+      })
+      .catch((err: unknown) => {
+        if (!gone && !(err instanceof ApiError && err.code === 'sign_in_required')) setSetupError(err);
+      });
+    return () => {
+      gone = true;
+    };
+  }, [phase, lang, client]);
+
+  const onEnded = useCallback((reason: EndReason, minutes: number | null) => {
+    setOpen(null);
+    setEndNote({ kind: reason, minutes });
+    setPhase('signin');
+  }, []);
+  const { warnLeft } = useSessionWatch(client, phase === 'app', onEnded);
+
+  const signedIn = () => {
+    setEndNote(null);
+    setOpen(null);
+    setPhase('app');
+  };
+
+  const signOut = async () => {
+    try {
+      await client.post('/api/v1/sign-out');
+    } catch {
+      // Signed out or not, the page forgets its key.
+    }
+    client.forgetKey();
+    setOpen(null);
+    setEndNote({ kind: 'signed_out', minutes: null });
+    setPhase('signin');
+  };
+
+  const t = (key: TextKey, vars?: Record<string, string | number>) => translate(lang, key, vars);
+  const product = state?.product ?? 'CelikDBManager';
+
+  return (
+    <I18nProvider lang={lang} driverTexts={driverTexts}>
+      <a className="skip" href="#main">
+        {t('app.skip')}
+      </a>
+      <header className="top">
+        <div className="top-left">
+          <span className="product">{product}</span>
+          {phase === 'app' && open && (
+            <span className="top-place">
+              <span className="sep" aria-hidden="true">
+                /
+              </span>
+              <span className="name" data-testid="open-name">
+                {open.name}
+              </span>
+            </span>
+          )}
+        </div>
+        <div className="top-right">
+          <label className="switch">
+            <span className="switch-label">{t('switch.language')}</span>
+            <select
+              value={lang}
+              data-testid="lang"
+              onChange={(e) => {
+                const next = e.target.value === 'tr' ? 'tr' : 'en';
+                chooseLang(next);
+                setLang(next);
+              }}
+            >
+              <option value="en">English</option>
+              <option value="tr">Türkçe</option>
+            </select>
+          </label>
+          <label className="switch">
+            <span className="switch-label">{t('switch.look')}</span>
+            <select
+              value={look}
+              data-testid="look"
+              onChange={(e) => {
+                const v = e.target.value;
+                const next: LookChoice = v === 'light' || v === 'dark' ? v : 'device';
+                chooseLook(next);
+                setLook(next);
+                applyLook();
+              }}
+            >
+              <option value="device">{t('look.device')}</option>
+              <option value="light">{t('look.light')}</option>
+              <option value="dark">{t('look.dark')}</option>
+            </select>
+          </label>
+          {phase === 'app' && (
+            <button type="button" className="btn btn-small" onClick={() => void signOut()} data-testid="sign-out">
+              {t('action.sign_out')}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {phase === 'app' && warnLeft !== null && (
+        <div className="idle-warning" role="status" data-testid="idle-warning">
+          {t('idle.warning', { time: clockText(warnLeft / 1000) })}
+        </div>
+      )}
+
+      <main id="main" className="main" tabIndex={-1}>
+        {phase === 'loading' && <Busy>{t('app.loading')}</Busy>}
+        {phase === 'no_answer' && (
+          <div className="narrow">
+            <ErrorGuide
+              error={new ApiError(0, { code: NO_ANSWER })}
+              action={
+                <button type="button" className="btn btn-primary" onClick={() => void loadState()}>
+                  {t('action.try_again')}
+                </button>
+              }
+            />
+          </div>
+        )}
+        {(phase === 'setup' || phase === 'signin') && (
+          <SignIn client={client} mode={phase} product={product} endNote={endNote} onSignedIn={signedIn} />
+        )}
+        {phase === 'app' && setupError !== null && (
+          <div className="narrow">
+            <ErrorGuide error={setupError} />
+          </div>
+        )}
+        {phase === 'app' && setupError === null && drivers === null && <Busy>{t('app.loading')}</Busy>}
+        {phase === 'app' && drivers !== null && !open && <Connections client={client} drivers={drivers} onOpen={setOpen} />}
+        {phase === 'app' && drivers !== null && open && (
+          <Workspace
+            key={open.id}
+            client={client}
+            connection={open}
+            driver={drivers.find((d) => d.id === open.driver) ?? null}
+            onLeave={() => setOpen(null)}
+          />
+        )}
+      </main>
+    </I18nProvider>
+  );
+}

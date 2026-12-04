@@ -14,6 +14,9 @@
 .env
 .env.*
 
-# Web screens: dependencies and build output.
+# Web screens: dependencies and build output. The build writes into
+# internal/webui/dist, which the program embeds; only its placeholder is kept.
 node_modules/
 /web/dist/
+/internal/webui/dist/*
+!/internal/webui/dist/.gitkeep
