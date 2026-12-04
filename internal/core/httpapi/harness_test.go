@@ -131,7 +131,7 @@ func (e *env) secret(s string) string {
 }
 
 // request builds a request the way the screens send it: right host, JSON,
-// the request header, the cookie.
+// the request header, the page's Origin, the cookie.
 func (e *env) request(method, path string, body any) *http.Request {
 	var r io.Reader
 	switch b := body.(type) {
@@ -150,6 +150,7 @@ func (e *env) request(method, path string, body any) *http.Request {
 	if method != http.MethodGet && method != http.MethodHead {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CDM-Request", "1")
+		req.Header.Set("Origin", "http://"+host)
 	}
 	if e.cookie != "" {
 		req.AddCookie(&http.Cookie{Name: standalone.SessionCookie, Value: e.cookie})

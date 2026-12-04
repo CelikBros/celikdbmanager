@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -61,8 +62,74 @@ func (k KDF) valid() bool {
 		k.MemoryKiB <= 1024*1024 && k.Threads >= 1
 }
 
+// The bounds of the store. A person who saves connections by hand never meets
+// them; without them a signed-in client could grow the store, every save
+// (which rewrites the whole file), the program's memory and the list answer
+// without end (the seventh review's finding: 40 connections with a 1 MB host
+// made a 40 MB store and a 40 MB list answer).
+//
+// What each bounds:
+//
+//   - MaxSaved: how many connections a save may leave in the store. A store
+//     that holds more already (made by an older version, or by hand) opens,
+//     and every one of its connections can be read, edited and deleted; only a
+//     new one is refused.
+//   - MaxValueBytes, MaxSecretBytes: each value of a connection (its name, a
+//     host, a port, a database, a user, a file path) and each secret, as sent.
+//     A host name is at most 253 bytes, a path on Linux 4,096 with every
+//     directory, a password a few dozen; the name the screens take is at most
+//     200 characters (800 bytes).
+//   - MaxRecordBytes: the whole connection as it is stored, measured as
+//     encoding/json writes it without indentation, secrets sealed. Through the
+//     API it is not met (a driver's form has a few fields, each at most
+//     MaxValueBytes, which JSON escaping makes at most six times longer); it is
+//     there for a driver with a form of many fields.
+//   - MaxStoreBytes: the store file, as written and as read. OpenStore reads
+//     at most this many bytes of it and refuses a larger file, changing
+//     nothing; a save that would write a larger file is refused. It also bounds
+//     the connections' cost (recordCost): the sum over them, plus 3, is at
+//     most MaxStoreBytes in any store that opened or was saved, and that sum
+//     bounds the list answer (see recordCost).
+//
+// The worst store within the other bounds: 200 connections of 64 KiB each,
+// about 12.5 MiB of cost and of file, under MaxStoreBytes, so such a store
+// always opens and saves.
+const (
+	MaxSaved       = 200
+	MaxValueBytes  = 1024
+	MaxSecretBytes = 4096
+	MaxRecordBytes = 64 << 10
+	MaxStoreBytes  = 16 << 20
+)
+
+// TooLongError refuses a draft one of whose values, or which as a whole, is
+// longer than the store takes. Field is the value's key ("name" for the name);
+// it is empty when the connection as a whole is too long. The error never holds
+// the value.
+type TooLongError struct {
+	Field string
+	// Limit is the bound passed, in bytes.
+	Limit int
+}
+
+func (e *TooLongError) Error() string {
+	if e.Field == "" {
+		return fmt.Sprintf("the connection as stored would be longer than %d bytes", e.Limit)
+	}
+	return fmt.Sprintf("a value is longer than %d bytes", e.Limit)
+}
+
 // Errors of the store.
 var (
+	// ErrTooManySaved: the store holds MaxSaved connections or more, so a
+	// new one is not saved. Nothing was changed.
+	ErrTooManySaved = errors.New("the store holds as many connections as it may")
+	// ErrStoreFull: the save would make the store larger than MaxStoreBytes
+	// (only a store that already passes the other bounds gets there).
+	// Nothing was changed.
+	ErrStoreFull = errors.New("the store is full")
+	// ErrStoreTooLarge: the store file is larger than OpenStore reads.
+	ErrStoreTooLarge = errors.New("the store file is too large")
 	ErrNotSetUp      = errors.New("no administrator password has been set")
 	ErrAlreadySetUp  = errors.New("the administrator password is already set")
 	ErrWrongPassword = errors.New("the password is wrong")
@@ -140,6 +207,71 @@ type Store struct {
 
 	mu   sync.Mutex
 	file storeFile
+	// cost is the sum of recordCost over file.Connections, plus 3.
+	cost int
+}
+
+// recordCost is what a stored connection counts against MaxStoreBytes: its
+// length as encoding/json writes it without indentation, plus 5.
+//
+// It bounds the connection's entry in the list answer (httpapi's
+// connectionJSON, written by encoding/json with the same escaping): that entry
+// writes the same identifier, name, version, driver and values, and in place of
+// the sealed secrets ("secrets":{"key":{"nonce":"…","sealed":"…"}} or null)
+// the list of their keys ("secrets_set":["key"] or []), which is never longer
+// but for its key's 4 more letters; and one comma between entries. With the
+// list's brackets and the newline after it (3 bytes), the list answer is at
+// most the store's cost, so at most MaxStoreBytes (16 MiB), whatever store
+// opened. TestTheListOfConnectionsIsBoundedByTheStore holds it.
+func recordCost(c storedConn) (int, error) {
+	data, err := json.Marshal(c)
+	if err != nil {
+		return 0, err
+	}
+	return len(data) + 5, nil
+}
+
+// checkDraft refuses a draft with a value or a secret longer than the store
+// takes (see MaxValueBytes). The connection as a whole is checked once it is
+// sealed (see checkRecord).
+func checkDraft(d Draft) error {
+	if len(d.Name) > MaxValueBytes {
+		return &TooLongError{Field: "name", Limit: MaxValueBytes}
+	}
+	keys := make([]string, 0, len(d.Values))
+	for k := range d.Values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if len(d.Values[k]) > MaxValueBytes {
+			return &TooLongError{Field: k, Limit: MaxValueBytes}
+		}
+	}
+	keys = keys[:0]
+	for k := range d.Secrets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if len(d.Secrets[k].Reveal()) > MaxSecretBytes {
+			return &TooLongError{Field: k, Limit: MaxSecretBytes}
+		}
+	}
+	return nil
+}
+
+// checkRecord returns what a connection about to be stored counts (see
+// recordCost), or refuses it when, as stored, it passes MaxRecordBytes.
+func checkRecord(c storedConn) (int, error) {
+	cost, err := recordCost(c)
+	if err != nil {
+		return 0, err
+	}
+	if cost-5 > MaxRecordBytes {
+		return 0, &TooLongError{Limit: MaxRecordBytes}
+	}
+	return cost, nil
 }
 
 // OpenStore reads the store in dir, or starts an empty one if there is none.
@@ -149,10 +281,14 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 	if !kdf.valid() {
 		return nil, errors.New("the key derivation parameters are out of bounds")
 	}
-	s := &Store{path: filepath.Join(dir, StoreFile), kdf: kdf, file: storeFile{Format: FormatVersion}}
-	data, err := os.ReadFile(s.path)
+	s := &Store{path: filepath.Join(dir, StoreFile), kdf: kdf, file: storeFile{Format: FormatVersion}, cost: 3}
+	data, err := readBounded(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
+	}
+	if errors.Is(err, ErrStoreTooLarge) {
+		return nil, fmt.Errorf("the store file %s is larger than %s, the most this program reads; it was left as it is: %w",
+			s.path, mib(MaxStoreBytes), ErrStoreTooLarge)
 	}
 	if err != nil {
 		return nil, err
@@ -170,9 +306,44 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 	if f.Key != nil && (f.Key.KDF != "argon2id" || !f.Key.Params.valid() || len(f.Key.Salt) != saltSize) {
 		return nil, fmt.Errorf("the store file %s holds a key this version cannot open: %w", s.path, errBadStoreFormat)
 	}
+	// What the connections count is checked as well as the file's size: a
+	// file written by hand, without the escaping this program writes, is
+	// shorter on disk than the answers that repeat it (see recordCost).
+	for _, c := range f.Connections {
+		cost, err := recordCost(c)
+		if err != nil {
+			return nil, fmt.Errorf("the store file %s cannot be read: %w", s.path, errBadStoreFormat)
+		}
+		s.cost += cost
+	}
+	if s.cost > MaxStoreBytes {
+		return nil, fmt.Errorf("the store file %s holds more than %s of connections as this program writes them, "+
+			"the most it opens; it was left as it is: %w", s.path, mib(MaxStoreBytes), ErrStoreTooLarge)
+	}
 	s.file = f
 	return s, nil
 }
+
+// readBounded reads a whole file of at most MaxStoreBytes, and answers
+// ErrStoreTooLarge, having read no more than one byte past the bound, for a
+// larger one.
+func readBounded(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxStoreBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxStoreBytes {
+		return nil, ErrStoreTooLarge
+	}
+	return data, nil
+}
+
+func mib(n int) string { return strconv.Itoa(n>>20) + " MiB" }
 
 // IsSetUp reports whether the administrator password has been set.
 func (s *Store) IsSetUp() bool {
@@ -380,8 +551,12 @@ func newID() string {
 	return fmt.Sprintf("%x", random(16))
 }
 
-// Create saves a new connection. Empty secrets are not stored.
+// Create saves a new connection. Empty secrets are not stored. A draft that
+// passes a bound of the store (see MaxSaved) is refused, changing nothing.
 func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
+	if err := checkDraft(d); err != nil {
+		return Connection{}, err
+	}
 	c := storedConn{ID: newID(), Name: d.Name, Version: 1, Driver: d.Driver, Values: copyValues(d.Values), Secrets: map[string]sealedValue{}}
 	err := key.use(func(k []byte) error {
 		for field, secret := range d.Secrets {
@@ -396,14 +571,25 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 	if err != nil {
 		return Connection{}, err
 	}
+	cost, err := checkRecord(c)
+	if err != nil {
+		return Connection{}, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.file.Connections) >= MaxSaved {
+		return Connection{}, ErrTooManySaved
+	}
+	if s.cost+cost > MaxStoreBytes {
+		return Connection{}, ErrStoreFull
+	}
 	next := s.file
 	next.Connections = append(append([]storedConn(nil), s.file.Connections...), c)
 	if err := s.write(next); err != nil {
 		return Connection{}, err
 	}
 	s.file = next
+	s.cost += cost
 	return c.public(), nil
 }
 
@@ -419,7 +605,15 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 // another version, it was changed since (in another window, say), and the edit
 // is refused with ErrEditedElsewhere rather than silently undoing that change.
 // The edit gives the connection the next version.
+//
+// The draft is held to the store's bounds (see MaxSaved) as a new connection
+// is, whatever the stored connection holds: a connection stored past them (by
+// an older version) can be edited down to them, never saved again as it is.
+// The number of connections is not checked: an edit adds none.
 func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys map[string]bool) (Connection, error) {
+	if err := checkDraft(d); err != nil {
+		return Connection{}, err
+	}
 	values := copyValues(d.Values)
 	sealedNow := make(map[string]sealedValue)
 	err := key.use(func(k []byte) error {
@@ -455,6 +649,17 @@ func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys
 	for field, v := range sealedNow {
 		c.Secrets[field] = v
 	}
+	cost, err := checkRecord(c)
+	if err != nil {
+		return Connection{}, err
+	}
+	oldCost, err := recordCost(old)
+	if err != nil {
+		return Connection{}, err
+	}
+	if s.cost-oldCost+cost > MaxStoreBytes {
+		return Connection{}, ErrStoreFull
+	}
 	next := s.file
 	next.Connections = append([]storedConn(nil), s.file.Connections...)
 	next.Connections[i] = c
@@ -462,6 +667,7 @@ func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys
 		return Connection{}, err
 	}
 	s.file = next
+	s.cost += cost - oldCost
 	return c.public(), nil
 }
 
@@ -473,12 +679,17 @@ func (s *Store) Delete(id string) error {
 	if i < 0 {
 		return ErrUnknown
 	}
+	cost, err := recordCost(s.file.Connections[i])
+	if err != nil {
+		return err
+	}
 	next := s.file
 	next.Connections = append(append([]storedConn(nil), s.file.Connections[:i]...), s.file.Connections[i+1:]...)
 	if err := s.write(next); err != nil {
 		return err
 	}
 	s.file = next
+	s.cost -= cost
 	return nil
 }
 
@@ -538,9 +749,20 @@ func (s *Store) write(f storeFile) error {
 	if f.Connections == nil {
 		f.Connections = []storedConn{}
 	}
-	data, err := json.MarshalIndent(f, "", "\t")
+	// Without indentation: the file is then never longer than what its
+	// connections count (see recordCost) once it holds a few dozen of them,
+	// so a store kept within MaxStoreBytes by Create and Update is not
+	// refused by OpenStore for its size on disk.
+	data, err := json.Marshal(f)
 	if err != nil {
 		return err
+	}
+	// A file OpenStore would refuse is never written. Create and Update
+	// keep the connections' cost within MaxStoreBytes, so this is reached
+	// only by a store made past the bounds: it is the last guard, not the
+	// rule.
+	if len(data) > MaxStoreBytes {
+		return ErrStoreFull
 	}
 	dir := filepath.Dir(s.path)
 	tmp, err := os.CreateTemp(dir, ".store-*.tmp")

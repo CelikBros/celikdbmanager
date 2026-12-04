@@ -57,7 +57,7 @@ func (s *Server) routes() {
 	s.handle("GET "+v1+"/texts/{lang}", signedIn, s.texts)
 
 	// Saved connections.
-	s.handle("GET "+v1+"/connections", signedIn, s.listConnections)
+	s.handleLarge("GET "+v1+"/connections", s.listConnections)
 	s.handle("POST "+v1+"/connections", signedIn, s.createConnection)
 	s.handle("POST "+v1+"/connections/test", signedIn, s.testConnection)
 	s.handle("PUT "+v1+"/connections/{id}", signedIn, s.updateConnection)
@@ -67,18 +67,18 @@ func (s *Server) routes() {
 	// names travel in the body, never in a URL or a log line.
 	s.handle("POST "+v1+"/connections/{id}/open", signedIn, s.open)
 	s.handle("POST "+v1+"/connections/{id}/close", signedIn, s.closeConnection)
-	s.handle("POST "+v1+"/connections/{id}/list", signedIn, s.list)
-	s.handle("POST "+v1+"/connections/{id}/describe", signedIn, s.describe)
-	s.handle("POST "+v1+"/connections/{id}/read", signedIn, s.read)
+	s.handleLarge("POST "+v1+"/connections/{id}/list", s.list)
+	s.handleLarge("POST "+v1+"/connections/{id}/describe", s.describe)
+	s.handleLarge("POST "+v1+"/connections/{id}/read", s.read)
 	s.handle("POST "+v1+"/connections/{id}/count", signedIn, s.count)
-	s.handle("GET "+v1+"/connections/{id}/activity", signedIn, s.activity)
+	s.handleLarge("GET "+v1+"/connections/{id}/activity", s.activity)
 	s.handle("POST "+v1+"/connections/{id}/activity/stop", signedIn, s.stopActivity)
 
 	// Consoles.
 	s.handle("POST "+v1+"/connections/{id}/consoles", signedIn, s.newConsole)
 	s.handle("GET "+v1+"/connections/{id}/consoles/{cid}", signedIn, s.consoleStatus)
 	s.handle("DELETE "+v1+"/connections/{id}/consoles/{cid}", signedIn, s.closeConsole)
-	s.handle("POST "+v1+"/connections/{id}/consoles/{cid}/run", signedIn, s.run)
+	s.handleLarge("POST "+v1+"/connections/{id}/consoles/{cid}/run", s.run)
 	s.handle("POST "+v1+"/connections/{id}/consoles/{cid}/stop", signedIn, s.stopConsole)
 
 	// Anything else under /api/ is unknown; everything outside it is the
@@ -305,6 +305,9 @@ func (s *Server) updateConnection(c *call) {
 		fail(c.w, err)
 		return
 	}
+	// Store.Update checks the version again under the store's lock, which is
+	// what keeps two edits apart; this check only tells the person before the
+	// form's own errors that the edit is stale.
 	if old.Version != *body.Version {
 		fail(c.w, standalone.ErrEditedElsewhere)
 		return

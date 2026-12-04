@@ -244,7 +244,16 @@ type Where struct {
 }
 
 // where asks the engine console where a statement would run now.
+//
+// It is asked with the run's context, so that Stop, the sign-in's end and the
+// request's end interrupt it, and bounded by the workspace's place timeout
+// (engine.PlaceTimeout) as well as by the driver's own: the contract promises
+// that bound, but the core does not rely on a driver keeping it, since the
+// console is marked running and the person's script waits meanwhile. A Place
+// that ignores its context too can be bounded by nothing in this process.
 func (k *Console) where(ctx context.Context) Where {
+	ctx, cancel := context.WithTimeout(ctx, k.w.placeTimeout)
+	defer cancel()
 	p, err := k.ec.Place(ctx)
 	switch {
 	case err == nil:
@@ -259,6 +268,10 @@ func (k *Console) where(ctx context.Context) Where {
 // sign writes w into a token's MAC, so that no two different places write the
 // same bytes: a kind byte, then each text and each list with its length in
 // front (a name may hold any character, so no separator would do).
+//
+// The kind byte is a second guard: the lengths alone already keep the two
+// kinds apart (an unknown place writes 8 bytes and its marker, a known one at
+// least 24), but the byte keeps them apart without that count being made.
 func (w Where) sign(h io.Writer) {
 	if !w.Known {
 		_, _ = h.Write([]byte{0})
@@ -443,6 +456,11 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 		// schema dropped or made, a role taken away), which no reading made
 		// before the script runs can see.
 		where := k.where(runCtx)
+		if err := runCtx.Err(); err != nil {
+			// Stopped, signed out or gone while the place was asked:
+			// nothing ran, and nothing is asked of the person.
+			return nil, &engine.Error{Code: engine.CodeStopped, Message: "the script was stopped before it ran", Position: -1}
+		}
 		if !k.confirmed(script, confirmation, runs, where) {
 			var shown []engine.Statement
 			var indexes []int

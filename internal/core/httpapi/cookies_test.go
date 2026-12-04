@@ -28,6 +28,7 @@ func (e *env) overTCP(addr, method, path, pageKey string, cookies []string) (int
 	if method != http.MethodGet {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CDM-Request", "1")
+		req.Header.Set("Origin", "http://"+addr)
 	}
 	if pageKey != "" {
 		req.Header.Set(PageKeyHeader, pageKey)

@@ -227,7 +227,7 @@ func TestClientsThatNeverReadDoNotHoldTheConnectionsForEver(t *testing.T) {
 	}}
 	for name, request := range map[string]string{
 		"plain requests": "GET / HTTP/1.1\r\nHost: %s\r\n\r\n",
-		"interim answers": "POST /api/v1/sign-out HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nX-CDM-Request: 1\r\n" +
+		"interim answers": "POST /api/v1/sign-out HTTP/1.1\r\nHost: %[1]s\r\nContent-Type: application/json\r\nX-CDM-Request: 1\r\nOrigin: http://%[1]s\r\n" +
 			"Expect: 100-continue\r\nContent-Length: 2\r\n\r\n{}",
 	} {
 		t.Run(name, func(t *testing.T) {

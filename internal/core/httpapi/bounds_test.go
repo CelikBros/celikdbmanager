@@ -54,6 +54,7 @@ func (e *env) anonymous(method, path, body string) *http.Request {
 	req.Host = host
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CDM-Request", "1")
+	req.Header.Set("Origin", "http://"+host)
 	return req
 }
 
@@ -180,6 +181,7 @@ func TestAFloodOfLongSignInsHoldsLittleMemory(t *testing.T) {
 			req, _ := http.NewRequest("POST", "http://"+addr+"/api/v1/sign-in", endlessPassword())
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-CDM-Request", "1")
+			req.Header.Set("Origin", "http://"+addr)
 			resp, err := client.Do(req)
 			if err != nil {
 				// The server closes a connection whose body it refused
@@ -210,6 +212,7 @@ func TestAFloodOfLongSignInsHoldsLittleMemory(t *testing.T) {
 	req, _ := http.NewRequest("POST", "http://"+addr+"/api/v1/sign-in", strings.NewReader(`{"password":"`+adminPassword+`"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CDM-Request", "1")
+	req.Header.Set("Origin", "http://"+addr)
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +260,7 @@ func TestAnEarlyAnswerDoesNotWaitForTheBody(t *testing.T) {
 	id := e.connection()
 	// A body time long enough to tell waiting for it from not waiting.
 	addr := e.serveOverTCP(20 * time.Second)
-	json := "Content-Type: application/json\r\nX-CDM-Request: 1\r\n"
+	json := "Content-Type: application/json\r\nX-CDM-Request: 1\r\nOrigin: http://" + addr + "\r\n"
 	for _, c := range []struct {
 		name, head, status string
 	}{

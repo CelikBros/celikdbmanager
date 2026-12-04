@@ -133,6 +133,9 @@ type Options struct {
 	// TokenKey signs confirmation tokens. It must be random and live no
 	// longer than the process; a random key is made when it is nil.
 	TokenKey []byte
+	// PlaceTimeout overrides the bound on asking a console's place
+	// (engine.PlaceTimeout) (tests).
+	PlaceTimeout time.Duration
 }
 
 // Workspace is the open work of one person.
@@ -143,6 +146,8 @@ type Workspace struct {
 	consoleIdle time.Duration
 	tokenKey    []byte
 	aboutCost   func(about any) int
+	// placeTimeout bounds Console.Place (see Console.where).
+	placeTimeout time.Duration
 
 	// ctx ends, with ErrEnded as its cause, when the workspace is closed:
 	// every engine call, sign-in and connection test of the workspace runs
@@ -194,13 +199,17 @@ type conn struct {
 // New returns an empty workspace.
 func New(o Options) *Workspace {
 	w := &Workspace{
-		reg:         o.Registry,
-		source:      o.Source,
-		now:         o.Now,
-		consoleIdle: o.ConsoleIdle,
-		tokenKey:    o.TokenKey,
-		aboutCost:   o.AboutCost,
-		conns:       make(map[string]*conn),
+		reg:          o.Registry,
+		source:       o.Source,
+		now:          o.Now,
+		consoleIdle:  o.ConsoleIdle,
+		tokenKey:     o.TokenKey,
+		aboutCost:    o.AboutCost,
+		conns:        make(map[string]*conn),
+		placeTimeout: o.PlaceTimeout,
+	}
+	if w.placeTimeout == 0 {
+		w.placeTimeout = engine.PlaceTimeout
 	}
 	if w.now == nil {
 		w.now = time.Now

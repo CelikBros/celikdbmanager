@@ -81,6 +81,13 @@ const (
 	// codeTooManyTests: the sign-in has 2 connection tests under way
 	// (status 409).
 	codeTooManyTests = "too_many_tests"
+	// codeStoreFull: the connection is not saved because the store holds
+	// standalone.MaxSaved connections, or would pass
+	// standalone.MaxStoreBytes (status 409).
+	codeStoreFull = "store_full"
+	// codeTooManyAnswers: the sign-in has maxAnswers answers in the making
+	// or being written (status 429, with retry_after_seconds).
+	codeTooManyAnswers = "too_many_answers"
 )
 
 // Errors of the server itself, answered by fail.
@@ -91,6 +98,9 @@ var (
 	// errTooManyRequests: maxAnonymous requests without a sign-in are under
 	// way already.
 	errTooManyRequests = errors.New("too many requests without a sign-in are under way")
+	// errTooManyAnswers: maxAnswers answers are in the making or being
+	// written already.
+	errTooManyAnswers = errors.New("too many answers are under way")
 )
 
 // hostError refuses a request that names another host or port; its message
@@ -266,6 +276,7 @@ func fail(w http.ResponseWriter, err error) {
 		forbid   *forbiddenError
 		tooLarge *tooLargeError
 		host     *hostError
+		long     *standalone.TooLongError
 	)
 	switch {
 	case errors.As(err, &host):
@@ -278,6 +289,11 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.Is(err, errTooManyRequests):
 		e := coreError(codeTooManyRequests, "too many requests without a sign-in are under way at once; wait before trying again")
+		retryAfter(w, &e, 1)
+		writeError(w, http.StatusTooManyRequests, e)
+	case errors.Is(err, errTooManyAnswers):
+		e := coreError(codeTooManyAnswers, "eight answers that may be large (runs, pages of a table, lists) are being made "+
+			"or sent already; wait for one of them, or stop a script that runs, and try again")
 		retryAfter(w, &e, 1)
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.As(err, &tooLarge):
@@ -302,6 +318,25 @@ func fail(w http.ResponseWriter, err error) {
 			e.Field = field.Field
 		}
 		writeError(w, http.StatusBadRequest, e)
+	case errors.As(err, &long):
+		// A form's error, as the form's other errors are: the field and
+		// the bound in the message, never the value.
+		e := coreError(codeInvalidRequest, "a value is longer than "+strconv.Itoa(long.Limit)+" bytes")
+		switch {
+		case long.Field == "":
+			e.Message = "the connection, as it would be stored, is longer than " + sizeText(int64(long.Limit)) +
+				"; shorten its values"
+		case plainName.MatchString(long.Field):
+			e.Message = "the field \"" + long.Field + "\" is longer than " + strconv.Itoa(long.Limit) + " bytes"
+			e.Field = long.Field
+		}
+		writeError(w, http.StatusBadRequest, e)
+	case errors.Is(err, standalone.ErrTooManySaved):
+		writeError(w, http.StatusConflict, coreError(codeStoreFull,
+			"there are already "+strconv.Itoa(standalone.MaxSaved)+" saved connections; delete one to save another"))
+	case errors.Is(err, standalone.ErrStoreFull):
+		writeError(w, http.StatusConflict, coreError(codeStoreFull,
+			"the saved connections together would pass "+sizeText(standalone.MaxStoreBytes)+"; delete or shorten one first"))
 	case errors.As(err, &locked):
 		e := coreError(codeTooManyAttempts, "too many wrong passwords; wait before trying again")
 		retryAfter(w, &e, int((locked.RetryAfter+time.Second-1)/time.Second))

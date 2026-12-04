@@ -330,6 +330,18 @@ func TestARequestThatChangesSomethingMustComeFromTheScreens(t *testing.T) {
 		}, false},
 		{"cross-site fetch metadata", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, false},
 		{"same-site fetch metadata", func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-site") }, false},
+		// Every browser sends Origin with such a request, its own origin
+		// included: one without it did not come from the screens, whatever
+		// else it carries (the seventh review's finding).
+		{"no origin", func(r *http.Request) { r.Header.Del("Origin") }, false},
+		{"no origin and no fetch metadata", func(r *http.Request) {
+			r.Header.Del("Origin")
+			r.Header.Del("Sec-Fetch-Site")
+		}, false},
+		{"no origin with same-origin fetch metadata", func(r *http.Request) {
+			r.Header.Del("Origin")
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}, false},
 	}
 	for _, c := range cases {
 		for _, method := range []string{"POST", "PUT", "DELETE"} {
@@ -362,6 +374,11 @@ func TestARequestThatChangesSomethingMustComeFromTheScreens(t *testing.T) {
 	req.Header.Del("X-CDM-Request")
 	if rec := e.send(req); rec.Code != http.StatusForbidden {
 		t.Fatalf("a sign-in without the request header: %d", rec.Code)
+	}
+	req = e.request("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword})
+	req.Header.Del("Origin")
+	if rec := e.send(req); rec.Code != http.StatusForbidden {
+		t.Fatalf("a sign-in without an Origin: %d", rec.Code)
 	}
 }
 

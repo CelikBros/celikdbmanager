@@ -49,7 +49,7 @@ func TestALaterRequestOnTheSameConnectionIsNotHeldToAnOldDeadline(t *testing.T) 
 	time.Sleep(600 * time.Millisecond)
 	body := `{"password":"` + adminPassword + `"}`
 	_, _ = io.WriteString(conn, "POST /api/v1/sign-in HTTP/1.1\r\nHost: "+addr+"\r\nContent-Type: application/json\r\n"+
-		"X-CDM-Request: 1\r\nExpect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")
+		"X-CDM-Request: 1\r\nOrigin: http://"+addr+"\r\nExpect: 100-continue\r\nContent-Length: "+strconv.Itoa(len(body))+"\r\n\r\n")
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	line, err := r.ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 100 ") {
@@ -121,6 +121,9 @@ func slowRead(t *testing.T, addr, path string) (int, time.Duration) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	// A small buffer on the reader's side, so that what the reader has not
+	// taken holds the server's write back.
+	_ = conn.(*net.TCPConn).SetReadBuffer(64 << 10)
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 	_, _ = io.WriteString(conn, "GET "+path+" HTTP/1.1\r\nHost: "+addr+"\r\n\r\n")
 	resp, err := http.ReadResponse(bufio.NewReaderSize(conn, 64<<10), nil)
@@ -158,5 +161,58 @@ func TestALongAnswerWrittenAtOnceReachesASlowReader(t *testing.T) {
 	}
 	if took < time.Second {
 		t.Fatalf("the answer was read in %v: the reader was not slow, the test proves nothing", took)
+	}
+}
+
+// A client that keeps taking pieces of a long answer written at once, slowly
+// but steadily, is not cut by the bound on each piece, though the whole answer
+// takes many times that bound to be written; and the server's own write is
+// timed, so that a system that took the whole answer into its buffers at once
+// cannot make the test pass for nothing. (One deadline for the whole answer
+// fails here: the seventh review's M29.)
+func TestAProgressingReaderOfALongAnswerIsNotCutByThePieceBound(t *testing.T) {
+	e := newEnv(t, nil)
+	const wait = 500 * time.Millisecond
+	addr := e.serveSmall(wait, time.Minute)
+	big := bytes.Repeat([]byte("x"), 16<<20)
+	wrote := make(chan time.Duration, 1)
+	e.srv.mux.HandleFunc("GET /test-big", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		_, _ = w.Write(big)
+		wrote <- time.Since(start)
+	})
+	got, took := slowRead(t, addr, "/test-big")
+	server := <-wrote
+	t.Logf("%d of %d bytes in %v; the server wrote for %v", got, len(big), took.Round(time.Millisecond), server.Round(time.Millisecond))
+	if got != len(big) {
+		t.Fatalf("the answer was cut at %d of %d bytes after %v", got, len(big), took)
+	}
+	if server < 4*wait {
+		t.Fatalf("the server wrote for %v only: the system took the answer in, and the test proves nothing", server)
+	}
+}
+
+// The same reader, when the whole answer may take no longer than 1.5 seconds
+// (writeTotal, two minutes in the program): the answer is cut once that time
+// has passed, though every piece was taken in its own time.
+func TestAnAnswerIsCutOnceItsWholeTimeHasPassed(t *testing.T) {
+	e := newEnv(t, nil)
+	const total = 1500 * time.Millisecond
+	addr := e.serveSmall(500*time.Millisecond, total)
+	big := bytes.Repeat([]byte("x"), 16<<20)
+	wrote := make(chan time.Duration, 1)
+	e.srv.mux.HandleFunc("GET /test-big", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		_, _ = w.Write(big)
+		wrote <- time.Since(start)
+	})
+	got, took := slowRead(t, addr, "/test-big")
+	server := <-wrote
+	t.Logf("%d of %d bytes in %v; the server wrote for %v", got, len(big), took.Round(time.Millisecond), server.Round(time.Millisecond))
+	if got == len(big) {
+		t.Fatalf("the whole answer arrived in %v, past its time", took)
+	}
+	if server < total-100*time.Millisecond || server > total+2*time.Second {
+		t.Fatalf("the write ended after %v, the answer's time being %v", server, total)
 	}
 }

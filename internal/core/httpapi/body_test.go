@@ -39,7 +39,7 @@ func TestARequestBodyMustArriveInTime(t *testing.T) {
 	// The headers arrive, the body never does.
 	start := time.Now()
 	_, _ = io.WriteString(conn, "POST /api/v1/sign-in HTTP/1.1\r\nHost: "+addr+"\r\nContent-Type: application/json\r\n"+
-		"X-CDM-Request: 1\r\nContent-Length: 100\r\n\r\n{\"pass")
+		"X-CDM-Request: 1\r\nOrigin: http://"+addr+"\r\nContent-Length: 100\r\n\r\n{\"pass")
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	status, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil || !strings.HasPrefix(status, "HTTP/1.1 408") {
@@ -68,6 +68,7 @@ func TestARunLongerThanTheBodyTimeIsNotCutShort(t *testing.T) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CDM-Request", "1")
+	req.Header.Set("Origin", "http://"+addr)
 	req.Header.Set(PageKeyHeader, e.pageKey)
 	req.AddCookie(&http.Cookie{Name: standalone.SessionCookie, Value: e.cookie})
 	start := time.Now()

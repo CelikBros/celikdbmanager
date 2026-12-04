@@ -250,3 +250,97 @@ func TestThePlaceCountsAgainstTheRunsBudget(t *testing.T) {
 	ec.Move(engine.Place{Path: engine.Path{"a"}})
 	ask(t, k, "drop t", "")
 }
+
+// A Place under way is asked with the run's context: Stop, the end of the
+// sign-in (the workspace's) and the end of the request each interrupt it at
+// once. Nothing runs, and nothing is asked of the person: the run answers
+// "stopped".
+func TestAPlaceUnderWayIsInterrupted(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		end   func(w *Workspace, k *Console, cancel context.CancelFunc)
+		ended bool
+	}{
+		{"by Stop", func(_ *Workspace, k *Console, _ context.CancelFunc) { k.Stop() }, false},
+		{"by the sign-in's end", func(w *Workspace, _ *Console, _ context.CancelFunc) { _ = w.Close() }, true},
+		{"by the request's end", func(_ *Workspace, _ *Console, cancel context.CancelFunc) { cancel() }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, d, _ := workspace(t)
+			cid, err := w.NewConsole(context.Background(), "c1", engine.Path{"a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			k, _ := w.Console("c1", cid)
+			ec := k.ec.(*coretest.Console)
+			release := d.HoldPlace()
+			defer release()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := k.Run(ctx, "drop t", "", limits)
+				done <- err
+			}()
+			waitFor(t, "the place to be asked", func() bool { return d.HeldPlaces() == 1 })
+			c.end(w, k, cancel)
+			select {
+			case err := <-done:
+				var asked *ConfirmationRequired
+				if errors.As(err, &asked) || engine.CodeOf(err) != engine.CodeStopped {
+					t.Fatalf("the run after its Place was interrupted: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("the Place under way was not interrupted")
+			}
+			if dropped(ec) {
+				t.Fatal("the script ran")
+			}
+		})
+	}
+}
+
+// A Place that does not answer is bounded by the core's own time (the
+// workspace's place timeout, engine.PlaceTimeout in the program), whatever the
+// driver does with its own bound: the run goes on, and the confirmation says
+// the place is not known ("error").
+func TestAPlaceIsBoundedByTheCoresOwnTime(t *testing.T) {
+	reg, d := registry(t)
+	src := func(id string) (engine.Target, engine.Secrets, any, error) {
+		return engine.Target{Driver: coretest.ID, Values: map[string]string{"user": id}},
+			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, "about " + id, nil
+	}
+	w := New(Options{Registry: reg, Source: src, PlaceTimeout: 200 * time.Millisecond})
+	t.Cleanup(func() { _ = w.Close() })
+	cid, err := w.NewConsole(context.Background(), "c1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := w.Console("c1", cid)
+	release := d.HoldPlace()
+	defer release()
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := k.Run(context.Background(), "drop t", "", limits)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var asked *ConfirmationRequired
+		if !errors.As(err, &asked) || asked.Where.Known || asked.Where.Unknown != PlaceError {
+			t.Fatalf("after the place's time: %v", err)
+		}
+		if took := time.Since(start); took < 200*time.Millisecond {
+			t.Fatalf("answered after %v, before the place's time", took)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a Place that does not answer held the run")
+	}
+	// The program's own bound is the contract's.
+	w2 := New(Options{Registry: reg, Source: src})
+	defer w2.Close()
+	if w2.placeTimeout != engine.PlaceTimeout {
+		t.Fatalf("the place's time is %v", w2.placeTimeout)
+	}
+}

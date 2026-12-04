@@ -37,6 +37,7 @@ func setUpOver(t *testing.T, a *App, code string) int {
 		strings.NewReader(`{"setup_code":"`+code+`","password":"a long enough password"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CDM-Request", "1")
+	req.Header.Set("Origin", base)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

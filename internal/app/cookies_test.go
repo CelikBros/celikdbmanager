@@ -32,6 +32,7 @@ func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
 	req, _ := http.NewRequest("POST", base+"/api/v1/setup", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CDM-Request", "1")
+	req.Header.Set("Origin", base)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

@@ -28,7 +28,7 @@ func TestIdleConnectionsWithPartBodiesKeepNobodyFromSigningIn(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = conn.Close() })
 		if _, err := io.WriteString(conn, "POST "+path+" HTTP/1.1\r\nHost: "+addr+"\r\nContent-Type: application/json\r\n"+
-			"X-CDM-Request: 1\r\nContent-Length: 200\r\n\r\n{\"pass"); err != nil {
+			"X-CDM-Request: 1\r\nOrigin: http://"+addr+"\r\nContent-Length: 200\r\n\r\n{\"pass"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -50,6 +50,7 @@ func TestIdleConnectionsWithPartBodiesKeepNobodyFromSigningIn(t *testing.T) {
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CDM-Request", "1")
+		req.Header.Set("Origin", "http://"+addr)
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {

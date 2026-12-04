@@ -62,7 +62,43 @@ const (
 	// above. A request to any other route without a sign-in is refused
 	// before its body is read at all.
 	maxAnonymous = 8
+	// maxAnswers bounds the answers whose size the data decide (see
+	// handleLarge) that are in the making or being written at once; one
+	// more is answered at once with too_many_answers. What it bounds is
+	// said below.
+	maxAnswers = 8
 )
+
+// What the answers in the making or being written hold, at worst, and why.
+//
+// One answer whose size the data decide (a run, a read page, a listing, a
+// description, the activity list, the saved connections) is bounded by its
+// budget, 16 MiB as cost.go counts it (work.RunBudget, answerBudget,
+// standalone.MaxStoreBytes), and the JSON written for it is at most that
+// plus a fixed part of a few KiB. What one holds:
+//
+//   - While it is written (the long part: a client that reads slowly), the
+//     encoded answer, once: at most 16 MiB and the fixed part. The values it
+//     was made from are no longer held by then (writeJSON keeps no reference
+//     to them once encoded, and neither do the handlers;
+//     TestAnAnswerBeingWrittenNoLongerHoldsItsValues measures it). It is
+//     written within writeTotal (2 minutes) or its connection is cut.
+//   - While it is made (a moment, the encoding of at most 16 MiB): the values
+//     read, whose memory is at most their cost (a cell is 48 bytes and its
+//     text, and counts 96 and its escaped text), so 16 MiB; their JSON form
+//     (48 bytes a cell, texts shared), at most 8 MiB; encoding/json's buffer,
+//     which grows by doubling to at most twice the answer, 32 MiB; and the
+//     answer's own copy, 16 MiB: 72 MiB at the instant the encoding ends.
+//
+// So the answers of a sign-in hold at most 8 × 16 MiB = 128 MiB while they are
+// written, for at most 2 minutes each, and at most 8 × 72 MiB = 576 MiB at an
+// instant at which all eight end their encoding together. (One sign-in is
+// current at a time; the answers of a sign-in that ended still count until
+// they are written, so the bound is the program's.) Go's collector lets the
+// heap grow to twice what is held before it collects, so the system may see up
+// to twice these figures. Every other answer is at most tens of KiB (see
+// handleLarge), and their number is bounded by the program's connection bound
+// (app's MaxConnections, 128): a few MiB.
 
 // bodyTimeout bounds the time for reading a request's body. It bounds the
 // reading only, never the handler's run (see readBody).
@@ -102,6 +138,8 @@ type Options struct {
 	BodyTimeout time.Duration
 	// WriteWait overrides writeWait (tests).
 	WriteWait time.Duration
+	// WriteTotal overrides writeTotal (tests).
+	WriteTotal time.Duration
 }
 
 // Server answers the API and serves the screens.
@@ -114,6 +152,7 @@ type Server struct {
 	consoleIdle time.Duration
 	bodyTimeout time.Duration
 	writeWait   time.Duration
+	writeTotal  time.Duration
 	// tokenKey signs confirmation tokens. It is made at start and lives
 	// only in this process.
 	tokenKey []byte
@@ -126,6 +165,9 @@ type Server struct {
 	// that counts against maxAttempts and maxAnonymous.
 	attempts  chan struct{}
 	anonymous chan struct{}
+	// answers holds one token for each answer under way that counts
+	// against maxAnswers.
+	answers chan struct{}
 
 	// log is the request log; nil when it is off.
 	log *requestLog
@@ -142,12 +184,14 @@ func New(o Options) *Server {
 		consoleIdle: o.ConsoleIdle,
 		bodyTimeout: o.BodyTimeout,
 		writeWait:   o.WriteWait,
+		writeTotal:  o.WriteTotal,
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
 		log:         newRequestLog(o.RequestLog, time.Now),
 		routeOf:     make(map[string]route),
 		attempts:    make(chan struct{}, maxAttempts),
 		anonymous:   make(chan struct{}, maxAnonymous),
+		answers:     make(chan struct{}, maxAnswers),
 	}
 	if len(s.hosts) == 0 {
 		s.hosts = []string{"127.0.0.1", "::1", "localhost"}
@@ -160,6 +204,9 @@ func New(o Options) *Server {
 	}
 	if s.writeWait == 0 {
 		s.writeWait = writeWait
+	}
+	if s.writeTotal == 0 {
+		s.writeTotal = writeTotal
 	}
 	s.web = webHandler(o.Web)
 	s.routes()
@@ -200,6 +247,9 @@ type route struct {
 	limit int64
 	// attempt marks setup and sign-in, which count against maxAttempts.
 	attempt bool
+	// large marks a route whose answer's size the data decide, which counts
+	// against maxAnswers (see handleLarge).
+	large bool
 }
 
 // call is one request to a route, with the sign-in it was made under.
@@ -239,6 +289,20 @@ func (s *Server) handleAttempt(pattern string, h func(*call)) {
 	s.handle(pattern, public, h)
 	rt := s.routeOf[pattern]
 	rt.attempt = true
+	s.routeOf[pattern] = rt
+}
+
+// handleLarge registers a route that needs a sign-in and whose answer's size
+// the data decide, up to a budget of 16 MiB: it counts against maxAnswers from
+// the moment its body is in until its answer is written or its connection is
+// cut. The routes that are not counted answer at most tens of KiB (the drivers'
+// texts; an open connection, with its saved connection of at most 64 KiB), and
+// among them are those a person needs when eight answers are under way: the presence
+// report, a console's status, stopping a script or a statement, closing.
+func (s *Server) handleLarge(pattern string, h func(*call)) {
+	s.handle(pattern, signedIn, h)
+	rt := s.routeOf[pattern]
+	rt.large = true
 	s.routeOf[pattern] = rt
 }
 
@@ -344,6 +408,15 @@ func (s *Server) Sweep() {
 // moving, not for ever.
 const writeWait = 10 * time.Second
 
+// writeTotal bounds the whole time an answer may take to be written, from its
+// status on, beside writeWait's bound on each piece: a client that takes one
+// piece in each piece's time would otherwise keep an answer of 16 MiB, and the
+// memory it holds, for about 42 minutes (256 pieces of 64 KiB, ten seconds
+// each). Once it has passed, the next write fails and the connection is cut.
+// The value: a browser on the loopback addresses takes 16 MiB in well under a
+// second; two minutes asks 140 KiB a second for the largest answer.
+const writeTotal = 2 * time.Minute
+
 // recorder notes the status written, for the log, and gives every write of the
 // answer its deadline (see writeWait). The deadline is set when the write is
 // made, never for the whole request: a console run may take minutes before its
@@ -351,16 +424,36 @@ const writeWait = 10 * time.Second
 type recorder struct {
 	http.ResponseWriter
 	status int
-	// rc reaches the connection; wait is writeWait (tests shorten it).
-	rc   *http.ResponseController
-	wait time.Duration
+	// rc reaches the connection; wait is writeWait and total writeTotal
+	// (tests shorten them).
+	rc    *http.ResponseController
+	wait  time.Duration
+	total time.Duration
+	// started is when the answer began to be written: its status, or its
+	// first bytes.
+	started time.Time
 }
 
-// deadline gives the next write its time. A connection that does not support
-// deadlines (a test's recorder) is written without one.
+// deadline gives the next write its time: writeWait from now, and never past
+// writeTotal from when the answer began to be written. A connection that does
+// not support deadlines (a test's recorder) is written without one.
 func (rec *recorder) deadline() {
-	if rec.rc != nil {
-		_ = rec.rc.SetWriteDeadline(time.Now().Add(rec.wait))
+	if rec.rc == nil {
+		return
+	}
+	d := time.Now().Add(rec.wait)
+	if !rec.started.IsZero() {
+		if end := rec.started.Add(rec.total); end.Before(d) {
+			d = end
+		}
+	}
+	_ = rec.rc.SetWriteDeadline(d)
+}
+
+// begin notes when the answer began to be written.
+func (rec *recorder) begin() {
+	if rec.started.IsZero() {
+		rec.started = time.Now()
 	}
 }
 
@@ -368,6 +461,7 @@ func (rec *recorder) WriteHeader(status int) {
 	if rec.status == 0 {
 		rec.status = status
 	}
+	rec.begin()
 	rec.deadline()
 	rec.ResponseWriter.WriteHeader(status)
 }
@@ -383,6 +477,7 @@ func (rec *recorder) Write(b []byte) (int, error) {
 	if rec.status == 0 {
 		rec.status = http.StatusOK
 	}
+	rec.begin()
 	var written int
 	for {
 		piece := b[:min(len(b), writePiece)]
@@ -460,7 +555,7 @@ func dropBody(w http.ResponseWriter, rc *http.ResponseController, hasBody, bound
 // would turn into the request's end.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := &recorder{ResponseWriter: w, wait: s.writeWait}
+	rec := &recorder{ResponseWriter: w, wait: s.writeWait, total: s.writeTotal}
 	rc := http.NewResponseController(rec)
 	rec.rc = rc
 	// The server's own write before the answer, the interim answer to
@@ -564,6 +659,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(rec, errAttemptsUnderWay)
 			return
 		}
+	case rt.large:
+		// Given back when the handler returns: by then its answer is
+		// written, but for what Go's server keeps in its own buffer (at
+		// most a few KiB), or its writing failed, the connection being cut
+		// or its time passed (see recorder). A request whose client goes
+		// away while it is made ends with its context, and gives its place
+		// back the same way.
+		select {
+		case s.answers <- struct{}{}:
+			defer func() { <-s.answers }()
+		default:
+			fail(rec, errTooManyAnswers)
+			return
+		}
 	case rt.access == public && hasBody:
 		if sess := s.session(r); sess == nil {
 			select {
@@ -644,8 +753,16 @@ func (s *Server) wrongHost() error {
 //     that type, and a script on another site cannot send it, nor the header
 //     below, without a CORS preflight, which this program never answers.
 //   - The header X-CDM-Request: 1 is present, for the same reason.
-//   - An Origin header, which browsers send with such requests (Fetch
-//     standard, "origin" header), names this program's own scheme and host.
+//   - An Origin header is present, once, and names this program's own scheme
+//     and host. A browser sends it with every request whose method is neither
+//     GET nor HEAD that a page's script makes (fetch, in its default "cors"
+//     mode), its own origin included (Fetch standard, "append a request
+//     Origin header": the origin is replaced by "null" only for a request
+//     whose mode is not "cors", such as a form's), and the program's
+//     Referrer-Policy does not change that. Chromium 151 was seen to send it
+//     with POST, PUT, PATCH and DELETE from the program's own page, with
+//     keepalive and with sendBeacon. A request without one did not come
+//     from the screens and is refused.
 //   - A Sec-Fetch-Site header, where the browser sends one, says
 //     same-origin.
 func (s *Server) checkChange(r *http.Request) string {
@@ -656,14 +773,16 @@ func (s *Server) checkChange(r *http.Request) string {
 	if r.Header.Get("X-CDM-Request") != "1" {
 		return "a request that changes something must carry the header X-CDM-Request: 1"
 	}
-	if origins, ok := r.Header["Origin"]; ok {
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		if len(origins) != 1 || !strings.EqualFold(origins[0], scheme+"://"+r.Host) {
-			return "the request comes from another site"
-		}
+	origins, ok := r.Header["Origin"]
+	if !ok {
+		return "a request that changes something must carry the Origin header of this program's own page"
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if len(origins) != 1 || !strings.EqualFold(origins[0], scheme+"://"+r.Host) {
+		return "the request comes from another site"
 	}
 	if site := r.Header.Values("Sec-Fetch-Site"); len(site) > 0 && (len(site) != 1 || site[0] != "same-origin") {
 		return "the request comes from another site"

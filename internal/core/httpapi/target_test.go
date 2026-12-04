@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/CelikBros/celikdbmanager/internal/core/coretest"
+	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -202,15 +203,16 @@ func TestATargetWithoutAPlaceHasAnEmptyPath(t *testing.T) {
 
 // What a console's target counts is taken from every run's budget (a
 // confirmation answer repeats the target with the statements): with a
-// connection whose host is 40,000 bytes long, a run that passes the budget is
-// cut ten rows earlier than with none.
+// connection whose host is as long as the store takes, and written six times
+// longer by JSON's escaping (1,024 "<", 6 KiB), a run that passes the budget is
+// cut exactly where its target leaves room.
 func TestARunsBudgetLeavesRoomForItsTarget(t *testing.T) {
 	e := newEnv(t, nil)
 	e.setUp()
 	var saved connectionJSON
 	e.want(e.do("POST", "/api/v1/connections", map[string]any{
 		"name": "main", "driver": coretest.ID,
-		"values":  map[string]string{"via": "network", "host": strings.Repeat("h", 40000), "port": "5432", "user": "app"},
+		"values":  map[string]string{"via": "network", "host": strings.Repeat("<", standalone.MaxValueBytes), "port": "5432", "user": "app"},
 		"secrets": map[string]string{"password": coretest.Password},
 	}), http.StatusCreated, "", &saved)
 	target := aboutCost(*e.open(saved.ID)) + 192 + len(`"app",`)

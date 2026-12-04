@@ -109,7 +109,8 @@ type State struct {
 	heldPlaces int
 }
 
-// HoldPlace makes every Console.Place wait until release is called.
+// HoldPlace makes every Console.Place wait until release is called or its
+// context ends (then it answers stopped).
 func (s *State) HoldPlace() (release func()) {
 	gate := make(chan struct{})
 	s.mu.Lock()
@@ -579,6 +580,14 @@ func (s *Session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 			{{Text: "2", Size: 1}, {Null: true}},
 			{{Text: "3", Size: 1}, {Text: "three", Size: 5}},
 		}
+	case "distinct":
+		// Like "wide", but every cell's text is its own, made as the row
+		// is read and held by nobody but the reader: what a driver that
+		// reads from the network gives.
+		for i := range WideColumns {
+			cols = append(cols, engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText})
+		}
+		return &distinctRows{cols: cols, max: req.Limits.MaxRows, at: int(req.Offset)}, nil
 	case "crowd":
 		cols = crowdColumns()
 	case "wide":
@@ -748,10 +757,18 @@ func (c *Console) Place(ctx context.Context) (engine.Place, error) {
 	}
 	d.mu.Unlock()
 	if gate != nil {
-		<-gate
+		// A held Place honours its context, as the contract asks: the
+		// run's end interrupts it.
+		select {
+		case <-gate:
+		case <-ctx.Done():
+		}
 		d.mu.Lock()
 		d.heldPlaces--
 		d.mu.Unlock()
+		if ctx.Err() != nil {
+			return engine.Place{}, stopped()
+		}
 	}
 	switch mode {
 	case PlaceNotNow:
@@ -998,6 +1015,42 @@ type rows struct {
 	more  bool
 	value []engine.Value
 }
+
+// distinctRows are the rows of the table "distinct": WideRows rows, made one
+// at a time, each cell WideCell bytes of a text no other cell shares.
+type distinctRows struct {
+	cols  []engine.Column
+	max   int
+	at    int
+	read  int
+	more  bool
+	value []engine.Value
+}
+
+func (r *distinctRows) Columns() []engine.Column { return r.cols }
+func (r *distinctRows) Next(context.Context) bool {
+	if r.at >= WideRows {
+		return false
+	}
+	if r.max > 0 && r.read >= r.max {
+		r.more = true
+		return false
+	}
+	row := make([]engine.Value, len(r.cols))
+	for i := range row {
+		text := []byte(strings.Repeat("d", WideCell))
+		copy(text, fmt.Sprintf("%d.%d.", r.at, i))
+		row[i] = engine.Value{Text: string(text), Size: WideCell}
+	}
+	r.value = row
+	r.at++
+	r.read++
+	return true
+}
+func (r *distinctRows) Row() []engine.Value { return r.value }
+func (r *distinctRows) More() bool          { return r.more }
+func (r *distinctRows) Err() error          { return nil }
+func (r *distinctRows) Close() error        { r.value = nil; return nil }
 
 func newRows(cols []engine.Column, all [][]engine.Value, max int) *rows {
 	return &rows{cols: cols, all: all, max: max}
