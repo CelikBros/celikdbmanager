@@ -1,16 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
 import type { DbObject, Level, Ref } from '../lib/wire.ts';
+import { plainMarked } from '../lib/marks.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { Shown } from '../ui/Shown.tsx';
 
 // What the driver lists, level by level, loaded when a container is opened
 // (POST /connections/{id}/list; the path travels in the body). Names are shown
 // exactly as the engine stores them: spaces, quotes, letter case and every
-// alphabet included.
+// alphabet included, every character that draws nothing or reorders its
+// neighbours as a mark (ui/Shown.tsx). A name too long for the list is cut
+// with an ellipsis; its whole is in the item's title, and in the heading of
+// the view it opens.
 
-type Node = { status: 'loading' } | { status: 'loaded'; objects: DbObject[] } | { status: 'failed'; error: unknown };
+/** What a tree item's title says: the whole name, then the database's comment. */
+export function itemTitle(o: Pick<DbObject, 'name' | 'comment'>): string {
+  return o.comment ? `${plainMarked(o.name)}\n${plainMarked(o.comment)}` : plainMarked(o.name);
+}
+
+type Node = { status: 'loading' } | { status: 'loaded'; objects: DbObject[]; more: boolean } | { status: 'failed'; error: unknown };
 
 const keyOf = (path: string[]) => JSON.stringify(path);
 
@@ -38,8 +48,8 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
       const k = keyOf(path);
       if (!quiet) setNodes((n) => ({ ...n, [k]: { status: 'loading' } }));
       try {
-        const out = await client.post<{ objects: DbObject[] }>(connectionPath(connId, '/list'), { path });
-        setNodes((n) => ({ ...n, [k]: { status: 'loaded', objects: out.objects } }));
+        const out = await client.post<{ objects: DbObject[]; more?: boolean }>(connectionPath(connId, '/list'), { path });
+        setNodes((n) => ({ ...n, [k]: { status: 'loaded', objects: out.objects, more: out.more === true } }));
       } catch (error) {
         setNodes((n) => ({ ...n, [k]: { status: 'failed', error } }));
       }
@@ -70,11 +80,11 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
     onContainer(path);
   };
 
-  const kindWord = (o: DbObject, depth: number): string => {
+  const kindWord = (o: DbObject, depth: number): ReactNode => {
     if (o.container && levels[depth] && levels[depth].kind === o.kind) return dt(levels[depth].title);
     if (o.kind === 'table') return t('kind.table');
     if (o.kind === 'view') return t('kind.view');
-    return o.kind;
+    return <Shown text={o.kind} oneLine />;
   };
 
   const renderChildren = (path: string[]) => {
@@ -95,6 +105,7 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
     }
     if (node.objects.length === 0) return <p className="muted tree-empty">{t('tree.empty')}</p>;
     return (
+      <>
       <ul className="tree-list" role="group">
         {node.objects.map((o) => {
           const childPath = [...path, o.name];
@@ -109,14 +120,14 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
                   className={`tree-node${here ? ' is-here' : ''}`}
                   aria-expanded={open}
                   onClick={() => toggle(childPath)}
-                  title={o.comment || undefined}
+                  title={itemTitle(o)}
                   data-testid="tree-container"
                   data-name={o.name}
                 >
                   <span className="tree-mark" aria-hidden="true">
                     {open ? '▾' : '▸'}
                   </span>
-                  <span className="name">{o.name}</span>
+                  <Shown text={o.name} oneLine className="name" />
                   <span className="tree-kind">{kindWord(o, path.length)}</span>
                 </button>
                 {open && <div className="tree-children">{renderChildren(childPath)}</div>}
@@ -134,16 +145,16 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
                   className={`tree-leaf${selected ? ' is-selected' : ''}`}
                   aria-current={selected ? 'true' : undefined}
                   onClick={() => onRelation({ path, kind: o.kind, name: o.name })}
-                  title={o.comment || undefined}
+                  title={itemTitle(o)}
                   data-testid="tree-relation"
                   data-name={o.name}
                 >
-                  <span className="name">{o.name}</span>
+                  <Shown text={o.name} oneLine className="name" />
                   <span className="tree-kind">{kindWord(o, path.length)}</span>
                 </button>
               ) : (
-                <span className="tree-leaf tree-other">
-                  <span className="name">{o.name}</span>
+                <span className="tree-leaf tree-other" title={itemTitle(o)}>
+                  <Shown text={o.name} oneLine className="name" />
                   <span className="tree-kind">{kindWord(o, path.length)}</span>
                 </span>
               )}
@@ -151,6 +162,8 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
           );
         })}
       </ul>
+      {node.more && <p className="muted small tree-empty" data-testid="tree-more">{t('tree.more')}</p>}
+      </>
     );
   };
 

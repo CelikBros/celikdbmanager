@@ -33,6 +33,122 @@ test('nothing from a database is read as markup, address or code', () => {
   }
 });
 
+/** Every JSX tag in a source: its name and the text between its name and its closing ">". */
+function jsxTags(text: string): Array<{ name: string; attrs: string; at: number }> {
+  const out: Array<{ name: string; attrs: string; at: number }> = [];
+  for (const m of text.matchAll(/<([A-Za-z][\w.-]*)(?=[\s/>])/g)) {
+    let depth = 0;
+    let quote: string | null = null;
+    let i = (m.index ?? 0) + m[0].length;
+    for (; i < text.length; i++) {
+      const ch = text[i]!;
+      if (depth === 0 && quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (depth === 0 && (ch === '"' || ch === "'")) quote = ch;
+      else if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      else if (depth === 0 && ch === '>') break;
+    }
+    out.push({ name: m[1]!, attrs: text.slice((m.index ?? 0) + m[0].length, i), at: m.index ?? 0 });
+  }
+  return out;
+}
+
+/** The attributes of a tag that take an expression: name={...}, and spreads {...x}. */
+function expressionAttrs(attrs: string): { named: string[]; spreads: number } {
+  const named: string[] = [];
+  let spreads = 0;
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < attrs.length; i++) {
+    const ch = attrs[i]!;
+    if (depth === 0 && quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (depth === 0 && (ch === '"' || ch === "'")) {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) {
+        const before = /([A-Za-z_][\w-]*)\s*=\s*$/.exec(attrs.slice(0, i));
+        if (before) named.push(before[1]!);
+        else if (/^\{\s*\.\.\./.test(attrs.slice(i))) spreads++;
+      }
+      depth++;
+    } else if (ch === '}') depth--;
+  }
+  return { named, spreads };
+}
+
+// Attributes that load or point somewhere, or that style an element.
+const ADDRESS_OR_STYLE = new Set(['href', 'src', 'srcSet', 'srcDoc', 'action', 'formAction', 'poster', 'xlinkHref', 'ping', 'cite', 'manifest', 'data', 'style', 'background', 'dangerouslySetInnerHTML']);
+
+test('no value reaches an element as a style or an address, directly or through a spread', () => {
+  for (const { p, text } of code) {
+    for (const tag of jsxTags(text)) {
+      const { named, spreads } = expressionAttrs(tag.attrs);
+      assert.equal(spreads, 0, `${p}: <${tag.name} {...}> spreads values into an element's properties`);
+      // A native element (lower-case name) takes no address or style from an
+      // expression; a literal like href="#main" is the page's own.
+      if (/^[a-z]/.test(tag.name)) {
+        for (const n of named) assert.ok(!ADDRESS_OR_STYLE.has(n), `${p}: <${tag.name} ${n}={...}> takes a style or an address from a value`);
+        assert.doesNotMatch(tag.attrs, /\bstyle\s*=/, `${p}: <${tag.name} style=...>`);
+      }
+    }
+    assert.doesNotMatch(text, /\.style\b|\bcssText\b|setProperty\(|insertRule\(|adoptedStyleSheets|new CSSStyleSheet/, `${p}: a style set from code`);
+    assert.doesNotMatch(text, /setAttribute(NS)?\(\s*['"`](href|src|srcset|srcdoc|action|formaction|style|on\w+|xlink:href|data|poster|ping)['"`]/i, `${p}: an address, a style or a handler set from code`);
+    assert.doesNotMatch(text, /\.(href|src|srcset|srcdoc|action|formAction|poster)\s*=[^=]/, `${p}: an address set from code`);
+    assert.doesNotMatch(text, /\bcreateElement\s*\(|\bcloneElement\s*\(/, `${p}: an element made from code`);
+  }
+});
+
+test('the checks above find what they look for', () => {
+  const hits = (src: string) => {
+    let n = 0;
+    for (const tag of jsxTags(src)) {
+      const { named, spreads } = expressionAttrs(tag.attrs);
+      n += spreads;
+      if (/^[a-z]/.test(tag.name)) n += named.filter((x) => ADDRESS_OR_STYLE.has(x)).length;
+    }
+    return n;
+  };
+  assert.equal(hits('<span style={{ background: v.text }}>x</span>'), 1);
+  assert.equal(hits('<a {...{ href: v.text }}>x</a>'), 1);
+  assert.equal(hits('<a {...props} className="x">x</a>'), 1);
+  assert.equal(hits('<Cell {...cell} />'), 1);
+  assert.equal(hits('<a href={v.text} onClick={() => go(a > b)}>x</a>'), 1);
+  assert.equal(hits('<a className="skip" href="#main">x</a>'), 0);
+  assert.equal(hits('<button onClick={() => setX({ ...x, a: 1 })} title={t("k")}>x</button>'), 0);
+  assert.equal(hits('<ErrorGuide action={<button>x</button>} />'), 0, 'a component prop that is not an address');
+});
+
+test('the session hook holds no timer and sends nothing itself: lib/watch.ts does, under test', () => {
+  const hook = code.find((c) => c.p.endsWith(join('app', 'session.ts')))!.text;
+  assert.doesNotMatch(hook, /setTimeout|setInterval|requestAnimationFrame|\.post\(|\.get\(|fetch\(|sendBeacon/);
+  assert.match(hook, /new SessionWatcher\(/);
+});
+
+test('the confirmation window starts on Cancel, never on the button that does it', () => {
+  const dialog = code.find((c) => c.p.endsWith(join('ui', 'Dialog.tsx')))!.text;
+  const buttons = jsxTags(dialog).filter((t) => t.name === 'button');
+  const cancel = buttons.filter((b) => /\bref=\{cancelRef\}/.test(b.attrs));
+  assert.equal(cancel.length, 1, 'one button holds cancelRef');
+  assert.match(cancel[0]!.attrs, /onClick=\{onCancel\}/, 'cancelRef is the Cancel button');
+  const yes = buttons.filter((b) => /data-testid="confirm-yes"/.test(b.attrs));
+  assert.equal(yes.length, 1);
+  assert.doesNotMatch(yes[0]!.attrs, /\bref=|autoFocus/, 'the confirm button takes no focus of its own');
+  assert.doesNotMatch(dialog, /autoFocus/);
+  // The one focus the window gives when it opens is Cancel's.
+  const focusCalls = [...dialog.matchAll(/([\w.?]+)\.focus\(\)/g)].map((m) => m[1]);
+  assert.equal(focusCalls[0], 'cancelRef.current?', 'the first focus goes to Cancel');
+  for (const f of focusCalls.slice(1)) assert.doesNotMatch(f!, /confirm|yes|danger/i);
+  for (const { p, text } of code) if (!p.endsWith('Dialog.tsx')) assert.doesNotMatch(text, /confirm-yes[^\n]*focus|autoFocus/, p);
+});
+
 test('no browser dialog anywhere: the tool asks in its own window', () => {
   for (const { p, text } of code) assert.doesNotMatch(text, /\b(window\.)?(alert|confirm|prompt)\s*\(/, p);
 });

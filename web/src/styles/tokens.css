@@ -33,6 +33,8 @@ html[data-look='light'] {
   --null-bg: #f1eafa;
   --code-bg: #f6f7f9;
   --backdrop: rgb(10 14 20 / 55%);
+  --mark-text: #8a1c5c;
+  --mark-bg: #fbe6f1;
 }
 
 html[data-look='dark'] {
@@ -60,6 +62,8 @@ html[data-look='dark'] {
   --null-bg: #2c2339;
   --code-bg: #15181b;
   --backdrop: rgb(0 0 0 / 65%);
+  --mark-text: #f5a3d2;
+  --mark-bg: #3a1a2d;
 }
 
 :root {

@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
-import { connectionPath, type Client } from '../lib/api.ts';
+import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import { changesStructure } from '../lib/run.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import type { Connection, Driver, Opened, Ref, RunAnswer } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
 import { Activity } from './Activity.tsx';
 import { Grid } from './Grid.tsx';
-import { scopeText, SqlConsole } from './SqlConsole.tsx';
+import { ScopeText, SqlConsole } from './SqlConsole.tsx';
 import { Tree } from './Tree.tsx';
 import { useConsole } from './useConsole.ts';
 
@@ -20,7 +21,14 @@ import { useConsole } from './useConsole.ts';
 
 type ViewName = 'table' | 'sql' | 'activity';
 
-export function Workspace({ client, connection, driver, onLeave }: { client: Client; connection: Connection; driver: Driver | null; onLeave: () => void }) {
+export function Workspace({ client, connection, driver, onLeave, onEdit }: {
+  client: Client;
+  connection: Connection;
+  driver: Driver | null;
+  onLeave: () => void;
+  /** Leaves for the connection's edit form (its stored record no longer opens). */
+  onEdit: () => void;
+}) {
   const { t } = useI18n();
   const [opened, setOpened] = useState<Opened | null>(null);
   const [openError, setOpenError] = useState<unknown>(null);
@@ -28,7 +36,6 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
   const [container, setContainer] = useState<string[]>([]);
   const [view, setView] = useState<ViewName>('sql');
   const [treeVersion, setTreeVersion] = useState(0);
-  const [script, setScript] = useState('');
   const [askClose, setAskClose] = useState(false);
   const [closing, setClosing] = useState(false);
 
@@ -75,17 +82,18 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
   const canRead = has(features, FEATURE.dataRead);
   const scopeFallback = t('sql.scope.default');
   const runScope = sql.view.inTransaction && sql.view.scope ? sql.view.scope : container;
+  const damaged = openError instanceof ApiError && openError.code === 'record_damaged';
 
   return (
     <div className="workspace" data-testid="workspace">
       <div className="ws-head">
         <div>
           <h1 className="ws-title">
-            <span className="name">{connection.name}</span>
+            <Shown text={connection.name} className="name" />
           </h1>
           {opened && (
             <p className="muted small" data-testid="server">
-              {t('ws.server', { product: opened.server.product, version: opened.server.version, user: opened.server.user })}
+              <Say k="ws.server" data={{ product: opened.server.product, version: opened.server.version, user: opened.server.user }} />
             </p>
           )}
           {!opened && driver && <p className="muted small">{driver.name}</p>}
@@ -114,12 +122,18 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
             error={openError}
             testId="ws-open-failed"
             action={
-              <button type="button" className="btn btn-primary" onClick={() => void open().catch(() => undefined)}>
-                {t('action.try_again')}
-              </button>
+              damaged ? (
+                <button type="button" className="btn btn-primary" onClick={onEdit} data-testid="ws-edit">
+                  {t('ws.edit_connection')}
+                </button>
+              ) : (
+                <button type="button" className="btn btn-primary" onClick={() => void open().catch(() => undefined)}>
+                  {t('action.try_again')}
+                </button>
+              )
             }
           >
-            <p>{t('ws.open_failed_edit')}</p>
+            {!damaged && <p>{t('ws.open_failed_edit')}</p>}
           </ErrorGuide>
         </div>
       )}
@@ -148,7 +162,7 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
             <div className="view-switch" role="group" aria-label={t('ws.views')}>
               {relation && canRead && (
                 <button type="button" className="switch-button" aria-pressed={view === 'table'} onClick={() => setView('table')} data-testid="view-table">
-                  {t('ws.view.table')} <span className="name">{relation.name}</span>
+                  {t('ws.view.table')} <Shown text={relation.name} oneLine className="name" />
                 </button>
               )}
               {canSql && (
@@ -165,18 +179,7 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
             {view === 'table' && relation && canRead && <Grid key={JSON.stringify(relation)} client={client} connId={connection.id} relation={relation} features={features} />}
             {view === 'table' && !relation && <p className="muted">{t('ws.pick_table')}</p>}
             {view === 'sql' && canSql && (
-              <SqlConsole
-                view={sql.view}
-                script={script}
-                setScript={setScript}
-                scope={runScope}
-                selected={container}
-                scopeFallback={scopeFallback}
-                onRun={() => sql.run(script, runScope)}
-                onStop={() => void sql.stop()}
-                onConfirm={sql.confirmRun}
-                onCancelConfirm={sql.cancelConfirm}
-              />
+              <SqlConsole view={sql.view} session={sql.session} scope={runScope} selected={container} scopeFallback={scopeFallback} />
             )}
             {view === 'activity' && canActivity && <Activity client={client} connId={connection.id} onReopen={open} />}
             {view === 'sql' && !canSql && <p className="muted">{t('ws.pick_table')}</p>}
@@ -194,7 +197,11 @@ export function Workspace({ client, connection, driver, onLeave }: { client: Cli
           onCancel={() => setAskClose(false)}
         >
           <p>{sql.view.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
-          {sql.view.scope && <p className="muted small">{scopeText(sql.view.scope, scopeFallback)}</p>}
+          {sql.view.scope && (
+            <p className="muted small">
+              <ScopeText scope={sql.view.scope} fallback={scopeFallback} />
+            </p>
+          )}
         </ConfirmDialog>
       )}
     </div>

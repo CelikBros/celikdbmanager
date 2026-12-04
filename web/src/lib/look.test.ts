@@ -111,6 +111,7 @@ const PAIRS: Array<[string, string[]]> = [
   ['--warn', ['--warn-soft', '--surface']],
   ['--ok', ['--ok-soft', '--surface']],
   ['--null-text', ['--null-bg']],
+  ['--mark-text', ['--mark-bg']],
 ];
 
 test('text contrast is at least 4.5:1 in both looks', () => {

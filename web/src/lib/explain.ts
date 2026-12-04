@@ -40,12 +40,18 @@ const TOOL: Record<string, Who> = {
   wrong_password: 'you',
   too_many_attempts: 'nobody',
   password_too_short: 'you',
+  password_too_long: 'you',
+  too_many_requests: 'nobody',
   secret_required: 'you',
+  record_damaged: 'you',
+  edited_elsewhere: 'you',
   invalid_request: 'you',
   not_found: 'you',
   not_open: 'you',
   busy: 'you',
   too_many_consoles: 'you',
+  too_many_connections: 'you',
+  too_many_tests: 'you',
   script_too_long: 'you',
   forbidden: 'you',
   wrong_host: 'you',
@@ -73,13 +79,25 @@ const ENGINE: Record<string, Who> = {
 };
 
 /** The tool's own codes that come with status 422. */
-const TOOL_422 = new Set(['password_too_short', 'secret_required', 'script_too_long']);
+const TOOL_422 = new Set(['password_too_short', 'password_too_long', 'secret_required', 'script_too_long']);
 
 export const TOOL_CODES = Object.keys(TOOL);
 export const ENGINE_CODES = Object.keys(ENGINE);
 
 /** Codes whose program message is a fixed sentence the screens already say better. */
-const QUIET = new Set(['sign_in_required', 'wrong_password', 'wrong_setup_code', 'too_many_attempts', 'password_too_short', 'not_open', NO_ANSWER]);
+const QUIET = new Set([
+  'sign_in_required',
+  'wrong_password',
+  'wrong_setup_code',
+  'too_many_attempts',
+  'too_many_requests',
+  'password_too_short',
+  'password_too_long',
+  'not_open',
+  'record_damaged',
+  'edited_elsewhere',
+  NO_ANSWER,
+]);
 
 export function isEngineError(err: ApiError): boolean {
   return err.status === 422 && !TOOL_422.has(err.code);

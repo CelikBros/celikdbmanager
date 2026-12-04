@@ -57,6 +57,8 @@ export interface Driver {
 export interface Connection {
   id: string;
   name: string;
+  /** The stored version; an edit names the version it was made from. */
+  version: number;
   driver: string;
   values: Record<string, string>;
   secrets_set: string[];
@@ -190,6 +192,8 @@ export interface StatementResult {
 }
 
 export interface RunAnswer {
+  /** The number of statements the script was cut into; those after the last result did not run. */
+  statements?: number;
   results: StatementResult[];
   in_transaction: boolean;
 }

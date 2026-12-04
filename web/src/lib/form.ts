@@ -25,7 +25,13 @@ export interface SecretState {
 export type Secrets = Record<string, SecretState>;
 
 /** Problems the form can find, as keys of the screens' texts. */
-export type FieldProblem = 'form.problem.required' | 'form.problem.number' | 'form.problem.choice' | 'form.problem.name_long' | 'form.problem.retype';
+export type FieldProblem =
+  | 'form.problem.required'
+  | 'form.problem.number'
+  | 'form.problem.choice'
+  | 'form.problem.name_long'
+  | 'form.problem.retype'
+  | 'form.problem.damaged';
 
 export const NAME_LENGTH = 200;
 
@@ -188,9 +194,42 @@ export function changed(start: { name: string; values: Values; secrets: Secrets 
  * shown fields that are typed text, a number or a path, in the form's order.
  */
 export function summary(fields: Field[], values: Values): string {
+  return summaryParts(fields, values).join(' · ');
+}
+
+/** The parts of summary, each shown on its own so that one cannot reorder another. */
+export function summaryParts(fields: Field[], values: Values): string[] {
   return fields
     .filter((f) => (f.kind === 'text' || f.kind === 'number' || f.kind === 'path') && isShown(f, values, fields))
     .map((f) => values[f.key] ?? '')
-    .filter((v) => v !== '')
-    .join(' · ');
+    .filter((v) => v !== '');
+}
+
+/**
+ * The edit of a saved connection whose stored record no longer opens (the
+ * program answered record_damaged: it was changed outside the program, or
+ * belongs to an older store). Its stored secrets cannot be kept: every secret
+ * field that says "keep" asks for the secret again, and says why.
+ */
+export function damagedSecrets(fields: Field[], secrets: Secrets): { secrets: Secrets; problems: Record<string, FieldProblem> } {
+  const next: Secrets = { ...secrets };
+  const problems: Record<string, FieldProblem> = {};
+  for (const f of fields) {
+    if (f.kind !== 'secret') continue;
+    const s = secrets[f.key];
+    if (s && s.mode !== 'keep') continue;
+    next[f.key] = { mode: 'replace', value: '' };
+    problems[f.key] = 'form.problem.damaged';
+  }
+  return { secrets: next, problems };
+}
+
+/**
+ * The body of PUT /connections/{id}: the connection, and the version of it the
+ * edit was made from (required by the program), so that an edit made from an
+ * older version is refused with edited_elsewhere rather than written over a
+ * newer one.
+ */
+export function buildUpdateBody(body: ConnectionBody, stored: Pick<Connection, 'version'>): ConnectionBody & { version: number } {
+  return { ...body, version: stored.version };
 }

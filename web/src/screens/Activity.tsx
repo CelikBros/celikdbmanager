@@ -2,68 +2,110 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
+import { stillRuns, stopBody } from '../lib/activity.ts';
 import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import type { ActivityEntry } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Shown } from '../ui/Shown.tsx';
 
 // The statements running on the server that this database user may see
 // (GET .../activity), refreshed by itself while shown; reading it extends
-// nothing. Stop asks in the tool's own window (POST .../activity/stop).
+// nothing. Stop asks in the tool's own window (POST .../activity/stop). The
+// window follows the list (lib/activity.ts): when a refresh no longer shows
+// the statement it was opened for, it closes and says that the statement has
+// already ended and nothing was stopped; Confirm reads the list once more and
+// sends the request only if the statement is still in it.
 
 const REFRESH_MS = 3_000;
+
+type StopResult = { kind: 'stopped' } | { kind: 'ended' } | { kind: 'failed'; error: unknown };
+
+interface ActivityList {
+  activity: ActivityEntry[];
+  more?: boolean;
+}
 
 export function Activity({ client, connId, onReopen }: { client: Client; connId: string; onReopen: () => Promise<void> }) {
   const { t } = useI18n();
   const [list, setList] = useState<ActivityEntry[] | null>(null);
+  const [more, setMore] = useState(false);
   const [readAt, setReadAt] = useState<number | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [stopping, setStopping] = useState<ActivityEntry | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
-  const [stopResult, setStopResult] = useState<{ ok: true } | { ok: false; error: unknown } | null>(null);
+  const [stopResult, setStopResult] = useState<StopResult | null>(null);
   const [now, setNow] = useState(Date.now());
   const reopenRef = useRef(onReopen);
   reopenRef.current = onReopen;
+  const busyRef = useRef(false);
 
-  const load = useCallback(async () => {
+  /** Reads the list; returns it, or why it could not be read. */
+  const load = useCallback(async (): Promise<{ list: ActivityEntry[] } | { error: unknown }> => {
     try {
-      const out = await client.get<{ activity: ActivityEntry[] }>(connectionPath(connId, '/activity'));
+      const out = await client.get<ActivityList>(connectionPath(connId, '/activity'));
       setList(out.activity);
+      setMore(out.more === true);
       setReadAt(Date.now());
       setError(null);
+      return { list: out.activity };
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.code === 'not_open') {
         // The list is read only on an open connection: open it, then read.
         try {
           await reopenRef.current();
-          return;
         } catch (openErr) {
           setError(openErr);
-          return;
+          return { error: openErr };
         }
+        return { error: err };
       }
       setError(err);
+      return { error: err };
     }
   }, [client, connId]);
 
   useEffect(() => {
     void load();
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void load();
+      if (document.visibilityState === 'visible' && !busyRef.current) void load();
       setNow(Date.now());
     }, REFRESH_MS);
     return () => clearInterval(timer);
   }, [load]);
 
+  // The window follows the list: a refresh that no longer shows its
+  // statement closes it.
+  useEffect(() => {
+    if (!stopping || stopBusy || list === null) return;
+    if (!stillRuns(list, stopping)) {
+      setStopping(null);
+      setStopResult({ kind: 'ended' });
+    }
+  }, [list, stopping, stopBusy]);
+
   const stop = async () => {
-    if (!stopping) return;
+    const target = stopping;
+    if (!target) return;
     setStopBusy(true);
+    busyRef.current = true;
     try {
-      await client.post(connectionPath(connId, '/activity/stop'), { id: stopping.id });
-      setStopResult({ ok: true });
+      // The request goes only for a statement seen in a refresh made now.
+      const fresh = await load();
+      if ('error' in fresh) {
+        setStopResult({ kind: 'failed', error: fresh.error });
+        return;
+      }
+      if (!stillRuns(fresh.list, target)) {
+        setStopResult({ kind: 'ended' });
+        return;
+      }
+      await client.post(connectionPath(connId, '/activity/stop'), stopBody(target));
+      setStopResult({ kind: 'stopped' });
     } catch (err) {
-      setStopResult({ ok: false, error: err });
+      setStopResult({ kind: 'failed', error: err });
     } finally {
+      busyRef.current = false;
       setStopBusy(false);
       setStopping(null);
       void load();
@@ -81,8 +123,9 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
         <h2 className="view-title">{t('activity.title')}</h2>
         <p className="muted small">{t('activity.lead')}</p>
       </div>
-      {stopResult?.ok === true && <Guidance tone="success" title={t('activity.stopped')} testId="activity-stopped" />}
-      {stopResult?.ok === false && <ErrorGuide error={stopResult.error} testId="activity-stop-failed" />}
+      {stopResult?.kind === 'stopped' && <Guidance tone="success" title={t('activity.stopped')} testId="activity-stopped" />}
+      {stopResult?.kind === 'ended' && <Guidance tone="neutral" title={t('activity.ended')} next={t('activity.ended_next')} testId="activity-ended" />}
+      {stopResult?.kind === 'failed' && <ErrorGuide error={stopResult.error} testId="activity-stop-failed" />}
       {error !== null && (
         <ErrorGuide error={error} testId="activity-failed">
           {list !== null && readAt !== null && <p className="small">{t('activity.stale', { time: new Date(readAt).toLocaleTimeString() })}</p>}
@@ -91,7 +134,7 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
       {list === null && error === null && <Busy>{t('activity.loading')}</Busy>}
       {list !== null && list.length === 0 && <p className="muted" data-testid="activity-empty">{t('activity.empty')}</p>}
       {list !== null && list.length > 0 && (
-        <div className="table-wrap" tabIndex={0} role="region" aria-label={t('activity.title')}>
+        <div className="table-wrap" role="region" aria-label={t('activity.title')}>
           <table className="grid activity" data-testid="activity">
             <thead>
               <tr>
@@ -106,20 +149,34 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
             </thead>
             <tbody>
               {list.map((a) => (
-                <tr key={a.id} data-testid="activity-row">
+                <tr key={`${a.id} ${a.since}`} data-testid="activity-row">
                   <td>
-                    {a.statement !== '' ? <pre className="sql-text activity-sql">{a.statement}</pre> : <span className="muted">{t('activity.hidden')}</span>}
+                    {a.statement !== '' ? (
+                      <pre className="sql-text activity-sql">
+                        <Shown text={a.statement} />
+                      </pre>
+                    ) : (
+                      <span className="muted">{t('activity.hidden')}</span>
+                    )}
                     {a.own && <span className="own">{t('activity.own')}</span>}
                   </td>
                   <td className="num">{since(a)}</td>
                   <td>
-                    <span className="name">{a.user}</span>
+                    <Shown text={a.user} oneLine className="name" />
                   </td>
                   <td>
-                    <span className="name">{a.container}</span>
+                    <Shown text={a.container} oneLine className="name" />
                   </td>
                   <td>
-                    <button type="button" className="btn btn-small btn-danger" onClick={() => { setStopResult(null); setStopping(a); }} data-testid="activity-stop">
+                    <button
+                      type="button"
+                      className="btn btn-small btn-danger"
+                      onClick={() => {
+                        setStopResult(null);
+                        setStopping(a);
+                      }}
+                      data-testid="activity-stop"
+                    >
                       {t('activity.stop')}
                     </button>
                   </td>
@@ -129,6 +186,7 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
           </table>
         </div>
       )}
+      {more && <p className="muted small" data-testid="activity-more">{t('activity.more')}</p>}
       {stopping && (
         <ConfirmDialog
           title={t('activity.confirm.title')}
@@ -140,7 +198,12 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
           testId="activity-confirm"
         >
           <p>{t('activity.confirm.body')}</p>
-          {stopping.statement !== '' && <pre className="sql-text">{stopping.statement}</pre>}
+          {stopping.statement !== '' && (
+            <pre className="sql-text" data-testid="activity-confirm-statement">
+              <Shown text={stopping.statement} />
+            </pre>
+          )}
+          <p className="note">{t('activity.confirm.follows')}</p>
         </ConfirmDialog>
       )}
     </section>

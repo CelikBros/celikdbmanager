@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { I18nProvider } from '../i18n/context.tsx';
 import { clockText, translate, type TextKey } from '../i18n/i18n.ts';
@@ -9,7 +9,9 @@ import type { Connection, Driver, State } from '../lib/wire.ts';
 import { Connections } from '../screens/Connections.tsx';
 import { SignIn, type EndNote } from '../screens/SignIn.tsx';
 import { Workspace } from '../screens/Workspace.tsx';
+import { forgetPresence, sessionStore } from '../lib/watch.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { Shown } from '../ui/Shown.tsx';
 import { useSessionWatch } from './session.ts';
 
 type Phase = 'loading' | 'no_answer' | 'setup' | 'signin' | 'app';
@@ -25,6 +27,10 @@ export function App() {
   const [driverTexts, setDriverTexts] = useState<Record<string, string>>({});
   const [setupError, setSetupError] = useState<unknown>(null);
   const [open, setOpen] = useState<Connection | null>(null);
+  /** A connection to edit first when the list shows (its stored record no longer opens). */
+  const [editFirst, setEditFirst] = useState<Connection | null>(null);
+  /** The sign-in began in this page, not before a reload. */
+  const freshRef = useRef(false);
 
   useEffect(() => followDevice(), []);
   useEffect(() => {
@@ -66,28 +72,37 @@ export function App() {
     };
   }, [phase, lang, client]);
 
+  // The sign-in ended: whatever the page showed goes with it.
   const onEnded = useCallback((reason: EndReason, minutes: number | null) => {
     setOpen(null);
+    setEditFirst(null);
     setEndNote({ kind: reason, minutes });
     setPhase('signin');
   }, []);
-  const { warnLeft } = useSessionWatch(client, phase === 'app', onEnded);
+  const { warnLeft } = useSessionWatch(client, phase === 'app', () => freshRef.current, onEnded);
 
   const signedIn = () => {
+    freshRef.current = true;
     setEndNote(null);
     setOpen(null);
+    setEditFirst(null);
     setPhase('app');
   };
 
   const signOut = async () => {
+    let done = true;
     try {
       await client.post('/api/v1/sign-out');
     } catch {
-      // Signed out or not, the page forgets its key.
+      // The page forgets its key either way; the screen says that the
+      // program did not confirm it.
+      done = false;
     }
     client.forgetKey();
+    forgetPresence(sessionStore());
     setOpen(null);
-    setEndNote({ kind: 'signed_out', minutes: null });
+    setEditFirst(null);
+    setEndNote({ kind: done ? 'signed_out' : 'sign_out_failed', minutes: null });
     setPhase('signin');
   };
 
@@ -107,8 +122,8 @@ export function App() {
               <span className="sep" aria-hidden="true">
                 /
               </span>
-              <span className="name" data-testid="open-name">
-                {open.name}
+              <span data-testid="open-name">
+                <Shown text={open.name} oneLine className="name" />
               </span>
             </span>
           )}
@@ -184,7 +199,9 @@ export function App() {
           </div>
         )}
         {phase === 'app' && setupError === null && drivers === null && <Busy>{t('app.loading')}</Busy>}
-        {phase === 'app' && drivers !== null && !open && <Connections client={client} drivers={drivers} onOpen={setOpen} />}
+        {phase === 'app' && drivers !== null && !open && (
+          <Connections client={client} drivers={drivers} onOpen={setOpen} editFirst={editFirst} onEditStarted={() => setEditFirst(null)} />
+        )}
         {phase === 'app' && drivers !== null && open && (
           <Workspace
             key={open.id}
@@ -192,6 +209,10 @@ export function App() {
             connection={open}
             driver={drivers.find((d) => d.id === open.driver) ?? null}
             onLeave={() => setOpen(null)}
+            onEdit={() => {
+              setEditFirst(open);
+              setOpen(null);
+            }}
           />
         )}
       </main>

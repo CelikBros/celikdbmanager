@@ -93,7 +93,13 @@ test('a report is not sent while one is on its way, nor after stop', async () =>
   assert.equal(calls, 1);
 });
 
-test('the page listens to pointer, key and touch events only', () => {
+// Exactly these, and no other: an event that the browser also fires when the
+// person does nothing (pointerover, pointerenter, mouseover under a still
+// pointer as a refreshing list moves beneath it; focus, scroll, resize,
+// visibilitychange) would keep an unattended window signed in.
+const PERSON_ONLY = ['pointerdown', 'pointermove', 'keydown', 'touchstart', 'wheel'];
+
+test('the page listens to exactly the events the person makes', () => {
   const added: string[] = [];
   const removed: string[] = [];
   const target = {
@@ -102,8 +108,8 @@ test('the page listens to pointer, key and touch events only', () => {
     dispatchEvent: () => true,
   } as unknown as EventTarget;
   const stop = listenForPerson(target, new PresenceReporter(async () => undefined));
-  assert.deepEqual(added, [...PRESENCE_EVENTS]);
-  for (const name of added) assert.match(name, /^(pointer|key|touch|wheel)/);
+  assert.deepEqual([...PRESENCE_EVENTS], PERSON_ONLY);
+  assert.deepEqual(added, PERSON_ONLY);
   stop();
   assert.deepEqual(removed, added);
 });

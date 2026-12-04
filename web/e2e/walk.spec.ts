@@ -235,6 +235,18 @@ test('editing: a stored password is never shown, and changing where it goes asks
   await visible(byId('confirm'));
   await page.getByTestId('confirm-yes').click();
   await visible(byId('connections'));
+  // A new name alone keeps the stored password: the edit is saved (it names
+  // the version it was made from), then the name is set back.
+  for (const [from, to] of [[ENGINES[0]!.conn, `${ENGINES[0]!.conn} (renamed)`], [`${ENGINES[0]!.conn} (renamed)`, ENGINES[0]!.conn]] as const) {
+    await page.getByTestId('conn-row').filter({ hasText: from }).getByTestId('conn-edit').click();
+    await visible(byId('secret-password-set'));
+    await page.locator('#conn-name').fill(to);
+    const put = page.waitForRequest((r) => r.method() === 'PUT' && r.url().includes('/api/v1/connections/'));
+    await byId('conn-save').click();
+    assert.equal(typeof ((await put).postDataJSON() as { version?: unknown }).version, 'number', 'the edit names its version');
+    await visible(byId('conn-note'));
+    await textMatches(byId('conn-note'), new RegExp(to.replace(/[()]/g, '\\$&')));
+  }
   await clean('editing');
 });
 
@@ -276,7 +288,7 @@ for (const e of ENGINES) {
     // The cut mark shows beside the shortened value, not clipped away.
     const cut = page.locator('[data-testid="grid"] [data-cell="cut"]').first();
     const mark = await cut.locator('.cell-cut').boundingBox();
-    const box = await cut.locator('xpath=ancestor::button[1]').boundingBox();
+    const box = await cut.locator('xpath=ancestor::td[1]').boundingBox();
     assert.ok(mark && box && mark.x + mark.width <= box.x + box.width + 0.5 && mark.width > 0, 'the cut mark is visible');
     // Numbers stand at the right of their cell.
     const idCell = page.locator('[data-testid="grid"] tbody tr').first().locator('td').first();

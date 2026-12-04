@@ -3,19 +3,19 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
 import { ApiError, type Client } from '../lib/api.ts';
+import { MAX_PASSWORD_BYTES, MIN_PASSWORD, tooLong } from '../lib/password.ts';
 import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 
-/** The program's rule for the administrator password (internal/core/standalone/auth.go). */
-export const MIN_PASSWORD = 12;
 
 export interface EndNote {
-  kind: 'idle' | 'ended' | 'signed_out';
+  kind: 'idle' | 'ended' | 'no_answer' | 'signed_out' | 'sign_out_failed';
   minutes: number | null;
 }
 
 function characters(s: string): number {
   return [...s].length;
 }
+
 
 export function SignIn({ client, mode, product, endNote, onSignedIn }: {
   client: Client;
@@ -31,7 +31,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [problem, setProblem] = useState<'short' | 'mismatch' | 'empty' | 'no_code' | null>(null);
+  const [problem, setProblem] = useState<'short' | 'long' | 'mismatch' | 'empty' | 'no_code' | null>(null);
   const [lockedUntil, setLockedUntil] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -77,6 +77,11 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
         passwordRef.current?.focus();
         return;
       }
+      if (tooLong(password)) {
+        setProblem('long');
+        passwordRef.current?.focus();
+        return;
+      }
       if (password !== repeat) {
         setProblem('mismatch');
         repeatRef.current?.focus();
@@ -84,6 +89,10 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       }
     } else if (password === '') {
       setProblem('empty');
+      passwordRef.current?.focus();
+      return;
+    } else if (tooLong(password)) {
+      setProblem('long');
       passwordRef.current?.focus();
       return;
     }
@@ -131,7 +140,13 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       {mode === 'signin' && endNote?.kind === 'ended' && (
         <Guidance tone="neutral" testId="ended-other" title={t('ended.other.title')} why={t('ended.other.why')} next={t('ended.next')} />
       )}
+      {mode === 'signin' && endNote?.kind === 'no_answer' && (
+        <Guidance tone="failed" testId="ended-no-answer" title={t('ended.no_answer.title')} why={t('ended.no_answer.why')} next={t('ended.no_answer.next')} />
+      )}
       {mode === 'signin' && endNote?.kind === 'signed_out' && <Guidance tone="success" testId="ended-self" title={t('ended.self.title')} />}
+      {mode === 'signin' && endNote?.kind === 'sign_out_failed' && (
+        <Guidance tone="unknown" testId="ended-self-unconfirmed" title={t('ended.self_failed.title')} why={t('ended.self_failed.why')} next={t('ended.self_failed.next')} />
+      )}
 
       {mode === 'setup' && <p className="lead">{t('setup.lead')}</p>}
 
@@ -182,11 +197,11 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
             autoComplete={mode === 'setup' ? 'new-password' : 'current-password'}
             value={password}
             spellCheck={false}
-            aria-invalid={problem === 'short' || problem === 'empty' || wrong ? true : undefined}
-            aria-describedby={[mode === 'setup' ? ruleId : '', problem === 'short' || problem === 'empty' ? problemId : ''].filter(Boolean).join(' ') || undefined}
+            aria-invalid={problem === 'short' || problem === 'long' || problem === 'empty' || wrong ? true : undefined}
+            aria-describedby={[mode === 'setup' ? ruleId : '', problem === 'short' || problem === 'long' || problem === 'empty' ? problemId : ''].filter(Boolean).join(' ') || undefined}
             onChange={(e) => {
               setPassword(e.target.value);
-              if (problem === 'short' || problem === 'empty') setProblem(null);
+              if (problem === 'short' || problem === 'long' || problem === 'empty') setProblem(null);
             }}
           />
           {mode === 'setup' && password !== '' && count < MIN_PASSWORD && (
@@ -202,6 +217,11 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
           {problem === 'empty' && (
             <p id={problemId} className="field-problem">
               {t('signin.problem.empty')}
+            </p>
+          )}
+          {problem === 'long' && (
+            <p id={problemId} className="field-problem" data-testid="pw-long">
+              {t('signin.problem.long', { max: MAX_PASSWORD_BYTES })}
             </p>
           )}
         </div>

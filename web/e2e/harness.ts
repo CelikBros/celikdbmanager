@@ -190,6 +190,38 @@ ANALYZE TABLE items;
   return { name, password };
 }
 
+/**
+ * Names and values that hold characters which draw nothing or reorder their
+ * neighbours, for the review's checks (e2e/review.spec.ts). PostgreSQL only;
+ * made in the fixture's own database as its own user, dropped with it.
+ */
+export const HIDDEN = {
+  /** The reviewer's script: it reads as "... WHERE id = 1" and deletes every row. */
+  script: 'DELETE FROM public.users /*‮ 1 = di EREHW ⁦*/⁩',
+  table: 'us​ers',
+  column: 'i​d',
+  reversed: 'reports ‮weiv',
+  /** 63 bytes, PostgreSQL's longest name. */
+  long: 'a_table_whose_name_is_long_enough_to_be_cut_in_the_list_of_name',
+  lines: 'first line\nsecond line\nthird line\n‮right to left\nlast line',
+};
+
+export function makeHiddenTables(f: Fixture): void {
+  const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+  const id = (s: string) => `"${s.replace(/"/g, '""')}"`;
+  psql(`SET client_encoding = 'UTF8';
+\\c ${f.name}
+SET client_encoding = 'UTF8';
+SET ROLE ${f.name};
+CREATE TABLE public.users (id integer PRIMARY KEY, name text);
+INSERT INTO public.users VALUES (1, 'first'), (2, 'second');
+CREATE TABLE public.${id(HIDDEN.table)} (${id(HIDDEN.column)} integer PRIMARY KEY, note text);
+INSERT INTO public.${id(HIDDEN.table)} VALUES (1, 'one line'), (2, ${q(HIDDEN.lines)}), (3, 'one more line');
+CREATE TABLE public.${id(HIDDEN.reversed)} (id integer);
+CREATE TABLE public.${id(HIDDEN.long)} (id integer);
+`);
+}
+
 /** Drops what makeFixture made, and only that; safe to call twice. */
 export function dropFixture(f: Fixture | null): string[] {
   const problems: string[] = [];

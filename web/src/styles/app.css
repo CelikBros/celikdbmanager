@@ -89,6 +89,52 @@ code,
 .name {
   white-space: pre;
   overflow-wrap: normal;
+  unicode-bidi: isolate;
+}
+
+/* A text from a script, a database or an engine (ui/Shown.tsx): isolated, so
+   that its own right-to-left letters can never reorder the text around it. */
+.shown {
+  unicode-bidi: isolate;
+}
+
+/* A character that draws nothing or reorders its neighbours, shown as its
+   name instead of applied (lib/marks.ts). Boxed, smaller and in its own
+   colour, so that it cannot be read as part of the value. */
+.mark {
+  display: inline-block;
+  unicode-bidi: isolate;
+  direction: ltr;
+  font-family: var(--font-mono);
+  font-size: 0.72em;
+  font-weight: 700;
+  font-style: normal;
+  line-height: 1.2;
+  letter-spacing: 0;
+  color: var(--mark-text);
+  background: var(--mark-bg);
+  border: 1px solid var(--mark-text);
+  padding: 0 0.2em;
+  margin: 0 0.1em;
+  vertical-align: baseline;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.mark-break {
+  font-family: var(--font);
+}
+
+/* Every element that holds such a text keeps it from reordering its
+   neighbours, whether or not it goes through .shown. */
+.sql-text,
+.engine-words,
+.cell-content,
+.cell-detail-value,
+.result-sql,
+.filter-on .mono,
+.messages li {
+  unicode-bidi: isolate;
 }
 
 /* --- the top bar ----------------------------------------------------- */
@@ -247,11 +293,12 @@ input[type='radio'] {
   white-space: nowrap;
 }
 
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--surface-2);
 }
 
-.btn:disabled {
+.btn:disabled,
+.btn[aria-disabled='true'] {
   cursor: not-allowed;
   color: var(--text-muted);
   border-color: var(--border);
@@ -685,8 +732,18 @@ input[type='radio'] {
 
 .view-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 0.6rem;
+  min-width: 0;
+}
+
+/* The heading holds the whole name, however long: it wraps, keeping every
+   space as stored. */
+.view-title .name {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 
 /* --- the tree -------------------------------------------------------- */
@@ -813,20 +870,29 @@ input[type='radio'] {
   max-width: 36rem;
 }
 
-.th-button {
+/* A header fills its column, so that a number's header stands above the
+   number at the right even when the column is wider than both. */
+.th-button,
+.th-label {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+  width: 100%;
   background: transparent;
   border: 0;
   padding: 0;
-  cursor: pointer;
   font-weight: 600;
   text-align: left;
 }
 
-.num .th-button {
+.th-button {
+  cursor: pointer;
+}
+
+.num .th-button,
+.num .th-label {
   align-items: flex-end;
+  text-align: right;
 }
 
 .sort-mark {
@@ -841,22 +907,28 @@ input[type='radio'] {
   font-family: var(--font-mono);
 }
 
-.cell-button {
-  display: block;
-  width: 100%;
-  background: transparent;
-  border: 0;
-  padding: 0.25rem 0.5rem;
-  text-align: inherit;
+/* A cell: one line, whatever the value holds (its line breaks are marks). */
+.grid td.cell {
   cursor: pointer;
+}
+
+.cell-box {
+  padding: 0.25rem 0.5rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 24rem;
 }
 
-.cell-button.is-picked {
+.grid td.cell.is-picked {
   background: var(--selected);
+}
+
+.grid td.cell:focus-visible,
+.th-button:focus-visible,
+.th-label:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: -3px;
 }
 
 /* The text shrinks with an ellipsis; the "cut" mark beside it always shows. */
@@ -1075,6 +1147,12 @@ input[type='radio'] {
 .messages {
   margin: 0.35rem 0 0;
   padding-left: 1.2rem;
+}
+
+/* A notice may hold several lines (its detail and hint on their own). */
+.messages li {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .effect {

@@ -1,0 +1,65 @@
+import { Fragment, type ReactNode } from 'react';
+
+import { useI18n } from '../i18n/context.tsx';
+import type { TextKey } from '../i18n/i18n.ts';
+import { markPieces } from '../lib/marks.ts';
+
+// The one way a text that comes from a person's script, a database or an
+// engine is shown: its characters as text nodes, every character that draws
+// nothing or changes the order of its neighbours as a visible mark
+// (lib/marks.ts), inside an element isolated for bidirectional text
+// (styles/app.css, .shown), so that one value can never reorder the text
+// around it.
+
+export function Shown({ text, oneLine = false, className }: { text: string; oneLine?: boolean; className?: string }) {
+  const { t } = useI18n();
+  const pieces = markPieces(text, oneLine);
+  return (
+    <span className={className ? `shown ${className}` : 'shown'}>
+      {pieces.map((p, i) =>
+        p.kind === 'text' ? (
+          <Fragment key={i}>{p.text}</Fragment>
+        ) : p.kind === 'mark' ? (
+          <span key={i} className="mark" data-mark={p.code} title={t('mark.char', { code: p.code })}>
+            {p.code}
+          </span>
+        ) : (
+          <span key={i} className="mark mark-break" data-mark="break" title={t('mark.break')}>
+            ↵
+          </span>
+        ),
+      )}
+    </span>
+  );
+}
+
+/**
+ * One of the screens' sentences with values from a database or a person in
+ * it: each value in data is shown as Shown shows it, so that it cannot reorder
+ * the sentence; nodes are already drawn parts (several names, for example).
+ * Values that are the screens' own (numbers, times) go in vars.
+ */
+export function Say({ k, data = {}, nodes = {}, vars = {} }: {
+  k: TextKey;
+  data?: Record<string, string>;
+  nodes?: Record<string, ReactNode>;
+  vars?: Record<string, string | number>;
+}) {
+  const { t } = useI18n();
+  const held = [...Object.keys(data), ...Object.keys(nodes)];
+  // The sentence with its own values filled, and the other placeholders kept.
+  const keep = Object.fromEntries(held.map((name) => [name, `{${name}}`]));
+  const text = t(k, { ...vars, ...keep });
+  const parts: ReactNode[] = [];
+  let last = 0;
+  for (const m of text.matchAll(/\{([a-z_]+)\}/g)) {
+    const name = m[1] ?? '';
+    const at = m.index ?? 0;
+    if (!held.includes(name)) continue;
+    parts.push(<Fragment key={`t${at}`}>{text.slice(last, at)}</Fragment>);
+    parts.push(name in data ? <Shown key={`v${at}`} text={data[name] ?? ''} oneLine /> : <Fragment key={`v${at}`}>{nodes[name]}</Fragment>);
+    last = at + m[0].length;
+  }
+  parts.push(<Fragment key="end">{text.slice(last)}</Fragment>);
+  return <>{parts}</>;
+}

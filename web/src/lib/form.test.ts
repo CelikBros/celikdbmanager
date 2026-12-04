@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   buildBody,
   buildTestBody,
+  buildUpdateBody,
   changed,
   check,
   initialSecrets,
@@ -43,6 +44,7 @@ const stored: Connection = {
   driver: 'x',
   values: { via: 'network', host: 'db.example', port: '5432', compress: 'false', user: 'ayşe' },
   secrets_set: ['password'],
+  version: 7,
 };
 
 test('an untouched new form shows each field default, toggles as false', () => {
@@ -149,4 +151,10 @@ test('whether the form changed, and the one-line summary of a saved connection',
   assert.equal(changed(start, { ...start, values: { ...start.values, port: '1' } }), true);
   assert.equal(changed(start, { ...start, secrets: { password: { mode: 'clear', value: '' } } }), true);
   assert.equal(summary(FORM, stored.values), 'db.example · 5432 · ayşe');
+});
+
+test('an edit names the version of the connection it was made from', () => {
+  const body = { name: 'Lab', driver: 'x', values: {}, secrets: {} };
+  assert.deepEqual(buildUpdateBody(body, stored), { ...body, version: 7 });
+  assert.equal(buildUpdateBody(body, { version: 0 }).version, 0, 'version 0 is sent too');
 });

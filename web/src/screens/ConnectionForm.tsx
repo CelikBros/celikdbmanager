@@ -5,8 +5,10 @@ import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import {
   buildBody,
   buildTestBody,
+  buildUpdateBody,
   changed,
   check,
+  damagedSecrets,
   initialSecrets,
   initialValues,
   isShown,
@@ -17,19 +19,28 @@ import {
   type Secrets,
   type Values,
 } from '../lib/form.ts';
+import { Latest } from '../lib/latest.ts';
+import { plainMarked } from '../lib/marks.ts';
 import type { Connection, Driver, Field, Server } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Say } from '../ui/Shown.tsx';
 
 // The connection form is drawn from the driver's own fields: their kinds,
 // defaults, choices, conditions and secrets come from GET /drivers. The screen
 // knows how to draw a kind and nothing about what a field means.
+//
+// A test's result belongs to the fields as they were when it was asked for:
+// any change of a field takes it away, and the answer of a test asked before
+// a change, or before a later test, is dropped (lib/latest.ts).
 
-export function ConnectionForm({ client, drivers, stored, onDone }: {
+export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   client: Client;
   drivers: Driver[];
   stored?: Connection;
   onDone: (saved: Connection | null) => void;
+  /** Starts the form again from the stored connection as it is now. */
+  onReload?: () => Promise<void>;
 }) {
   const { t, dt } = useI18n();
   const firstDriver = stored ? drivers.find((d) => d.id === stored.driver) : drivers[0];
@@ -50,11 +61,16 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
   const [values, setValues] = useState<Values>(start.values);
   const [secrets, setSecrets] = useState<Secrets>(start.secrets);
   const [problems, setProblems] = useState<Record<string, FieldProblem>>({});
+  /** Counts every change of the form: a test's result is shown only for the form it was asked for. */
+  const [edits, setEdits] = useState(0);
+  const tests = useRef(new Latest());
   const [testing, setTesting] = useState(false);
-  const [tested, setTested] = useState<{ ok: true; server: Server } | { ok: false; error: unknown } | null>(null);
+  const [testedRaw, setTested] = useState<{ at: number; result: { ok: true; server: Server } | { ok: false; error: unknown } } | null>(null);
+  const tested = testedRaw !== null && testedRaw.at === edits ? testedRaw.result : null;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
   const [askDiscard, setAskDiscard] = useState(false);
+  const [reloading, setReloading] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const testReasonId = useId();
 
@@ -65,12 +81,20 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
     setValues(initialValues(d.form));
     setSecrets(initialSecrets(d.form));
     setProblems({});
+    changedForm();
+  };
+
+  /** Any change of a field: the last test's result no longer says anything about the form. */
+  const changedForm = () => {
+    setEdits((n) => n + 1);
+    tests.current.drop();
+    setTesting(false);
     setTested(null);
   };
 
   const setValue = (key: string, value: string) => {
     setValues((v) => ({ ...v, [key]: value }));
-    setTested(null);
+    changedForm();
     setProblems((p) => {
       const { [key]: _gone, ...rest } = p;
       return rest;
@@ -79,7 +103,7 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
 
   const setSecret = (key: string, state: Secrets[string]) => {
     setSecrets((s) => ({ ...s, [key]: state }));
-    setTested(null);
+    changedForm();
     setProblems((p) => {
       const { [key]: _gone, ...rest } = p;
       return rest;
@@ -97,16 +121,13 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
       focusFirstProblem(found);
       return;
     }
+    const at = edits;
     setTesting(true);
     setTested(null);
-    try {
-      const answer = await client.post<{ server: Server }>('/api/v1/connections/test', buildTestBody(fields, driver.id, values, secrets));
-      setTested({ ok: true, server: answer.server });
-    } catch (err) {
-      setTested({ ok: false, error: err });
-    } finally {
-      setTesting(false);
-    }
+    const out = await tests.current.ask(String(at), () => client.post<{ server: Server }>('/api/v1/connections/test', buildTestBody(fields, driver.id, values, secrets)));
+    if (out === null) return; // the form changed, or another test began
+    setTested({ at, result: out.ok ? { ok: true, server: out.value.server } : { ok: false, error: out.error } });
+    setTesting(false);
   };
 
   const focusFirstProblem = (found: Record<string, FieldProblem>) => {
@@ -129,10 +150,20 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
     try {
       const body = buildBody(fields, driver.id, name, values, secrets, mustRetype);
       const saved = stored
-        ? await client.put<Connection>(connectionPath(stored.id), body)
+        ? await client.put<Connection>(connectionPath(stored.id), buildUpdateBody(body, stored))
         : await client.post<Connection>('/api/v1/connections', body);
       onDone(saved);
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'record_damaged') {
+        // The stored record no longer opens: its password is asked for
+        // again, at its own field, with the reason.
+        const d = damagedSecrets(fields, secrets);
+        setSecrets(d.secrets);
+        setProblems(d.problems);
+        setSaveError(null);
+        focusFirstProblem(d.problems);
+        return;
+      }
       // The program names the field it refused, when it is about one: a
       // stored secret it will not keep is said at that secret, like the
       // page's own checks; any other refusal is explained below the form and
@@ -158,7 +189,7 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
 
   return (
     <div className="page narrow-form" data-testid="conn-form">
-      <h1>{stored ? t('form.edit_title', { name: stored.name }) : t('form.new_title')}</h1>
+      <h1>{stored ? <Say k="form.edit_title" data={{ name: stored.name }} /> : t('form.new_title')}</h1>
       <form ref={formRef} className="form" onSubmit={(e) => void save(e)} noValidate>
         {!stored && drivers.length > 1 && (
           <fieldset className="field">
@@ -195,6 +226,7 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
             aria-describedby={`conn-name-help${problems.name ? ' conn-name-problem' : ''}`}
             onChange={(e) => {
               setName(e.target.value);
+              changedForm();
               setProblems((p) => {
                 const { name: _gone, ...rest } = p;
                 return rest;
@@ -248,13 +280,38 @@ export function ConnectionForm({ client, drivers, stored, onDone }: {
           <Guidance
             tone="success"
             testId="conn-test-ok"
-            title={t('form.test_ok', { product: tested.server.product, version: tested.server.version, user: tested.server.user })}
+            title={<Say k="form.test_ok" data={{ product: tested.server.product, version: tested.server.version, user: tested.server.user }} />}
             next={t('form.test_ok_next')}
           />
         )}
         {tested?.ok === false && <ErrorGuide error={tested.error} testId="conn-test-failed" />}
 
-        {saveError !== null && <ErrorGuide error={saveError} testId="conn-save-failed" />}
+        {saveError !== null && (
+          <ErrorGuide
+            error={saveError}
+            testId="conn-save-failed"
+            action={
+              // Edited in another window since this form was opened: the
+              // fix is offered with the problem, and nothing is written over.
+              saveError instanceof ApiError && saveError.code === 'edited_elsewhere' && onReload ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={reloading}
+                  onClick={() => {
+                    setReloading(true);
+                    onReload()
+                      .catch((err: unknown) => setSaveError(err))
+                      .finally(() => setReloading(false));
+                  }}
+                  data-testid="conn-reload"
+                >
+                  {t('form.reload')}
+                </button>
+              ) : undefined
+            }
+          />
+        )}
         <div className="actions actions-main">
           <button type="submit" className="btn btn-primary" disabled={saving} data-testid="conn-save">
             {saving ? t('form.saving') : t('action.save')}
@@ -388,7 +445,7 @@ function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSe
               id={id}
               data-field={field.key}
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={s.value}
               aria-invalid={problem ? true : undefined}
@@ -416,7 +473,7 @@ function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSe
         </label>
         {helpLine}
         <select id={id} data-field={field.key} value={value} aria-invalid={problem ? true : undefined} aria-describedby={described} onChange={(e) => onValue(e.target.value)}>
-          {!field.choices.some((c) => c.value === value) && <option value={value}>{value === '' ? '—' : value}</option>}
+          {!field.choices.some((c) => c.value === value) && <option value={value}>{value === '' ? '—' : plainMarked(value)}</option>}
           {field.choices.map((c) => (
             <option key={c.value} value={c.value}>
               {choiceLabel(c.label)}

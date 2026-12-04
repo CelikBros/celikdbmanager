@@ -2,23 +2,35 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
-import { summary } from '../lib/form.ts';
+import { summaryParts } from '../lib/form.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnectionForm } from './ConnectionForm.tsx';
 
 /** The list refreshes by itself this often; reading it extends nothing. */
 const REFRESH_MS = 30_000;
 
-type Editing = { kind: 'new' } | { kind: 'edit'; connection: Connection } | null;
+type Editing = { kind: 'new' } | { kind: 'edit'; connection: Connection; round?: number } | null;
 
-export function Connections({ client, drivers, onOpen }: { client: Client; drivers: Driver[]; onOpen: (c: Connection) => void }) {
+export function Connections({ client, drivers, onOpen, editFirst, onEditStarted }: {
+  client: Client;
+  drivers: Driver[];
+  onOpen: (c: Connection) => void;
+  /** A connection whose edit form opens at once. */
+  editFirst?: Connection | null;
+  onEditStarted?: () => void;
+}) {
   const { t } = useI18n();
   const [list, setList] = useState<Connection[] | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
-  const [editing, setEditing] = useState<Editing>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Editing>(editFirst ? { kind: 'edit', connection: editFirst } : null);
+  const [note, setNote] = useState<{ key: 'conn.saved' | 'conn.deleted'; name: string } | null>(null);
+
+  useEffect(() => {
+    if (editFirst) onEditStarted?.();
+  }, [editFirst, onEditStarted]);
   const [deleting, setDeleting] = useState<Connection | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<unknown>(null);
@@ -47,7 +59,7 @@ export function Connections({ client, drivers, onOpen }: { client: Client; drive
     setDeleteError(null);
     try {
       await client.del(connectionPath(deleting.id));
-      setNote(t('conn.deleted', { name: deleting.name }));
+      setNote({ key: 'conn.deleted', name: deleting.name });
       setDeleting(null);
       await load();
     } catch (err) {
@@ -58,16 +70,34 @@ export function Connections({ client, drivers, onOpen }: { client: Client; drive
     }
   };
 
+  // The connection was changed in another window while it was edited here:
+  // the form starts again from the stored connection as it is now.
+  const reloadEditing = async () => {
+    if (editing?.kind !== 'edit') return;
+    const id = editing.connection.id;
+    const round = (editing.round ?? 0) + 1;
+    const l = await client.get<Connection[]>('/api/v1/connections');
+    setList(l);
+    const fresh = l.find((c) => c.id === id);
+    if (fresh) setEditing({ kind: 'edit', connection: fresh, round });
+    else {
+      setEditing(null);
+      setNote({ key: 'conn.deleted', name: editing.connection.name });
+    }
+  };
+
   if (editing) {
     return (
       <ConnectionForm
+        key={editing.kind === 'edit' ? `${editing.connection.id} ${editing.round ?? 0}` : 'new'}
         client={client}
         drivers={drivers}
         stored={editing.kind === 'edit' ? editing.connection : undefined}
+        onReload={reloadEditing}
         onDone={(saved) => {
           setEditing(null);
           if (saved) {
-            setNote(t('conn.saved', { name: saved.name }));
+            setNote({ key: 'conn.saved', name: saved.name });
             void load();
           }
         }}
@@ -84,7 +114,7 @@ export function Connections({ client, drivers, onOpen }: { client: Client; drive
         </button>
       </div>
       {note && (
-        <Guidance tone="success" title={note} testId="conn-note" />
+        <Guidance tone="success" title={<Say k={note.key} data={{ name: note.name }} />} testId="conn-note" />
       )}
       {deleteError !== null && <ErrorGuide error={deleteError} />}
       {loadError !== null && (
@@ -113,10 +143,16 @@ export function Connections({ client, drivers, onOpen }: { client: Client; drive
             return (
               <li key={c.id} className="conn-row" data-testid="conn-row">
                 <div className="conn-main">
-                  <span className="conn-name name">{c.name}</span>
+                  <Shown text={c.name} oneLine className="conn-name name" />
                   <span className="conn-meta">
-                    <span className="conn-engine">{d ? d.name : c.driver}</span>
-                    {d && summary(d.form, c.values) !== '' && <span className="muted"> · {summary(d.form, c.values)}</span>}
+                    <span className="conn-engine">{d ? d.name : <Shown text={c.driver} oneLine />}</span>
+                    {d &&
+                      summaryParts(d.form, c.values).map((part, i) => (
+                        <span key={i} className="muted">
+                          {' · '}
+                          <Shown text={part} oneLine />
+                        </span>
+                      ))}
                   </span>
                 </div>
                 <div className="conn-actions">
@@ -138,7 +174,7 @@ export function Connections({ client, drivers, onOpen }: { client: Client; drive
       )}
       {deleting && (
         <ConfirmDialog
-          title={t('conn.delete.title', { name: deleting.name })}
+          title={<Say k="conn.delete.title" data={{ name: deleting.name }} />}
           confirmLabel={t('conn.delete.yes')}
           danger
           busy={deleteBusy}

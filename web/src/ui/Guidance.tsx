@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { explain, type Who } from '../lib/explain.ts';
+import { Shown } from './Shown.tsx';
 
 // The one guidance block: a title that says what is going on, then Why, Who
 // acts and Next step, and at most one action. The tone tells apart work in
@@ -87,15 +88,20 @@ export function ErrorGuide({ error, action, testId, children }: { error: unknown
       testId={testId ?? 'error'}
       details={
         <p className="mono">
-          {t('guide.code')}: {e.code}
-          {e.state !== '' && ` · ${t('guide.state')}: ${e.state}`}
+          {t('guide.code')}: <Shown text={e.code} oneLine />
+          {e.state !== '' && (
+            <>
+              {` · ${t('guide.state')}: `}
+              <Shown text={e.state} oneLine />
+            </>
+          )}
         </p>
       }
     >
       {e.words !== '' && (
         <p className="guide-words">
           <span className="muted">{t('guide.words')} </span>
-          <span className="engine-words">{e.words}</span>
+          <Shown text={e.words} className="engine-words" />
         </p>
       )}
       {children}
