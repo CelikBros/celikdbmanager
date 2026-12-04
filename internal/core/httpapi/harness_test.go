@@ -64,12 +64,19 @@ type env struct {
 
 func newEnv(t *testing.T, web fstest.MapFS) *env {
 	t.Helper()
+	return newEnvAt(t, t.TempDir(), web)
+}
+
+// newEnvAt is newEnv with the store in dir: a second one on the same dir is the
+// program started again.
+func newEnvAt(t *testing.T, dir string, web fstest.MapFS) *env {
+	t.Helper()
 	reg := new(engine.Registry)
 	drv := coretest.New()
 	if err := reg.Register(drv); err != nil {
 		t.Fatal(err)
 	}
-	store, err := standalone.OpenStore(t.TempDir(), standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1})
+	store, err := standalone.OpenStore(dir, standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +84,10 @@ func newEnv(t *testing.T, web fstest.MapFS) *env {
 	auth := standalone.NewAuth(store, clock.Now)
 	code := auth.NewSetupCode()
 	e := &env{t: t, auth: auth, clock: clock, drv: drv, log: &lockedBuffer{}, setupCode: code,
-		secrets: []string{adminPassword, coretest.Password, code, strings.ReplaceAll(code, "-", "")}}
+		secrets: []string{adminPassword, coretest.Password}}
+	if code != "" {
+		e.secrets = append(e.secrets, code, strings.ReplaceAll(code, "-", ""))
+	}
 	o := Options{Registry: reg, Auth: auth, Port: port, Log: e.log, Now: clock.Now}
 	if web != nil {
 		o.Web = web
@@ -211,6 +221,24 @@ func (e *env) connection() string {
 		"secrets": map[string]string{"password": coretest.Password},
 	}), http.StatusCreated, "", &c)
 	return c.ID
+}
+
+// put edits a connection as the screens do: the body names the version of the
+// connection the edit is made from, read from the list just before.
+func (e *env) put(id string, body map[string]any) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var list []connectionJSON
+	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
+	with := map[string]any{"version": 0}
+	for _, c := range list {
+		if c.ID == id {
+			with["version"] = c.Version
+		}
+	}
+	for k, v := range body {
+		with[k] = v
+	}
+	return e.do("PUT", "/api/v1/connections/"+id, with)
 }
 
 // console opens a console on a connection and returns its path.

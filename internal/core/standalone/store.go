@@ -63,13 +63,16 @@ func (k KDF) valid() bool {
 
 // Errors of the store.
 var (
-	ErrNotSetUp       = errors.New("no administrator password has been set")
-	ErrAlreadySetUp   = errors.New("the administrator password is already set")
-	ErrWrongPassword  = errors.New("the password is wrong")
-	ErrUnknown        = errors.New("there is no such connection")
-	ErrDamaged        = errors.New("a value in the store cannot be read with this key")
-	ErrKeyDropped     = errors.New("the data key has been dropped")
-	errBadStoreFormat = errors.New("the store file is not in a format this version reads")
+	ErrNotSetUp      = errors.New("no administrator password has been set")
+	ErrAlreadySetUp  = errors.New("the administrator password is already set")
+	ErrWrongPassword = errors.New("the password is wrong")
+	ErrUnknown       = errors.New("there is no such connection")
+	ErrDamaged       = errors.New("a value in the store cannot be read with this key")
+	ErrKeyDropped    = errors.New("the data key has been dropped")
+	// ErrEditedElsewhere: an edit was made from a version of the
+	// connection that is no longer the stored one.
+	ErrEditedElsewhere = errors.New("the connection was changed since the edit began")
+	errBadStoreFormat  = errors.New("the store file is not in a format this version reads")
 )
 
 // The file, as written. Byte slices are written as standard base64.
@@ -91,8 +94,11 @@ type wrappedKey struct {
 }
 
 type storedConn struct {
-	ID      string                 `json:"id"`
-	Name    string                 `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Version counts the connection's saves: 1 when it is made, one more
+	// with every edit. A store written before versions existed reads as 0.
+	Version uint64                 `json:"version"`
 	Driver  string                 `json:"driver"`
 	Values  map[string]string      `json:"values"`
 	Secrets map[string]sealedValue `json:"secrets"`
@@ -106,8 +112,10 @@ type sealedValue struct {
 // Connection is a saved connection as the screens see it: never a secret,
 // only the keys of the secrets that are set.
 type Connection struct {
-	ID         string
-	Name       string
+	ID   string
+	Name string
+	// Version is the connection's version (see Update).
+	Version    uint64
 	Driver     string
 	Values     map[string]string
 	SecretsSet []string
@@ -356,7 +364,7 @@ func (c storedConn) public() Connection {
 		set = append(set, k)
 	}
 	sort.Strings(set)
-	return Connection{ID: c.ID, Name: c.Name, Driver: c.Driver, Values: values, SecretsSet: set}
+	return Connection{ID: c.ID, Name: c.Name, Version: c.Version, Driver: c.Driver, Values: values, SecretsSet: set}
 }
 
 func (s *Store) find(id string) int {
@@ -374,7 +382,7 @@ func newID() string {
 
 // Create saves a new connection. Empty secrets are not stored.
 func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
-	c := storedConn{ID: newID(), Name: d.Name, Driver: d.Driver, Values: copyValues(d.Values), Secrets: map[string]sealedValue{}}
+	c := storedConn{ID: newID(), Name: d.Name, Version: 1, Driver: d.Driver, Values: copyValues(d.Values), Secrets: map[string]sealedValue{}}
 	err := key.use(func(k []byte) error {
 		for field, secret := range d.Secrets {
 			if secret.Empty() {
@@ -406,7 +414,12 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 // connection's driver); otherwise it is dropped. The API refuses such an edit
 // before it gets here (see httpapi's secret_required), so a stored secret
 // never follows the connection to another host.
-func (s *Store) Update(key *DataKey, id string, d Draft, secretKeys map[string]bool) (Connection, error) {
+//
+// from is the version the edit was made from. When the stored connection has
+// another version, it was changed since (in another window, say), and the edit
+// is refused with ErrEditedElsewhere rather than silently undoing that change.
+// The edit gives the connection the next version.
+func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys map[string]bool) (Connection, error) {
 	values := copyValues(d.Values)
 	sealedNow := make(map[string]sealedValue)
 	err := key.use(func(k []byte) error {
@@ -429,7 +442,10 @@ func (s *Store) Update(key *DataKey, id string, d Draft, secretKeys map[string]b
 		return Connection{}, ErrUnknown
 	}
 	old := s.file.Connections[i]
-	c := storedConn{ID: id, Name: d.Name, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
+	if old.Version != from {
+		return Connection{}, ErrEditedElsewhere
+	}
+	c := storedConn{ID: id, Name: d.Name, Version: old.Version + 1, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
 	same := old.public().SameSettings(d.Driver, values)
 	for field, v := range old.Secrets {
 		if _, given := d.Secrets[field]; !given && same && secretKeys[field] {

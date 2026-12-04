@@ -39,13 +39,22 @@ func TestCheckConnection(t *testing.T) {
 		{"a complete connection", coretest.ID, nil, []string{"password"}, ""},
 		{"no secret at all", coretest.ID, nil, nil, ""},
 		{"an unknown driver", "nope", nil, nil, "driver"},
-		{"an unknown key", coretest.ID, func(v map[string]string) { v["colour"] = "red" }, nil, "colour"},
+		{"an unknown key", coretest.ID, func(v map[string]string) { v["colour"] = "red" }, nil, "values"},
 		{"a secret sent as a value", coretest.ID, func(v map[string]string) { v["password"] = "x" }, nil, "password"},
 		{"a value sent as a secret", coretest.ID, nil, []string{"host"}, "host"},
-		{"an unknown secret", coretest.ID, nil, []string{"token"}, "token"},
+		{"an unknown secret", coretest.ID, nil, []string{"token"}, "secrets"},
 		{"a required field missing", coretest.ID, func(v map[string]string) { delete(v, "user") }, nil, "user"},
 		{"a required field blank", coretest.ID, func(v map[string]string) { v["user"] = "  " }, nil, "user"},
 		{"a required field shown by its controller", coretest.ID, func(v map[string]string) { delete(v, "host") }, nil, "host"},
+		// A field left out takes its default, as the screen shows it: the
+		// stub's port is required and defaults to "1"; its "via" defaults
+		// to "network", which shows the host.
+		{"a required field left out takes its default", coretest.ID, func(v map[string]string) { delete(v, "port") }, nil, ""},
+		{"a controller left out takes its default", coretest.ID, func(v map[string]string) { delete(v, "via") }, nil, ""},
+		{"a controller left out shows what its default shows", coretest.ID, func(v map[string]string) {
+			delete(v, "via")
+			delete(v, "host")
+		}, nil, "host"},
 		{"a required field that is hidden is not asked for", coretest.ID, func(v map[string]string) {
 			v["via"] = "socket"
 			v["socket"] = "/run/db.sock"

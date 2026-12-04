@@ -23,9 +23,12 @@ const (
 	maxPageSize = 500
 	// cellBytes is the longest value returned whole.
 	cellBytes = 4096
-	// readBudget is the most cell data one read page returns, counted by
-	// work.CellCost. A page that would pass it holds fewer rows than asked.
-	readBudget = 16 << 20
+	// answerBudget is the most a read page, a listing, a description or the
+	// activity list may hold, counted as work's cost.go counts it (columns,
+	// rows, names, comments, statements). A read page that would pass it
+	// holds fewer rows than asked; a listing or the activity list fewer
+	// entries, and says so; a description is refused.
+	answerBudget = 16 << 20
 	// nameLength is the longest connection name, in characters.
 	nameLength = 200
 )
@@ -38,8 +41,8 @@ func (s *Server) routes() {
 
 	// Signing in. These answer before setup and without a sign-in.
 	s.handle("GET "+v1+"/state", public, s.state)
-	s.handle("POST "+v1+"/setup", public, s.setUp)
-	s.handle("POST "+v1+"/sign-in", public, s.signIn)
+	s.handleAttempt("POST "+v1+"/setup", s.setUp)
+	s.handleAttempt("POST "+v1+"/sign-in", s.signIn)
 	s.handle("POST "+v1+"/sign-out", public, s.signOut)
 	// The person is at the screen: the only request that extends the
 	// sign-in (see access).
@@ -282,16 +285,28 @@ func (e *secretRequired) Error() string { return "a stored secret must be sent a
 // refused with secret_required, changing nothing. Present with "" a secret is
 // cleared. The connection's open engine session, if any, is closed: it was
 // opened with the old settings.
+//
+// The request names the version of the connection the edit was made from; when
+// the stored connection has another version, it was changed since (in another
+// window), and the edit is refused with edited_elsewhere, changing nothing.
 func (s *Server) updateConnection(c *call) {
 	id := c.r.PathValue("id")
-	var body connectionBody
+	var body updateBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
+		return
+	}
+	if body.Version == nil {
+		fail(c.w, invalid(`the field "version" is required: the version of the connection the edit was made from`))
 		return
 	}
 	old, err := s.auth.Store().Connection(id)
 	if err != nil {
 		fail(c.w, err)
+		return
+	}
+	if old.Version != *body.Version {
+		fail(c.w, standalone.ErrEditedElsewhere)
 		return
 	}
 	if err := checkName(body.Name); err != nil {
@@ -320,7 +335,7 @@ func (s *Server) updateConnection(c *call) {
 			}
 		}
 	}
-	conn, err := c.sess.Update(id, standalone.Draft{
+	conn, err := c.sess.Update(id, *body.Version, standalone.Draft{
 		Name: strings.TrimSpace(body.Name), Driver: body.Driver, Values: body.Values, Secrets: wrapSecrets(body.Secrets),
 	}, work.SecretKeys(d))
 	if err != nil {
@@ -351,7 +366,9 @@ type testJSON struct {
 }
 
 // testConnection signs in to the database with what the form holds, says what
-// answered, and signs out. Nothing is saved.
+// answered, and signs out. Nothing is saved. At most work.MaxTests tests are
+// under way at once in a sign-in; one more is refused at once with
+// too_many_tests.
 func (s *Server) testConnection(c *call) {
 	var body testBody
 	if err := decode(c.r, &body); err != nil {
@@ -365,13 +382,11 @@ func (s *Server) testConnection(c *call) {
 	}
 	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
 	defer cancel()
-	session, err := d.Open(ctx, engine.Target{Driver: body.Driver, Values: body.Values}, wrapSecrets(body.Secrets))
+	server, err := c.ws.Test(ctx, d, engine.Target{Driver: body.Driver, Values: body.Values}, wrapSecrets(body.Secrets))
 	if err != nil {
 		engineFail(c.w, err)
 		return
 	}
-	server := session.Server()
-	_ = session.Close()
 	writeJSON(c.w, http.StatusOK, testJSON{Server: toServerJSON(server)})
 }
 
@@ -433,8 +448,11 @@ type listBody struct {
 	Kinds []string `json:"kinds"`
 }
 
+// listJSON is a listing. More says that the container holds more entries than
+// are shown: the answer would have passed its budget with the next one.
 type listJSON struct {
 	Objects []objectJSON `json:"objects"`
+	More    bool         `json:"more"`
 }
 
 func (s *Server) list(c *call) {
@@ -459,7 +477,12 @@ func (s *Server) list(c *call) {
 		return
 	}
 	out := listJSON{Objects: []objectJSON{}}
+	budget := answerBudget
 	for _, o := range objects {
+		if budget -= work.ObjectCost(o); budget < 0 {
+			out.More = true
+			break
+		}
 		out.Objects = append(out.Objects, objectJSON{Name: o.Ref.Name, Kind: string(o.Ref.Kind), Container: o.Container, Comment: o.Comment})
 	}
 	writeJSON(c.w, http.StatusOK, out)
@@ -492,10 +515,18 @@ func (s *Server) describe(c *call) {
 	if key == nil {
 		key = []string{}
 	}
+	cost := work.ColumnsCost(rel.Columns) + work.TextCost(rel.Comment)
+	for _, k := range key {
+		cost += work.TextCost(k)
+	}
+	if cost > answerBudget {
+		fail(c.w, &tooLargeError{"the description of this table or view passes 16 MiB, so it is not shown"})
+		return
+	}
 	writeJSON(c.w, http.StatusOK, describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment})
 }
 
-type readBody struct {
+type readRequestBody struct {
 	Relation refJSON         `json:"relation"`
 	Columns  []string        `json:"columns"`
 	Filter   []conditionJSON `json:"filter"`
@@ -517,7 +548,7 @@ type readJSON struct {
 }
 
 func (s *Server) read(c *call) {
-	var body readBody
+	var body readRequestBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
@@ -558,8 +589,13 @@ func (s *Server) read(c *call) {
 		return
 	}
 	defer rows.Close()
+	cols := rows.Columns()
+	budget, sizeLimited := answerBudget-work.ColumnsCost(cols), false
+	if budget < 0 {
+		fail(c.w, &tooLargeError{"the columns of this table or view alone pass 16 MiB, so no page of it can be shown"})
+		return
+	}
 	var values [][]engine.Value
-	budget, sizeLimited := readBudget, false
 	for rows.Next(ctx) {
 		row := rows.Row()
 		cost := work.RowCost(row)
@@ -576,7 +612,7 @@ func (s *Server) read(c *call) {
 		engineFail(c.w, err)
 		return
 	}
-	writeJSON(c.w, http.StatusOK, readJSON{Columns: columnsJSON(rows.Columns()), Rows: rowsJSON(values),
+	writeJSON(c.w, http.StatusOK, readJSON{Columns: columnsJSON(cols), Rows: rowsJSON(values),
 		More: sizeLimited || rows.More(), NextOffset: body.Offset + int64(len(values)), SizeLimited: sizeLimited})
 }
 
@@ -621,8 +657,11 @@ func (s *Server) count(c *call) {
 	writeJSON(c.w, http.StatusOK, countJSON{Rows: n.Rows, Estimated: n.Estimated})
 }
 
+// activityListJSON is the activity list. More says that more statements run
+// than are shown: the answer would have passed its budget with the next one.
 type activityListJSON struct {
 	Activity []activityJSON `json:"activity"`
+	More     bool           `json:"more"`
 }
 
 // activity is refreshed by the screen by itself; like every route it does
@@ -648,7 +687,12 @@ func (s *Server) activity(c *call) {
 		return
 	}
 	out := activityListJSON{Activity: []activityJSON{}}
+	budget := answerBudget
 	for _, a := range list {
+		if budget -= work.ActivityCost(a); budget < 0 {
+			out.More = true
+			break
+		}
 		out.Activity = append(out.Activity, activityJSON{ID: a.ID, User: a.User, Container: a.Container,
 			Statement: a.Statement, Since: a.Since, Own: a.Own})
 	}

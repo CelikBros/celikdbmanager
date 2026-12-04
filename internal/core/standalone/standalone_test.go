@@ -185,7 +185,7 @@ func TestUpdateKeepsOrClearsSecrets(t *testing.T) {
 	all := map[string]bool{"password": true}
 
 	// A new name alone keeps an absent secret.
-	c, err := s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "db"}}, all)
+	c, err := s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "db"}}, all)
 	if err != nil || strings.Join(c.SecretsSet, ",") != "password" || c.Name != "b" {
 		t.Fatalf("an absent secret was not kept: %+v %v", c, err)
 	}
@@ -194,30 +194,42 @@ func TestUpdateKeepsOrClearsSecrets(t *testing.T) {
 		t.Fatalf("the kept secret changed: %v", err)
 	}
 	// Other values drop it.
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "other"}}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: coretest.ID, Values: map[string]string{"user": "u", "host": "other"}}, all)
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("a secret was kept for other values: %v", c.SecretsSet)
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("second")}}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("second")}}, all)
 	_, secrets, _ = s.Open(key, c.ID)
 	if secrets["password"].Reveal() != "second" {
 		t.Fatal("a new secret was not stored")
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("")}}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("")}}, all)
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("an empty secret did not clear: %v", c.SecretsSet)
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("third")}}, all)
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: coretest.ID, Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("third")}}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: "other", Values: values}, all)
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("a secret was kept for another driver: %v", c.SecretsSet)
 	}
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("fourth")}}, all)
-	c, _ = s.Update(key, c.ID, Draft{Name: "b", Driver: "other", Values: values}, map[string]bool{})
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: "other", Values: values, Secrets: engine.Secrets{"password": engine.NewSecret("fourth")}}, all)
+	c, _ = s.Update(key, c.ID, c.Version, Draft{Name: "b", Driver: "other", Values: values}, map[string]bool{})
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("a secret the driver has no field for was kept: %v", c.SecretsSet)
 	}
-	if _, err := s.Update(key, "nope", Draft{}, all); !errors.Is(err, ErrUnknown) {
+	// An edit made from an older version is refused and changes nothing:
+	// the change made since is not silently undone.
+	if c.Version != 9 {
+		t.Fatalf("after 8 edits the version is %d, want 9", c.Version)
+	}
+	before, _ := s.Connection(c.ID)
+	if _, err := s.Update(key, c.ID, c.Version-1, Draft{Name: "stale", Driver: "other", Values: values}, all); !errors.Is(err, ErrEditedElsewhere) {
+		t.Fatalf("an edit from an older version: %v", err)
+	}
+	if after, _ := s.Connection(c.ID); after.Name != before.Name || after.Version != before.Version {
+		t.Fatalf("a refused edit changed the connection: %+v", after)
+	}
+	if _, err := s.Update(key, "nope", 1, Draft{}, all); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("updating an unknown connection: %v", err)
 	}
 	if err := s.Delete(c.ID); err != nil || len(s.Connections()) != 0 {
@@ -421,6 +433,44 @@ func TestThePasswordRuleIsLengthOnly(t *testing.T) {
 	}
 	if _, _, err := setUp(a, adminPassword); !errors.Is(err, ErrAlreadySetUp) {
 		t.Fatalf("a second setup: %v", err)
+	}
+}
+
+// A password longer than 1024 bytes is refused before anything else: before
+// the setup code is looked at, before the attempt lock, without a key
+// derivation, and without counting as a wrong password.
+func TestAPasswordOver1024BytesIsRefusedFirst(t *testing.T) {
+	a, _ := newAuth(t)
+	long := strings.Repeat("x", MaxPasswordBytes+1)
+	if _, _, err := a.SetUp("not the code", long); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("setup with a long password and a wrong code: %v", err)
+	}
+	if _, _, err := setUp(a, strings.Repeat("x", MaxPasswordBytes)); err != nil {
+		t.Fatalf("1024 bytes were refused: %v", err)
+	}
+	derived := countDerivations(a)
+	// The attempt lock is held by somebody else: a long password does not
+	// wait for it.
+	a.attempt.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := a.SignIn(long)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrPasswordTooLong) {
+			t.Fatalf("a long password: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a long password waited for the attempt lock")
+	}
+	a.attempt.Unlock()
+	for range maxFailures + 1 {
+		_, _, _ = a.SignIn(long)
+	}
+	if *derived != 0 || a.failures != 0 {
+		t.Fatalf("%d derivations, %d failures counted for long passwords", *derived, a.failures)
 	}
 }
 

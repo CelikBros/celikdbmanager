@@ -172,6 +172,38 @@ func TestTheCoreDependsOnNoEngine(t *testing.T) {
 	}
 }
 
+// The dependency list above holds only what the go command builds: a file built
+// for one processor, or behind a build tag of its own, is left out of it. So the
+// imports of every Go file under internal/core, tests included, are also read
+// from the file itself, whatever its build constraints say, and checked against
+// the same list. An import of the standard library is told apart by its first
+// element, which has no dot; every other import (a module path always starts
+// with a domain) must be allowed.
+func TestEveryCoreFileImportsOnlyWhatIsAllowed(t *testing.T) {
+	fset := token.NewFileSet()
+	for _, name := range append(coreFiles(t), thisFile) {
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			first, _, _ := strings.Cut(path, "/")
+			standard := !strings.Contains(first, ".") && path != "C"
+			if !standard && !allowedDependency(path) {
+				t.Errorf("%s imports %q: the core never names an engine, and needs nothing beyond the standard "+
+					"library, the contract, its own packages and golang.org/x/crypto", name, path)
+			}
+		}
+	}
+}
+
+// The scan below guards against an engine's name written by accident. It is no
+// guard against an author who hides the name (writes it in parts joined
+// together, or with an escape); review is.
 func TestTheCoreContainsNoDriverIdentifier(t *testing.T) {
 	names := append(driverNames(t), engineNames...)
 	for _, name := range coreFiles(t) {

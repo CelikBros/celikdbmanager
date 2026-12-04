@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -59,7 +60,50 @@ const (
 	codeRequestTimeout = "request_timeout"
 	// codeInternal: the tool itself failed, for example writing its store.
 	codeInternal = "internal_error"
+	// codePasswordTooLong: the password is longer than 1024 bytes (status
+	// 422). It is refused before anything else is done with it.
+	codePasswordTooLong = "password_too_long"
+	// codeTooManyRequests: too many requests without a sign-in are under way
+	// at once (status 429, with retry_after_seconds).
+	codeTooManyRequests = "too_many_requests"
+	// codeRecordDamaged: the saved connection does not open with the data
+	// key: it was changed outside the program, or belongs to an older store
+	// (status 409). Its password must be entered again.
+	codeRecordDamaged = "record_damaged"
+	// codeEditedElsewhere: the edit was made from a version of the
+	// connection that is no longer the stored one (status 409).
+	codeEditedElsewhere = "edited_elsewhere"
+	// codeTooManyConnections: the sign-in has 16 connections open (status
+	// 409).
+	codeTooManyConnections = "too_many_connections"
+	// codeTooManyTests: the sign-in has 2 connection tests under way
+	// (status 409).
+	codeTooManyTests = "too_many_tests"
 )
+
+// Errors of the server itself, answered by fail.
+var (
+	errWrongHost = errors.New("the request names another host")
+	// errAttemptsUnderWay: maxAttempts setup and sign-in requests are under
+	// way already.
+	errAttemptsUnderWay = errors.New("too many sign-in attempts are under way")
+	// errTooManyRequests: maxAnonymous requests without a sign-in are under
+	// way already.
+	errTooManyRequests = errors.New("too many requests without a sign-in are under way")
+)
+
+// forbiddenError refuses a request that may change something and does not come
+// from the screens.
+type forbiddenError struct{ message string }
+
+func (e *forbiddenError) Error() string { return e.message }
+
+func forbidden(message string) error { return &forbiddenError{message} }
+
+// tooLargeError refuses a request whose answer would pass its budget.
+type tooLargeError struct{ message string }
+
+func (e *tooLargeError) Error() string { return e.message }
 
 // apiError is the body of every error answer: {"error": {...}}.
 type apiError struct {
@@ -112,19 +156,49 @@ func writeError(w http.ResponseWriter, status int, e apiError) {
 
 func noContent(w http.ResponseWriter) { w.WriteHeader(http.StatusNoContent) }
 
+// retryAfter sets the wait an answer tells the browser to keep.
+func retryAfter(w http.ResponseWriter, e *apiError, seconds int) {
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	e.RetryAfter = &seconds
+}
+
+// sizeText writes a byte limit as the messages say it.
+func sizeText(n int64) string {
+	if n%(1<<20) == 0 {
+		return strconv.FormatInt(n>>20, 10) + " MiB"
+	}
+	return strconv.FormatInt(n>>10, 10) + " KiB"
+}
+
 // fail answers an error with its status and code. Its messages are the tool's
 // own or the engine's; neither ever holds a password (the drivers guarantee
 // theirs; the tool never puts a value it was sent into one).
 func fail(w http.ResponseWriter, err error) {
 	var (
-		ee      *engine.Error
-		field   *work.FieldError
-		locked  *standalone.LockedError
-		confirm *work.ConfirmationRequired
-		tooBig  *http.MaxBytesError
-		secret  *secretRequired
+		ee       *engine.Error
+		field    *work.FieldError
+		locked   *standalone.LockedError
+		confirm  *work.ConfirmationRequired
+		tooBig   *http.MaxBytesError
+		secret   *secretRequired
+		forbid   *forbiddenError
+		tooLarge *tooLargeError
 	)
 	switch {
+	case errors.Is(err, errWrongHost):
+		writeError(w, http.StatusMisdirectedRequest, coreError(codeWrongHost, "this program answers only to localhost, 127.0.0.1 or [::1] on its own port"))
+	case errors.As(err, &forbid):
+		writeError(w, http.StatusForbidden, coreError(codeForbidden, forbid.message))
+	case errors.Is(err, errAttemptsUnderWay):
+		e := coreError(codeTooManyAttempts, "too many sign-in attempts are under way at once; wait before trying again")
+		retryAfter(w, &e, 1)
+		writeError(w, http.StatusTooManyRequests, e)
+	case errors.Is(err, errTooManyRequests):
+		e := coreError(codeTooManyRequests, "too many requests without a sign-in are under way at once; wait before trying again")
+		retryAfter(w, &e, 1)
+		writeError(w, http.StatusTooManyRequests, e)
+	case errors.As(err, &tooLarge):
+		writeError(w, http.StatusUnprocessableEntity, coreError(codeResultTooLarge, tooLarge.message))
 	case errors.As(err, &secret):
 		e := coreError(codeSecretRequired, "the field \""+secret.field+"\" holds a stored secret, which is not kept when "+
 			"the connection's driver or values change; send it again, or send \"\" to clear it")
@@ -137,7 +211,7 @@ func fail(w http.ResponseWriter, err error) {
 			Confirmation: confirm.Token,
 		})
 	case errors.As(err, &ee):
-		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: ee.Message, State: ee.State, Position: ee.Position})
+		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
 	case errors.As(err, &field):
 		e := coreError(codeInvalidRequest, field.Message)
 		if plainName.MatchString(field.Field) {
@@ -145,13 +219,11 @@ func fail(w http.ResponseWriter, err error) {
 		}
 		writeError(w, http.StatusBadRequest, e)
 	case errors.As(err, &locked):
-		seconds := int((locked.RetryAfter + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.Itoa(seconds))
 		e := coreError(codeTooManyAttempts, "too many wrong passwords; wait before trying again")
-		e.RetryAfter = &seconds
+		retryAfter(w, &e, int((locked.RetryAfter+time.Second-1)/time.Second))
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.As(err, &tooBig):
-		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, "the request body is larger than 1 MiB"))
+		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, "the request body is larger than "+sizeText(tooBig.Limit)))
 	case errors.Is(err, errBadRequest):
 		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, err.Error()))
 	case errors.Is(err, work.ErrUnknownConnection), errors.Is(err, standalone.ErrUnknown):
@@ -167,6 +239,24 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, work.ErrScriptTooLong):
 		writeError(w, http.StatusUnprocessableEntity, coreError(codeScriptTooLong,
 			"the script holds more than 500 statements; nothing of it ran; run it in parts"))
+	case errors.Is(err, work.ErrScriptTooLarge):
+		writeError(w, http.StatusUnprocessableEntity, coreError(codeScriptTooLong,
+			"the script's statements, as the answer would repeat them, pass 16 MiB; nothing of it ran; run it in parts"))
+	case errors.Is(err, work.ErrTooManyConnections):
+		writeError(w, http.StatusConflict, coreError(codeTooManyConnections,
+			"there are already 16 connections open; close one to open another"))
+	case errors.Is(err, work.ErrTooManyTests):
+		writeError(w, http.StatusConflict, coreError(codeTooManyTests,
+			"two connection tests are already under way; wait for one of them to finish"))
+	case errors.Is(err, standalone.ErrDamaged):
+		writeError(w, http.StatusConflict, coreError(codeRecordDamaged,
+			"the saved connection was changed outside the program, or belongs to an older store, so its stored password "+
+				"cannot be opened; enter the password again and save the connection"))
+	case errors.Is(err, standalone.ErrEditedElsewhere):
+		writeError(w, http.StatusConflict, coreError(codeEditedElsewhere,
+			"the connection was changed since this edit began; load it again and make the change once more"))
+	case errors.Is(err, standalone.ErrPasswordTooLong):
+		writeError(w, http.StatusUnprocessableEntity, coreError(codePasswordTooLong, "the password must be at most 1024 bytes long"))
 	case errors.Is(err, work.ErrTooManyConsoles):
 		writeError(w, http.StatusConflict, coreError(codeTooManyConsoles,
 			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))
@@ -207,7 +297,8 @@ func engineFail(w http.ResponseWriter, err error) {
 		errors.Is(err, work.ErrUnknownDriver), errors.Is(err, work.ErrBusy),
 		errors.Is(err, work.ErrEmptyScript), errors.Is(err, work.ErrEnded),
 		errors.Is(err, work.ErrScriptTooLong), errors.Is(err, work.ErrTooManyConsoles),
-		errors.Is(err, work.ErrNotOpen),
+		errors.Is(err, work.ErrNotOpen), errors.Is(err, work.ErrScriptTooLarge),
+		errors.Is(err, work.ErrTooManyConnections), errors.Is(err, work.ErrTooManyTests),
 		errors.Is(err, standalone.ErrUnknown), errors.Is(err, standalone.ErrKeyDropped),
 		errors.Is(err, standalone.ErrDamaged):
 		fail(w, err)
@@ -232,8 +323,12 @@ var plainName = regexp.MustCompile(`^[a-z_]{1,40}$`)
 
 // decode reads a request body into v. Unknown fields, a second value after the
 // first, and a body over the limit are refused. An empty body counts as {} so
-// that routes without parameters accept either. Messages never repeat what was
-// sent, except a field name of plain letters.
+// that routes without parameters accept either.
+//
+// Messages never repeat what was sent. They name a field only when it is one of
+// the route's own fixed fields (see fixedFields): a key the request chose (an
+// unknown field, a key inside "values" or "secrets") may be a password pasted
+// into the wrong place, and is never quoted.
 func decode(r *http.Request, v any) error {
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -249,16 +344,27 @@ func decode(r *http.Request, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		if name, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-			name = strings.Trim(name, `"`)
-			if plainName.MatchString(name) {
-				return invalid("the request has the field \"" + name + "\", which this route does not take")
-			}
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
 			return invalid("the request has a field this route does not take")
 		}
 		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) && plainName.MatchString(lastPart(typeErr.Field)) {
-			return invalid("the field \"" + lastPart(typeErr.Field) + "\" has the wrong type")
+		if errors.As(err, &typeErr) {
+			fixed := fixedFields(reflect.TypeOf(v))
+			// encoding/json writes a list's index into the path
+			// ("filter.0.op"); the route's own field is the path
+			// without it.
+			var parts []string
+			for _, part := range strings.Split(typeErr.Field, ".") {
+				if strings.Trim(part, "0123456789") != "" {
+					parts = append(parts, part)
+				}
+			}
+			if path := strings.Join(parts, "."); fixed[path] {
+				return invalid("the field \"" + path + "\" has the wrong type")
+			}
+			if top, _, _ := strings.Cut(typeErr.Field, "."); fixed[top] {
+				return invalid("the field \"" + top + "\" holds a value of the wrong type")
+			}
 		}
 		return invalid("the request body is not the JSON this route takes")
 	}
@@ -271,11 +377,32 @@ func decode(r *http.Request, v any) error {
 	return nil
 }
 
-func lastPart(field string) string {
-	if i := strings.LastIndex(field, "."); i >= 0 {
-		return field[i+1:]
+// fixedFields returns the dotted names of every field a request type declares,
+// as encoding/json names them in its errors: "relation.name", "filter.op". A
+// map's keys are the request's own, not the type's, so nothing below a map is
+// named.
+func fixedFields(t reflect.Type) map[string]bool {
+	out := make(map[string]bool)
+	var walk func(t reflect.Type, prefix string, depth int)
+	walk = func(t reflect.Type, prefix string, depth int) {
+		for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Struct || depth > 4 {
+			return
+		}
+		for i := range t.NumField() {
+			f := t.Field(i)
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if !f.IsExported() || name == "-" || !plainName.MatchString(name) {
+				continue
+			}
+			out[prefix+name] = true
+			walk(f.Type, prefix+name+".", depth+1)
+		}
 	}
-	return field
+	walk(t, "", 0)
+	return out
 }
 
 // --- drivers --------------------------------------------------------------
@@ -407,8 +534,11 @@ func setJSON(set engine.Set) []featureJSON {
 // --- connections ----------------------------------------------------------
 
 type connectionJSON struct {
-	ID         string            `json:"id"`
-	Name       string            `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Version is the connection's version; an edit names the version it
+	// was made from.
+	Version    uint64            `json:"version"`
 	Driver     string            `json:"driver"`
 	Values     map[string]string `json:"values"`
 	SecretsSet []string          `json:"secrets_set"`
@@ -423,7 +553,7 @@ func toConnectionJSON(c standalone.Connection) connectionJSON {
 	if set == nil {
 		set = []string{}
 	}
-	return connectionJSON{ID: c.ID, Name: c.Name, Driver: c.Driver, Values: values, SecretsSet: set}
+	return connectionJSON{ID: c.ID, Name: c.Name, Version: c.Version, Driver: c.Driver, Values: values, SecretsSet: set}
 }
 
 // connectionBody is what POST and PUT /connections take. Secrets arrive as
@@ -433,6 +563,16 @@ type connectionBody struct {
 	Driver  string            `json:"driver"`
 	Values  map[string]string `json:"values"`
 	Secrets map[string]string `json:"secrets"`
+}
+
+// updateBody is what PUT /connections/{id} takes: a connection, and the version
+// of it the edit was made from (required).
+type updateBody struct {
+	Name    string            `json:"name"`
+	Driver  string            `json:"driver"`
+	Values  map[string]string `json:"values"`
+	Secrets map[string]string `json:"secrets"`
+	Version *uint64           `json:"version"`
 }
 
 type testBody struct {
@@ -650,7 +790,12 @@ type resultJSON struct {
 	Error     *apiError     `json:"error"`
 }
 
+// runJSON is a run's answer. Statements is the number of statements the script
+// was cut into; Results holds one entry for each statement that ran or was
+// stopped before it ran, in order, so Statements - len(Results) statements
+// followed and did not run.
 type runJSON struct {
+	Statements    int          `json:"statements"`
 	Results       []resultJSON `json:"results"`
 	InTransaction bool         `json:"in_transaction"`
 }
@@ -659,10 +804,10 @@ type runJSON struct {
 func statementError(err error) *apiError {
 	var ee *engine.Error
 	if errors.As(err, &ee) {
-		return &apiError{Code: string(ee.Code), Message: ee.Message, State: ee.State, Position: ee.Position}
+		return &apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position}
 	}
 	if errors.Is(err, work.ErrResultTooLarge) {
-		e := coreError(codeResultTooLarge, "the results of this script passed 16 MiB: this result was cut here, "+
+		e := coreError(codeResultTooLarge, "the results of this script passed 16 MiB: this statement's results were cut here, "+
 			"and the statements after this one were not run")
 		return &e
 	}
@@ -670,7 +815,7 @@ func statementError(err error) *apiError {
 }
 
 func toRunJSON(r *work.RunResult) runJSON {
-	out := runJSON{Results: []resultJSON{}, InTransaction: r.InTransaction}
+	out := runJSON{Statements: r.Statements, Results: []resultJSON{}, InTransaction: r.InTransaction}
 	for _, res := range r.Results {
 		rj := resultJSON{Statement: statementOf(res.Statement), Sets: []setJSONOut{}}
 		for _, set := range res.Sets {

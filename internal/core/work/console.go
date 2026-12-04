@@ -10,7 +10,6 @@ import (
 	"io"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -21,9 +20,11 @@ const (
 	// MaxStatements is the most statements one script may hold. A longer
 	// script is refused before anything runs.
 	MaxStatements = 500
-	// RunBudget is the most cell data one run returns, counted by CellCost
-	// over every row of every result. When it is used up the result being
-	// read is cut there and the script stops.
+	// RunBudget is the most one run's answer may hold, counted as cost.go
+	// counts it: the text of every statement the script was cut into, and
+	// every result of every statement that ran, with its columns, rows and
+	// messages. When a result does not fit, the result being read is cut
+	// there and the script stops.
 	RunBudget = 16 << 20
 )
 
@@ -31,55 +32,15 @@ var (
 	// ErrScriptTooLong: the script holds more than MaxStatements
 	// statements. Nothing of it ran.
 	ErrScriptTooLong = errors.New("the script holds more than 500 statements")
-	// ErrResultTooLarge is the error of the statement whose result used up
-	// the run's budget: its result was cut there, it ended as a result cut
-	// at the row limit ends, and the statements after it did not run.
+	// ErrScriptTooLarge: the texts of the script's statements alone, as
+	// the answer would repeat them, pass RunBudget. Nothing of it ran.
+	ErrScriptTooLarge = errors.New("the script is too large to run at once")
+	// ErrResultTooLarge is the error of the statement whose results used
+	// up the run's budget: its results were cut there (a result being read
+	// ends as a result cut at the row limit ends; a result that did not fit
+	// at all is left out), and the statements after it did not run.
 	ErrResultTooLarge = errors.New("the results passed 16 MiB")
 )
-
-// cellOverhead is what every cell counts besides its text: the share of the
-// answer that carries its flags and size.
-const cellOverhead = 96
-
-// CellCost is what one value counts against a byte budget: the length of its
-// text as JSON writes it (every character escaped as the API escapes it), and
-// cellOverhead.
-func CellCost(v engine.Value) int {
-	n := cellOverhead
-	s := v.Text
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			switch {
-			case b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t':
-				n += 2
-			case b < 0x20 || b == '<' || b == '>' || b == '&':
-				n += 6
-			default:
-				n++
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if (r == utf8.RuneError && size == 1) || r == '\u2028' || r == '\u2029' {
-			n += 6
-		} else {
-			n += size
-		}
-		i += size
-	}
-	return n
-}
-
-// RowCost is the sum of CellCost over a row.
-func RowCost(row []engine.Value) int {
-	n := 0
-	for _, v := range row {
-		n += CellCost(v)
-	}
-	return n
-}
 
 // Console is one console of a workspace: a place to run the person's own SQL,
 // on a connection of its own (see engine.Console).
@@ -257,15 +218,21 @@ type StatementResult struct {
 
 // RunResult is what a script did.
 type RunResult struct {
+	// Statements is the number of statements the script was cut into.
+	// Results holds one entry for each statement that ran or was stopped
+	// before it ran, in order, so Statements - len(Results) statements
+	// followed and did not run.
+	Statements    int
 	Results       []StatementResult
 	InTransaction bool
 }
 
 // Run splits the script by the console's own rules and runs its statements in
 // order, each under the limits, stopping at the first error. A script of more
-// than MaxStatements statements is refused with ErrScriptTooLong before
-// anything runs. The rows of all results together are bounded by RunBudget:
-// the statement whose result uses it up ends with ErrResultTooLarge.
+// than MaxStatements statements is refused with ErrScriptTooLong, and one whose
+// statement texts alone pass RunBudget with ErrScriptTooLarge, before anything
+// runs. The answer is bounded by RunBudget (see cost.go): the statement whose
+// results use it up ends with ErrResultTooLarge.
 //
 // When a statement needs confirmation (see asks) and confirmation is not a
 // valid token for this script, nothing runs and the error is a
@@ -293,6 +260,17 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 	if len(statements) > MaxStatements {
 		return nil, ErrScriptTooLong
 	}
+	// Every statement's text is counted at once, whether it comes to run or
+	// not: the answer repeats the text of each one that runs, and the
+	// confirmation answer the texts of those it asks about, which are among
+	// them. So neither answer can pass the budget through its statements.
+	budget := RunBudget - runOverhead
+	for _, st := range statements {
+		budget -= statementCost(st)
+	}
+	if budget < 0 {
+		return nil, ErrScriptTooLarge
+	}
 
 	k.mu.Lock()
 	runs := k.runs
@@ -312,8 +290,7 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 	k.mu.Unlock()
 	ran = true
 
-	out := &RunResult{}
-	budget := RunBudget
+	out := &RunResult{Statements: len(statements)}
 	for _, st := range statements {
 		res := StatementResult{Statement: st}
 		if err := runCtx.Err(); err != nil {
@@ -335,18 +312,35 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 // runOne runs one statement under its own time limit and reads everything it
 // produced, up to the row limit of each result and the run's byte budget.
 //
-// When a row would pass the budget, the result is cut before it and marked as
-// having more rows, and the statement is ended the way a result cut at the row
-// limit is: its rows are closed and its outcome closed, which is where a
-// driver stops a statement or reads the rest of it off the connection. The
-// statement then ends with ErrResultTooLarge, unless ending it brought an
-// engine error: that error says what happened to the statement, and it wins.
+// Each result is counted before it is taken in: first its fixed cost, its
+// columns and its messages, then each row. A result whose columns and messages
+// do not fit is left out; a row that does not fit cuts its result before it,
+// and the result is marked as having more rows. Either way the statement is
+// ended the way a result cut at the row limit is: its rows are closed and its
+// outcome closed, which is where a driver stops a statement or reads the rest
+// of it off the connection. The statement then ends with ErrResultTooLarge,
+// unless ending it brought an engine error: that error says what happened to
+// the statement, and it wins.
 func runOne(ctx context.Context, ec engine.Console, st engine.Statement, limits engine.Limits, budget *int) ([]Set, error) {
 	ctx, cancel := context.WithTimeout(ctx, limits.Timeout)
 	defer cancel()
 	outcome, err := ec.Run(ctx, st, limits)
 	if err != nil {
 		return nil, err
+	}
+	// tooLarge ends the statement after its budget was used up.
+	tooLarge := func(sets []Set, rows engine.Rows) ([]Set, error) {
+		var rowsErr error
+		if rows != nil {
+			rowsErr = rows.Close()
+		}
+		if err := outcome.Close(); err != nil {
+			return sets, err
+		}
+		if rowsErr != nil {
+			return sets, rowsErr
+		}
+		return sets, ErrResultTooLarge
 	}
 	var sets []Set
 	for {
@@ -358,9 +352,21 @@ func runOne(ctx context.Context, ec engine.Console, st engine.Statement, limits 
 			_ = outcome.Close()
 			return sets, err
 		}
-		set := Set{Affected: r.Affected, Messages: r.Messages}
+		cost := resultOverhead
+		for _, m := range r.Messages {
+			cost += TextCost(m)
+		}
+		var cols []engine.Column
 		if r.Rows != nil {
-			set.Columns = r.Rows.Columns()
+			cols = r.Rows.Columns()
+			cost += ColumnsCost(cols)
+		}
+		if cost > *budget {
+			return tooLarge(sets, r.Rows)
+		}
+		*budget -= cost
+		set := Set{Affected: r.Affected, Messages: r.Messages, Columns: cols}
+		if r.Rows != nil {
 			cut := false
 			for r.Rows.Next(ctx) {
 				row := r.Rows.Row()
@@ -373,6 +379,9 @@ func runOne(ctx context.Context, ec engine.Console, st engine.Statement, limits 
 				set.Rows = append(set.Rows, append([]engine.Value(nil), row...))
 			}
 			set.More = cut || r.Rows.More()
+			if cut {
+				return tooLarge(append(sets, set), r.Rows)
+			}
 			rowsErr := r.Rows.Err()
 			closeErr := r.Rows.Close()
 			if rowsErr == nil {
@@ -381,13 +390,6 @@ func runOne(ctx context.Context, ec engine.Console, st engine.Statement, limits 
 			if rowsErr != nil {
 				_ = outcome.Close()
 				return append(sets, set), rowsErr
-			}
-			if cut {
-				sets = append(sets, set)
-				if err := outcome.Close(); err != nil {
-					return sets, err
-				}
-				return sets, ErrResultTooLarge
 			}
 		}
 		sets = append(sets, set)

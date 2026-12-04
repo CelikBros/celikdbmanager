@@ -24,8 +24,29 @@ import (
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
-// maxBody is the largest request body the API reads.
+// maxBody is the largest request body the API reads for a route that needs a
+// sign-in.
 const maxBody = 1 << 20
+
+// smallBody is the largest request body the API reads for a route that needs
+// no sign-in (the state, setup, sign-in and sign-out). None of them takes more
+// than a password and a setup code.
+const smallBody = 4 << 10
+
+// The requests that may be under way at once without a sign-in. Each holds at
+// most smallBody bytes of body, so all of them together hold at most
+// (maxAttempts+maxAnonymous)*smallBody.
+const (
+	// maxAttempts bounds the setup and sign-in requests under way, those
+	// waiting for their turn at the key derivation included. One more is
+	// answered at once with too_many_attempts.
+	maxAttempts = 4
+	// maxAnonymous bounds the other requests that carry a body and no valid
+	// sign-in (the state and sign-out, which need none). One more is
+	// answered at once with too_many_requests. A request to any other route
+	// without a sign-in is refused before its body is read at all.
+	maxAnonymous = 8
+)
 
 // bodyTimeout bounds the time for reading a request's body. It bounds the
 // reading only, never the handler's run (see readBody).
@@ -69,6 +90,13 @@ type Server struct {
 	tokenKey []byte
 	mux      *http.ServeMux
 	web      http.Handler
+	// routeOf holds what ServeHTTP needs to know of each API route before
+	// it reads the body, by the pattern it was registered with.
+	routeOf map[string]route
+	// attempts and anonymous hold one token for each request under way
+	// that counts against maxAttempts and maxAnonymous.
+	attempts  chan struct{}
+	anonymous chan struct{}
 
 	logMu sync.Mutex
 	log   io.Writer
@@ -86,6 +114,9 @@ func New(o Options) *Server {
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
 		log:         o.Log,
+		routeOf:     make(map[string]route),
+		attempts:    make(chan struct{}, maxAttempts),
+		anonymous:   make(chan struct{}, maxAnonymous),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -128,6 +159,15 @@ const (
 	presence
 )
 
+// route is what ServeHTTP knows of an API route before it reads the body.
+type route struct {
+	access access
+	// limit is the largest body the route reads.
+	limit int64
+	// attempt marks setup and sign-in, which count against maxAttempts.
+	attempt bool
+}
+
 // call is one request to a route, with the sign-in it was made under.
 type call struct {
 	w    http.ResponseWriter
@@ -137,24 +177,18 @@ type call struct {
 }
 
 func (s *Server) handle(pattern string, a access, h func(*call)) {
+	limit := int64(maxBody)
+	if a == public {
+		limit = smallBody
+	}
+	s.routeOf[pattern] = route{access: a, limit: limit}
 	s.mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		c := &call{w: w, r: r}
 		if a != public {
-			if !s.auth.Store().IsSetUp() {
-				fail(w, standalone.ErrNotSetUp)
-				return
-			}
 			var err error
-			c.sess, err = s.session(r)
+			c.sess, c.ws, err = s.signedInCall(r)
 			if err != nil {
 				fail(w, err)
-				return
-			}
-			if c.sess != nil {
-				c.ws, _ = c.sess.Attached().(*work.Workspace)
-			}
-			if c.sess == nil || c.ws == nil {
-				fail(w, work.ErrEnded)
 				return
 			}
 			if a == presence {
@@ -163,6 +197,35 @@ func (s *Server) handle(pattern string, a access, h func(*call)) {
 		}
 		h(c)
 	})
+}
+
+// handleAttempt registers setup or sign-in: a public route that counts against
+// maxAttempts.
+func (s *Server) handleAttempt(pattern string, h func(*call)) {
+	s.handle(pattern, public, h)
+	rt := s.routeOf[pattern]
+	rt.attempt = true
+	s.routeOf[pattern] = rt
+}
+
+// signedInCall returns the sign-in a request is made under and its workspace,
+// or why it has none.
+func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Workspace, error) {
+	if !s.auth.Store().IsSetUp() {
+		return nil, nil, standalone.ErrNotSetUp
+	}
+	sess, err := s.session(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sess == nil {
+		return nil, nil, work.ErrEnded
+	}
+	ws, _ := sess.Attached().(*work.Workspace)
+	if ws == nil {
+		return nil, nil, work.ErrEnded
+	}
+	return sess, ws, nil
 }
 
 // errTwoCookies refuses a request that carries the sign-in cookie twice:
@@ -221,24 +284,22 @@ func (rec *recorder) Write(b []byte) (int, error) {
 // Unwrap lets http.ResponseController reach the connection.
 func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
 
-// readBody reads a request's whole body, at most maxBody bytes, within the
-// server's body timeout, and puts it back as the request's body for the
-// handler.
+// readBody reads a request's whole body, at most limit bytes, and puts it back
+// as the request's body for the handler. ServeHTTP has set the time for
+// reading it already (bounded reports whether the connection took the
+// deadline).
 //
 // The deadline must bound the body only, never the handler's run: once the
 // body is in, the server reads the connection to notice that the browser went
 // away, and a deadline that passes during that read counts as the browser
 // going away, which ends the request's context and so stops a console run that
-// is still within its own limits. So the deadline is set on the connection for
-// the body alone and taken away as soon as the body is in. (Go's server, as of
-// Go 1.27.1, also clears the deadline itself when it starts that read, in
-// net/http's connReader.startBackgroundRead; this code does not rely on it.) A
-// connection that does not support deadlines (a test's recorder) is read
-// without one.
-func (s *Server) readBody(w http.ResponseWriter, r *http.Request) error {
-	rc := http.NewResponseController(w)
-	bounded := rc.SetReadDeadline(time.Now().Add(s.bodyTimeout)) == nil
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+// is still within its own limits. So the deadline is taken away as soon as the
+// body is in. (Go's server, as of Go 1.27.1, also clears the deadline itself
+// when it starts that read, in net/http's connReader.startBackgroundRead; this
+// code does not rely on it.) A connection that does not support deadlines (a
+// test's recorder) is read without one.
+func readBody(w http.ResponseWriter, rc *http.ResponseController, r *http.Request, limit int64, bounded bool) error {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	switch {
 	case bounded && err == nil:
 		_ = rc.SetReadDeadline(time.Time{})
@@ -252,10 +313,42 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) error {
 	return err
 }
 
+// dropBody makes the answer to a request leave its body unread, whatever of it
+// is still to come. Go's server reads up to 256 KiB of an unread body before it
+// answers, so that the connection can serve another request, and it does so
+// without any deadline of its own: a body that never arrives would hold the
+// answer back for as long as the sender likes. So the connection is closed
+// after the answer ("Connection: close", which keeps the server from reading),
+// and the read deadline is set to now, so that no read of it waits.
+func dropBody(w http.ResponseWriter, rc *http.ResponseController, hasBody, bounded bool) {
+	if !hasBody {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	if bounded {
+		_ = rc.SetReadDeadline(time.Now())
+	}
+}
+
 // ServeHTTP applies the checks every request passes, then routes it.
+//
+// A request with a body gets the time for reading the body before anything
+// else is done with it. Every answer given before the body is read (a wrong
+// host, a request that may change something without the screens' marks, a
+// route that needs a sign-in the request does not carry, a route that does not
+// exist, the screens, which never read a body) leaves the body unread and does
+// not wait for it (see dropBody). A request without a body gets no deadline:
+// there is nothing to wait for, and the server is already reading its
+// connection to notice the browser going away, a read that a deadline passing
+// would turn into the request's end.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &recorder{ResponseWriter: w}
+	rc := http.NewResponseController(rec)
+	// Go's server gives a request without a body http.NoBody; a length of
+	// 0 says the same of a request made in a test.
+	hasBody := r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
+	bounded := hasBody && rc.SetReadDeadline(start.Add(s.bodyTimeout)) == nil
 	defer func() {
 		status := rec.status
 		if status == 0 {
@@ -279,19 +372,62 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if api {
 		h.Set("Cache-Control", "no-store")
 	}
+	refuse := func(err error) {
+		dropBody(rec, rc, hasBody, bounded)
+		fail(rec, err)
+	}
 
 	if !s.allowedHost(r) {
-		writeError(rec, http.StatusMisdirectedRequest, coreError(codeWrongHost, "this program answers only to localhost, 127.0.0.1 or [::1] on its own port"))
+		refuse(errWrongHost)
 		return
 	}
 	if changes(r.Method) {
 		if msg := s.checkChange(r); msg != "" {
-			writeError(rec, http.StatusForbidden, coreError(codeForbidden, msg))
+			refuse(forbidden(msg))
 			return
 		}
 	}
-	if api {
-		if err := s.readBody(rec, r); err != nil {
+	if !api {
+		dropBody(rec, rc, hasBody, bounded)
+		s.mux.ServeHTTP(rec, r)
+		return
+	}
+	_, pattern := s.mux.Handler(r)
+	rt, known := s.routeOf[pattern]
+	if !known {
+		// No such route, or not with this method: the answer needs no
+		// body.
+		dropBody(rec, rc, hasBody, bounded)
+		s.mux.ServeHTTP(rec, r)
+		return
+	}
+	switch {
+	case rt.access != public:
+		if _, _, err := s.signedInCall(r); err != nil {
+			refuse(err)
+			return
+		}
+	case rt.attempt:
+		select {
+		case s.attempts <- struct{}{}:
+			defer func() { <-s.attempts }()
+		default:
+			refuse(errAttemptsUnderWay)
+			return
+		}
+	case hasBody:
+		if sess, _ := s.session(r); sess == nil {
+			select {
+			case s.anonymous <- struct{}{}:
+				defer func() { <-s.anonymous }()
+			default:
+				refuse(errTooManyRequests)
+				return
+			}
+		}
+	}
+	if hasBody {
+		if err := readBody(rec, rc, r, rt.limit, bounded); err != nil {
 			var tooBig *http.MaxBytesError
 			var netErr net.Error
 			switch {

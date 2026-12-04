@@ -77,7 +77,7 @@ func TestSavedConnections(t *testing.T) {
 	edit := map[string]any{"name": "renamed", "driver": coretest.ID,
 		"values": map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"}}
 	var c connectionJSON
-	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
+	e.want(e.put(id, edit), http.StatusOK, "", &c)
 	if c.Name != "renamed" || strings.Join(c.SecretsSet, ",") != "password" {
 		t.Fatalf("a new name without secrets: %+v", c)
 	}
@@ -89,7 +89,7 @@ func TestSavedConnections(t *testing.T) {
 	// A new host with the password sent again.
 	edit["values"] = map[string]string{"via": "network", "host": "db2", "port": "1", "user": "app"}
 	edit["secrets"] = map[string]string{"password": coretest.Password}
-	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
+	e.want(e.put(id, edit), http.StatusOK, "", &c)
 	if c.Values["host"] != "db2" || strings.Join(c.SecretsSet, ",") != "password" {
 		t.Fatalf("an edit with the password: %+v", c)
 	}
@@ -100,20 +100,20 @@ func TestSavedConnections(t *testing.T) {
 	}
 
 	edit["secrets"] = map[string]string{"password": other}
-	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
+	e.want(e.put(id, edit), http.StatusOK, "", &c)
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusUnprocessableEntity, "sign_in_refused", nil)
 
 	edit["secrets"] = map[string]string{"password": ""}
-	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", &c)
+	e.want(e.put(id, edit), http.StatusOK, "", &c)
 	if len(c.SecretsSet) != 0 {
 		t.Fatalf("an empty secret did not clear: %+v", c)
 	}
 
-	e.want(e.do("PUT", "/api/v1/connections/nope", edit), http.StatusNotFound, codeNotFound, nil)
+	e.want(e.put("nope", edit), http.StatusNotFound, codeNotFound, nil)
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusUnprocessableEntity, "sign_in_refused", nil)
 
 	edit["secrets"] = map[string]string{"password": coretest.Password}
-	e.want(e.do("PUT", "/api/v1/connections/"+id, edit), http.StatusOK, "", nil)
+	e.want(e.put(id, edit), http.StatusOK, "", nil)
 	e.console(id)
 	e.want(e.do("DELETE", "/api/v1/connections/"+id, nil), http.StatusNoContent, "", nil)
 	if e.drv.OpenSessions() != 0 || e.drv.OpenConsoles() != 0 {
@@ -153,7 +153,7 @@ func TestChangingAConnectionsSettingsNeedsItsSecretAgain(t *testing.T) {
 	} {
 		v := values()
 		c.change(v)
-		rec := e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": v})
+		rec := e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": v})
 		var refused errorBody
 		e.want(rec, http.StatusUnprocessableEntity, codeSecretRequired, &refused)
 		if refused.Error.Field != "password" || !strings.Contains(refused.Error.Message, `"password"`) {
@@ -173,7 +173,7 @@ func TestChangingAConnectionsSettingsNeedsItsSecretAgain(t *testing.T) {
 	moved := values()
 	moved["host"] = "elsewhere.example"
 	var c connectionJSON
-	e.want(e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved,
+	e.want(e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved,
 		"secrets": map[string]string{"password": ""}}), http.StatusOK, "", &c)
 	if c.Values["host"] != "elsewhere.example" || len(c.SecretsSet) != 0 {
 		t.Fatalf("an edit that cleared the password: %+v", c)
@@ -186,7 +186,7 @@ func TestChangingAConnectionsSettingsNeedsItsSecretAgain(t *testing.T) {
 	}
 	// With no secret stored, a change needs none.
 	moved["host"] = "third.example"
-	e.want(e.do("PUT", "/api/v1/connections/"+id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved}), http.StatusOK, "", nil)
+	e.want(e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved}), http.StatusOK, "", nil)
 }
 
 func TestAConnectionIsCheckedAgainstItsForm(t *testing.T) {
@@ -203,7 +203,7 @@ func TestAConnectionIsCheckedAgainstItsForm(t *testing.T) {
 	}{
 		{"no name", func(b map[string]any) { b["name"] = " " }, "name"},
 		{"an unknown driver", func(b map[string]any) { b["driver"] = "nope" }, "driver"},
-		{"an unknown key", func(b map[string]any) { b["values"].(map[string]string)["colour"] = "red" }, "colour"},
+		{"an unknown key", func(b map[string]any) { b["values"].(map[string]string)["colour"] = "red" }, "values"},
 		{"a secret in values", func(b map[string]any) { b["values"].(map[string]string)["password"] = "x" }, "password"},
 		{"a value in secrets", func(b map[string]any) { b["secrets"] = map[string]string{"user": "x"} }, "user"},
 		{"a required field missing", func(b map[string]any) { delete(b["values"].(map[string]string), "host") }, "host"},

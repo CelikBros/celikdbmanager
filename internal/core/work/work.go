@@ -41,6 +41,12 @@ var (
 	// ErrNotOpen: the connection has no open engine session, and the request
 	// may not open one.
 	ErrNotOpen = errors.New("the connection is not open")
+	// ErrTooManyConnections: the workspace has as many connections open, or
+	// being opened, as it may (MaxConnections).
+	ErrTooManyConnections = errors.New("too many open connections")
+	// ErrTooManyTests: the workspace has as many connection tests under way
+	// as it may (MaxTests).
+	ErrTooManyTests = errors.New("too many connection tests under way")
 )
 
 // The most consoles open at once. Each console is a database connection of its
@@ -51,6 +57,12 @@ const (
 	MaxConsolesPerConnection = 8
 	// MaxConsoles bounds the consoles open in one workspace (one sign-in).
 	MaxConsoles = 24
+	// MaxConnections bounds the connections open in one workspace, those
+	// being opened included: each holds an engine session.
+	MaxConnections = 16
+	// MaxTests bounds the connection tests under way in one workspace: each
+	// holds an engine sign-in while it lasts.
+	MaxTests = 2
 )
 
 // Source gives the target and secrets of a connection by its identifier. It
@@ -94,6 +106,8 @@ type Workspace struct {
 	// pending counts the consoles being opened, over every connection, so
 	// that two requests together cannot pass the bound.
 	pending int
+	// tests counts the connection tests under way.
+	tests int
 }
 
 // conn is one connection of the workspace and what is open on it.
@@ -152,7 +166,9 @@ func randomID() string {
 }
 
 // Session returns the open engine session of a connection, signing in on
-// first use. The session stays open until CloseConnection or Close.
+// first use. The session stays open until CloseConnection or Close. A
+// connection that is not open yet is refused with ErrTooManyConnections when
+// MaxConnections are open or being opened already.
 //
 // A session is only ever stored on the entry that is the connection's entry in
 // the workspace at that moment, so that CloseConnection and Close always find
@@ -169,6 +185,12 @@ func (w *Workspace) Session(ctx context.Context, id string) (engine.Session, eng
 		}
 		c := w.conns[id]
 		if c == nil {
+			// Every entry is a connection open or being opened: one
+			// whose sign-in failed is removed (see sessionOf).
+			if len(w.conns) >= MaxConnections {
+				w.mu.Unlock()
+				return nil, nil, ErrTooManyConnections
+			}
 			c = &conn{id: id, consoles: make(map[string]*Console)}
 			w.conns[id] = c
 		}
@@ -241,6 +263,36 @@ func (w *Workspace) open(ctx context.Context, id string) (engine.Session, engine
 		return nil, nil, err
 	}
 	return s, d, nil
+}
+
+// Test signs in to a database with what a connection form holds, and signs out
+// again at once; it returns what answered. Nothing of it is kept. At most
+// MaxTests tests are under way at once in a workspace; one more is refused at
+// once with ErrTooManyTests.
+func (w *Workspace) Test(ctx context.Context, d engine.Driver, target engine.Target, secrets engine.Secrets) (engine.Server, error) {
+	w.mu.Lock()
+	switch {
+	case w.closed:
+		w.mu.Unlock()
+		return engine.Server{}, ErrEnded
+	case w.tests >= MaxTests:
+		w.mu.Unlock()
+		return engine.Server{}, ErrTooManyTests
+	}
+	w.tests++
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.tests--
+		w.mu.Unlock()
+	}()
+	s, err := d.Open(ctx, target, secrets)
+	if err != nil {
+		return engine.Server{}, err
+	}
+	server := s.Server()
+	_ = s.Close()
+	return server, nil
 }
 
 // IsOpen reports whether the connection has an open engine session.

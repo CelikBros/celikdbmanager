@@ -19,6 +19,12 @@ import (
 // It is the only rule on the password: length is what makes it hard to guess.
 const MinPasswordLength = 12
 
+// MaxPasswordBytes is the longest administrator password, in bytes. A longer
+// one is refused before anything else is done with it: it is never set, so it
+// can never be right, and nobody may make the program hold or derive keys from
+// passwords of any size.
+const MaxPasswordBytes = 1024
+
 // IdleLimit is how long a sign-in lasts without a request the person caused.
 const IdleLimit = 15 * time.Minute
 
@@ -40,6 +46,8 @@ const (
 // Errors of signing in.
 var (
 	ErrPasswordTooShort = errors.New("the password is shorter than 12 characters")
+	// ErrPasswordTooLong: the password is longer than MaxPasswordBytes.
+	ErrPasswordTooLong = errors.New("the password is longer than 1024 bytes")
 	// ErrWrongSetupCode: the setup request did not carry the setup code
 	// the program printed at start.
 	ErrWrongSetupCode = errors.New("the setup code is missing or wrong")
@@ -215,8 +223,12 @@ func (a *Auth) setupCodeMatches(typed string) bool {
 
 // SetUp sets the administrator password on first run and signs in. It needs
 // the setup code (see NewSetupCode): without the right one it answers
-// ErrWrongSetupCode and does not look at the password.
+// ErrWrongSetupCode and does not look at the password. A password longer than
+// MaxPasswordBytes is refused first, with ErrPasswordTooLong.
 func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
+	if len(password) > MaxPasswordBytes {
+		return Credentials{}, nil, ErrPasswordTooLong
+	}
 	a.attempt.Lock()
 	defer a.attempt.Unlock()
 	if a.store.IsSetUp() {
@@ -241,8 +253,13 @@ func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
 // SignIn checks the administrator password and signs in. After maxFailures
 // wrong passwords in a row, an attempt that comes sooner than attemptGap after
 // the last one that was checked is answered *LockedError without looking at
-// the password.
+// the password. A password longer than MaxPasswordBytes is refused first, with
+// ErrPasswordTooLong, and is not counted as an attempt: no password that long
+// can have been set.
 func (a *Auth) SignIn(password string) (Credentials, *Session, error) {
+	if len(password) > MaxPasswordBytes {
+		return Credentials{}, nil, ErrPasswordTooLong
+	}
 	a.attempt.Lock()
 	defer a.attempt.Unlock()
 	if !a.store.IsSetUp() {
@@ -450,6 +467,6 @@ func (s *Session) Create(d Draft) (Connection, error) {
 }
 
 // Update changes a saved connection (see Store.Update).
-func (s *Session) Update(id string, d Draft, secretKeys map[string]bool) (Connection, error) {
-	return s.auth.store.Update(s.key, id, d, secretKeys)
+func (s *Session) Update(id string, from uint64, d Draft, secretKeys map[string]bool) (Connection, error) {
+	return s.auth.store.Update(s.key, id, from, d, secretKeys)
 }

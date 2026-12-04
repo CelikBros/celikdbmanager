@@ -7,9 +7,6 @@ import (
 	"github.com/CelikBros/celikdbmanager/internal/product"
 )
 
-// lockFile is the file in the data directory that a running program holds.
-const lockFile = ".lock"
-
 type closer = io.Closer
 
 // errInUse refuses a data directory another running program holds. Two

@@ -46,6 +46,27 @@ const (
 
 var wideText = strings.Repeat("w", WideCell)
 
+// Crowd and CrowdText give the size of the stub's answers that pass any
+// answer's budget: the container ["crowd"] lists Crowd objects, the relation
+// "crowd" has Crowd columns (it describes and reads with them, and has no
+// rows), and a session signed in as the user "crowd" lists Crowd running
+// statements. Each carries a text of CrowdText bytes: Crowd*CrowdText is more
+// than 16 MiB.
+const (
+	Crowd     = 20000
+	CrowdText = 1024
+)
+
+var crowdText = strings.Repeat("c", CrowdText)
+
+func crowdColumns() []engine.Column {
+	cols := make([]engine.Column, Crowd)
+	for i := range cols {
+		cols[i] = engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText, Comment: crowdText}
+	}
+	return cols
+}
+
 // Driver is the stub driver. Its State records what was opened and closed.
 type Driver struct{ *State }
 
@@ -57,6 +78,41 @@ type State struct {
 	// context ends; held counts the Opens waiting on it.
 	gate chan struct{}
 	held int
+	// consoleGate, when set, holds every console open (see HoldConsoles);
+	// heldConsoles counts the opens waiting on it.
+	consoleGate  chan struct{}
+	heldConsoles int
+}
+
+// HeldConsoles counts the console opens waiting for HoldConsoles to be
+// released.
+func (s *State) HeldConsoles() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.heldConsoles
+}
+
+// HoldConsoles makes every console open wait, once its engine console exists
+// and before its session knows of it, until release is called: an open still
+// under way on the server when the session is closed. The console is then
+// handed out whatever happened meanwhile, and stays open until it is closed
+// itself.
+func (s *State) HoldConsoles() (release func()) {
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.consoleGate = gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.consoleGate == gate {
+				s.consoleGate = nil
+			}
+			s.mu.Unlock()
+			close(gate)
+		})
+	}
 }
 
 // HeldOpens counts the Opens waiting for HoldOpens to be released.
@@ -258,6 +314,12 @@ func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Ki
 	switch {
 	case len(parent) == 1 && parent[0] == "undescribed":
 		return nil, undescribed()
+	case len(parent) == 1 && parent[0] == "crowd":
+		out := make([]engine.Object, Crowd)
+		for i := range out {
+			out[i] = engine.Object{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: fmt.Sprintf("t%d", i)}, Comment: crowdText}
+		}
+		return out, nil
 	case len(parent) == 0:
 		return []engine.Object{{Ref: engine.Ref{Kind: engine.KindDatabase, Name: "app"}, Container: true}}, nil
 	case len(parent) == 1 && parent[0] == "app":
@@ -282,6 +344,9 @@ func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Ki
 }
 
 func (s *Session) Describe(_ context.Context, ref engine.Ref) (engine.Relation, error) {
+	if ref.Name == "crowd" {
+		return engine.Relation{Ref: ref, Columns: crowdColumns()}, nil
+	}
 	if ref.Name != "t" {
 		return engine.Relation{}, notFound("the table")
 	}
@@ -308,6 +373,8 @@ func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, 
 			{{Text: "2", Size: 1}, {Null: true}},
 			{{Text: "3", Size: 1}, {Text: "three", Size: 5}},
 		}
+	case "crowd":
+		cols = crowdColumns()
 	case "wide":
 		for i := range WideColumns {
 			cols = append(cols, engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText})
@@ -339,17 +406,41 @@ func (s *Session) Count(_ context.Context, req engine.CountRequest) (engine.Coun
 
 func (s *Session) Console(_ context.Context, _ engine.Path) (engine.Console, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, &engine.Error{Code: engine.CodeConnectionLost, Position: -1}
 	}
 	c := &Console{session: s, id: fmt.Sprint(len(s.consoles) + 1)}
+	s.mu.Unlock()
+
+	d := s.driver
+	d.mu.Lock()
+	gate := d.consoleGate
+	if gate != nil {
+		d.heldConsoles++
+	}
+	d.mu.Unlock()
+	if gate != nil {
+		<-gate
+		d.mu.Lock()
+		d.heldConsoles--
+		d.mu.Unlock()
+	}
+
+	s.mu.Lock()
 	s.consoles = append(s.consoles, c)
+	s.mu.Unlock()
 	return c, nil
 }
 
 func (s *Session) Activity(context.Context) ([]engine.Activity, error) {
 	var out []engine.Activity
+	if s.user == "crowd" {
+		for i := range Crowd {
+			out = append(out, engine.Activity{ID: fmt.Sprint(i), User: s.user, Statement: crowdText})
+		}
+		return out, nil
+	}
 	for _, c := range s.Consoles() {
 		c.mu.Lock()
 		if c.sleeping != nil {
@@ -387,7 +478,9 @@ func (s *Session) Close() error {
 // statement does is told by its first word. "sleep" runs until it is stopped
 // or its context ends; "pause N" waits N milliseconds; "fail" fails; "explode"
 // fails with an error that is not an *engine.Error; "wide R B" returns R rows
-// of one column, each cell B bytes long.
+// of one column, each cell B bytes long; "many R C M B" returns R results, each
+// with C columns and no rows and M messages of B bytes, made one at a time as
+// they are read.
 type Console struct {
 	session *Session
 	id      string
@@ -422,7 +515,7 @@ func effect(text string) engine.Effect {
 	}
 	hasWhere := strings.Contains(strings.ToLower(text), " where ")
 	switch words[0] {
-	case "select", "sleep", "fail", "pause", "explode", "wide":
+	case "select", "sleep", "fail", "pause", "explode", "wide", "many":
 		return engine.EffectRead
 	case "insert":
 		return engine.EffectWrite
@@ -492,6 +585,12 @@ func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Li
 		case <-ctx.Done():
 			return nil, &engine.Error{Code: engine.CodeStopped, Message: "canceling statement due to user request", Position: -1}
 		}
+	case "many":
+		var n [4]int
+		for i := range n {
+			n[i], _ = strconv.Atoi(argument(st.Text, i+1))
+		}
+		return &manyOutcome{results: n[0], columns: n[1], messages: n[2], size: n[3]}, nil
 	case "wide":
 		n, _ := strconv.Atoi(argument(st.Text, 1))
 		size, _ := strconv.Atoi(argument(st.Text, 2))
@@ -555,6 +654,31 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 }
 
 func (o *outcome) Close() error { return nil }
+
+// manyOutcome makes its results as they are read, so that only what the core
+// keeps of them stays in memory.
+type manyOutcome struct {
+	results, columns, messages, size int
+	next                             int
+}
+
+func (o *manyOutcome) Next(context.Context) (engine.Result, error) {
+	if o.next >= o.results {
+		return engine.Result{}, io.EOF
+	}
+	o.next++
+	cols := make([]engine.Column, o.columns)
+	for i := range cols {
+		cols[i] = engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText}
+	}
+	messages := make([]string, o.messages)
+	for i := range messages {
+		messages[i] = strings.Repeat("n", o.size)
+	}
+	return engine.Result{Rows: newRows(cols, nil, 0), Affected: -1, Messages: messages}, nil
+}
+
+func (o *manyOutcome) Close() error { return nil }
 
 type rows struct {
 	cols  []engine.Column

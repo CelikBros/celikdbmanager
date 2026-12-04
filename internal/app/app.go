@@ -89,9 +89,10 @@ func boundToLoopback(addr net.Addr) bool {
 // New checks the configuration, opens the store and starts listening. It does
 // not serve yet: see Serve.
 //
-// The data directory is closed to other accounts (see protectDataDir) and held
-// for this process (see lockDataDir): a second program on the same directory is
-// refused, so that neither overwrites what the other saved.
+// The data directory is resolved, checked and closed to other accounts (see
+// openDataDir) and held for this process (see lockDataDir): a second program on
+// the same directory is refused, so that neither overwrites what the other
+// saved.
 func New(cfg Config) (a *App, err error) {
 	if cfg.Listen == "" {
 		cfg.Listen = DefaultListen
@@ -109,12 +110,12 @@ func New(cfg Config) (a *App, err error) {
 		}
 		cfg.Data = dir
 	}
-	// The directory holds the store: only its owner may look into it.
-	if err := os.MkdirAll(cfg.Data, 0o700); err != nil {
-		return nil, fmt.Errorf("the data directory %s cannot be made: %w", cfg.Data, err)
-	}
-	if err := protectDataDir(cfg.Data); err != nil {
-		return nil, fmt.Errorf("the data directory %s cannot be closed to other users: %w", cfg.Data, err)
+	// The directory holds the store: it is resolved to its real path once,
+	// made the program's own and closed to other accounts (see
+	// openDataDir), and only that path is used from here on.
+	cfg.Data, err = openDataDir(cfg.Data)
+	if err != nil {
+		return nil, err
 	}
 	lock, err := lockDataDir(cfg.Data)
 	if err != nil {
@@ -125,6 +126,9 @@ func New(cfg Config) (a *App, err error) {
 			_ = lock.Close()
 		}
 	}()
+	if err := removeLeftovers(cfg.Data); err != nil {
+		return nil, fmt.Errorf("the data directory %s cannot be cleaned: %w", cfg.Data, err)
+	}
 
 	reg, err := drivers.Registry()
 	if err != nil {

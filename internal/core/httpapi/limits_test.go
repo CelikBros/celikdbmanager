@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -46,18 +47,22 @@ func TestARunStopsWhereItsResultsPassTheBudget(t *testing.T) {
 	e.setUp()
 	console := e.console(e.connection())
 
-	// Each statement returns 1000 rows of one 4096-byte cell: about 4 MiB,
+	// Each statement returns 900 rows of one 4096-byte cell: about 3.6 MiB,
 	// so the fifth passes the 16 MiB of a run.
-	const rows, size = 1000, 4096
-	statement := "wide 1000 4096"
+	const rows, size = 900, 4096
+	statement := "wide 900 4096"
 	script := strings.Repeat(statement+";", 6) + "select 1"
 	rec := e.do("POST", console+"/run", map[string]string{"script": script})
 	var ran runJSON
 	e.want(rec, http.StatusOK, "", &ran)
 
-	cost := work.CellCost(engine.Value{Text: strings.Repeat("w", size)})
-	fit := (work.RunBudget - 4*rows*cost) / cost
-	if len(ran.Results) != 5 {
+	// Everything in the answer counts: the texts of all seven statements,
+	// and for each result its own cost, its column and its rows.
+	rowCost := work.RowCost([]engine.Value{{Text: strings.Repeat("w", size)}})
+	perResult := 128 + work.ColumnCost(engine.Column{Name: "w", Type: "text", Class: engine.ClassText})
+	budget := work.RunBudget - (1024 + work.EngineMessageBytes) - 6*(160+len(statement)) - (160 + len("select 1"))
+	fit := (budget - 4*(perResult+rows*rowCost) - perResult) / rowCost
+	if ran.Statements != 7 || len(ran.Results) != 5 {
 		t.Fatalf("%d results, want 5: the script went on after the budget was used up", len(ran.Results))
 	}
 	for i, r := range ran.Results[:4] {
@@ -98,8 +103,13 @@ func TestAReadPageStopsAtItsBudgetAndSaysWhereToGoOn(t *testing.T) {
 	base := "/api/v1/connections/" + e.connection()
 	wide := map[string]any{"path": []string{"app"}, "kind": "table", "name": "wide"}
 
-	rowCost := coretest.WideColumns * work.CellCost(engine.Value{Text: strings.Repeat("w", coretest.WideCell)})
-	fit := readBudget / rowCost
+	row := make([]engine.Value, coretest.WideColumns)
+	var cols []engine.Column
+	for i := range row {
+		row[i] = engine.Value{Text: strings.Repeat("w", coretest.WideCell)}
+		cols = append(cols, engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText})
+	}
+	fit := (answerBudget - work.ColumnsCost(cols)) / work.RowCost(row)
 	var page readJSON
 	e.want(e.do("POST", base+"/read", map[string]any{"relation": wide, "page_size": 500}), http.StatusOK, "", &page)
 	if len(page.Rows) != fit || !page.More || !page.SizeLimited || page.NextOffset != int64(fit) {

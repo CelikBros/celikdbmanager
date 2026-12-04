@@ -53,9 +53,9 @@ func TestAnErrorTheDriverDidNotDescribeIsNeverPassedOn(t *testing.T) {
 	}
 }
 
-// A key the request sends that is not a field of the form is named in the
-// answer only when it looks like a field key: it may be a password typed into
-// the wrong place.
+// A key the request sends that is not a field of the form is never named in
+// the answer, whatever its shape: it may be a password typed into the wrong
+// place.
 func TestAKeyThatIsNotAFieldIsNotRepeated(t *testing.T) {
 	e := newEnv(t, nil)
 	e.setUp()
@@ -77,9 +77,9 @@ func TestAKeyThatIsNotAFieldIsNotRepeated(t *testing.T) {
 		{"in values", map[string]any{"name": "x", "driver": coretest.ID, "values": with(pasted)}, "values"},
 		{"in secrets", map[string]any{"name": "x", "driver": coretest.ID, "values": base,
 			"secrets": map[string]string{pasted: "x"}}, "secrets"},
-		{"a plain key in values", map[string]any{"name": "x", "driver": coretest.ID, "values": with("colour")}, "colour"},
+		{"a plain key in values", map[string]any{"name": "x", "driver": coretest.ID, "values": with("colour")}, "values"},
 		{"a plain key in secrets", map[string]any{"name": "x", "driver": coretest.ID, "values": base,
-			"secrets": map[string]string{"token": "x"}}, "token"},
+			"secrets": map[string]string{"token": "x"}}, "secrets"},
 	} {
 		for _, path := range []string{"/api/v1/connections", "/api/v1/connections/test"} {
 			body := map[string]any{}
