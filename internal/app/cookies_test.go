@@ -21,7 +21,7 @@ import (
 // signed in. A head over the limit is refused by the server before the program
 // sees it.
 func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
 // quote what a request carried; they are written nowhere, never to the
 // standard logger's standard error.
 func TestTheServersOwnMessagesGoNowhere(t *testing.T) {
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}

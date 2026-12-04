@@ -230,3 +230,28 @@ func TestARunsBudgetLeavesRoomForItsTarget(t *testing.T) {
 		t.Fatalf("the cut result holds %d rows, want %d", got, fit)
 	}
 }
+
+// The review's same-script run, through HTTP: what changes the session before
+// the statement that asks is in the answer, with its effect, place and offset.
+func TestAConfirmationShowsTheSessionChangesBeforeTheStatementItAsksAbout(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	console := e.console(e.connection())
+	script := "set search_path to b; drop table t; set x"
+	var asked targetAnswer
+	e.want(e.do("POST", console+"/run", map[string]string{"script": script}), http.StatusConflict, codeConfirmationRequired, &asked)
+	if len(asked.Statements) != 2 || asked.StatementsTotal != 3 {
+		t.Fatalf("statements %+v of %d", asked.Statements, asked.StatementsTotal)
+	}
+	first, second := asked.Statements[0], asked.Statements[1]
+	if first.Text != "set search_path to b" || first.Effect != "session" || first.Index != 1 || first.Offset != 0 ||
+		second.Text != "drop table t" || second.Effect != "destructive" || second.Index != 2 || second.Offset != 22 {
+		t.Fatalf("statements %+v", asked.Statements)
+	}
+	// Confirmed, all three run.
+	var ran runJSON
+	e.want(e.do("POST", console+"/run", map[string]string{"script": script, "confirmation": asked.Confirmation}), http.StatusOK, "", &ran)
+	if len(ran.Results) != 3 {
+		t.Fatalf("%d results", len(ran.Results))
+	}
+}

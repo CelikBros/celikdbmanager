@@ -392,15 +392,54 @@ func (s *Server) testConnection(c *call) {
 
 // --- work on a saved connection -------------------------------------------
 
-// engineSession returns the open engine session of the route's connection,
-// signing in on first use.
-func (s *Server) engineSession(c *call, ctx context.Context) (engine.Session, engine.Driver, bool) {
-	session, d, err := c.ws.Session(ctx, c.r.PathValue("id"))
+// engineCall starts a call on the engine session of the route's connection,
+// signing in on first use (see work.Call). The call runs under call.Ctx, which
+// ends with the request, after engineTimeout, when the person's sign-in ends
+// and when the connection's open work is closed (an edit, a deletion, a close).
+// The caller ends it with the returned function once it has read what the call
+// returned.
+func (s *Server) engineCall(c *call) (*work.Call, func(), bool) {
+	return s.startCall(c, c.ws.Call)
+}
+
+// openCall is engineCall on a connection that is open already: it never signs
+// in (see work.CallOpen).
+func (s *Server) openCall(c *call) (*work.Call, func(), bool) {
+	return s.startCall(c, c.ws.CallOpen)
+}
+
+func (s *Server) startCall(c *call, start func(context.Context, string) (*work.Call, error)) (*work.Call, func(), bool) {
+	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
+	ec, err := start(ctx, c.r.PathValue("id"))
 	if err != nil {
+		cancel()
 		engineFail(c.w, err)
 		return nil, nil, false
 	}
-	return session, d, true
+	return ec, func() { ec.Done(); cancel() }, true
+}
+
+// callFail answers the error of an engine call. A call that was cut because
+// the sign-in ended or the connection's open work was closed is answered with
+// that (sign_in_required, not_open), whatever the driver returned.
+func callFail(w http.ResponseWriter, ec *work.Call, err error) {
+	if cut := ec.Interrupted(); cut != nil {
+		fail(w, cut)
+		return
+	}
+	engineFail(w, err)
+}
+
+// interrupted answers, and reports, a call that was cut because the sign-in
+// ended or the connection's open work was closed, even though it returned
+// without an error: what it read belongs to work that has ended, so it is
+// never answered with 200.
+func interrupted(w http.ResponseWriter, ec *work.Call) bool {
+	if cut := ec.Interrupted(); cut != nil {
+		fail(w, cut)
+		return true
+	}
+	return false
 }
 
 type openJSON struct {
@@ -418,18 +457,19 @@ func (s *Server) open(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, d, about, err := c.ws.Opened(ctx, c.r.PathValue("id"))
-	if err != nil {
-		engineFail(c.w, err)
+	ec, done, ok := s.engineCall(c)
+	if !ok {
+		return
+	}
+	defer done()
+	if interrupted(c.w, ec) {
 		return
 	}
 	writeJSON(c.w, http.StatusOK, openJSON{
-		Server:     toServerJSON(session.Server()),
-		Features:   setJSON(session.Features()),
-		Levels:     levelsJSON(d),
-		Connection: connectionOf(about),
+		Server:     toServerJSON(ec.Session.Server()),
+		Features:   setJSON(ec.Session.Features()),
+		Levels:     levelsJSON(ec.Driver),
+		Connection: connectionOf(ec.About),
 	})
 }
 
@@ -466,19 +506,21 @@ func (s *Server) list(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
+	ec, done, ok := s.engineCall(c)
 	if !ok {
 		return
 	}
+	defer done()
 	kinds := make([]engine.Kind, 0, len(body.Kinds))
 	for _, k := range body.Kinds {
 		kinds = append(kinds, engine.Kind(k))
 	}
-	objects, err := session.List(ctx, engine.Path(body.Path), kinds...)
+	objects, err := ec.Session.List(ec.Ctx, engine.Path(body.Path), kinds...)
 	if err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	out := listJSON{Objects: []objectJSON{}}
@@ -505,15 +547,17 @@ func (s *Server) describe(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
+	ec, done, ok := s.engineCall(c)
 	if !ok {
 		return
 	}
-	rel, err := session.Describe(ctx, body.ref())
+	defer done()
+	rel, err := ec.Session.Describe(ec.Ctx, body.ref())
 	if err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	key := rel.Key
@@ -575,13 +619,12 @@ func (s *Server) read(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
+	ec, done, ok := s.engineCall(c)
 	if !ok {
 		return
 	}
-	rows, err := session.Read(ctx, engine.ReadRequest{
+	defer done()
+	rows, err := ec.Session.Read(ec.Ctx, engine.ReadRequest{
 		Relation: body.Relation.ref(),
 		Columns:  body.Columns,
 		Filter:   filter,
@@ -590,7 +633,7 @@ func (s *Server) read(c *call) {
 		Limits:   engine.Limits{Timeout: engineTimeout, MaxRows: size, MaxCellBytes: cellBytes},
 	})
 	if err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
 		return
 	}
 	defer rows.Close()
@@ -601,7 +644,7 @@ func (s *Server) read(c *call) {
 		return
 	}
 	var values [][]engine.Value
-	for rows.Next(ctx) {
+	for rows.Next(ec.Ctx) {
 		row := rows.Row()
 		cost := work.RowCost(row)
 		if cost > budget {
@@ -614,7 +657,10 @@ func (s *Server) read(c *call) {
 		values = append(values, append([]engine.Value(nil), row...))
 	}
 	if err := rows.Err(); err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	writeJSON(c.w, http.StatusOK, readJSON{Columns: columnsJSON(cols), Rows: rowsJSON(values),
@@ -643,20 +689,22 @@ func (s *Server) count(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
+	ec, done, ok := s.engineCall(c)
 	if !ok {
 		return
 	}
-	n, err := session.Count(ctx, engine.CountRequest{
+	defer done()
+	n, err := ec.Session.Count(ec.Ctx, engine.CountRequest{
 		Relation: body.Relation.ref(),
 		Filter:   filter,
 		Estimate: body.Estimate,
 		Limits:   engine.Limits{Timeout: engineTimeout, MaxRows: 1, MaxCellBytes: cellBytes},
 	})
 	if err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	writeJSON(c.w, http.StatusOK, countJSON{Rows: n.Rows, Estimated: n.Estimated})
@@ -679,16 +727,17 @@ func (s *Server) activity(c *call) {
 		fail(c.w, err)
 		return
 	}
-	session, err := c.ws.OpenSession(id)
-	if err != nil {
-		fail(c.w, err)
+	ec, done, ok := s.openCall(c)
+	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	list, err := session.Activity(ctx)
+	defer done()
+	list, err := ec.Session.Activity(ec.Ctx)
 	if err != nil {
-		engineFail(c.w, err)
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	out := activityListJSON{Activity: []activityJSON{}}
@@ -718,14 +767,16 @@ func (s *Server) stopActivity(c *call) {
 		fail(c.w, invalid(`the field "id" is required`))
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	session, _, ok := s.engineSession(c, ctx)
+	ec, done, ok := s.engineCall(c)
 	if !ok {
 		return
 	}
-	if err := session.Stop(ctx, body.ID); err != nil {
-		engineFail(c.w, err)
+	defer done()
+	if err := ec.Session.Stop(ec.Ctx, body.ID); err != nil {
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
 		return
 	}
 	noContent(c.w)

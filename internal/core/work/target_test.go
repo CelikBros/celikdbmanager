@@ -79,3 +79,37 @@ func TestTheTargetCountsAgainstTheRunsBudget(t *testing.T) {
 		t.Fatalf("the same script with a small target: %v", err)
 	}
 }
+
+// The same-script case of the review: a console on database a runs "USE b;
+// DROP TABLE t". The confirmation shows, with the statements that ask, every
+// statement before the last of them that changes the session or a
+// transaction, in the script's order; those after it are not shown.
+func TestAConfirmationShowsWhatChangesTheSessionBeforeIt(t *testing.T) {
+	w, _, _ := workspace(t)
+	cid, err := w.NewConsole(context.Background(), "c1", engine.Path{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := w.Console("c1", cid)
+	_, err = k.Run(context.Background(), "set role b; select 1; begin; drop t; insert into u values (1); set x; commit", "", limits)
+	var asked *ConfirmationRequired
+	if !errors.As(err, &asked) {
+		t.Fatalf("no confirmation asked: %v", err)
+	}
+	var texts []string
+	for _, st := range asked.Statements {
+		texts = append(texts, st.Text)
+	}
+	if !slices.Equal(texts, []string{"set role b", "begin", "drop t"}) || !slices.Equal(asked.Indexes, []int{1, 3, 4}) ||
+		asked.Total != 7 {
+		t.Fatalf("shown %q at %v of %d", texts, asked.Indexes, asked.Total)
+	}
+	if asked.Statements[0].Effect != engine.EffectSession || asked.Statements[1].Effect != engine.EffectTransaction ||
+		asked.Statements[2].Effect != engine.EffectDestructive {
+		t.Fatalf("effects: %+v", asked.Statements)
+	}
+	// A script that asks nothing runs, whatever changes the session in it.
+	if _, err := k.Run(context.Background(), "set role b; select 1", "", limits); err != nil {
+		t.Fatalf("a script that asks nothing: %v", err)
+	}
+}

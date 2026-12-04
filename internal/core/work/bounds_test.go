@@ -145,9 +145,11 @@ func TestConnectionTestsAreBounded(t *testing.T) {
 }
 
 // An open racing a close: the connection is closed (or edited, or deleted)
-// while its sign-in is under way. What the sign-in opened is closed at once,
-// never kept where nothing would close it, and the open answers that the
-// connection is gone.
+// while its sign-in is under way. The sign-in is told to stop; if it opened a
+// session all the same (here the stub's held sign-in is let go at the same
+// moment, and either may come first), that session is closed at once, never
+// kept where nothing would close it. The open answers that the connection is
+// not open.
 func TestAnOpenRacingACloseLeavesNothingOpen(t *testing.T) {
 	w, d, _ := workspace(t)
 	release := d.HoldOpens()
@@ -160,11 +162,12 @@ func TestAnOpenRacingACloseLeavesNothingOpen(t *testing.T) {
 	waitFor(t, "the held sign-in", func() bool { return d.HeldOpens() == 1 })
 	w.CloseConnection("c1")
 	release()
-	if err := <-opened; !errors.Is(err, ErrUnknownConnection) {
+	if err := <-opened; !errors.Is(err, ErrNotOpen) {
 		t.Fatalf("the open that raced the close: %v", err)
 	}
-	if n := d.OpenSessions(); n != 0 || len(d.Sessions()) != 1 {
-		t.Fatalf("%d engine sessions open of %d", n, len(d.Sessions()))
+	made := len(d.Sessions())
+	if n := d.OpenSessions(); n != 0 || made > 1 {
+		t.Fatalf("%d engine sessions open of %d", n, made)
 	}
 	w.mu.Lock()
 	n := len(w.conns)
@@ -173,21 +176,23 @@ func TestAnOpenRacingACloseLeavesNothingOpen(t *testing.T) {
 		t.Fatalf("%d entries left; open %v", n, w.IsOpen("c1"))
 	}
 	// The connection opens again afterwards, with a sign-in of its own.
-	if _, _, err := w.Session(context.Background(), "c1"); err != nil || len(d.Sessions()) != 2 {
+	if _, _, err := w.Session(context.Background(), "c1"); err != nil || len(d.Sessions()) != made+1 {
 		t.Fatalf("opening again: %v, %d sign-ins", err, len(d.Sessions()))
 	}
 }
 
 // A console open racing a close of its connection, and one racing the end of
 // the workspace: the engine console comes into being after the close, and the
-// core must close it itself.
+// core must close it itself. (The stub's held console opening does not honour
+// its context, as a driver might not: the close is told to stop it, and closes
+// the session only once the opening has returned.)
 func TestAConsoleOpenRacingACloseLeavesNothingOpen(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		close func(w *Workspace)
 		want  error
 	}{
-		{"the connection closed", func(w *Workspace) { w.CloseConnection("c1") }, ErrUnknownConnection},
+		{"the connection closed", func(w *Workspace) { w.CloseConnection("c1") }, ErrNotOpen},
 		{"the workspace closed", func(w *Workspace) { _ = w.Close() }, ErrEnded},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -203,17 +208,25 @@ func TestAConsoleOpenRacingACloseLeavesNothingOpen(t *testing.T) {
 				opened <- err
 			}()
 			waitFor(t, "the held console", func() bool { return d.HeldConsoles() == 1 })
-			c.close(w)
+			closed := make(chan struct{})
+			go func() {
+				defer close(closed)
+				c.close(w)
+			}()
+			waitFor(t, "the close to begin", func() bool {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				return len(w.conns) == 0
+			})
+			if d.OpenSessions() != 1 {
+				t.Fatal("the session was closed while a console was being opened on it")
+			}
 			release()
+			<-closed
 			if err := <-opened; !errors.Is(err, c.want) {
 				t.Fatalf("the console open that raced: %v", err)
 			}
-			if n := d.OpenConsoles(); n != 0 {
-				t.Fatalf("%d engine consoles left open", n)
-			}
-			if n := d.OpenSessions(); n != 0 {
-				t.Fatalf("%d engine sessions left open", n)
-			}
+			waitFor(t, "everything closed", func() bool { return d.OpenConsoles() == 0 && d.OpenSessions() == 0 })
 		})
 	}
 }

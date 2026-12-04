@@ -216,6 +216,9 @@ type engineCase struct {
 	drop   string
 	sleep  string
 	table  string
+	// sleepView makes the view "sleepy", whose every read sleeps 20 seconds
+	// on the server.
+	sleepView string
 }
 
 func engines(env map[string]string) []engineCase {
@@ -225,18 +228,20 @@ func engines(env map[string]string) []engineCase {
 			values: map[string]string{"via": "network", "host": env["PG_HOST"], "port": env["PG_PORT"],
 				"tls": "encrypt", "user": env["USER"], "database": "postgres"},
 			scope: []string{"cdmtest_app", "public"}, levels: 2,
-			drop:  "DROP DATABASE IF EXISTS cdmtest_app WITH (FORCE)",
-			sleep: "SELECT pg_sleep(30)",
-			table: "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL, note text)",
+			drop:      "DROP DATABASE IF EXISTS cdmtest_app WITH (FORCE)",
+			sleep:     "SELECT pg_sleep(30)",
+			table:     "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL, note text)",
+			sleepView: "CREATE VIEW sleepy AS SELECT 1 AS slept FROM pg_sleep(20)",
 		},
 		{
 			name: "MariaDB", driver: "mariadb",
 			values: map[string]string{"via": "network", "host": env["MARIADB_HOST"], "port": env["MARIADB_PORT"],
 				"tls": "encrypt", "user": env["USER"]},
 			scope: []string{"cdmtest_app"}, levels: 1,
-			drop:  "DROP DATABASE IF EXISTS cdmtest_app",
-			sleep: "SELECT SLEEP(30)",
-			table: "CREATE TABLE items (id integer PRIMARY KEY, name varchar(50) NOT NULL, note varchar(50) NULL)",
+			drop:      "DROP DATABASE IF EXISTS cdmtest_app",
+			sleep:     "SELECT SLEEP(30)",
+			table:     "CREATE TABLE items (id integer PRIMARY KEY, name varchar(50) NOT NULL, note varchar(50) NULL)",
+			sleepView: "CREATE VIEW sleepy AS SELECT SLEEP(20) AS slept",
 		},
 	}
 }
@@ -512,5 +517,128 @@ func engineFlow(t *testing.T, b *browser, env map[string]string, e engineCase) {
 		t.Fatalf("the transaction open at sign-out was kept: %s rows", got)
 	}
 	b.must("DELETE", check, nil, http.StatusNoContent, nil)
+
+	endingTheWorkStopsAReadUnderWay(t, b, env, e, saved.ID)
 	t.Logf("%s %s passed through the API", opened.Server.Product, opened.Server.Version)
+}
+
+// The bounds the run below holds the program to, when the engine stops a
+// statement when asked, as both lab engines do.
+const (
+	// endWithin bounds the answer to the sign-out, the edit or the close
+	// that ends the work a read runs on.
+	endWithin = time.Second
+	// goneWithin bounds how long after that answer the read's statement may
+	// still be in the server's list of running statements.
+	goneWithin = 2 * time.Second
+)
+
+// The sixth review's run: a read of a view that sleeps on the server, then the
+// work it runs on ends: the person signs out, or the connection is closed or
+// edited. The sign-out (the close, the edit) answers within endWithin; the
+// read answers what the page can understand (sign_in_required, not_open),
+// never 200 with rows; and its statement is gone from the server within
+// goneWithin of that answer.
+func endingTheWorkStopsAReadUnderWay(t *testing.T, b *browser, env map[string]string, e engineCase, id string) {
+	conn := "/api/v1/connections/" + id
+	setup := b.console(id, e.scope)
+	b.run(setup, e.sleepView)
+	b.must("DELETE", setup, nil, http.StatusNoContent, nil)
+	view := map[string]any{"path": e.scope, "kind": "view", "name": "sleepy"}
+	// sleeping reports whether a statement reading the view runs on the
+	// server.
+	sleeping := func() bool {
+		t.Helper()
+		var activity struct {
+			Activity []struct{ Statement string }
+		}
+		b.must("GET", conn+"/activity", nil, http.StatusOK, &activity)
+		for _, a := range activity.Activity {
+			if strings.Contains(a.Statement, "sleepy") {
+				return true
+			}
+		}
+		return false
+	}
+	ends := []struct {
+		name   string
+		end    func()
+		status int
+		code   string
+	}{
+		{"the sign-out", func() {
+			b.must("POST", "/api/v1/sign-out", nil, http.StatusNoContent, nil)
+		}, http.StatusUnauthorized, "sign_in_required"},
+		{"closing the connection", func() {
+			b.must("POST", conn+"/close", nil, http.StatusNoContent, nil)
+		}, http.StatusConflict, "not_open"},
+		{"an edit of the connection", func() {
+			var list []struct {
+				ID      string
+				Version uint64
+			}
+			b.must("GET", "/api/v1/connections", nil, http.StatusOK, &list)
+			body := map[string]any{"name": e.name + " lab", "driver": e.driver, "values": e.values,
+				"secrets": map[string]string{"password": env["PASSWORD"]}}
+			for _, c := range list {
+				if c.ID == id {
+					body["version"] = c.Version
+				}
+			}
+			b.must("PUT", conn, body, http.StatusOK, nil)
+		}, http.StatusConflict, "not_open"},
+	}
+	type answer struct {
+		status int
+		data   []byte
+	}
+	for _, end := range ends {
+		b.must("POST", conn+"/open", nil, http.StatusOK, nil)
+		done := make(chan answer, 1)
+		go func() {
+			status, data := b.call("POST", conn+"/read", map[string]any{"relation": view})
+			done <- answer{status, data}
+		}()
+		deadline := time.Now().Add(15 * time.Second)
+		for !sleeping() {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the read of the sleeping view never appeared in the activity list", end.name)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+
+		start := time.Now()
+		end.end()
+		took := time.Since(start)
+
+		var got answer
+		select {
+		case got = <-done:
+		case <-time.After(25 * time.Second):
+			t.Fatalf("%s: the read did not answer", end.name)
+		}
+		answered := time.Since(start)
+		var refused struct{ Error apiErr }
+		_ = json.Unmarshal(got.data, &refused)
+		if got.status != end.status || refused.Error.Code != end.code {
+			t.Fatalf("%s: the read under way answered %d: %s", end.name, got.status, got.data)
+		}
+
+		if end.code == "sign_in_required" {
+			b.must("POST", "/api/v1/sign-in", map[string]string{"password": labAdminPassword}, http.StatusNoContent, nil)
+		}
+		b.must("POST", conn+"/open", nil, http.StatusOK, nil)
+		for sleeping() {
+			if time.Since(start) > took+goneWithin {
+				t.Fatalf("%s: the read's statement still runs on the server %v after the answer", end.name, time.Since(start)-took)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		gone := time.Since(start)
+		t.Logf("%s: answered in %v; the read answered %d after %v; its statement was gone from the server within %v",
+			end.name, took.Round(time.Millisecond), got.status, answered.Round(time.Millisecond), gone.Round(time.Millisecond))
+		if took > endWithin {
+			t.Errorf("%s took %v", end.name, took)
+		}
+	}
 }

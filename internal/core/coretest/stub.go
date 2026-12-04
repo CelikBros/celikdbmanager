@@ -91,6 +91,62 @@ type State struct {
 	deaf chan struct{}
 	// afterClose counts the calls made on a console after it was closed.
 	afterClose int
+	// waiting counts the session calls waiting for their context to end
+	// (see Waiting); closedUnderCall counts the sessions closed while one
+	// was (see ClosedUnderCall).
+	waiting         int
+	closedUnderCall int
+	// opens counts the calls of Open.
+	opens int
+}
+
+// Opens counts the calls of Open, the failed ones included.
+func (s *State) Opens() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.opens
+}
+
+// Waiting counts the session calls that wait for their context to end: a
+// read of "wait" or "wait-rows", a listing of "wait", a description or count
+// of "wait", a console opened in "wait". Each runs until its context ends, as a statement that takes long
+// runs until the driver stops it; then "wait-rows" hands back rows all the
+// same, as a driver may hand back what it read before it was stopped, and the
+// others fail as stopped.
+func (s *State) Waiting() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.waiting
+}
+
+// ClosedUnderCall counts the sessions that were closed while a call of theirs
+// (see Waiting) was under way; the contract promises nothing of that.
+func (s *State) ClosedUnderCall() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closedUnderCall
+}
+
+// wait runs a call of the session until ctx ends (see Waiting).
+func (s *Session) wait(ctx context.Context) {
+	d := s.driver
+	s.mu.Lock()
+	s.busy++
+	s.mu.Unlock()
+	d.mu.Lock()
+	d.waiting++
+	d.mu.Unlock()
+	<-ctx.Done()
+	d.mu.Lock()
+	d.waiting--
+	d.mu.Unlock()
+	s.mu.Lock()
+	s.busy--
+	s.mu.Unlock()
+}
+
+func stopped() error {
+	return &engine.Error{Code: engine.CodeStopped, Message: "the statement was stopped", Position: -1}
 }
 
 // HoldCloses makes every Close of a session or a console wait until release
@@ -298,6 +354,7 @@ func (Driver) Texts() engine.Texts {
 func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
 	d.mu.Lock()
 	gate := d.gate
+	d.opens++
 	d.mu.Unlock()
 	if gate != nil {
 		d.mu.Lock()
@@ -338,6 +395,8 @@ type Session struct {
 	consoles []*Console
 	// LastRead is the last read request, so tests can see the limits set.
 	lastRead engine.ReadRequest
+	// busy counts the calls under way that wait for their context.
+	busy int
 }
 
 // Target returns what the session was opened with.
@@ -381,8 +440,11 @@ func notFound(what string) error {
 	return &engine.Error{Code: engine.CodeNotFound, Message: what + " does not exist", Position: -1}
 }
 
-func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
+func (s *Session) List(ctx context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
 	switch {
+	case len(parent) == 1 && parent[0] == "wait":
+		s.wait(ctx)
+		return nil, stopped()
 	case len(parent) == 1 && parent[0] == "undescribed":
 		return nil, undescribed()
 	case len(parent) == 1 && parent[0] == "crowd":
@@ -414,7 +476,11 @@ func (s *Session) List(_ context.Context, parent engine.Path, kinds ...engine.Ki
 	return nil, notFound("the container")
 }
 
-func (s *Session) Describe(_ context.Context, ref engine.Ref) (engine.Relation, error) {
+func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
+	if ref.Name == "wait" {
+		s.wait(ctx)
+		return engine.Relation{}, stopped()
+	}
 	if ref.Name == "crowd" {
 		return engine.Relation{Ref: ref, Columns: crowdColumns()}, nil
 	}
@@ -428,7 +494,7 @@ func (s *Session) Describe(_ context.Context, ref engine.Ref) (engine.Relation, 
 	}}, nil
 }
 
-func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, error) {
+func (s *Session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
 	s.mu.Lock()
 	s.lastRead = req
 	s.mu.Unlock()
@@ -437,6 +503,12 @@ func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, 
 		all  [][]engine.Value
 	)
 	switch req.Relation.Name {
+	case "wait":
+		s.wait(ctx)
+		return nil, stopped()
+	case "wait-rows":
+		s.wait(ctx)
+		fallthrough
 	case "t":
 		cols = []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}, {Name: "name", Type: "text", Class: engine.ClassText, Nullable: true}}
 		all = [][]engine.Value{
@@ -468,14 +540,22 @@ func (s *Session) Read(_ context.Context, req engine.ReadRequest) (engine.Rows, 
 	return newRows(cols, all, req.Limits.MaxRows), nil
 }
 
-func (s *Session) Count(_ context.Context, req engine.CountRequest) (engine.Count, error) {
+func (s *Session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	if req.Relation.Name == "wait" {
+		s.wait(ctx)
+		return engine.Count{}, stopped()
+	}
 	if req.Relation.Name != "t" {
 		return engine.Count{}, notFound("the table")
 	}
 	return engine.Count{Rows: 3, Estimated: req.Estimate && len(req.Filter) == 0}, nil
 }
 
-func (s *Session) Console(_ context.Context, _ engine.Path) (engine.Console, error) {
+func (s *Session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
+	if len(scope) == 1 && scope[0] == "wait" {
+		s.wait(ctx)
+		return nil, stopped()
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -539,7 +619,13 @@ func (s *Session) Close() error {
 	s.driver.waitClose()
 	s.mu.Lock()
 	s.closed = true
+	busy := s.busy
 	s.mu.Unlock()
+	if busy > 0 {
+		s.driver.mu.Lock()
+		s.driver.closedUnderCall++
+		s.driver.mu.Unlock()
+	}
 	// The session's own connections go with it; this is the driver's own
 	// doing, not a call the core makes on a closed console.
 	for _, c := range s.Consoles() {

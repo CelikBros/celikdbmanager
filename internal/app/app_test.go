@@ -2,7 +2,6 @@ package app
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -43,7 +42,7 @@ func TestOnlyALoopbackAddressIsListenedOn(t *testing.T) {
 			t.Errorf("not one plain sentence: %v", err)
 		}
 	}
-	if _, err := New(Config{Listen: "0.0.0.0:0", Data: t.TempDir()}); err == nil {
+	if _, err := newApp(t, Config{Listen: "0.0.0.0:0", Data: t.TempDir()}); err == nil {
 		t.Fatal("the program started on every address")
 	}
 }
@@ -53,22 +52,14 @@ func start(t *testing.T, log *lockedLog) (*App, string) {
 	t.Helper()
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(t.TempDir(), "data")
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheap})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx) }()
+	s := serveApp(t, a)
 	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("serve: %v", err)
-			}
-		case <-time.After(20 * time.Second):
-			t.Error("the program did not stop")
+		if err := s.stop(t); err != nil {
+			t.Errorf("serve: %v", err)
 		}
 	})
 	return a, strings.TrimSuffix(a.URL(), "/")
@@ -155,7 +146,7 @@ func TestAStoreSetUpMakesNoSetupCode(t *testing.T) {
 	if _, err := store.SetUp("a long enough password"); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,43 +159,34 @@ func TestAStoreSetUpMakesNoSetupCode(t *testing.T) {
 // serve runs a until the test ends.
 func serve(t *testing.T, a *App) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		<-done
-	})
+	serveApp(t, a)
 }
 
 func TestTwoProgramsDoNotShareADataDirectory(t *testing.T) {
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
+	first, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- first.Serve(ctx) }()
+	firstServed := serveApp(t, first)
 
-	_, err = New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
+	_, err = newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err == nil || !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), dir) {
 		t.Fatalf("a second program on the same data directory: %v", err)
 	}
 	// Another directory is no matter.
-	other, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "other"), RequestLog: io.Discard, KDF: &cheap})
+	other, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "other"), RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
 	serve(t, other)
 
 	// Once the first has stopped, the directory is free.
-	cancel()
-	if err := <-done; err != nil {
+	if err := firstServed.stop(t); err != nil {
 		t.Fatal(err)
 	}
-	third, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
+	third, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatalf("the directory was not let go: %v", err)
 	}
@@ -238,6 +220,11 @@ func TestAKilledProgramLetsItsDataDirectoryGo(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	// Whatever the outcome, the other program does not outlive the test.
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
 	line, _ := bufio.NewReader(out).ReadString('\n')
 	if strings.TrimSpace(line) != "holding" {
 		_ = cmd.Process.Kill()
@@ -298,7 +285,7 @@ func TestAListenerOffLoopbackIsRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { listenTCP = real })
 	dir := filepath.Join(t.TempDir(), "data")
-	_, err := New(Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
+	_, err := newApp(t, Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
 	if hasIPv6Loopback() && (err == nil || !strings.Contains(err.Error(), "192.0.2.10")) {
 		t.Fatalf("a listener off loopback: %v", err)
 	}
@@ -309,7 +296,7 @@ func TestAListenerOffLoopbackIsRefused(t *testing.T) {
 	}
 	// The refusal let the data directory go.
 	listenTCP = real
-	a, err := New(Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
+	a, err := newApp(t, Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}

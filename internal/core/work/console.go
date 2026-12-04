@@ -200,6 +200,12 @@ func (k *Console) end(ran bool) {
 // and the place it was opened in, so that a confirmation window shows what the
 // statements would run on, never what a page remembers of it.
 type ConfirmationRequired struct {
+	// Statements are those that ask (see asks), and with them every
+	// statement before the last of those that changes the session or a
+	// transaction (see changesSession), in the script's order: what they
+	// do bears on where and how the statements that ask would run (a
+	// statement that changes the current database, the search path, the
+	// role). Each says its effect, so that the two can be told apart.
 	Statements []engine.Statement
 	// Indexes holds, for each of Statements, its place in the script,
 	// counted from 1; Total is how many statements the script holds.
@@ -217,6 +223,14 @@ func (*ConfirmationRequired) Error() string { return "the script needs confirmat
 func asks(e engine.Effect) bool {
 	return e != engine.EffectRead && e != engine.EffectWrite && e != engine.EffectStructure &&
 		e != engine.EffectTransaction && e != engine.EffectSession
+}
+
+// changesSession reports whether a statement of this effect changes the
+// session (its current database or schema, its role, a setting) or begins or
+// ends a transaction. Such statements need no confirmation themselves, but a
+// confirmation shows those that stand before a statement it asks about.
+func changesSession(e engine.Effect) bool {
+	return e == engine.EffectSession || e == engine.EffectTransaction
 }
 
 // token signs the script for this console's next run. It is an HMAC-SHA256,
@@ -328,16 +342,24 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 	k.mu.Lock()
 	runs := k.runs
 	k.mu.Unlock()
-	var needs []engine.Statement
-	var indexes []int
+	last := 0 // the place of the last statement that asks, counted from 1
 	for i, st := range statements {
 		if asks(st.Effect) {
-			needs = append(needs, st)
-			indexes = append(indexes, i+1)
+			last = i + 1
 		}
 	}
-	if len(needs) > 0 && !k.confirmed(script, confirmation, runs) {
-		return nil, &ConfirmationRequired{Statements: needs, Indexes: indexes, Total: len(statements),
+	if last > 0 && !k.confirmed(script, confirmation, runs) {
+		var shown []engine.Statement
+		var indexes []int
+		for i, st := range statements[:last] {
+			if asks(st.Effect) || changesSession(st.Effect) {
+				shown = append(shown, st)
+				indexes = append(indexes, i+1)
+			}
+		}
+		// Every statement's text was counted against the budget above, so
+		// the answer, which repeats some of them, stays within it.
+		return nil, &ConfirmationRequired{Statements: shown, Indexes: indexes, Total: len(statements),
 			Token: k.token(script, runs), About: k.about, Path: k.Path()}
 	}
 

@@ -4,7 +4,6 @@ package app
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -152,7 +151,7 @@ func TestARequestLongerThanTheServersTimeoutsIsNotCut(t *testing.T) {
 	oldHeader, oldIdle := headerTimeout, idleTimeout
 	headerTimeout, idleTimeout = 200*time.Millisecond, 200*time.Millisecond
 	t.Cleanup(func() { headerTimeout, idleTimeout = oldHeader, oldIdle })
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: t.TempDir() + "/data", RequestLog: io.Discard, KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: t.TempDir() + "/data", RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,13 +325,11 @@ func (l *slowLog) count() int {
 // before Serve returns, and nothing is written after.
 func TestStoppingTheProgramWritesTheQueuedRequestLines(t *testing.T) {
 	out := &slowLog{}
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), RequestLog: out, KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), RequestLog: out, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx) }()
+	s := serveApp(t, a)
 	base := strings.TrimSuffix(a.URL(), "/")
 	start := time.Now()
 	for range 5 {
@@ -346,8 +343,7 @@ func TestStoppingTheProgramWritesTheQueuedRequestLines(t *testing.T) {
 	if took := time.Since(start); took > 400*time.Millisecond {
 		t.Fatalf("5 requests took %v: they waited for the log", took)
 	}
-	cancel()
-	if err := <-done; err != nil {
+	if err := s.stop(t); err != nil {
 		t.Fatal(err)
 	}
 	if n := out.count(); n != 5 {

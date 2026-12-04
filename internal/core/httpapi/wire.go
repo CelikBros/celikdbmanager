@@ -139,8 +139,10 @@ type confirmationBody struct {
 	Confirmation    string             `json:"confirmation"`
 }
 
-// confirmStatement is one statement a confirmation asks about, with its place
-// in the script, counted from 1.
+// confirmStatement is one statement a confirmation shows, with its place in
+// the script, counted from 1: one it asks about, or one before the last of
+// those that changes the session or a transaction (its effect is "session" or
+// "transaction"; see work.ConfirmationRequired).
 type confirmStatement struct {
 	statementJSON
 	Index int `json:"index"`

@@ -4,7 +4,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // readSetupCode reads the setup code file of a data directory.
@@ -50,17 +48,8 @@ func setUpOver(t *testing.T, a *App, code string) int {
 // runUntil serves a until stop is called.
 func runUntil(t *testing.T, a *App) (stop func()) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Serve(ctx) }()
-	return func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			t.Fatal("the program did not stop")
-		}
-	}
+	s := serveApp(t, a)
+	return func() { _ = s.stop(t) }
 }
 
 func TestTheSetupCodeIsKeptInAFileUntilSetup(t *testing.T) {
@@ -68,7 +57,7 @@ func TestTheSetupCodeIsKeptInAFileUntilSetup(t *testing.T) {
 	log := &lockedLog{}
 	start := func() *App {
 		t.Helper()
-		a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheapKDF})
+		a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheapKDF})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +123,7 @@ func TestASetupCodeFileThatIsNotAFileIsRefused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, setupCodeFile), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF}); err == nil {
+	if _, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF}); err == nil {
 		t.Fatal("a directory in the setup code file's place was taken")
 	}
 	// Anything else in the directory names the setup code file among the
@@ -145,7 +134,7 @@ func TestASetupCodeFileThatIsNotAFileIsRefused(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF})
+	_, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF})
 	if err == nil || !strings.Contains(err.Error(), setupCodeFile) {
 		t.Fatalf("a foreign file: %v", err)
 	}

@@ -20,7 +20,7 @@ func TestTheHeldDataDirectoryCannotBeMoved(t *testing.T) {
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}

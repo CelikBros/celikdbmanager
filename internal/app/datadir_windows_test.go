@@ -104,7 +104,7 @@ func TestTheDataDirectoryIsClosedToOtherAccounts(t *testing.T) {
 
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(parent, "data")
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func grantEverybody(t *testing.T, path string) {
 // files under the directory's protection.
 func TestTheProgramsOwnFilesAreClosedAtEveryStart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
+	first, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}

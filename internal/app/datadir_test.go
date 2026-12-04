@@ -18,7 +18,7 @@ var cheapKDF = standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 // ends.
 func startOn(t *testing.T, dir string) (*App, error) {
 	t.Helper()
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
+	a, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err == nil {
 		serve(t, a)
 	}
@@ -116,7 +116,7 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 	// One that holds the program's own files, a temporary file a stopped
 	// program left among them: the leftover is removed.
 	own := filepath.Join(t.TempDir(), "own")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: own, RequestLog: io.Discard, KDF: &cheapKDF})
+	first, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: own, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,12 +144,20 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 	}
 }
 
-// stopNow stops a program started with New but not served yet.
+// stopNow stops a program started with newApp but not served yet.
 func stopNow(t *testing.T, a *App) {
 	t.Helper()
-	closeAll(a.listeners)
-	a.api.Close()
-	_ = a.lock.Close()
+	if v, ok := programs.Load(a); ok {
+		p := v.(*program)
+		p.mu.Lock()
+		done := p.stopped
+		p.stopped = true
+		p.mu.Unlock()
+		if done {
+			return
+		}
+	}
+	closeUnserved(a)
 }
 
 // A data directory reached through a link: the link is resolved once, and the

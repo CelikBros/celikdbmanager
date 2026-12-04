@@ -32,10 +32,18 @@ import (
 //
 // Both were tried on this system with the directory, its parent and the one
 // above that. So the path, once the handle's own final path has been found
-// equal to it, names the held directory for as long as the program runs, and
-// no rule is needed on the directories above, as Unix needs (see
-// datadir_unix.go). The owner check, the reparse-point check and the change of
-// the access list with its read-back are made on the handle itself.
+// equal to it, names the held directory for as long as the program runs. The
+// owner check, the reparse-point check and the change of the access list with
+// its read-back are made on the handle itself.
+//
+// That holds only while the program runs. No rule is made on the directories
+// above, as Unix makes one (see datadir_unix.go), so a data directory whose
+// parent another account may change is accepted. While the program is
+// stopped, such an account can move the data directory away and put it back
+// later: the program then finds an older store again, or none, and setup opens
+// again. It cannot read the directory (its access list lets in only the
+// person and SYSTEM, see dataDirOwners), and a directory it makes in the data directory's place is its own,
+// which the owner check refuses at the next start. This is a known limit.
 //
 // A directory put in the data directory's place before the handle is opened
 // is the directory the program opens: if another account made it, it belongs

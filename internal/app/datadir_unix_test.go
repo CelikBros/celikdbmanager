@@ -58,7 +58,7 @@ func checkClosed(t *testing.T, dir string) {
 
 func TestTheProgramsOwnFilesAreClosedAtEveryStart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
+	first, err := newApp(t, Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
