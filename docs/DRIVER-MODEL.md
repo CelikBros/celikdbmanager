@@ -322,19 +322,49 @@ engines) is *planned*.
   fails when a kind is in neither of the driver's two tables of forms. More than a third of
   the kinds are unknown on purpose.
 - The sixth independent review (4 December 2026) found no statement that the check reads
-  otherwise than the server. It found one high defect elsewhere, which is **not closed
-  yet**: the PostgreSQL driver's own questions (listing, describing, reading, opening a
-  console) name the catalogue's functions and tables without their schema, so whoever sets
-  a database's or a role's default search path can put a function of their own in front,
-  and it then runs with the rights of whoever opens that database in the tool. Also not
-  closed yet: `SET` of a setting whose name is written `U&"…"` skips the list of settings
-  that ask; `CREATE POLICY`, switching row level security or triggers off, `OWNER TO` and
-  `SECURITY DEFINER` change who may see or do what and do not ask; on MariaDB `SET
-  sql_select_limit = 0` makes the driver's own questions come back empty, so an open
-  transaction is not seen; several privileged session settings of MariaDB are not on its
-  list; after a console's connection is lost it still says a transaction is open; in a
-  PostgreSQL database of encoding `SQL_ASCII` an error's position counts wrongly and
-  `Console.Place` can fail on a name. The sixth fix round is under way.
+  otherwise than the server. It found one high defect elsewhere: the PostgreSQL driver's
+  own questions (listing, describing, reading, opening a console) named the catalogue's
+  functions and tables without their schema, so whoever set a database's or a role's
+  default search path could put a function of their own in front, and it ran with the
+  rights of whoever opened that database in the tool. Its fix round is in: the connections
+  that ask the driver's own questions start with the search path fixed to `pg_catalog`,
+  and every text the driver sends on a console's connection, where the search path is the
+  person's, names each function, type and operator with `pg_catalog` (`owntexts.go`). A
+  test shadows every name the driver's texts use with a trap (some 1,100 functions,
+  operators, tables and types) under each way of setting a default search path, makes one
+  pass through everything a session and a console do, and nothing of the traps runs. Known
+  and left: a filter of the grid compares with the catalogue's own operators, so a column
+  of an extension's type (`citext` and the like) is compared as its text or the server
+  refuses the filter; a type's own output function and a view's functions run as whoever
+  reads them, as in any client.
+- What the person sets in a console does not change the answers to the driver's own
+  questions on that connection (whether a transaction is open, the row count, the
+  warnings, the place). MariaDB / MySQL: each question carries its own `LIMIT`, asks its
+  values unconverted, and on MariaDB runs without the person's statement time limit; the
+  sixth review found `SET sql_select_limit = 0` making an open transaction invisible. A
+  test sets some forty settings on MariaDB and twenty on PostgreSQL and asks again.
+- Statements that change who may see or change rows, or whose rights a definition runs
+  with, ask, as every `GRANT` does. PostgreSQL: `CREATE` and `ALTER POLICY`; row level
+  security, triggers and rules switched on or off; every `OWNER TO`; `CREATE SCHEMA …
+  AUTHORIZATION`; `SECURITY DEFINER`; a view's `security_barrier` and `security_invoker`.
+  MariaDB: an explicit `DEFINER =` in any `CREATE` or `ALTER`. The check asks more than
+  needed here: any `ALTER TABLE` that holds the word `ENABLE`, `DISABLE` or `FORCE` asks.
+- A session setting that only a privileged user may change, or that switches off a check
+  the server otherwise makes, asks (PostgreSQL: 50 names; MariaDB: 23, with
+  `foreign_key_checks`, `unique_checks` and `check_constraint_checks`). A test asks the
+  lab's servers which settings are privileged and fails when one is missing from the
+  list. `SET` of a name written `U&"…"` asks.
+- A console whose connection is lost, by any path, says so: it holds no transaction, and
+  every later call answers "connection lost". Asking for the place of a console whose
+  server does not answer costs the console its connection after about ten seconds, and
+  with it an open transaction, as a statement's time limit does.
+- PostgreSQL in a database of encoding `SQL_ASCII`: an error's position counts bytes, as
+  the server does there, and `Console.Place` shows a name that is not UTF-8 with a mark
+  instead of failing. While the console's `client_encoding` is not UTF8 an error carries
+  no position. `Console.Place` also answers "not now" inside a transaction while the
+  person's own `statement_timeout` is shorter than the question's bound (the server could
+  cut the question and fail the transaction), and when the search path holds more than
+  100 names.
 - Known and left: a built-in function that reads a file of the server (`pg_read_file`,
   `pg_ls_dir`, `LOAD_FILE` and their relatives) is classed as a read; the server lets only
   a user with that right call it. After the person's own `SET` of `extra_float_digits`,
