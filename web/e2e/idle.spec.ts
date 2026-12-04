@@ -42,6 +42,19 @@ test('an unattended window signs itself out at the limit and says why', { timeou
   await visible(page.getByTestId('idle-warning'), 16 * 60_000);
   const warnedAt = Date.now();
   await shot(page, '60-idle-warning');
+  // The live sentence stays still; the clock beside it is outside every live region.
+  const live = page.getByTestId('idle-warning').locator('[role="status"]');
+  const said = await live.textContent();
+  const clock = await page.getByTestId('idle-left').textContent();
+  assert.doesNotMatch(said ?? '', /\d/, 'the live sentence holds no clock');
+  assert.equal(
+    await page.getByTestId('idle-left').evaluate((el) => el.closest('[role="status"], [role="alert"], [aria-live]') === null),
+    true,
+    'the clock is in no live region',
+  );
+  await page.waitForTimeout(2_500);
+  assert.equal(await live.textContent(), said, 'the live sentence did not change');
+  assert.notEqual(await page.getByTestId('idle-left').textContent(), clock, 'the clock moved');
   // …then the sign-in screen with its reason.
   await visible(page.getByTestId('ended-idle'), 5 * 60_000);
   const endedAt = Date.now();

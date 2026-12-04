@@ -15,13 +15,22 @@
 // being written is a different thing: editing it while the window is open
 // changes nothing that is sent.
 //
+// The window names what the statements would run on as the program says it
+// in the same answer (target: the saved connection as the console's open work
+// was opened with it, the place the console was opened in, and where a
+// statement would run now when the server could say it), and each
+// statement's number among the script's statements. A confirmed run can be
+// answered with a new question (the place changed between the question and
+// the confirmation; nothing ran): the window shows the new answer and says
+// so, and only a new press confirms it. Nothing loops by itself.
+//
 // When the console ends behind an open window (its 10 minutes without use,
-// found by a status reading or by the confirmed run itself), the window
-// closes and the screen says that the SQL window was closed and nothing ran,
-// and whether an open transaction was rolled back with it. A confirmed script
-// is never sent again in a new console: its token belonged to the old one,
-// and a transaction it was meant for is gone. Confirm never does nothing
-// without saying why.
+// its connection closed, edited or deleted; found by a status reading or by
+// the run itself), the window closes and the screen says that the SQL tab's
+// session was closed and nothing ran, and whether an open transaction was
+// rolled back with it. Nothing is sent again by itself, confirmed or not: a
+// new console is opened only when the person presses Run again. Confirm
+// never does nothing without saying why.
 //
 // A script whose request would pass the program's 1 MiB limit on a request's
 // size (internal/core/httpapi, maxBody) is not sent: the screen says to split
@@ -30,7 +39,7 @@
 import { ApiError, connectionPath, consolePath, type Client } from './api.ts';
 import { hasMarked } from './marks.ts';
 import { runScript } from './run.ts';
-import type { ConsoleStatus, RunAnswer, Statement } from './wire.ts';
+import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.ts';
 
 /**
  * cancelled: the person cancelled the window. closed: the SQL window was closed
@@ -56,6 +65,16 @@ export interface Confirmation {
   token: string;
   /** The script holds characters shown as marks (lib/marks.ts). */
   marked: boolean;
+  /** How many statements the script holds, as the program counted them; null when not said. */
+  total: number | null;
+  /** What the statements would run on, as the program said; null when not said. */
+  target: ConfirmTarget | null;
+  /**
+   * The program asked again when the person had confirmed: where the
+   * statements would run changed between the question and the confirmation,
+   * and nothing ran. The window says so; only a new press confirms.
+   */
+  again: boolean;
 }
 
 export interface ConsoleView {
@@ -170,7 +189,7 @@ export class ConsoleSession {
     return made.console;
   }
 
-  private async go(script: string, scope: string[], token: string, retried = false): Promise<void> {
+  private async go(script: string, scope: string[], token: string): Promise<void> {
     const controller = new AbortController();
     this.abort = controller;
     try {
@@ -182,7 +201,7 @@ export class ConsoleSession {
         this.set({
           running: false,
           startedAt: null,
-          confirm: { script: out.script, statements: out.statements, token: out.token, marked: hasMarked(out.script) },
+          confirm: { script: out.script, statements: out.statements, token: out.token, marked: hasMarked(out.script), total: out.total, target: out.target, again: token !== '' },
           confirmBusy: false,
         });
         return;
@@ -203,14 +222,12 @@ export class ConsoleSession {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found' && this.id !== null) {
         // The console was closed on the program's side before this run
-        // began, so nothing of the script ran. A script not yet confirmed
-        // runs again in a new console, which asks again where it must, but
-        // only if no transaction was lost with the old one: otherwise its
-        // statements would run outside the transaction the person meant
-        // them for. A confirmed script is not sent again: its token
-        // belonged to the old console. Either way the screen says so.
+        // began (its time without use, or its connection closed, edited or
+        // deleted), so nothing of the script ran. Nothing is sent again by
+        // itself: a new console could sign in to the connection as it is
+        // now, and a transaction the script was meant for is gone. The
+        // screen says so; Run opens a new console when pressed again.
         const hadTx = this.lost();
-        if (!hadTx && !retried && token === '') return this.go(script, scope, '', true);
         this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: hadTx ? 'closed_tx' : 'closed' });
         return;
       }
@@ -252,6 +269,18 @@ export class ConsoleSession {
     }
     this.set({ confirm: null, running: true, startedAt: this.now(), error: null });
     void this.go(c.script, scope, c.token);
+  }
+
+  /**
+   * The connection was closed or changed elsewhere: its consoles went with
+   * it. An open window closes, and the screen says what was lost; the next
+   * run opens a new console, after the workspace has opened the connection
+   * again.
+   */
+  connectionClosed(): void {
+    this.abort?.abort();
+    this.lost();
+    if (this.view.running) this.set({ running: false, startedAt: null, stopping: false });
   }
 
   cancelConfirm(): void {

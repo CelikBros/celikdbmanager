@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApiError, Client, connectionPath, consolePath, NO_ANSWER, PAGE_KEY_STORAGE, type Env } from './api.ts';
-import { changesStructure, runScript } from './run.ts';
+import { ApiError, Client, confirmTarget, connectionPath, consolePath, NO_ANSWER, PAGE_KEY_STORAGE, type Env } from './api.ts';
+import { changesStructure, confirmGroups, runScript } from './run.ts';
 import type { RunAnswer } from './wire.ts';
 
 interface Seen {
@@ -179,4 +179,98 @@ test('no request follows a redirect: each one fails instead of going to another 
   await c.del('/api/v1/connections/a');
   assert.equal(seen.length, 4);
   for (const s of seen) assert.equal(s.init.redirect, 'error', `${s.init.method} ${s.url}`);
+});
+
+test('a confirmation answer carries each statement’s number, the total and what the statements run on', async () => {
+  const connection = { id: 'c1', name: 'main', version: 2, driver: 'stub', values: { host: 'db' }, secrets_set: ['password'] };
+  const place = { path: ['app', 'b'], search: ['pg_catalog', 'b'], user: 'u' };
+  const { env } = fakeEnv(() =>
+    json(409, {
+      error: { code: 'confirmation_required', message: '', state: '', position: -1 },
+      statements: [{ text: 'DELETE FROM t', offset: 9, effect: 'destructive', index: 2 }],
+      statements_total: 2,
+      target: { connection, opened_path: ['app', 'public'], place },
+      confirmation: 'tok',
+    }),
+  );
+  const out = await runScript(new Client(env), 'c1', 'k1', 'SELECT 1; DELETE FROM t');
+  assert.equal(out.kind, 'confirm');
+  if (out.kind !== 'confirm') return;
+  assert.equal(out.statements[0]!.index, 2);
+  assert.equal(out.total, 2);
+  assert.deepEqual(out.target, { connection, openedPath: ['app', 'public'], place, placeUnknown: null });
+  // An answer without them (an older program) says nothing rather than guessing.
+  const { env: old } = fakeEnv(() => json(409, { error: { code: 'confirmation_required', message: '' }, statements: [], confirmation: 't' }));
+  const before = await runScript(new Client(old), 'c1', 'k1', 'DELETE FROM t');
+  assert.equal(before.kind === 'confirm' && before.total, null);
+  assert.equal(before.kind === 'confirm' && before.target, null);
+});
+
+test('the place of a confirmation: known, not known and why, and an incomplete one never taken as a place', () => {
+  const connection = { id: 'c1', name: 'main', version: 2, driver: 'stub', values: {}, secrets_set: [] };
+  assert.deepEqual(confirmTarget({ connection, opened_path: [], place_unknown: 'not_now' }), { connection, openedPath: [], place: null, placeUnknown: 'not_now' });
+  assert.deepEqual(confirmTarget({ connection, opened_path: ['d'], place_unknown: 'error' })?.placeUnknown, 'error');
+  assert.equal(confirmTarget({ connection, opened_path: ['d'], place_unknown: 'later' })?.placeUnknown, 'other', 'a reason the page does not know is still said as not known');
+  // A place without its user is not taken as a place.
+  const partial = confirmTarget({ connection, opened_path: ['d'], place: { path: ['d'], search: [] } });
+  assert.equal(partial?.place, null);
+  assert.equal(partial?.placeUnknown, 'other');
+  assert.equal(confirmTarget({ connection, opened_path: ['d'], place: { path: ['d'], search: [1], user: 'u' } })?.place, null, 'names are texts');
+  // An empty path is a place (no default database), not a missing one.
+  assert.deepEqual(confirmTarget({ connection, opened_path: [], place: { path: [], search: [], user: 'u@h' } })?.place, { path: [], search: [], user: 'u@h' });
+  // Without the opened path the answer is not a target the window can name.
+  assert.equal(confirmTarget({ connection }), null);
+  assert.equal(confirmTarget({ connection, opened_path: [1] as unknown as string[] }), null);
+  assert.equal(confirmTarget(undefined), null);
+});
+
+test('the confirmation’s session statements are a group of their own, before the statements that ask, none left out', async () => {
+  const { env } = fakeEnv(() =>
+    json(409, {
+      error: { code: 'confirmation_required', message: '' },
+      statements: [
+        { text: 'set search_path to b', offset: 0, effect: 'session', index: 1 },
+        { text: 'begin', offset: 22, effect: 'transaction', index: 2 },
+        { text: 'drop table t', offset: 29, effect: 'destructive', index: 3 },
+        { text: 'set role r', offset: 43, effect: 'session', index: 4 },
+        { text: 'frob', offset: 55, effect: 'unknown', index: 5 },
+      ],
+      statements_total: 6,
+      confirmation: 'tok',
+    }),
+  );
+  const out = await runScript(new Client(env), 'c1', 'k1', 'set search_path to b; begin; drop table t; set role r; frob; select 1');
+  assert.equal(out.kind, 'confirm');
+  if (out.kind !== 'confirm') return;
+  const groups = confirmGroups(out.statements);
+  assert.deepEqual(groups.before.map((s) => s.index), [1, 2, 4], 'every session and transaction statement, in script order');
+  assert.deepEqual(groups.asked.map((s) => s.index), [3, 5], 'only the statements that ask');
+  assert.equal(groups.before.length + groups.asked.length, out.statements.length, 'none left out');
+  assert.ok(groups.before.every((s) => s.effect === 'session' || s.effect === 'transaction'));
+});
+
+test('a 401 that answers a call sent under an earlier sign-in ends nothing of the present one', async () => {
+  let releaseRead: (r: Response) => void = () => undefined;
+  const { env, store } = fakeEnv((url) => {
+    if (url.endsWith('/sign-in')) return new Response(null, { status: 204, headers: { 'X-CDM-Key': 'new' } });
+    if (url.endsWith('/read')) return new Promise<Response>((resolve) => (releaseRead = resolve));
+    return json(401, { error: { code: 'sign_in_required', message: '' } });
+  });
+  store.set(PAGE_KEY_STORAGE, 'old');
+  const c = new Client(env);
+  let ended = 0;
+  c.onSignInEnded(() => ended++);
+  // A read under way under the old sign-in; the page signs in again meanwhile.
+  const read = c.post('/api/v1/connections/a/read').catch((e: unknown) => e);
+  await c.post('/api/v1/sign-in', { password: 'p' });
+  // The new sign-in cut the old one's read: it answers 401, late.
+  releaseRead(json(401, { error: { code: 'sign_in_required', message: '' } }));
+  const err = await read;
+  assert.ok(err instanceof ApiError && err.status === 401, 'the late call still fails');
+  assert.equal(ended, 0, 'the present sign-in is not ended');
+  assert.equal(store.get(PAGE_KEY_STORAGE), 'new', 'its key is kept');
+  // A 401 to a call of the present sign-in still ends it.
+  await c.get('/api/v1/connections').catch(() => undefined);
+  assert.equal(ended, 1);
+  assert.equal(store.get(PAGE_KEY_STORAGE), undefined);
 });

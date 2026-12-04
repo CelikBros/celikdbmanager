@@ -240,17 +240,35 @@ export function pgAs(f: Fixture, sql: string): void {
   psql(`SET client_encoding = 'UTF8';\n\\c ${f.name}\nSET client_encoding = 'UTF8';\nSET ROLE ${f.name};\n${sql}\n`);
 }
 
+/**
+ * A second user on both engines, with the fixture's password, allowed into the
+ * fixture's databases: "{fixture}_b". Dropped with the fixture.
+ */
+export function makeSecondUser(f: Fixture): string {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
+  const b = `${f.name}_b`;
+  psql(`CREATE ROLE ${b} LOGIN PASSWORD '${f.password}';\nGRANT CONNECT ON DATABASE ${f.name} TO ${b};\n`);
+  mariadb(`CREATE USER '${b}'@'%' IDENTIFIED BY '${f.password}';\nGRANT SELECT ON \`${f.name}\`.* TO '${b}'@'%';\n`);
+  return b;
+}
+
+/** Runs SQL in the fixture's MariaDB database (dropped with it). */
+export function mariadbIn(f: Fixture, sql: string): void {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture database');
+  mariadb(`USE \`${f.name}\`;\n${sql}\n`);
+}
+
 /** Drops what makeFixture made, and only that; safe to call twice. */
 export function dropFixture(f: Fixture | null): string[] {
   const problems: string[] = [];
   if (!f || !/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) return problems;
   try {
-    psql(`DROP DATABASE IF EXISTS ${f.name} WITH (FORCE);\nDROP ROLE IF EXISTS ${f.name};\n`);
+    psql(`DROP DATABASE IF EXISTS ${f.name} WITH (FORCE);\nDROP ROLE IF EXISTS ${f.name}_b;\nDROP ROLE IF EXISTS ${f.name};\n`);
   } catch (e) {
     problems.push(String(e));
   }
   try {
-    mariadb(`DROP DATABASE IF EXISTS \`${f.name}\`;\nDROP USER IF EXISTS '${f.name}'@'%';\n`);
+    mariadb(`DROP DATABASE IF EXISTS \`${f.name}\`;\nDROP USER IF EXISTS '${f.name}_b'@'%';\nDROP USER IF EXISTS '${f.name}'@'%';\n`);
   } catch (e) {
     problems.push(String(e));
   }
@@ -281,10 +299,15 @@ export interface Guarded {
 
 export async function openBrowser(program: Program, options: { locale?: string; colorScheme?: 'light' | 'dark'; width?: number; height?: number } = {}): Promise<Guarded> {
   const channel = process.env.CDM_WEB_BROWSER ?? 'msedge';
-  const browser = await chromium.launch({ channel, headless: true });
+  const locale = options.locale ?? 'en-GB';
+  // Without --lang the browser's own formats (a date's toLocaleTimeString()
+  // with no locale) follow the machine's language, not the context's locale:
+  // a check that the screens use the chosen language's formats, not the
+  // browser's, would pass by accident on a machine set to a 24-hour language.
+  const browser = await chromium.launch({ channel, headless: true, args: [`--lang=${locale}`] });
   const context = await browser.newContext({
     viewport: { width: options.width ?? 1366, height: options.height ?? 768 },
-    locale: options.locale ?? 'en-GB',
+    locale,
     colorScheme: options.colorScheme ?? 'light',
     baseURL: program.base,
   });

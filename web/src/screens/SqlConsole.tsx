@@ -6,8 +6,10 @@ import { sizeText } from '../lib/cells.ts';
 import { firstLine, lineAndColumn } from '../lib/cells.ts';
 import type { ConsoleSession, ConsoleView } from '../lib/consoleSession.ts';
 import { statementError } from '../lib/explain.ts';
+import { differs } from '../lib/guard.ts';
 import { hasMarked } from '../lib/marks.ts';
-import type { Connection, Driver, Effect, RunAnswer } from '../lib/wire.ts';
+import { confirmGroups } from '../lib/run.ts';
+import type { ConfirmTarget, Connection, Driver, Effect, RunAnswer, Statement } from '../lib/wire.ts';
 import { ResultTable } from '../ui/Cells.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
@@ -24,9 +26,20 @@ import { Say, Shown } from '../ui/Shown.tsx';
 // neighbours shown as a mark (ui/Shown.tsx). The text area cannot mark them,
 // so a notice under it says when the script holds any.
 //
-// The program's answer gives each statement's place as a byte offset in the
-// script, not its number among the script's statements, so the window says
-// the line a statement starts on.
+// The window names what the statements would run on from the program's own
+// answer (target: the saved connection as the SQL tab's session was opened
+// with it, and the place the session was opened in), never from what the page
+// shows; when the two differ it says so before Confirm. The place is what the
+// server said at the moment of asking (where a statement would run now, as
+// which user, and the search order of unqualified names), with a plain note
+// when the session was moved from where it was opened. When the server could
+// not say it, the window says that the place is not known and why, and names
+// where the session was opened as only that (ConfirmPlaceLines). A statement
+// of the script itself may move the session (a USE, a SET search_path): every
+// such statement before the last one that asks is listed first, in a group of
+// its own (lib/run.ts, confirmGroups). Each statement is placed by its number
+// among the script's statements and the line it starts on.
+
 
 export function effectKey(effect: Effect): TextKey {
   return `effect.${effect}`;
@@ -54,7 +67,7 @@ export function statementLine(script: string, offset: number): { line: number; l
   return { line: at.line, lines: script.split('\n').length };
 }
 
-export function SqlConsole({ view, session, scope, selected, scopeFallback, connection, driver }: {
+export function SqlConsole({ view, session, scope, selected, scopeFallback, connection, drivers }: {
   view: ConsoleView;
   session: ConsoleSession;
   /** Where the next run goes. */
@@ -62,14 +75,18 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
   /** The container picked in the tree. */
   selected: string[];
   scopeFallback: string;
+  /** The connection the page shows. */
   connection: Connection;
-  driver: Driver | null;
+  drivers: Driver[];
 }) {
   const { t, locale } = useI18n();
   const [now, setNow] = useState(Date.now());
   const areaId = useId();
   const reasonId = useId();
   const noticeId = useId();
+  const whereId = useId();
+  const leadId = useId();
+  const againId = useId();
   const areaRef = useRef<HTMLTextAreaElement>(null);
 
   // The elapsed time while a script runs: a display only.
@@ -92,6 +109,10 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
       run();
     }
   };
+  const driverOf = (c: Connection) => drivers.find((d) => d.id === c.driver) ?? null;
+  /** What the window names: the program's own answer when it gives one. */
+  const runsOn = view.confirm?.target?.connection ?? connection;
+  const groups = confirmGroups(view.confirm?.statements ?? []);
   const txElsewhere = view.inTransaction && view.scope !== null && JSON.stringify(view.scope) !== JSON.stringify(selected);
 
   return (
@@ -99,7 +120,8 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
       <div className="view-head">
         <h2 className="view-title">{t('sql.title')}</h2>
         <p className="muted scope-line" data-testid="sql-scope">
-          {t('sql.runs_in')} <ScopeText scope={scope} fallback={scopeFallback} />
+          {/* The tab does not ask the server where SQL runs: this is where its session was, or will be, opened. */}
+          {t('sql.opened_in')} <ScopeText scope={scope} fallback={scopeFallback} />
         </p>
       </div>
       {txElsewhere && view.scope && (
@@ -160,7 +182,13 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
       </div>
 
       {view.running && (
-        <Busy testId="sql-running">{t('sql.running', { time: clockText(view.startedAt ? (now - view.startedAt) / 1000 : 0) })}</Busy>
+        // The live sentence stays still; the clock beside it is not announced at every tick.
+        <div className="sql-running" data-testid="sql-running">
+          <Busy testId="sql-running-live">{t('sql.running')}</Busy>
+          <span className="muted" data-testid="sql-clock">
+            {clockText(view.startedAt ? (now - view.startedAt) / 1000 : 0)}
+          </span>
+        </div>
       )}
       {view.note === 'cancelled' && <Guidance tone="neutral" testId="sql-cancelled" title={t('sql.cancelled')} />}
       {view.tooLarge !== null && (
@@ -189,40 +217,59 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
           onConfirm={() => session.confirmRun()}
           onCancel={() => session.cancelConfirm()}
           returnFocus={areaRef}
+          describedBy={view.confirm.again ? `${againId} ${whereId} ${leadId}` : `${whereId} ${leadId}`}
           testId="sql-confirm"
         >
-          <div className="confirm-where" data-testid="confirm-where">
+          {view.confirm.again && (
+            <p className="field-warning" id={againId} data-testid="confirm-again">
+              {t('sql.confirm.again')}
+            </p>
+          )}
+          {runsOn !== connection && differs(runsOn, connection) && (
+            <div className="field-warning" data-testid="confirm-differs">
+              <p>{t('sql.confirm.differs')}</p>
+              <p>
+                <span className="muted">{t('sql.confirm.page_shows')}</span> <Shown text={connection.name} oneLine className="name" /> ·{' '}
+                <ConnectionIdentity connection={connection} driver={driverOf(connection)} />
+              </p>
+            </div>
+          )}
+          <div className="confirm-where" data-testid="confirm-where" id={whereId}>
             <p>
-              <span className="muted">{t('sql.confirm.connection')}</span> <Shown text={connection.name} oneLine className="name" />
+              <span className="muted">{t('sql.confirm.connection')}</span> <Shown text={runsOn.name} oneLine className="name" />
               <br />
-              <ConnectionIdentity connection={connection} driver={driver} />
+              <ConnectionIdentity connection={runsOn} driver={driverOf(runsOn)} />
             </p>
-            <p>
-              <span className="muted">{t('sql.runs_in')}</span> <ScopeText scope={view.scope ?? scope} fallback={scopeFallback} />
-            </p>
+            <ConfirmPlaceLines target={view.confirm.target} opened={view.confirm.target?.openedPath ?? view.scope ?? scope} scopeFallback={scopeFallback} />
           </div>
           {view.confirm.marked && (
             <p className="field-warning" data-testid="confirm-marked-notice">
               {t('sql.confirm.marked')}
             </p>
           )}
-          <p>{t('sql.confirm.lead', { n: view.confirm.statements.length })}</p>
+          {groups.before.length > 0 && (
+            <>
+              <p data-testid="confirm-before-lead">{t('sql.confirm.before')}</p>
+              <ul className="confirm-list confirm-before" data-testid="confirm-before">
+                {groups.before.map((s, i) => (
+                  <ConfirmStatement key={i} statement={s} script={view.confirm!.script} total={view.confirm!.total} testId="confirm-before-statement" />
+                ))}
+              </ul>
+            </>
+          )}
+          <p id={leadId}>{t('sql.confirm.lead', { n: groups.asked.length })}</p>
           <ul className="confirm-list" data-testid="confirm-statements">
-            {view.confirm.statements.map((s, i) => (
-              <li key={i} data-testid="confirm-statement">
-                <StatementPlace script={view.confirm!.script} offset={s.offset} />
-                <span className={`effect effect-${s.effect}`}>{t(effectKey(s.effect))}</span>
-                <pre className="sql-text">
-                  <Shown text={s.text} />
-                </pre>
-              </li>
+            {groups.asked.map((s, i) => (
+              <ConfirmStatement key={i} statement={s} script={view.confirm!.script} total={view.confirm!.total} testId="confirm-statement" />
             ))}
           </ul>
           <p>{t('sql.confirm.whole')}</p>
           <pre className="sql-text confirm-script" data-testid="confirm-script">
             <Shown text={view.confirm.script} />
           </pre>
-          <p className="note">{t('sql.confirm.note')}</p>
+          <p className="note" data-testid="confirm-note">
+            {t(view.inTransaction ? 'sql.confirm.note_tx' : 'sql.confirm.note')}
+          </p>
         </ConfirmDialog>
       )}
     </section>
@@ -307,13 +354,99 @@ function afterText(t: (key: TextKey, vars?: Record<string, string | number>) => 
   return cut ? t('sql.after_cut_n', { n: notRun }) : t('sql.after_error_n', { n: notRun });
 }
 
-function StatementPlace({ script, offset }: { script: string; offset: number }) {
+/** The user and the names of the search order are the server's text: drawn as every other. */
+function NameList({ names }: { names: string[] }) {
+  return (
+    <>
+      {names.map((name, i) => (
+        <span key={i}>
+          {i > 0 && ', '}
+          <Shown text={name} oneLine className="name" />
+        </span>
+      ))}
+    </>
+  );
+}
+
+/**
+ * Where the window's statements would run. With the server's answer of the
+ * moment (place): the place, the user, the search order when it holds more
+ * than the place's own schema, and a plain note when the session was moved
+ * from where it was opened. Without it: that the place is not known now, why,
+ * and where the session was opened, said as that and nothing more.
+ */
+function ConfirmPlaceLines({ target, opened, scopeFallback }: { target: ConfirmTarget | null; opened: string[]; scopeFallback: string }) {
+  const { t } = useI18n();
+  const place = target?.place ?? null;
+  const openedLine = (
+    <p data-testid="confirm-opened-in">
+      <span className="muted">{t('sql.confirm.opened_in')}</span> <ScopeText scope={opened} fallback={scopeFallback} />
+    </p>
+  );
+  if (place) {
+    const own = place.path.length >= 2 ? place.path[place.path.length - 1] : null;
+    const searchShown = place.search.some((name) => name !== own);
+    const moved = place.path.length !== opened.length || place.path.some((name, i) => name !== opened[i]);
+    return (
+      <>
+        <p data-testid="confirm-runs-in">
+          <span className="muted">{t('sql.runs_in')}</span>{' '}
+          {place.path.length > 0 ? <ScopeText scope={place.path} fallback={scopeFallback} /> : t('sql.confirm.no_database')}
+        </p>
+        <p data-testid="confirm-as">
+          <span className="muted">{t('sql.confirm.as')}</span> <Shown text={place.user} oneLine className="name" />
+        </p>
+        {searchShown && (
+          <p data-testid="confirm-search">
+            <span className="muted">{t('sql.confirm.search')}</span> <NameList names={place.search} />
+          </p>
+        )}
+        {moved && (
+          <p className="field-warning" data-testid="confirm-moved">
+            {t('sql.confirm.moved')} <ScopeText scope={opened} fallback={scopeFallback} />
+          </p>
+        )}
+      </>
+    );
+  }
+  if (target?.placeUnknown) {
+    return (
+      <>
+        <p className="field-warning" data-testid="confirm-place-unknown">
+          {t('sql.confirm.place_unknown')} {t(`sql.confirm.place_unknown.${target.placeUnknown}`)}
+        </p>
+        {openedLine}
+      </>
+    );
+  }
+  return openedLine;
+}
+
+/** One statement of the confirmation window: where it stands, what it does, its text. */
+function ConfirmStatement({ statement: s, script, total, testId }: { statement: Statement; script: string; total: number | null; testId: string }) {
+  const { t } = useI18n();
+  return (
+    <li data-testid={testId} data-effect={s.effect}>
+      <StatementPlace script={script} offset={s.offset} index={s.index} total={total} />
+      <span className={`effect effect-${s.effect}`}>{t(effectKey(s.effect))}</span>
+      <pre className="sql-text">
+        <Shown text={s.text} />
+      </pre>
+    </li>
+  );
+}
+
+function StatementPlace({ script, offset, index, total }: { script: string; offset: number; index: number | undefined; total: number | null }) {
   const { t, lang } = useI18n();
   const at = statementLine(script, offset);
-  if (!at) return null;
+  const numbered = typeof index === 'number' && index >= 1 && total !== null ? { index, total } : null;
   return (
-    <span className="statement-place" data-testid="confirm-at">
-      {t('sql.confirm.at', { line: numberText(at.line, lang), lines: numberText(at.lines, lang) })}
+    <span className="statement-place">
+      {numbered && (
+        <span data-testid="confirm-index">{t('sql.confirm.statement', { index: numberText(numbered.index, lang), total: numberText(numbered.total, lang) })}</span>
+      )}
+      {numbered && at && ' · '}
+      {at && <span data-testid="confirm-at">{t('sql.confirm.at', { line: numberText(at.line, lang), lines: numberText(at.lines, lang) })}</span>}
     </span>
   );
 }

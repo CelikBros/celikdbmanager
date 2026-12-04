@@ -21,9 +21,50 @@ function files(dir: string, ext: RegExp): string[] {
   });
 }
 
+/**
+ * The source without its comments. Quotes and template literals are followed,
+ * so that "//" inside a string (an address) is kept, not taken for a comment;
+ * a regular expression literal is read as code, so a "//" in one ends its
+ * line's check (the patterns here never hold one).
+ */
+function stripComments(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== ch) {
+        if (text[j] === '\\') j++;
+        else if (ch !== '`' && text[j] === '\n') break;
+        j++;
+      }
+      out += text.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 const code = files(src, /\.(ts|tsx)$/)
   .filter((p) => !p.endsWith('.test.ts'))
-  .map((p) => ({ p, text: readFileSync(p, 'utf8').replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '') }));
+  .map((p) => ({ p, text: stripComments(readFileSync(p, 'utf8')) }));
+
+/** An address of another site: with a scheme, or scheme-relative. */
+const OTHER_SITE = /https?:\/\/|\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\//i;
 
 test('nothing from a database is read as markup, address or code', () => {
   for (const { p, text } of code) {
@@ -168,8 +209,20 @@ test('nothing is written to the console, and the page key goes only to session s
   for (const { p, text } of code) if (!p.endsWith('look.ts')) assert.doesNotMatch(text, /localStorage/, p);
 });
 
+test('the comment stripper keeps what stands inside a string, and the other-site check finds it', () => {
+  const kept = stripComments(`const a = 'https://cdn.example.com/lib.js'; // https://docs.example.org/
+const b = "//cdn.example.com/x.js"; /* https://c.example.org/ */`);
+  assert.match(kept, /'https:\/\/cdn\.example\.com\/lib\.js'/, 'an address in single quotes is kept');
+  assert.match(kept, /"\/\/cdn\.example\.com\/x\.js"/, 'a scheme-relative address in double quotes is kept');
+  assert.doesNotMatch(kept, /docs\.example|c\.example/, 'comments are removed');
+  assert.match(stripComments("const a = 'https://cdn.example.com/lib.js';"), OTHER_SITE);
+  assert.match(stripComments('const t = `see //cdn.example.com/lib.js`;'), OTHER_SITE);
+  assert.doesNotMatch(stripComments("const a = 1; // https://cdn.example.com/lib.js"), OTHER_SITE);
+  assert.match(stripComments("const q = 'it\\'s'; const a = 'https://cdn.example.com/lib.js';"), OTHER_SITE, 'an escaped quote does not end the string');
+});
+
 test('the source names no other site', () => {
-  for (const { p, text } of code) assert.doesNotMatch(text, /https?:\/\/|\/\/[a-z0-9-]+\.[a-z]{2,}\//i, p);
+  for (const { p, text } of code) assert.doesNotMatch(text, OTHER_SITE, p);
   const html = readFileSync(join(root, 'index.html'), 'utf8');
   assert.doesNotMatch(html, /https?:\/\//);
 });

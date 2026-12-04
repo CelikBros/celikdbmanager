@@ -74,6 +74,45 @@ export interface Opened {
   server: Server;
   features: Feature[];
   levels: Level[];
+  /** The saved connection as the program opened it (no secret); what the page names. */
+  connection?: Connection | null;
+}
+
+/** Where a statement would run, as the server said at the moment of asking. */
+export interface ConfirmPlace {
+  /** The same levels as a console's path; [] when there is none (no default database). */
+  path: string[];
+  /** The order an unqualified name is looked up in, where the engine has one; else []. */
+  search: string[];
+  /** The user the server checks rights for now. */
+  user: string;
+}
+
+/**
+ * Why the place is not known: not_now (the server cannot be asked in the
+ * console's present state), error (it did not answer), other (a reason this
+ * page does not know).
+ */
+export type PlaceUnknown = 'not_now' | 'error' | 'other';
+
+/** What a confirmation's statements would run on, as the page keeps it. */
+export interface ConfirmTarget {
+  /** The saved connection as the console's open work was opened with it. */
+  connection: Connection | null;
+  /** Where the console was opened; [] at the top. */
+  openedPath: string[];
+  /** Where a statement would run now; null when not known. */
+  place: ConfirmPlace | null;
+  /** Why the place is not known; null exactly when it is known. */
+  placeUnknown: PlaceUnknown | null;
+}
+
+/** The target as the program sends it with a 409 confirmation_required. */
+export interface ConfirmTargetWire {
+  connection?: Connection | null;
+  opened_path?: string[];
+  place?: { path?: unknown; search?: unknown; user?: unknown };
+  place_unknown?: string;
 }
 
 export interface DbObject {
@@ -163,6 +202,8 @@ export interface Statement {
   text: string;
   offset: number;
   effect: Effect;
+  /** In a confirmation: the statement's number in the script, from 1. */
+  index?: number;
 }
 
 export interface ErrorBody {

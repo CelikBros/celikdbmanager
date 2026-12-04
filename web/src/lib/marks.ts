@@ -269,3 +269,99 @@ export function markedIn(text: string): string[] {
 export function fieldNotes(value: string): { marked: boolean; edgeSpace: boolean } {
   return { marked: hasMarked(value), edgeSpace: value !== '' && (value.startsWith(' ') || value.endsWith(' ')) };
 }
+
+// Right-to-left letters next to digits (the third review, finding 2). The
+// browser draws a text by the Unicode bidirectional algorithm: Hebrew and
+// Arabic letters right to left, and digits and Latin letters beside them in an
+// order that depends on what surrounds them, so that two different texts can
+// draw the same: "אב1" and "1אב" both draw as "1" beside the two
+// letters. Where a text holds a right-to-left letter or an Arabic-Indic digit,
+// it is drawn instead in runs, in stored order from left to right, each run
+// isolated from the others:
+//
+//   - a right-to-left run: letters of the right-to-left scripts (bidi classes
+//     R and AL: the blocks U+0590–U+08FF, U+FB1D–U+FDFF, U+FE70–U+FEFF,
+//     U+10800–U+10FFF and U+1E800–U+1EFFF, their digits and combining marks
+//     aside), with the spaces, punctuation, symbols and combining marks that
+//     stand between two of them. It holds no strong left-to-right character
+//     and no digit, so the algorithm resolves every character of it as R: it
+//     draws exactly reversed (paired brackets mirrored), one way only;
+//   - an Arabic-Indic digit run (class AN: U+0660–U+0669, U+066B, U+066C,
+//     U+10D30–U+10D39, U+10E60–U+10E7E), in a left-to-right isolate of its
+//     own: alone there, it draws in stored order;
+//   - every other run (Latin and other left-to-right letters, European
+//     digits, class EN, and the neutrals at either end of a right-to-left
+//     run) in a left-to-right isolate: holding no R, AL or AN, it draws in
+//     stored order.
+//
+// Tabs and line breaks stay outside the runs. Since the runs themselves are
+// isolates in a left-to-right parent, they stand in stored order, and the
+// runs follow from the text alone, two different texts never draw the same.
+
+/** The right-to-left letters and signs (classes R and AL), before digits and marks are taken out. */
+const RTL_BLOCK = /[֐-ࣿיִ-﷿ﹰ-﻿\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
+/** Arabic-Indic digits and their kind: bidi class AN. */
+const ARABIC_NUMBER = /[٠-٩٫٬\u{10D30}-\u{10D39}\u{10E60}-\u{10E7E}]/u;
+/** What stands between two right-to-left letters and goes with them: spaces, punctuation, symbols, combining marks. */
+const BETWEEN = /[ \p{P}\p{S}\p{M}]/u;
+
+type BidiClass = 'rtl' | 'an' | 'between' | 'ltr' | 'outside';
+
+function bidiClass(ch: string): BidiClass {
+  if (ch === '\n' || ch === '\r' || ch === '\t') return 'outside';
+  if (ARABIC_NUMBER.test(ch)) return 'an';
+  if (BETWEEN.test(ch)) return 'between';
+  // NKo's digits (U+07C0–U+07C9) are of class R; the other digits of these
+  // blocks (U+06F0–U+06F9, class EN) are drawn left to right.
+  if (RTL_BLOCK.test(ch) && !/\p{Nd}/u.test(ch)) return 'rtl';
+  if (/[߀-߉]/u.test(ch)) return 'rtl';
+  return 'ltr';
+}
+
+export interface BidiRun {
+  /** rtl: a right-to-left isolate; ltr: a left-to-right isolate; null: outside every isolate (tabs and line breaks). */
+  dir: 'rtl' | 'ltr' | null;
+  text: string;
+}
+
+/** Whether a text is drawn in runs: it holds a right-to-left letter or an Arabic-Indic digit. */
+export function needsRuns(text: string): boolean {
+  for (const ch of text) {
+    const c = bidiClass(ch);
+    if (c === 'rtl' || c === 'an') return true;
+  }
+  return false;
+}
+
+/** The runs a text is drawn in, in stored order; joined, they give the text back exactly. */
+export function bidiRuns(text: string): BidiRun[] {
+  const chars = [...text];
+  const cls = chars.map(bidiClass);
+  // Neutrals and marks between two right-to-left letters join them.
+  const dir: Array<'rtl' | 'an' | 'ltr' | 'outside'> = cls.map((c) => (c === 'between' ? 'ltr' : c));
+  let lastRtl = -1;
+  for (let i = 0; i < chars.length; i++) {
+    if (cls[i] === 'rtl') {
+      if (lastRtl >= 0) for (let k = lastRtl + 1; k < i; k++) dir[k] = 'rtl';
+      lastRtl = i;
+    } else if (cls[i] !== 'between') {
+      lastRtl = -1;
+    }
+  }
+  // A combining mark right after a right-to-left letter goes with it.
+  for (let i = 1; i < chars.length; i++) {
+    if (dir[i - 1] === 'rtl' && /\p{M}/u.test(chars[i]!)) dir[i] = 'rtl';
+  }
+  const out: BidiRun[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const d = dir[i]!;
+    const want: BidiRun['dir'] = d === 'outside' ? null : d === 'rtl' ? 'rtl' : 'ltr';
+    const last = out.at(-1);
+    // An Arabic-Indic digit run is an isolate of its own, never joined to other left-to-right text.
+    const lastWasAn = i > 0 && dir[i - 1] === 'an';
+    const sameKind = last !== undefined && last.dir === want && (want !== 'ltr' || (d === 'an') === lastWasAn);
+    if (sameKind) last.text += chars[i]!;
+    else out.push({ dir: want, text: chars[i]! });
+  }
+  return out;
+}

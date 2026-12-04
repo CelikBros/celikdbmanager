@@ -55,6 +55,14 @@ test('the engine’s byte offset becomes a line and a character', () => {
   assert.deepEqual(lineAndColumn('SELECT\n  ğx', 9), { line: 2, column: 3 });
   assert.deepEqual(lineAndColumn('SELECT\n  ğx', 11), { line: 2, column: 4 }, 'ğ is two bytes');
   assert.equal(lineAndColumn('abc', -1), null);
+  // The program's offset counts bytes of UTF-8; the column counts what a
+  // person sees: neither UTF-16 units nor bytes.
+  const before = "SELECT 'ğüşıöç', '中文', 'ğ', '\u{1F600}' FORM";
+  const at = new TextEncoder().encode(before.slice(0, before.lastIndexOf('FORM'))).length;
+  assert.deepEqual(lineAndColumn(before, at), { line: 1, column: 33 }, 'six Turkish letters, two CJK ideographs, g with a combining breve and an emoji count one each');
+  assert.deepEqual(lineAndColumn('中\n  文 x', new TextEncoder().encode('中\n  文 ').length), { line: 2, column: 5 });
+  assert.deepEqual(lineAndColumn('a\r\nb', 3), { line: 2, column: 1 }, 'CR LF is one line break');
+  assert.deepEqual(lineAndColumn('ğx', 1), { line: 1, column: 1 }, 'an offset inside a character points at it');
   assert.equal(lineAndColumn('abc', 99), null);
 });
 
@@ -82,6 +90,8 @@ test('a failure is explained by its family: not_found is the tool’s with 404 a
   assert.equal(odd.code, 'something_new');
   assert.equal(explain(statementError({ code: 'result_too_large', message: '', state: '', position: -1 })).title, 'err.engine.result_too_large.title');
   assert.equal(explain(new ApiError(422, { code: 'permission_denied' })).who, 'dbadmin');
+  // An engine's "not at this moment" comes as 409 not_now, said in the page's own words.
+  assert.equal(explain(new ApiError(409, { code: 'not_now', message: 'a statement of this console is running' })).title, 'err.tool.not_now.title');
 });
 
 test('the idle clock warns before the limit and tells an idle end from another', () => {

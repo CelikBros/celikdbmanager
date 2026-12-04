@@ -212,11 +212,12 @@ test('the tree and the grid: hidden characters in names and values are marks; a 
   const hiddenTable = page.locator(`[data-testid="tree-relation"][data-name=${css(HIDDEN.table)}]`);
   assert.equal(await hiddenTable.locator('.name').textContent(), 'usU+200Bers', 'a zero-width space between two letters is shown');
 
-  // A long name: cut in the list, whole in its title and in the heading.
+  // A long name: whole in the list (it wraps, never cut), in its title and in the heading.
   const long = await visible(page.locator(`[data-testid="tree-relation"][data-name=${css(HIDDEN.long)}]`));
   assert.equal(await long.getAttribute('title'), HIDDEN.long);
-  const cut = await long.locator('.name').evaluate((el) => el.scrollWidth > el.clientWidth + 1);
-  assert.ok(cut, 'the long name is cut in the list');
+  assert.equal(await long.locator('.name').textContent(), HIDDEN.long);
+  const inList = await long.locator('.name').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+  assert.ok(inList, 'the long name is whole in the list: it wraps, it is not cut');
   await long.click();
   await visible(byId('grid-title'));
   assert.equal(await byId('grid-title').locator('.name').textContent(), HIDDEN.long);

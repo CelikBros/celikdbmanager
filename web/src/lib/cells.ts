@@ -55,8 +55,12 @@ export function takesValue(op: Operator): boolean {
 
 /**
  * Where a byte offset into a statement falls, as a line and a column (both
- * from 1). The engine points at bytes of the UTF-8 text; the screen counts
- * characters. Returns null for an offset outside the text.
+ * from 1). The offset is what the program reports: a count of bytes into the
+ * statement's text encoded as UTF-8. The column counts the characters a
+ * person sees (extended grapheme clusters: "ğ" written as g and a combining
+ * breve, a CJK ideograph or an emoji count one each), not UTF-16 code units
+ * and not bytes. An offset inside a character points at that character.
+ * Returns null for an offset outside the text.
  */
 export function lineAndColumn(text: string, byteOffset: number): { line: number; column: number } | null {
   if (byteOffset < 0) return null;
@@ -64,17 +68,18 @@ export function lineAndColumn(text: string, byteOffset: number): { line: number;
   let bytes = 0;
   let line = 1;
   let column = 1;
-  for (const ch of text) {
-    if (bytes >= byteOffset) return { line, column };
-    bytes += encoder.encode(ch).length;
-    if (ch === '\n') {
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) {
+    const size = encoder.encode(segment).length;
+    if (byteOffset < bytes + size) return { line, column };
+    bytes += size;
+    if (segment === '\n' || segment === '\r\n') {
       line += 1;
       column = 1;
     } else {
       column += 1;
     }
   }
-  return bytes >= byteOffset ? { line, column } : null;
+  return bytes === byteOffset ? { line, column } : null;
 }
 
 /** "1–100" style range of the rows a page shows. */

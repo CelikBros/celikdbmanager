@@ -1,0 +1,91 @@
+// What an open connection's screens send goes only to the connection the page
+// shows. Another window may edit, delete or close the same connection while
+// this page works on it; the program then closes the connection's database
+// session. Two things keep the page from working on something else without
+// saying so:
+//
+//   - Before anything that may sign in to the database by itself (every POST
+//     under the connection but /open, /close and a console's /stop), the page
+//     reads the connection list again and compares the stored version with the
+//     version it showed. A different version or a missing connection stops the
+//     request before it is sent: the program would sign in with the new
+//     settings, to what may be another server or database.
+//   - Any answer not_open for the connection says that its session was closed;
+//     the page then says so and opens nothing by itself.
+//
+// The version is read from GET /api/v1/connections (the program has no read
+// of one connection), which extends nothing.
+
+import { ApiError, connectionPath, type Client, type Method } from './api.ts';
+import type { Connection } from './wire.ts';
+
+/** The page's own code: the connection was changed or deleted since the page read it. */
+export const CHANGED_ELSEWHERE = 'changed_elsewhere';
+
+export type Fresh =
+  | { kind: 'same'; connection: Connection }
+  | { kind: 'changed'; connection: Connection }
+  | { kind: 'gone' };
+
+/** Reads the connection as it is stored now and compares it with the version the page shows. */
+export async function readFresh(client: Pick<Client, 'get'>, id: string, version: number): Promise<Fresh> {
+  const list = await client.get<Connection[]>('/api/v1/connections');
+  const now = list.find((c) => c.id === id);
+  if (!now) return { kind: 'gone' };
+  return now.version === version ? { kind: 'same', connection: now } : { kind: 'changed', connection: now };
+}
+
+/** Whether a request may sign in to the database by itself, and so is checked first. */
+export function needsCheck(method: Method, path: string, connId: string): boolean {
+  const base = connectionPath(connId, '/');
+  if (!path.startsWith(base) || method !== 'POST') return false;
+  const rest = path.slice(base.length);
+  if (rest === 'open' || rest === 'close') return false;
+  // Stopping a console's own statement signs in to nothing, and must never wait.
+  if (/^consoles\/[^/]+\/stop$/.test(rest)) return false;
+  return true;
+}
+
+export interface GuardHooks {
+  /** Resolves when the connection is still the one shown; rejects otherwise (and says so on the page). */
+  check: () => Promise<void>;
+  /** An answer said that the connection's session is closed. */
+  onNotOpen: () => void;
+}
+
+/**
+ * A client for one open connection's screens: the same as the page's client,
+ * with the check before each request that may sign in, and the not_open
+ * answers reported. Concurrent checks share one reading.
+ */
+export function guardedClient(client: Client, connId: string, hooks: GuardHooks): Client {
+  const guarded = Object.create(client) as Client;
+  let inFlight: Promise<void> | null = null;
+  const check = () => {
+    inFlight ??= hooks.check().finally(() => {
+      inFlight = null;
+    });
+    return inFlight;
+  };
+  guarded.request = async <T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+    if (needsCheck(method, path, connId)) await check();
+    try {
+      return await client.request<T>(method, path, body, signal);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'not_open' && path.startsWith(connectionPath(connId, '/'))) hooks.onNotOpen();
+      throw err;
+    }
+  };
+  return guarded;
+}
+
+/** The error a stopped request rejects with. */
+export function changedError(): ApiError {
+  return new ApiError(409, { code: CHANGED_ELSEWHERE, message: '' });
+}
+
+/** Whether two records of a connection differ in anything the page names: version, kind, name or a value. */
+export function differs(a: Connection, b: Connection): boolean {
+  const values = (c: Connection) => JSON.stringify(Object.keys(c.values).sort().map((k) => [k, c.values[k]]));
+  return a.id !== b.id || a.version !== b.version || a.driver !== b.driver || a.name !== b.name || values(a) !== values(b);
+}

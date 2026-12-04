@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { ApiError, Client, connectionPath, consolePath, type Env } from './api.ts';
+import { CHANGED_ELSEWHERE, changedError, differs, guardedClient, needsCheck, readFresh } from './guard.ts';
+import { explain } from './explain.ts';
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+function fakeClient(answer: (url: string, init: RequestInit) => Response) {
+  const seen: string[] = [];
+  const env: Env = {
+    fetch: async (url, init) => {
+      seen.push(`${init.method} ${url}`);
+      return answer(url, init);
+    },
+    storage: null,
+  };
+  return { client: new Client(env), seen };
+}
+
+const conn = (version: number) => ({ id: 'c1', name: 'n', version, driver: 'd', values: {}, secrets_set: [] });
+
+test('the connection is read again and compared by its version', async () => {
+  let stored = [conn(3)];
+  const { client } = fakeClient(() => json(200, stored));
+  assert.equal((await readFresh(client, 'c1', 3)).kind, 'same');
+  stored = [conn(4)];
+  const changed = await readFresh(client, 'c1', 3);
+  assert.equal(changed.kind, 'changed');
+  assert.equal(changed.kind === 'changed' && changed.connection.version, 4);
+  stored = [];
+  assert.equal((await readFresh(client, 'c1', 3)).kind, 'gone');
+});
+
+test('every request that may sign in to the database is checked first; reads, open, close and stopping are not', () => {
+  const id = 'c1';
+  for (const rest of ['/list', '/describe', '/read', '/count', '/consoles', '/activity/stop']) assert.equal(needsCheck('POST', connectionPath(id, rest), id), true, rest);
+  assert.equal(needsCheck('POST', consolePath(id, 'k1', '/run'), id), true, 'a run');
+  assert.equal(needsCheck('POST', consolePath(id, 'k1', '/stop'), id), false, 'stopping a run never waits');
+  assert.equal(needsCheck('POST', connectionPath(id, '/open'), id), false);
+  assert.equal(needsCheck('POST', connectionPath(id, '/close'), id), false);
+  assert.equal(needsCheck('GET', connectionPath(id, '/activity'), id), false, 'a read signs in to nothing');
+  assert.equal(needsCheck('DELETE', consolePath(id, 'k1'), id), false);
+  assert.equal(needsCheck('POST', connectionPath('c2', '/list'), id), false, 'another connection');
+  assert.equal(needsCheck('POST', '/api/v1/presence', id), false);
+});
+
+test('a changed connection stops the request before it is sent; the same one lets it go', async () => {
+  let version = 3;
+  const { client, seen } = fakeClient((url) => (url === '/api/v1/connections' ? json(200, [conn(version)]) : json(200, { objects: [] })));
+  let checks = 0;
+  const guarded = guardedClient(client, 'c1', {
+    check: async () => {
+      checks++;
+      const f = await readFresh(client, 'c1', 3);
+      if (f.kind !== 'same') throw changedError();
+    },
+    onNotOpen: () => assert.fail('not called'),
+  });
+  await guarded.post(connectionPath('c1', '/list'), { path: [] });
+  assert.deepEqual(seen, ['GET /api/v1/connections', 'POST /api/v1/connections/c1/list']);
+  version = 4;
+  seen.length = 0;
+  await assert.rejects(guarded.post(connectionPath('c1', '/list'), { path: [] }), (err: unknown) => err instanceof ApiError && err.code === CHANGED_ELSEWHERE);
+  assert.deepEqual(seen, ['GET /api/v1/connections'], 'the list request was never sent');
+  // Reads and the console's status go without a check.
+  seen.length = 0;
+  await guarded.get(connectionPath('c1', '/activity'));
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1/activity']);
+  assert.equal(checks, 2);
+  assert.equal(explain(changedError()).title, 'err.tool.changed_elsewhere.title');
+});
+
+test('requests at the same moment share one check', async () => {
+  const { client } = fakeClient(() => json(200, { objects: [] }));
+  let checks = 0;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => (release = r));
+  const guarded = guardedClient(client, 'c1', {
+    check: async () => {
+      checks++;
+      await gate;
+    },
+    onNotOpen: () => undefined,
+  });
+  const both = Promise.all([guarded.post(connectionPath('c1', '/list'), {}), guarded.post(connectionPath('c1', '/describe'), {})]);
+  release();
+  await both;
+  assert.equal(checks, 1);
+  await guarded.post(connectionPath('c1', '/list'), {});
+  assert.equal(checks, 2, 'a later request checks again');
+});
+
+test('a not_open answer for the connection is reported, and nothing is sent to open it', async () => {
+  const { client, seen } = fakeClient(() => json(409, { error: { code: 'not_open', message: 'the connection is not open; open it first' } }));
+  let reported = 0;
+  const guarded = guardedClient(client, 'c1', { check: async () => undefined, onNotOpen: () => reported++ });
+  await assert.rejects(guarded.get(connectionPath('c1', '/activity')), (err: unknown) => err instanceof ApiError && err.code === 'not_open');
+  assert.equal(reported, 1);
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1/activity'], 'no open request follows');
+  await assert.rejects(guarded.get(connectionPath('c2', '/activity')));
+  assert.equal(reported, 1, 'another connection’s answer is not this one’s');
+});
+
+test('the window says the connection differs when its version, kind, name or any value does', () => {
+  const a = { id: 'c1', name: 'main', version: 2, driver: 'stub', values: { host: 'db', port: '5432' }, secrets_set: ['password'] };
+  assert.equal(differs(a, { ...a, values: { port: '5432', host: 'db' } }), false, 'the order of the values does not matter');
+  assert.equal(differs(a, { ...a, secrets_set: [] }), false, 'secrets are not named');
+  assert.equal(differs(a, { ...a, version: 3 }), true);
+  assert.equal(differs(a, { ...a, driver: 'other' }), true);
+  assert.equal(differs(a, { ...a, name: 'main ' }), true);
+  assert.equal(differs(a, { ...a, values: { host: 'db2', port: '5432' } }), true);
+  assert.equal(differs(a, { ...a, values: { host: 'db' } }), true);
+  assert.equal(differs(a, { ...a, id: 'c2' }), true);
+});

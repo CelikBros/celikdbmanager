@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { codeName, fieldNotes, hasMarked, isMarked, markedIn, markPieces, plainMarked, PLAIN_BREAK, unmarkPieces } from './marks.ts';
+import { bidiRuns, codeName, fieldNotes, hasMarked, isMarked, markedIn, markPieces, needsRuns, plainMarked, PLAIN_BREAK, unmarkPieces, type BidiRun } from './marks.ts';
 
 // Every character the finding named, one by one.
 const REQUIRED: number[] = [
@@ -187,4 +187,91 @@ test('a code name is upper case with at least four digits', () => {
   assert.equal(codeName(0xad), 'U+00AD');
   assert.equal(codeName(0x202e), 'U+202E');
   assert.equal(codeName(0xe0041), 'U+E0041');
+});
+
+// Right-to-left letters next to digits, punctuation and Latin letters: the
+// pairs of the third review, and their kind in Arabic. Hebrew letters are
+// written from א (alef) on, Arabic from س (seen), the Arabic-Indic
+// digits from ١ (one).
+const HE = 'אבג';
+const HE2 = 'דה';
+const AR = 'سلام';
+const AN12 = '١٢';
+const LOOK_ALIKE_RTL: Array<[string, string]> = [
+  [`${HE}1`, `1${HE}`],
+  [`${HE} 12`, `12 ${HE}`],
+  ['א-1', '1-א'],
+  ['אב(1)', '(1)אב'],
+  [`abc ${HE}`, `${HE} abc`],
+  ['א.ב', 'ב.א'],
+  [`אב12${HE2}`, `${HE2}12אב`],
+  [`DROP TABLE "${HE}1";`, `DROP TABLE "1${HE}";`],
+  [`${AR}1`, `1${AR}`],
+  [`${AR}${AN12}`, `${AN12}${AR}`],
+  ['١ ٢', '٢ ١'],
+  [`abc${AN12}`, `${AN12}abc`],
+  [`${AR}, abc`, `abc, ${AR}`],
+  [`${AR}۱`, `۱${AR}`],
+];
+
+/** What the runs draw, left to right: a right-to-left run reversed, every other run as stored. */
+function drawn(runs: BidiRun[]): string {
+  return runs.map((r) => (r.dir === 'rtl' ? `[${[...r.text].reverse().join('')}]` : `(${r.text})`)).join('');
+}
+
+test('a text with right-to-left letters or Arabic-Indic digits is drawn in runs; others are not', () => {
+  assert.equal(needsRuns('plain Latin, 123, Türkçe'), false);
+  assert.equal(needsRuns('中文 1'), false);
+  assert.equal(needsRuns(`${HE}1`), true);
+  assert.equal(needsRuns(`x${AN12}`), true, 'an Arabic-Indic digit alone is reordered by the browser too');
+  assert.equal(needsRuns('۱۲'), false, 'Extended Arabic-Indic digits are European numbers (EN) and draw as stored');
+});
+
+test('the runs: right-to-left letters with what stands between them, Arabic-Indic digits alone, the rest left to right', () => {
+  assert.deepEqual(bidiRuns(`${HE}1`), [{ dir: 'rtl', text: HE }, { dir: 'ltr', text: '1' }]);
+  assert.deepEqual(bidiRuns(`(${HE} ${HE2}) x`), [
+    { dir: 'ltr', text: '(' },
+    { dir: 'rtl', text: `${HE} ${HE2}` },
+    { dir: 'ltr', text: ') x' },
+  ]);
+  assert.deepEqual(bidiRuns(`${AR}${AN12} 3`), [
+    { dir: 'rtl', text: AR },
+    { dir: 'ltr', text: AN12 },
+    { dir: 'ltr', text: ' 3' },
+  ]);
+  assert.deepEqual(bidiRuns(`a\tb\n${HE}`), [
+    { dir: 'ltr', text: 'a' },
+    { dir: null, text: '\t' },
+    { dir: 'ltr', text: 'b' },
+    { dir: null, text: '\n' },
+    { dir: 'rtl', text: HE },
+  ]);
+  // A combining mark goes with the letter it is on.
+  assert.deepEqual(bidiRuns('בּ1'), [{ dir: 'rtl', text: 'בּ' }, { dir: 'ltr', text: '1' }]);
+});
+
+test('no run holds what the browser would reorder: a right-to-left run no left-to-right letter or digit, an Arabic-Indic run nothing else', () => {
+  for (const pair of LOOK_ALIKE_RTL) {
+    for (const text of pair) {
+      const runs = bidiRuns(text);
+      assert.equal(runs.map((r) => r.text).join(''), text, 'the runs give the text back');
+      for (const r of runs) {
+        const where = `${JSON.stringify(text)}: ${JSON.stringify(r.text)}`;
+        if (r.dir === 'rtl') assert.doesNotMatch(r.text, /[A-Za-z0-9٠-٩۰-۹]/, where);
+        if (r.dir === 'ltr' && /[٠-٩]/.test(r.text)) assert.match(r.text, /^[٠-٩]+$/, `${where}: an Arabic-Indic run stands alone`);
+        if (r.dir === 'ltr') assert.doesNotMatch(r.text, /[֐-׿ؠ-ي]/, `${where}: no right-to-left letter in a left-to-right run`);
+      }
+    }
+  }
+});
+
+test('the look-alike pairs with right-to-left letters draw differently, from each other and from every other text of the list', () => {
+  for (const [a, b] of LOOK_ALIKE_RTL) assert.notEqual(drawn(bidiRuns(a)), drawn(bidiRuns(b)), `${JSON.stringify(a)} and ${JSON.stringify(b)}`);
+  const seen = new Map<string, string>();
+  for (const text of LOOK_ALIKE_RTL.flat()) {
+    const d = drawn(bidiRuns(text));
+    const before = seen.get(d);
+    if (before !== undefined) assert.equal(before, text, `${JSON.stringify(before)} and ${JSON.stringify(text)} draw the same`);
+    seen.set(d, text);
+  }
 });

@@ -85,10 +85,12 @@ code,
   font-size: 0.9rem;
 }
 
-/* A name from a database or an engine: shown exactly, spaces included. */
+/* A name from a database or an engine: shown exactly, spaces included, and
+   whole: a name longer than its place wraps (at any character when it has no
+   space), never cut. */
 .name {
-  white-space: pre;
-  overflow-wrap: normal;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   unicode-bidi: isolate;
 }
 
@@ -100,10 +102,21 @@ code,
   unicode-bidi: isolate;
   display: inline-block;
   max-width: 100%;
+  overflow-wrap: anywhere;
   overflow: clip;
   overflow-clip-margin: 0;
   line-height: 1.4;
   vertical-align: bottom;
+}
+
+/* A text with right-to-left letters, drawn in runs in stored order from left
+   to right, each run isolated (lib/marks.ts, bidiRuns). */
+.shown-runs {
+  direction: ltr;
+}
+
+.bidi-run {
+  unicode-bidi: isolate;
 }
 
 /* A character that draws nothing or reorders its neighbours, shown as its
@@ -175,7 +188,6 @@ code,
   display: inline-flex;
   gap: 0.5rem;
   min-width: 0;
-  overflow: hidden;
 }
 
 .sep {
@@ -206,6 +218,30 @@ code,
   color: var(--warn);
   border-bottom: 1px solid var(--border);
   font-weight: 600;
+}
+
+.idle-warning p {
+  margin: 0;
+}
+
+/* The idle warning's live region waits here, empty, until it has something to say. */
+.idle-quiet {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.sql-running {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+
+.sql-running .busy {
+  margin: 0;
 }
 
 .main {
@@ -746,7 +782,7 @@ input[type='radio'] {
   cursor: pointer;
   color: var(--text-muted);
   max-width: 100%;
-  overflow: hidden;
+  text-align: left;
 }
 
 .switch-button[aria-pressed='true'] {
@@ -825,8 +861,6 @@ input[type='radio'] {
 
 .tree-node .name,
 .tree-leaf .name {
-  overflow: hidden;
-  text-overflow: ellipsis;
   min-width: 0;
 }
 
@@ -984,10 +1018,11 @@ input[type='radio'] {
   flex: none;
 }
 
-/* NULL and the empty text are the screens' own labels, drawn as boxed
-   marks, never as text a value could hold. */
+/* NULL, the empty text and binary data are the screens' own labels, drawn
+   as boxed marks, never as text a value could hold. */
 .cell-null,
-.cell-empty {
+.cell-empty,
+.cell-binary {
   display: inline-block;
   font-family: var(--font-mono);
   font-size: 0.78rem;
@@ -1006,9 +1041,7 @@ input[type='radio'] {
 }
 
 .cell-binary {
-  font-size: 0.85rem;
-  color: var(--text-muted);
-  font-style: italic;
+  border-style: dotted;
 }
 
 .cell-cut {

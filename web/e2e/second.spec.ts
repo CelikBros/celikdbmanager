@@ -55,7 +55,9 @@ INSERT INTO public."report" VALUES ('  two leading'), ('two trailing  '), ('a  b
 COMMENT ON TABLE public."report" IS 'see \u202E here';
 CREATE TABLE public.scratch (id integer);
 CREATE TABLE public.gone_soon (id integer);
-CREATE TABLE public.users (id integer PRIMARY KEY, name text);`,
+CREATE TABLE public.users (id integer PRIMARY KEY, name text);
+CREATE TABLE public.bin_or_text (b bytea, t text);
+INSERT INTO public.bin_or_text VALUES (decode('01020304', 'hex'), 'binary, 4 B');`,
   );
   g = await openBrowser(program);
   page = g.page;
@@ -399,11 +401,14 @@ test('values: spaces at the ends and in runs are shown; the empty text, the text
   await openRelation('report');
   const cells = page.locator('[data-testid="grid"] tbody td');
   await textMatches(byId('page-range'), /Rows 1–10\b/);
-  const drawn = await cells.allTextContents();
   const kinds = await cells.evaluateAll((tds) => tds.map((td) => td.querySelector('[data-cell]')?.getAttribute('data-cell')));
   assert.deepEqual(kinds, ['text', 'text', 'text', 'text', 'text', 'empty', 'text', 'null', 'text', 'text']);
-  const seen = drawn.map((d, i) => `${kinds[i]}:${d}`);
-  assert.equal(new Set(seen).size, seen.length, `every value is drawn differently: ${JSON.stringify(seen)}`);
+  // What a person sees, compared as drawn: each value's drawing, pixel for pixel.
+  await page.mouse.move(1, 1);
+  const pictures = await Promise.all(Array.from({ length: 10 }, (_, i) => cells.nth(i).locator('[data-cell]').screenshot({ animations: 'disabled' })));
+  for (let i = 0; i < pictures.length; i++) {
+    for (let j = i + 1; j < pictures.length; j++) assert.notEqual(Buffer.compare(pictures[i]!, pictures[j]!), 0, `values ${i + 1} and ${j + 1} draw the same`);
+  }
   assert.equal(await cells.nth(0).locator('[data-mark="U+0020"]').count(), 2, 'two leading spaces');
   assert.equal(await cells.nth(1).locator('[data-mark="U+0020"]').count(), 2, 'two trailing spaces');
   assert.equal(await cells.nth(2).locator('[data-mark="U+0020"]').count(), 2, 'a run of two spaces');
@@ -419,8 +424,29 @@ test('values: spaces at the ends and in runs are shown; the empty text, the text
   assert.deepEqual(await label(5), { border: 'dashed', italic: 'normal' }, 'the empty text is a dashed label');
   assert.equal((await label(8)).border, 'none', 'the stored text "NULL" is a value');
   assert.equal((await label(6)).border, 'none', 'the stored text "empty" is a value');
+  // How a label box is drawn, apart from its border's style.
+  const box = (cell: ReturnType<typeof page.locator>) => cell.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { background: cs.backgroundColor, weight: cs.fontWeight, family: cs.fontFamily, borderWidth: cs.borderTopWidth, borderColor: cs.borderTopColor };
+  });
+  const nullBox = await box(cells.nth(7).locator('[data-cell]'));
   await noUnmarked('the values');
   await shot(page, 'values-spaces-shown');
+
+  // Binary data and a text that reads like its label draw differently.
+  await openRelation('bin_or_text');
+  const row = page.locator('[data-testid="grid"] tbody tr').first();
+  const bin = row.locator('td').nth(0).locator('[data-cell]');
+  const text = row.locator('td').nth(1).locator('[data-cell]');
+  assert.equal(await bin.getAttribute('data-cell'), 'binary');
+  assert.equal(await text.getAttribute('data-cell'), 'text');
+  assert.equal(await text.textContent(), await bin.textContent(), 'the same words');
+  await page.mouse.move(1, 1);
+  assert.notEqual(Buffer.compare(await bin.screenshot(), await text.screenshot()), 0, 'binary data and the text "binary, 4 B" draw differently');
+  assert.equal(await bin.evaluate((el) => getComputedStyle(el).borderTopStyle), 'dotted', 'binary data is a boxed label');
+  assert.deepEqual(await box(bin), nullBox, 'binary data is drawn in the same box as the other labels, only its border dotted');
+  assert.notEqual((await box(text)).background, nullBox.background, 'the text that reads like the label has no label box');
+  await shot(page, 'values-binary-and-its-words');
   await clean('values');
 });
 
@@ -441,7 +467,7 @@ test('the tree lists again by itself: at once when a container is opened again, 
   await visible(relationItem('made_later'), 35_000);
   const waited = Date.now() - t0;
   assert.ok(waited <= 32_000, `listed again after ${waited} ms`);
-  await textMatches(byId('tree-gone'), /The table gone_soon you picked is no longer in the list/);
+  await textMatches(byId('tree-gone'), /The table you picked is no longer in the list: gone_soon/);
   assert.equal(await pub.getAttribute('aria-expanded'), 'true', 'what was open stays open');
   assert.equal(await page.locator(`[data-testid="tree-container"][data-name=${css(fixture.name)}]`).getAttribute('aria-expanded'), 'true');
   assert.ok(lists.length >= 1);
@@ -512,8 +538,11 @@ test('the confirmation window names the connection and places each statement; Co
   assert.match(where, new RegExp(PG_PORT));
   assert.match(where, new RegExp(`User name: ${fixture.name}`));
   assert.match(where, new RegExp(`First database: ${fixture.name}`));
+  // The place and the user, as the program asked the server at that moment.
   assert.match(where, new RegExp(`Runs in: ${fixture.name} › public`));
+  assert.match(where, new RegExp(`As user: ${fixture.name}`));
   await textMatches(byId('confirm-at'), /^Line 450 of 450$/);
+  await textMatches(byId('confirm-index'), /^Statement 450 of 450$/);
   const yes = byId('sql-confirm').getByTestId('confirm-yes');
   await yes.hover();
   await page.waitForTimeout(250);
@@ -539,6 +568,7 @@ test('the confirmation window names the connection and places each statement; Co
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
   assert.deepEqual(await byId('confirm-at').allTextContents(), ['Line 2 of 4', 'Line 4 of 4']);
+  assert.deepEqual(await byId('confirm-index').allTextContents(), ['Statement 2 of 4', 'Statement 4 of 4']);
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
 
@@ -596,7 +626,7 @@ test('the SQL window closes behind the confirmation: Confirm says nothing ran an
   const before = consoleIds.length;
   await byId('sql-confirm').getByTestId('confirm-yes').click();
   await visible(byId('sql-closed'));
-  await textMatches(byId('sql-closed'), /This SQL window was closed; nothing ran/);
+  await textMatches(byId('sql-closed'), /The SQL tab's database session was closed; nothing ran/);
   assert.equal(await byId('sql-confirm').count(), 0, 'the window is closed');
   await page.waitForTimeout(1_000);
   assert.equal(consoleIds.length - before, 1, 'the confirmed script was tried once, in the old window, and not sent again');

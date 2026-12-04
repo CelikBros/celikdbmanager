@@ -50,6 +50,12 @@ const TOOL: Record<string, Who> = {
   invalid_request: 'you',
   not_found: 'you',
   not_open: 'you',
+  // An engine's "not at this moment" (409): a statement of the console is
+  // running or its outcome is open, or the server will not answer in the
+  // console's present state. Nothing was changed.
+  not_now: 'you',
+  // The page's own: a request stopped because the connection was changed elsewhere (lib/guard.ts).
+  changed_elsewhere: 'you',
   busy: 'you',
   too_many_consoles: 'you',
   too_many_connections: 'you',
@@ -96,6 +102,7 @@ const QUIET = new Set([
   'password_too_short',
   'password_too_long',
   'not_open',
+  'changed_elsewhere',
   'record_damaged',
   'edited_elsewhere',
   NO_ANSWER,

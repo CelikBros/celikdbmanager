@@ -15,7 +15,7 @@
 // No request here extends the sign-in; only POST /presence does, and only the
 // presence reporter (presence.ts) sends it.
 
-import type { ErrorBody, Statement } from './wire.ts';
+import type { ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
 
 export const PAGE_KEY_HEADER = 'X-CDM-Key';
 /** The sessionStorage entry that holds the page key. */
@@ -40,8 +40,16 @@ export class ApiError extends Error {
   readonly statements: Statement[];
   /** With confirmation_required: the token that confirms the script. */
   readonly confirmation: string;
+  /** With confirmation_required: how many statements the script holds; null when not said. */
+  readonly statementsTotal: number | null;
+  /** With confirmation_required: what the statements would run on; null when not said. */
+  readonly target: ConfirmTarget | null;
 
-  constructor(status: number, body: Partial<ErrorBody>, extra: { statements?: Statement[]; confirmation?: string } = {}) {
+  constructor(
+    status: number,
+    body: Partial<ErrorBody>,
+    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire } = {},
+  ) {
     super(body.code ?? 'unknown');
     this.name = 'ApiError';
     this.status = status;
@@ -53,7 +61,28 @@ export class ApiError extends Error {
     this.retryAfter = typeof body.retry_after_seconds === 'number' ? body.retry_after_seconds : null;
     this.statements = extra.statements ?? [];
     this.confirmation = extra.confirmation ?? '';
+    this.statementsTotal = typeof extra.statementsTotal === 'number' ? extra.statementsTotal : null;
+    this.target = confirmTarget(extra.target);
   }
+}
+
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === 'string');
+
+/**
+ * The confirmation's target as the page keeps it (internal/core/httpapi,
+ * wire.go): the opened path always, and either the place the server said at
+ * the moment of asking or why it did not say one. The place is taken only
+ * when it is whole (a path, a search order and a user); otherwise the window
+ * says that where the statements would run is not known, and never shows the
+ * opened path in its stead.
+ */
+export function confirmTarget(wire: ConfirmTargetWire | undefined): ConfirmTarget | null {
+  if (!wire || typeof wire !== 'object' || !strings(wire.opened_path)) return null;
+  const p = wire.place;
+  const place = p && typeof p === 'object' && strings(p.path) && strings(p.search) && typeof p.user === 'string' ? { path: p.path, search: p.search, user: p.user } : null;
+  const placeUnknown: PlaceUnknown | null =
+    place !== null ? null : wire.place_unknown === 'not_now' || wire.place_unknown === 'error' ? wire.place_unknown : 'other';
+  return { connection: wire.connection ?? null, openedPath: wire.opened_path, place, placeUnknown };
 }
 
 /** The code used when the program does not answer at all. */
@@ -155,16 +184,20 @@ export class Client {
     }
     if (res.ok) return data as T;
 
-    const answer = (data ?? {}) as { error?: Partial<ErrorBody>; statements?: Statement[]; confirmation?: string };
+    const answer = (data ?? {}) as { error?: Partial<ErrorBody>; statements?: Statement[]; confirmation?: string; statements_total?: number; target?: ConfirmTargetWire };
     const err = new ApiError(res.status, answer.error ?? { code: 'unknown', message: '' }, {
       statements: answer.statements,
       confirmation: answer.confirmation,
+      statementsTotal: answer.statements_total,
+      target: answer.target,
     });
     // Any 401 means this page is not signed in (any more): the page ends
     // its signed-in screens at once, whatever the code says. The listeners
     // exist only while the page is signed in, so a wrong password on the
-    // sign-in screen ends nothing.
-    if (err.status === 401) {
+    // sign-in screen ends nothing. A 401 that answers a request sent under
+    // an earlier sign-in (a call the next sign-in cut while it was under
+    // way) says nothing of the present one, and ends nothing.
+    if (err.status === 401 && this.key() === key) {
       this.forgetKey();
       for (const listener of this.endedListeners) listener();
     }

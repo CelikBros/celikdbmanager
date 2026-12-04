@@ -32,6 +32,8 @@ function fakeProgram() {
   const inTx = new Set<string>();
   let n = 0;
   let consoles = 0;
+  /** Set: the place changes between the question and the confirmation, once. */
+  let moveOnce = false;
   const notFound = () => new ApiError(404, { code: 'not_found', message: 'no such console' });
   const consoleOf = (path: string) => /\/consoles\/([^/]+)/.exec(path)?.[1] ?? '';
   const client: ConsoleClient = {
@@ -48,12 +50,15 @@ function fakeProgram() {
           inTx.add(k);
           return { ...done, in_transaction: true };
         }
-        if (given && given.script === script && given.console === k) return { ...done, in_transaction: inTx.has(k) };
+        if (given && given.script === script && given.console === k && !moveOnce) return { ...done, in_transaction: inTx.has(k) };
+        if (given) moveOnce = false;
         const token = `tok-${++n}`;
         tokens.set(token, { script, console: k });
         throw new ApiError(409, { code: 'confirmation_required', message: '' }, {
-          statements: [{ text: script, offset: 0, effect: 'destructive' }],
+          statements: [{ text: script, offset: 0, effect: 'destructive', index: 1 }],
           confirmation: token,
+          statementsTotal: 1,
+          target: { connection: TARGET, opened_path: ['app'], place: { path: ['app'], search: [], user: 'u@h' } },
         });
       }
       return undefined;
@@ -66,8 +71,22 @@ function fakeProgram() {
     del: (async () => undefined) as ConsoleClient['del'],
   };
   const runs = () => sent.filter((s) => s.path.endsWith('/run'));
-  return { client, sent, runs, close: (k: string) => closed.add(k) };
+  return { client, sent, runs, close: (k: string) => closed.add(k), move: () => (moveOnce = true) };
 }
+
+const TARGET = { id: 'c', name: 'main', version: 3, driver: 'stub', values: { host: 'db' }, secrets_set: ['password'] };
+
+test('the window carries what the program said the statements run on, and their number among the script’s', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run(['app']);
+  await settle();
+  assert.deepEqual(s.state.confirm?.target, { connection: TARGET, openedPath: ['app'], place: { path: ['app'], search: [], user: 'u@h' }, placeUnknown: null });
+  assert.equal(s.state.confirm?.again, false, 'the first question is not said to be a second one');
+  assert.equal(s.state.confirm?.total, 1);
+  assert.equal(s.state.confirm?.statements[0]?.index, 1);
+});
 
 const REVIEWER = 'DELETE FROM public.users /*‮ 1 = di EREHW ⁦*/⁩';
 
@@ -175,7 +194,7 @@ test('a status reading that finds the console closed closes the open window, and
   assert.equal(p.runs().length, 2, 'Confirm after that sends nothing');
 });
 
-test('a new console carries no token of the old one, and a lost transaction stops the run instead of running it outside it', async () => {
+test('a closed console runs nothing again by itself; Run pressed again opens a new console with no token, and a lost transaction is said', async () => {
   const p = fakeProgram();
   const s = new ConsoleSession(p.client, 'c');
   s.edit('DELETE FROM t');
@@ -185,9 +204,15 @@ test('a new console carries no token of the old one, and a lost transaction stop
   p.close('k1');
   s.run([]);
   await settle();
+  assert.equal(p.runs().length, 2, 'tried once on the old console, and not sent again in a new one');
+  assert.equal(s.state.note, 'closed', 'the screen says the session was closed and nothing ran');
+  assert.equal(s.state.confirm, null);
+  assert.equal(s.state.running, false);
+  s.run([]);
+  await settle();
   const runs = p.runs();
   assert.equal(runs.length, 3);
-  assert.ok(runs[2]!.path.includes('/consoles/k2/'), 'the second try runs in a new console');
+  assert.ok(runs[2]!.path.includes('/consoles/k2/'), 'Run pressed again runs in a new console');
   assert.deepEqual(runs[2]!.body, { script: 'DELETE FROM t' }, 'with no token');
   assert.ok(s.state.confirm, 'the new console asks again');
 
@@ -235,4 +260,30 @@ test('the text area edited while the run is on its way: the window shows the scr
   s.confirmRun();
   await settle();
   assert.deepEqual(p.runs()[1]!.body, { script: 'DELETE FROM a', confirmation: s.state.confirm?.token ?? p.runs()[1]!.body?.confirmation });
+});
+
+test('a confirmed run asked again (the place changed meanwhile) shows the new question, says so, and runs only on a new press', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run(['app']);
+  await settle();
+  const first = s.state.confirm;
+  assert.ok(first);
+  p.move();
+  s.confirmRun();
+  await settle();
+  const second = s.state.confirm;
+  assert.ok(second, 'the window shows the new answer');
+  assert.equal(second.again, true, 'and says that the place changed and nothing ran');
+  assert.notEqual(second.token, first.token, 'with the new token');
+  assert.equal(p.runs().length, 2, 'nothing is sent again by itself');
+  await settle();
+  assert.equal(p.runs().length, 2, 'no loop without the person');
+  s.confirmRun();
+  await settle();
+  assert.equal(p.runs().length, 3);
+  assert.equal(p.runs()[2]!.body?.confirmation, second.token, 'the new press confirms the new question');
+  assert.equal(s.state.confirm, null);
+  assert.ok(s.state.answer, 'and it ran');
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
@@ -34,6 +34,9 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
   const [deleting, setDeleting] = useState<Connection | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<unknown>(null);
+  const headRef = useRef<HTMLHeadingElement>(null);
+  /** After a delete, the row whose Open button takes the focus: the next one, or the last. */
+  const focusRow = useRef<number | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -60,8 +63,9 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
     try {
       await client.del(connectionPath(deleting.id));
       setNote({ key: 'conn.deleted', name: deleting.name });
-      setDeleting(null);
+      focusRow.current = Math.max(0, list?.findIndex((c) => c.id === deleting.id) ?? 0);
       await load();
+      setDeleting(null);
     } catch (err) {
       setDeleteError(err);
       setDeleting(null);
@@ -69,6 +73,16 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
       setDeleteBusy(false);
     }
   };
+
+  // The deleted row took the focused button with it: the focus goes to the
+  // next row's Open button, or to the list's heading when no row is left.
+  useEffect(() => {
+    const row = focusRow.current;
+    if (row === null || deleting) return;
+    focusRow.current = null;
+    const opens = document.querySelectorAll<HTMLElement>('[data-testid="conn-open"]');
+    (opens[Math.min(row, opens.length - 1)] ?? headRef.current)?.focus();
+  }, [list, deleting]);
 
   // The connection was changed in another window while it was edited here:
   // the form starts again from the stored connection as it is now.
@@ -108,7 +122,9 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
   return (
     <div className="page" data-testid="connections">
       <div className="page-head">
-        <h1>{t('conn.title')}</h1>
+        <h1 tabIndex={-1} ref={headRef}>
+          {t('conn.title')}
+        </h1>
         <button type="button" className="btn btn-primary" onClick={() => { setNote(null); setEditing({ kind: 'new' }); }} data-testid="add-connection">
           {t('conn.add')}
         </button>
@@ -171,11 +187,12 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
           busy={deleteBusy}
           onConfirm={() => void remove()}
           onCancel={() => setDeleting(null)}
+          describedBy="conn-delete-which conn-delete-lead"
         >
-          <p data-testid="conn-delete-which">
+          <p data-testid="conn-delete-which" id="conn-delete-which">
             <ConnectionIdentity connection={deleting} driver={driverOf(deleting) ?? null} />
           </p>
-          <p>{t('conn.delete.body')}</p>
+          <p id="conn-delete-lead">{t('conn.delete.body')}</p>
         </ConfirmDialog>
       )}
     </div>

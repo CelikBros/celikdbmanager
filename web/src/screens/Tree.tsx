@@ -11,9 +11,8 @@ import { Say, Shown } from '../ui/Shown.tsx';
 // (POST /connections/{id}/list; the path travels in the body). Names are shown
 // exactly as the engine stores them: spaces, quotes, letter case and every
 // alphabet included, every character that draws nothing or reorders its
-// neighbours as a mark (ui/Shown.tsx). A name too long for the list is cut
-// with an ellipsis; its whole is in the item's title, and in the heading of
-// the view it opens.
+// neighbours as a mark (ui/Shown.tsx). A name too long for the list wraps:
+// it is never cut.
 //
 // The list refreshes by itself: every open container is listed again every
 // 30 seconds, and at once when it is opened again, while what is shown stays

@@ -10,8 +10,10 @@ import { Connections } from '../screens/Connections.tsx';
 import { SignIn, type EndNote } from '../screens/SignIn.tsx';
 import { Workspace } from '../screens/Workspace.tsx';
 import { forgetPresence, sessionStore } from '../lib/watch.ts';
+import { CoveredContext } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Shown } from '../ui/Shown.tsx';
+import { installCopy } from '../ui/copy.ts';
 import { useSessionWatch } from './session.ts';
 
 type Phase = 'loading' | 'no_answer' | 'setup' | 'signin' | 'app';
@@ -37,6 +39,7 @@ export function App() {
   const [unreachable, setUnreachable] = useState(false);
 
   useEffect(() => followDevice(), []);
+  useEffect(() => installCopy(document), []);
   useEffect(() => {
     document.title = translate(lang, 'app.title');
   }, [lang]);
@@ -98,6 +101,21 @@ export function App() {
     target.focus();
   }, [phase, drivers, open]);
 
+  // Closing a connection removes the control that had the focus: the focus
+  // goes to the heading of the list that shows instead, never to the body.
+  const hadOpen = useRef(false);
+  useEffect(() => {
+    if (open !== null) {
+      hadOpen.current = true;
+      return;
+    }
+    if (!hadOpen.current || phase !== 'app') return;
+    hadOpen.current = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    document.getElementById('main')?.querySelector<HTMLElement>('h1')?.focus();
+  }, [open, phase]);
+
   const signedIn = () => {
     freshRef.current = true;
     focusPending.current = true;
@@ -129,6 +147,7 @@ export function App() {
 
   return (
     <I18nProvider lang={lang} driverTexts={driverTexts}>
+      <CoveredContext.Provider value={phase === 'app' && unreachable}>
       <a className="skip" href="#main">
         {t('app.skip')}
       </a>
@@ -188,11 +207,18 @@ export function App() {
         </div>
       </header>
 
-      {phase === 'app' && warnLeft !== null && (
-        <div className="idle-warning" role="status" data-testid="idle-warning">
-          {t('idle.warning', { time: clockText(warnLeft / 1000) })}
-        </div>
-      )}
+      {/* The live region stays in place and its sentence stays still; the
+          clock beside it is not announced at every tick. */}
+      <div className={phase === 'app' && warnLeft !== null ? 'idle-warning' : 'idle-quiet'} data-testid={phase === 'app' && warnLeft !== null ? 'idle-warning' : undefined}>
+        <p role="status" className="idle-sentence">
+          {phase === 'app' && warnLeft !== null ? t('idle.warning') : ''}
+        </p>
+        {phase === 'app' && warnLeft !== null && (
+          <p className="idle-left" data-testid="idle-left">
+            {t('idle.left', { time: clockText(warnLeft / 1000) })}
+          </p>
+        )}
+      </div>
 
       {phase === 'app' && unreachable && (
         <div className="narrow gone-cover" data-testid="not-answering">
@@ -230,7 +256,8 @@ export function App() {
             key={open.id}
             client={client}
             connection={open}
-            driver={drivers.find((d) => d.id === open.driver) ?? null}
+            drivers={drivers}
+            onIdentity={setOpen}
             onLeave={() => setOpen(null)}
             onEdit={() => {
               setEditFirst(open);
@@ -239,6 +266,7 @@ export function App() {
           />
         )}
       </main>
+      </CoveredContext.Provider>
     </I18nProvider>
   );
 }

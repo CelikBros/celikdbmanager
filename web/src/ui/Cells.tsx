@@ -9,27 +9,31 @@ import { Shown } from './Shown.tsx';
 // A cell's value is always rendered as text (ui/Shown.tsx): whatever a
 // database holds is shown, never interpreted. In a grid a value stays on one
 // line, its line breaks shown as marks; the cell detail shows it whole.
+//
+// NULL, the empty text and binary data are the screens' own labels, not
+// text: each is boxed, read aloud as an image with a name of its own
+// ("NULL, no value"), which no value can have, and copied as nothing (ui/copy.ts).
 
 export function CellValue({ cell }: { cell: Cell }) {
   const { t, locale } = useI18n();
   const v = cellView(cell);
   if (v.kind === 'null') {
     return (
-      <span className="cell-null" data-cell="null">
+      <span className="cell-null" data-cell="null" data-label="" role="img" aria-label={t('cell.null.label')}>
         NULL
       </span>
     );
   }
   if (v.kind === 'binary') {
     return (
-      <span className="cell-binary" data-cell="binary">
+      <span className="cell-binary" data-cell="binary" data-label="" role="img" aria-label={t('cell.binary.label', { size: sizeText(v.size, locale) })}>
         {t('cell.binary', { size: sizeText(v.size, locale) })}
       </span>
     );
   }
   if (v.empty) {
     return (
-      <span className="cell-empty" data-cell="empty">
+      <span className="cell-empty" data-cell="empty" data-label="" role="img" aria-label={t('cell.empty.label')}>
         {t('cell.empty')}
       </span>
     );
