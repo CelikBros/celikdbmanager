@@ -270,14 +270,36 @@ engines) is *planned*.
   defects on the lab's engines (under `latin1` a statement classed as a structure change
   emptied a table; `crosstab` ran a query that removed a large object; a `SET STATEMENT`
   wrapper made a `GRANT` create an account without a password). Its fix round is in and is
-  described in the items below. The fourth independent review found one critical defect
-  that is **not closed yet**: MariaDB reads a decimal or floating-point number written
-  directly before a word as a number and a word, and the check does not, so
-  `ALTER TABLE t AUTO_INCREMENT=1e1ENGINE=…` changes a table's engine as a structure change
-  (with an engine that keeps no rows the rows are gone) and `SELECT …, 1.5INTO OUTFILE …`
-  writes a file as a read. It also found that values are shown re-encoded when the client
-  encoding or result character set is not UTF-8, and smaller things; the fix round is under
-  way.
+  described in the items below. The fourth independent review found one critical defect:
+  MariaDB reads a decimal or floating-point number written directly before a word as a
+  number and a word, and the check did not, so `ALTER TABLE t AUTO_INCREMENT=1e1ENGINE=…`
+  changed a table's engine as a structure change (with an engine that keeps no rows the
+  rows are gone) and `SELECT …, 1.5INTO OUTFILE …` wrote a file as a read. Its fix round is
+  in and is described in the next item and the items on encodings, `Stop` and the server's
+  own tables below. A fifth independent review is owed.
+- Where two tokens touch with nothing between them (a number, a string, a quoted name or a
+  variable directly followed by a letter, a digit or a quote; a word directly followed by a
+  quote, except the prefixes each engine documents), the server's lexer and the driver's
+  could cut the text differently, so such a statement is unknown and asks, on both engines
+  (`touch` in each driver's `sql.go`, which lists the pairs). A test asks the real server how
+  it reads some 450 touching pairs and holds the driver to it. So `a='x'AND b=1`,
+  `date'2024-01-01'` and a name that starts with a digit now ask.
+- A change of data in the server's own tables asks (MariaDB / MySQL: `mysql`,
+  `performance_schema`, `sys`, named or as the current database; PostgreSQL: `pg_catalog`,
+  `information_schema` and unqualified names that start with `pg_`). `COMMIT` and `ROLLBACK`
+  with `RELEASE` ask, and so does `SET` of a few variables that change what later statements
+  do (MariaDB: the default storage engines, `sql_log_bin`, `completion_type`; PostgreSQL:
+  `session_replication_role`, `zero_damaged_pages`, `allow_system_table_mods`,
+  `ignore_checksum_failure`, `ignore_system_indexes`, also through `set_config`).
+- Encodings: every PostgreSQL connection asks for `client_encoding` UTF8 at sign-in and is
+  refused if the server answers another, so a database's or a role's default cannot change
+  what the grid shows. In a console, while the session's `client_encoding` (PostgreSQL) or
+  `character_set_results` (MariaDB / MySQL; anything but `utf8mb4`) is not UTF-8, values are
+  shown as bytes with a message saying why. Bytes that are not UTF-8 are shown as binary and
+  never as a shortened text. Known and left: rows sent after such a change made inside the
+  same statement are shown as text, with a message after them; column names and error texts
+  are not marked; MariaDB's grid trusts the character set agreed at sign-in, and a server
+  whose `init_connect` changes it is not noticed.
 - MariaDB / MySQL: the statement check reads a text only under the client character sets
   `utf8mb4`, `utf8mb3` and `utf8`. Under any other one, `latin1` and `ascii` included, every
   statement is unknown and asks (`withCharset` in `internal/engine/mariadb/sql.go`).
@@ -313,9 +335,9 @@ engines) is *planned*.
   `sql_mode` and character set), beside the one after it.
 - An Activity ID names one run of one statement, and `Stop` reaches only that statement
   (MariaDB: `KILL QUERY ID`; PostgreSQL: a cancel bound to the server process's start and
-  the statement's start). On PostgreSQL stopping a statement that has ended answers not
-  found; on MariaDB the connection part of the ID is not compared yet, and stopping an ended
-  statement answers as if it had been stopped (fourth review, fix under way). On
+  the statement's start). Stopping a statement that has ended, or an ID whose connection
+  part is another connection's, answers not found; MariaDB looks the pair up before it
+  kills. MariaDB's statement numbers start again when the server restarts. On
   PostgreSQL a statement that ends and is followed by the next one of the same connection
   within the microseconds between the check and the cancel can still be cancelled in its
   place. MySQL has no number for a statement: there the ID is the connection's number and
@@ -331,7 +353,8 @@ engines) is *planned*.
   16 KiB and marked (`bounds.go` in each driver); names are not cut, the engine bounds
   them. The number of entries of a listing (objects, columns, choices) is not bounded by the
   driver: that needs a change of the contract.
-- Never run: MySQL itself, and MariaDB's Mroonga plugin (its functions ask by their prefix).
+- Never run: MySQL itself; MariaDB's Mroonga plugin (its functions ask by their prefix) and
+  its CONNECT engine (tables with its options ask).
 
 ## The two ways of running
 
