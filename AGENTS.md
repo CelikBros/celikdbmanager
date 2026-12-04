@@ -26,6 +26,12 @@ The owner's word always comes first.
 - 2026-12-03: there is always a free version, and the tool is free now. A paid edition
   beside it may come later; nothing of it is decided or built, so nothing of it is written
   on the product's pages.
+- 2026-12-04: the owner rejected the first screens' design. 2026-12-05: the screens are
+  dense and professional, built like the desktop database managers people work in all day:
+  one tree on the left down to a table's parts, one tabbed editor per open object on the
+  right, a dense data grid. The dense layout is the default; a roomier layout of the same
+  structure can be chosen in the settings. This replaces the earlier rule "simple screens:
+  no extra filters, tabs or views".
 
 ## How to work with the owner
 
@@ -87,11 +93,17 @@ Read `docs/DRIVER-MODEL.md` before changing anything under `internal/engine`.
 - No competitor's product name appears in anything that is ours: names, identifiers,
   classes, comments, site texts.
 - Say plainly what the product does. Never write what is undecided or promised for later.
-- Simple screens: no extra filters, tabs or views. A problem and its fix are shown together.
-  Lists refresh by themselves. Settings are saved with an explicit Save. Every operation
-  shows its progress and its result. No browser dialogs.
-- Do not copy older tools' screens. Find what is missing or clumsy in them and make it
-  simpler, safer and faster.
+- Dense, professional screens: a tree on the left (server, database, schema where the
+  engine has one, groups by kind with their counts, a table's parts), a tabbed editor per
+  open object on the right, several objects open at a time, toolbars and status lines, a
+  dense grid. Small type and thin rows by default; a roomier layout of the same structure
+  is a setting. A tab or a tree group exists only where the connected engine has that thing.
+- A problem and its fix are shown together. Lists refresh by themselves. Settings are saved
+  with an explicit Save. Every operation shows its progress and its result. No browser
+  dialogs.
+- Take the structure of proven tools where it serves the person. The look, the icons and
+  the wording are our own; no other product's assets or texts are used. Find what is
+  missing or clumsy in older tools and make it safer and faster.
 - Security and stability before freedom. Official distribution packages only.
 - The first version does not include: diagrams, replication, scheduled jobs, moving data
   between engines, engines beyond the first three.
@@ -101,7 +113,9 @@ Read `docs/DRIVER-MODEL.md` before changing anything under `internal/engine`.
 CelikDBManager, birden çok veritabanı motorunu yöneten, Go ile yazılmış tek bir programdır.
 Sahibe yanıtlar sade Türkçe ve her seferinde bir iki kararla verilir; geri kalan her şey
 İngilizcedir. Çekirdek hiçbir motorun adını bilmez; her motorun kendi sürücüsü vardır ve
-ekranlar sürücünün "yapabilirim" dediğine göre kurulur. Denemeler gerçek motorlarda yapılır.
+ekranlar sürücünün "yapabilirim" dediğine göre kurulur. Ekranlar yoğun ve profesyoneldir:
+solda ağaç, sağda sekmeli nesne düzenleyici; görünüş ve metinler bize aittir. Denemeler
+gerçek motorlarda yapılır.
 Her değişiklik çalışmadan önce SQL olarak gösterilir; silen işlemler programın kendi onay
 penceresinde sorulur; parola hiçbir kayda, adrese ya da hata metnine yazılmaz. Rakip ürün adı
 bizim hiçbir metnimizde geçmez. Ürün sayfalarında yalnız yapılan iş yazılır.
