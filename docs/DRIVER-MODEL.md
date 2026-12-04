@@ -257,11 +257,20 @@ engines) is *planned*.
   multi-statements off); `Run` reads every statement again under the connection's settings
   of that moment and refuses one whose reading has changed; under a client encoding or
   character set the text is not written in, every statement is unknown. The second
-  independent review of that round is under way.
+  independent review found two more such inputs (a table made from a query that deletes; a
+  nested executed comment on MariaDB that hid a condition). Since its fix round a class that
+  does not ask is given only to a statement form that is written down in the driver
+  (`classify.go`, with its two tables of forms in `classify_test.go`); every other form is
+  unknown and asks. So the check now asks more often than needed: a query that opens with a
+  parenthesis, a column named like a data-changing word (`delete`, `load`, `call`) used
+  without quotes, `EXPLAIN` of a statement that changes data. A third independent review is
+  owed.
 - A function the person wrote is not looked into: a SELECT that calls one which changes data
-  is classed as a read. Built-in functions known to act (ending sessions, large objects,
-  sequences, files, locks, settings) make a statement something other than a read; the lists
-  are not complete.
+  is classed as a read. The same holds for a function of an extension or plugin the driver
+  does not list. Built-in functions known to act (ending sessions, large objects, sequences,
+  files, locks, settings, running a query given as text) make a statement something other
+  than a read; the lists were checked against the lab's engines and are not complete beyond
+  them. A rule or trigger the person defined runs later, with the statement that fires it.
 - MariaDB / MySQL: a statement classed as a read that is stopped (at the row limit, at the
   time limit or by the person) keeps what a function it called had already written to a
   table that cannot roll back (Aria, MyISAM, MEMORY).
@@ -286,32 +295,49 @@ A driver cannot tell the two apart and must not need to.
 
 ### What the stand-alone core does, and its known limits
 
-Written after the first independent review of the core (4 December 2026) and its fix round;
-the second independent review of that round is still owed.
+Written after the first and second independent reviews of the core (4 December 2026) and
+their fix rounds. The second review found that the data directory's protection and the size
+limits were not closed (a directory reached through a junction stayed open; column names and
+messages were not counted); the second fix round rebuilt both, as described below. A third
+independent review of that round is owed.
 
 - First run: the program prints a one-time setup code where it was started, and the
   administrator password can be set only with it. Listening on a loopback address is not a
   boundary, so without the code any account of the machine could set the password first.
 - The data directory is closed to other accounts: mode 0700 on Unix; on Windows an access
-  list of its own for the account the program runs as and SYSTEM, checked at every start. On
-  Windows the default directory is the local application data folder, not the roaming one.
-  One program at a time holds a data directory.
+  list of its own for the account the program runs as and SYSTEM, checked at every start. Its
+  path is resolved once to the real directory (junctions and links followed) and only that
+  path is used. A drive or file-system root is refused, and so is an existing directory that
+  belongs to another account or holds anything but the program's own files; such a directory
+  is left untouched. On Windows the default directory is the local application data folder,
+  not the roaming one. One program at a time holds a data directory. Not handled: on Unix, a
+  parent directory that another account may write to lets that account rename the data
+  directory; a file handle another account opened before the directory was closed stays
+  open.
 - A stored secret is sealed together with its record (connection, field, driver and every
   value), so a record changed outside the program does not open, and an edit that changes
   the driver or a value needs the secret again.
-- Limits: 8 consoles on a connection and 24 in a sign-in; 500 statements in a script; 16 MiB
-  of cell data for one run and for one page of a table.
+- Limits: 8 consoles on a connection and 24 in a sign-in; 16 open connections and 2
+  connection tests under way in a sign-in; 500 statements in a script; 16 MiB for the answer
+  of one run and of one page of a table, counted with column names, messages and statement
+  texts; listings and the list of running statements are cut at the same size and say so.
+  Without a sign-in a request body is at most 4 KiB, a password at most 1024 bytes, and at
+  most 4 setup or sign-in requests are under way at once.
+- A saved connection carries a version: an edit made from an older version is refused, so two
+  windows cannot overwrite each other's change unseen.
 - Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
   every 3 seconds. The limit is shared by everybody who reaches the port, so another account
-  of the same machine that sends wrong passwords on a steady rhythm can still keep the person
-  waiting. Guessing stays slow (the key derivation costs 64 MiB and a noticeable time per
-  guess) and the password has at least 12 characters.
+  of the same machine that keeps sending wrong passwords keeps the person out for as long as
+  it does so (measured by the second review: during a flood the person got in on none of 59
+  tries). Guessing stays slow (about 1,200 guesses an hour; the key derivation costs 64 MiB
+  and a noticeable time per guess) and the password has at least 12 characters.
 - Whoever can write to the data directory can put back an older copy of the store (a deleted
   connection returns) or remove the key from it (setup opens again, with a new setup code).
   The directory's protection is what stands against that.
 - Go cannot wipe a string: the administrator password and opened connection passwords stay
-  in memory until the garbage collector frees them. The data key itself is wiped at sign-out
-  and at the idle end.
+  in memory until the garbage collector frees them. The program's own copy of the data key
+  is wiped at sign-out and at the idle end; the copies the cipher library makes while it
+  seals and opens are not.
 - The core calls one engine session from several requests at once, and the drivers allow it;
   the contract does not say so yet. The race detector has never been run (it needs a C
   compiler, which the development machine lacks).
