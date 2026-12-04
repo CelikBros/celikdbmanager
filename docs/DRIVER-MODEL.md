@@ -299,21 +299,35 @@ Written after the first and second independent reviews of the core (4 December 2
 their fix rounds. The second review found that the data directory's protection and the size
 limits were not closed (a directory reached through a junction stayed open; column names and
 messages were not counted); the second fix round rebuilt both, as described below. A third
-independent review of that round is owed.
+independent review of that round found no critical or high defect and three medium ones
+(another account could answer at the `localhost` name; a cookie set from another port could
+keep the person out; connections were not bounded); its fix round is described below, and a
+review of that round is owed.
 
-- First run: the program prints a one-time setup code where it was started, and the
-  administrator password can be set only with it. Listening on a loopback address is not a
-  boundary, so without the code any account of the machine could set the password first.
+- First run: the administrator password can be set only with a one-time setup code. The
+  program writes the code to `setup-code.txt` in the data directory and prints it only when
+  it was started in a terminal, never into output that is collected; the file is removed
+  when the password is set. Listening on a loopback address is not a boundary, so without
+  the code any account of the machine could set the password first.
+- The program holds its port on both loopback addresses, 127.0.0.1 and ::1 (on 127.0.0.1
+  alone only where the machine has no IPv6 loopback), and refuses to start when either is
+  taken; the name `localhost` is accepted only when both are held, and the address it
+  prints is always the literal one. With `-listen` and one literal address it holds exactly
+  that one. At most 128 connections are open at a time; while another account holds them
+  all, the person's browser cannot connect.
+- Cookies are shared by every port of a host name. A page on another port can overwrite the
+  sign-in cookie, which signs the person out and no more, and receives its value, which is
+  of no use without the page key that the browser keeps for the program's own origin.
 - The data directory is closed to other accounts: mode 0700 on Unix; on Windows an access
   list of its own for the account the program runs as and SYSTEM, checked at every start. Its
   path is resolved once to the real directory (junctions and links followed) and only that
   path is used. A drive or file-system root is refused, and so is an existing directory that
   belongs to another account or holds anything but the program's own files; such a directory
   is left untouched. On Windows the default directory is the local application data folder,
-  not the roaming one. One program at a time holds a data directory. Not handled: on Unix, a
-  parent directory that another account may write to lets that account rename the data
-  directory; a file handle another account opened before the directory was closed stays
-  open.
+  not the roaming one. One program at a time holds a data directory. On Unix a directory
+  with an ancestor that another account can change is refused, and the directory is checked
+  and changed through one open handle, never by name again. Not handled: a file handle
+  another account opened before the directory was closed stays open.
 - A stored secret is sealed together with its record (connection, field, driver and every
   value), so a record changed outside the program does not open, and an edit that changes
   the driver or a value needs the secret again.
