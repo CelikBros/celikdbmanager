@@ -60,6 +60,7 @@ func (s *Server) routes() {
 	s.handleLarge("GET "+v1+"/connections", s.listConnections)
 	s.handle("POST "+v1+"/connections", signedIn, s.createConnection)
 	s.handle("POST "+v1+"/connections/test", signedIn, s.testConnection)
+	s.handle("GET "+v1+"/connections/{id}", signedIn, s.getConnection)
 	s.handle("PUT "+v1+"/connections/{id}", signedIn, s.updateConnection)
 	s.handle("DELETE "+v1+"/connections/{id}", signedIn, s.deleteConnection)
 
@@ -228,13 +229,34 @@ func (s *Server) listConnections(c *call) {
 	writeJSON(c.w, http.StatusOK, out)
 }
 
+// getConnection answers one saved connection as the list gives it (an entry of
+// listConnections: no secret, only which secrets are set), or not_found. It is
+// not counted against maxAnswers, being one connection (see smallConnection),
+// so a page can reload one connection while eight large answers are under way;
+// a connection an older version stored past the bounds takes a place as a
+// list does (see connectionPlace).
+func (s *Server) getConnection(c *call) {
+	conn, err := s.auth.Store().Connection(c.r.PathValue("id"))
+	if err != nil {
+		fail(c.w, err)
+		return
+	}
+	out := toConnectionJSON(conn)
+	release, ok := s.connectionPlace(c.w, &out)
+	if !ok {
+		return
+	}
+	defer release()
+	writeJSON(c.w, http.StatusOK, out)
+}
+
 func checkName(name string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return &work.FieldError{Field: "name", Message: `the field "name" is required`}
 	}
 	if utf8.RuneCountInString(name) > nameLength {
-		return &work.FieldError{Field: "name", Message: `the field "name" is longer than 200 characters`}
+		return &work.FieldError{Field: "name", Message: `the field "name" is longer than 200 characters`, Limit: nameLength}
 	}
 	return nil
 }
@@ -468,11 +490,17 @@ func (s *Server) open(c *call) {
 	if interrupted(c.w, ec) {
 		return
 	}
+	conn := connectionOf(ec.About)
+	release, ok := s.connectionPlace(c.w, conn)
+	if !ok {
+		return
+	}
+	defer release()
 	writeJSON(c.w, http.StatusOK, openJSON{
 		Server:     toServerJSON(ec.Session.Server()),
 		Features:   setJSON(ec.Session.Features()),
 		Levels:     levelsJSON(ec.Driver),
-		Connection: connectionOf(ec.About),
+		Connection: conn,
 	})
 }
 

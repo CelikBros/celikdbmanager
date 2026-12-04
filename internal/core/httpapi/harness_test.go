@@ -102,6 +102,7 @@ func newEnvAt(t *testing.T, dir string, web fstest.MapFS) *env {
 	t.Cleanup(func() {
 		auth.EndAll()
 		e.checkNoSecretLeaked()
+		e.checkBounds()
 		e.srv.Close()
 	})
 	return e
@@ -119,6 +120,56 @@ func (e *env) checkNoSecretLeaked() {
 			if strings.Contains(text, secret) {
 				e.t.Errorf("a password appears in an answer or the log: %s", text)
 			}
+		}
+	}
+}
+
+// checkBounds holds, over every error answer a test received, the rule the
+// screens read a too-long value by: an invalid_request carries "limit" exactly
+// when a value or the whole connection is too long (its message says "longer
+// than"), and then a "field" that is a value's key or none; store_full always
+// carries "bound" ("count" or "size") and "limit"; no other error carries
+// "bound".
+func (e *env) checkBounds() {
+	e.t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, text := range e.bodies {
+		var body struct {
+			Error *struct {
+				Code    string          `json:"code"`
+				Message string          `json:"message"`
+				Field   *string         `json:"field"`
+				Limit   json.RawMessage `json:"limit"`
+				Bound   *string         `json:"bound"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(text), &body) != nil || body.Error == nil {
+			continue
+		}
+		er := body.Error
+		limit := 0
+		if er.Limit != nil {
+			if json.Unmarshal(er.Limit, &limit) != nil || limit <= 0 {
+				e.t.Errorf("a limit that is not a positive number: %s", text)
+			}
+		}
+		switch er.Code {
+		case codeInvalidRequest:
+			if tooLong := strings.Contains(er.Message, "longer than"); tooLong != (er.Limit != nil) {
+				e.t.Errorf("an invalid_request whose limit does not say whether a value is too long: %s", text)
+			}
+			if er.Limit != nil && er.Field != nil && !plainName.MatchString(*er.Field) {
+				e.t.Errorf("a too-long value's field is not a key: %s", text)
+			}
+		case codeStoreFull:
+			if er.Bound == nil || !(*er.Bound == boundCount && limit == standalone.MaxSaved ||
+				*er.Bound == boundSize && limit == standalone.MaxStoreBytes) {
+				e.t.Errorf("a store_full without its bound: %s", text)
+			}
+		}
+		if er.Bound != nil && er.Code != codeStoreFull {
+			e.t.Errorf("a bound on an error that is not store_full: %s", text)
 		}
 	}
 }

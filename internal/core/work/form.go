@@ -15,6 +15,9 @@ import (
 type FieldError struct {
 	Field   string
 	Message string
+	// Limit is the bound the value passed, when it is too long; 0
+	// otherwise.
+	Limit int
 }
 
 func (e *FieldError) Error() string { return e.Message }

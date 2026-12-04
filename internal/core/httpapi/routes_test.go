@@ -383,18 +383,34 @@ func TestDestructiveStatementsAreConfirmed(t *testing.T) {
 	}
 	token := asked.Confirmation
 
-	tampered := []byte(token)
-	tampered[0] ^= 2
-	for _, bad := range []struct{ path, script, token string }{
-		{console, script, string(tampered)},
-		{console, script, "not-a-token"},
-		{console, "delete from t", token},
-		{console, script + ";", token},
-		{other, script, token},
+	// Each is asked about again. A run the console takes with a confirmation
+	// spends the one then current, so each is sent with a token given for it,
+	// made wrong in one way.
+	fresh := func() string {
+		var a confirmation
+		e.want(e.do("POST", console+"/run", map[string]string{"script": script}), http.StatusConflict, codeConfirmationRequired, &a)
+		return a.Confirmation
+	}
+	tampered := func(t string) string {
+		b := []byte(t)
+		b[0] ^= 2
+		return string(b)
+	}
+	for _, bad := range []struct {
+		path, script string
+		token        func() string
+	}{
+		{other, script, func() string { return token }},
+		{console, script, func() string { return tampered(fresh()) }},
+		{console, script, func() string { return "not-a-token" }},
+		{console, "delete from t", fresh},
+		{console, script + ";", fresh},
+		{console, script, func() string { return token }},
 	} {
-		e.want(e.do("POST", bad.path+"/run", map[string]string{"script": bad.script, "confirmation": bad.token}),
+		e.want(e.do("POST", bad.path+"/run", map[string]string{"script": bad.script, "confirmation": bad.token()}),
 			http.StatusConflict, codeConfirmationRequired, nil)
 	}
+	token = fresh()
 	for _, k := range e.drv.Sessions()[0].Consoles() {
 		for _, st := range k.Ran() {
 			if strings.HasPrefix(st, "delete") || strings.HasPrefix(st, "mystery") {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +48,7 @@ func TestAValuePastItsBoundIsAFieldError(t *testing.T) {
 		for _, rec := range []*httptest.ResponseRecorder{e.do("POST", "/api/v1/connections", body), e.put(id, body)} {
 			var out struct{ Error apiError }
 			e.want(rec, http.StatusBadRequest, codeInvalidRequest, &out)
-			if out.Error.Field != c.field || !strings.Contains(out.Error.Message, c.limit) ||
+			if out.Error.Field != c.field || !strings.Contains(out.Error.Message, c.limit) || strconv.Itoa(out.Error.Limit) != c.limit ||
 				strings.Contains(rec.Body.String(), strings.Repeat("h", 100)) || strings.Contains(rec.Body.String(), strings.Repeat("5", 100)) {
 				t.Fatalf("%s: %s", c.name, rec.Body.String())
 			}
@@ -66,8 +67,9 @@ type storedRecord struct {
 }
 
 // replaceConnections writes records into the store file in dir, by hand, keeping
-// its key, and returns what they count as the store counts them: each as
-// encoding/json writes it, plus 5, and 3.
+// its key, and returns the part of what they cost that is their text (see
+// standalone's recordCost): each as encoding/json writes it, plus 5, and the
+// list's brackets and newline, 3.
 func replaceConnections(t *testing.T, dir string, records []storedRecord, raw bool) int {
 	t.Helper()
 	path := filepath.Join(dir, standalone.StoreFile)
@@ -133,14 +135,14 @@ func TestTheListOfConnectionsIsBoundedByTheStore(t *testing.T) {
 		}, false},
 		{"past the bounds, nearly what opens", func() []storedRecord {
 			var out []storedRecord
-			for i := range 270 {
+			for i := range 260 {
 				out = append(out, record(i, lt, 10, nil))
 			}
 			return out
 		}, true},
 		{"many small ones", func() []storedRecord {
 			var out []storedRecord
-			for i := range 60000 {
+			for i := range 44000 {
 				out = append(out, record(i, "", 0, nil))
 			}
 			return out
@@ -151,18 +153,18 @@ func TestTheListOfConnectionsIsBoundedByTheStore(t *testing.T) {
 			first := newEnvAt(t, dir, nil)
 			first.setUp()
 			first.auth.EndAll()
-			cost := replaceConnections(t, dir, c.records(), c.raw)
+			text := replaceConnections(t, dir, c.records(), c.raw)
 			e := newEnvAt(t, dir, nil)
 			e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
 			rec := e.do("GET", "/api/v1/connections", nil)
 			e.want(rec, http.StatusOK, "", nil)
-			got := rec.Body.Len()
-			t.Logf("the list: %d bytes; the store counts %d; the bound %d", got, cost, standalone.MaxStoreBytes)
-			if got > cost || cost > standalone.MaxStoreBytes {
-				t.Fatalf("the list is %d bytes, the store counts %d, the bound is %d", got, cost, standalone.MaxStoreBytes)
+			got, cost := rec.Body.Len(), e.auth.Store().Cost()
+			t.Logf("the list: %d bytes; their text counts %d, the store %d; the bound %d", got, text, cost, standalone.MaxStoreBytes)
+			if got > text || text > cost || cost > standalone.MaxStoreBytes {
+				t.Fatalf("the list is %d bytes, their text counts %d, the store %d, the bound is %d", got, text, cost, standalone.MaxStoreBytes)
 			}
-			if got < cost*9/10 {
-				t.Fatalf("the list is %d bytes against %d counted: the test does not come near the bound", got, cost)
+			if got < text*9/10 || cost < standalone.MaxStoreBytes*3/4 {
+				t.Fatalf("the list is %d bytes against %d counted, the store %d: the test does not come near the bound", got, text, cost)
 			}
 		})
 	}
@@ -397,5 +399,35 @@ func TestManyRequestsAtOnceKeepTheBound(t *testing.T) {
 	}
 	if n := len(e.srv.answers); n != 0 {
 		t.Fatalf("%d places still taken: %v", n, codes)
+	}
+}
+
+// The figures the memory arithmetic in server.go (the comment after
+// maxAnswers) and the driver model's document rest on: eight answers under
+// way at once, two minutes for each to be written. The refusal's message
+// takes its number from maxAnswers. Changing either figure means changing
+// that arithmetic and the document with it, and this test.
+func TestTheAnswerBoundsAreTheDocumentedOnes(t *testing.T) {
+	if maxAnswers != 8 {
+		t.Fatalf("maxAnswers is %d; the memory arithmetic counts 8", maxAnswers)
+	}
+	e := newEnv(t, nil)
+	if writeTotal != 2*time.Minute || e.srv.writeTotal != 2*time.Minute {
+		t.Fatalf("an answer is written within %v (the program's own: %v); the memory arithmetic counts 2 minutes",
+			writeTotal, e.srv.writeTotal)
+	}
+	rec := httptest.NewRecorder()
+	fail(rec, errTooManyAnswers)
+	if !strings.Contains(rec.Body.String(), `"8 answers`) {
+		t.Fatalf("the refusal: %s", rec.Body.String())
+	}
+	source, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, figure := range []string{"8 × 16 MiB", "writeTotal (2 minutes)"} {
+		if !strings.Contains(string(source), figure) {
+			t.Fatalf("server.go's memory arithmetic no longer says %q", figure)
+		}
 	}
 }

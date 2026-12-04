@@ -37,6 +37,20 @@ func undescribed() error {
 	return errors.New("the engine said: password " + Undescribed + " was refused")
 }
 
+// NoCheckUser is a user the stub engine lets in without checking the
+// password: Open answers engine.CodeNoPasswordCheck for it (a sign-in, a test
+// of a connection), as a driver must. A console opened in the place
+// ["nocheck"] answers the same, as a console's own connection that the server
+// let in so would. NoCheckMessage is the message both carry.
+const (
+	NoCheckUser    = "nocheck"
+	NoCheckMessage = "the server let the sign-in through without checking the password"
+)
+
+func noPasswordCheck() error {
+	return &engine.Error{Code: engine.CodeNoPasswordCheck, Message: NoCheckMessage, Position: -1}
+}
+
 // WideColumns and WideRows give the size of the table "wide", whose every
 // cell holds WideCell bytes: a table larger than any page may be.
 const (
@@ -52,7 +66,8 @@ var wideText = strings.Repeat("w", WideCell)
 // "crowd" has Crowd columns (it describes and reads with them, and has no
 // rows), and a session signed in as the user "crowd" lists Crowd running
 // statements. Each carries a text of CrowdText bytes: Crowd*CrowdText is more
-// than 16 MiB.
+// than 16 MiB. The relation "throng" describes with half the crowd's columns,
+// about 10 MiB.
 const (
 	Crowd     = 20000
 	CrowdText = 1024
@@ -438,6 +453,9 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	if target.Values["user"] == "undescribed" {
 		return nil, undescribed()
 	}
+	if target.Values["user"] == NoCheckUser {
+		return nil, noPasswordCheck()
+	}
 	if secrets["password"].Reveal() != Password {
 		return nil, &engine.Error{Code: engine.CodeSignIn, Message: "password authentication failed for user " + target.Values["user"], State: "28P01", Position: -1}
 	}
@@ -548,6 +566,11 @@ func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	if ref.Name == "crowd" {
 		return engine.Relation{Ref: ref, Columns: crowdColumns()}, nil
 	}
+	if ref.Name == "throng" {
+		// Half the crowd: a description of about 10 MiB, within any
+		// answer's budget.
+		return engine.Relation{Ref: ref, Columns: crowdColumns()[:Crowd/2]}, nil
+	}
 	if ref.Name != "t" {
 		return engine.Relation{}, notFound("the table")
 	}
@@ -627,6 +650,9 @@ func (s *Session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if len(scope) == 1 && scope[0] == "wait" {
 		s.wait(ctx)
 		return nil, stopped()
+	}
+	if len(scope) == 1 && scope[0] == NoCheckUser {
+		return nil, noPasswordCheck()
 	}
 	s.mu.Lock()
 	if s.closed {

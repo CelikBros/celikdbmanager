@@ -223,7 +223,7 @@ func TestAStorePastTheBoundsOpensAndLosesNothing(t *testing.T) {
 // count made afresh from its connections and against the file reopened.
 func sameCost(t *testing.T, s *Store, dir string) {
 	t.Helper()
-	want := 3
+	want := baseCost
 	for _, c := range s.file.Connections {
 		n, _ := recordCost(c)
 		want += n
@@ -310,7 +310,7 @@ func nearlyFull(t *testing.T, dir string, room int, host string) {
 	filler := plainConn(2)
 	filler.Values["host"] = ""
 	base, _ := recordCost(filler)
-	left := MaxStoreBytes - 3 - room - small
+	left := MaxStoreBytes - baseCost - room - small
 	n := left/per - 1
 	pad := left - n*per - base
 	writeStoreAs(t, dir, n+2, func(i int) storedConn {
@@ -386,13 +386,14 @@ func TestASaveThatWouldPassTheStoreBoundIsRefused(t *testing.T) {
 }
 
 // The same for a new connection, in a store of fewer than MaxSaved
-// connections, each past MaxRecordBytes. They are about a hundred: enough for
-// the file, written without indentation, to be shorter than what they count,
-// so that the count refuses, not the last guard on the file's size.
+// connections, each past MaxRecordBytes. The file, written without
+// indentation, is shorter than what they count (see
+// TestTheFileAsWrittenIsNeverLongerThanTheCost), so the count refuses, not the
+// rule on the file's size.
 func TestANewConnectionThatWouldPassTheStoreBoundIsRefused(t *testing.T) {
 	d := draft(strings.Repeat("h", 1000), "")
 	dir := t.TempDir()
-	nearlyFull(t, dir, 1000, strings.Repeat("h", 160<<10))
+	nearlyFull(t, dir, 2500, strings.Repeat("h", 160<<10))
 	s, err := OpenStore(dir, cheap)
 	if err != nil {
 		t.Fatal(err)

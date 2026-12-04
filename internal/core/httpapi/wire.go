@@ -85,6 +85,10 @@ const (
 	// standalone.MaxSaved connections, or would pass
 	// standalone.MaxStoreBytes (status 409).
 	codeStoreFull = "store_full"
+	// boundCount and boundSize are store_full's bound: the number of
+	// saved connections, or their size together.
+	boundCount = "count"
+	boundSize  = "size"
 	// codeTooManyAnswers: the sign-in has maxAnswers answers in the making
 	// or being written (status 429, with retry_after_seconds).
 	codeTooManyAnswers = "too_many_answers"
@@ -132,6 +136,20 @@ type apiError struct {
 	// error is about one (invalid_request from a form check, secret_required).
 	// It is only ever a field key of plain lower-case letters and "_".
 	Field string `json:"field,omitempty"`
+	// Limit is the bound a value passed, when the error is that one is too
+	// long: in bytes (a value, a secret, the administrator password, a whole
+	// connection as stored), except for a connection's name, whose bound
+	// the screens count in characters (200). The message says it too. An
+	// invalid_request carries it exactly when a value or the whole connection
+	// is too long (Field names the value, or is absent for the whole
+	// connection); no other invalid_request does. With store_full it is the
+	// bound Bound names.
+	Limit int `json:"limit,omitempty"`
+	// Bound is set only with store_full: "count" when the store holds
+	// MaxSaved connections already (Limit is that number), "size" when the
+	// saved connections together would pass the store's bound (Limit is
+	// that bound in bytes).
+	Bound string `json:"bound,omitempty"`
 	// RetryAfter is set only with too_many_attempts.
 	RetryAfter *int `json:"retry_after_seconds,omitempty"`
 }
@@ -292,8 +310,8 @@ func fail(w http.ResponseWriter, err error) {
 		retryAfter(w, &e, 1)
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.Is(err, errTooManyAnswers):
-		e := coreError(codeTooManyAnswers, "eight answers that may be large (runs, pages of a table, lists) are being made "+
-			"or sent already; wait for one of them, or stop a script that runs, and try again")
+		e := coreError(codeTooManyAnswers, strconv.Itoa(maxAnswers)+" answers that may be large (runs, pages of a table, "+
+			"lists) are being made or sent already; wait for one of them, or stop a script that runs, and try again")
 		retryAfter(w, &e, 1)
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.As(err, &tooLarge):
@@ -317,26 +335,44 @@ func fail(w http.ResponseWriter, err error) {
 		if plainName.MatchString(field.Field) {
 			e.Field = field.Field
 		}
+		e.Limit = field.Limit
 		writeError(w, http.StatusBadRequest, e)
 	case errors.As(err, &long):
 		// A form's error, as the form's other errors are: the field and
 		// the bound in the message, never the value.
 		e := coreError(codeInvalidRequest, "a value is longer than "+strconv.Itoa(long.Limit)+" bytes")
+		e.Limit = long.Limit
 		switch {
 		case long.Field == "":
 			e.Message = "the connection, as it would be stored, is longer than " + sizeText(int64(long.Limit)) +
 				"; shorten its values"
+		case long.Stored && plainName.MatchString(long.Field):
+			// A secret an older version stored, which the edit would
+			// keep: the values sent are not the cause.
+			e.Message = "the field \"" + long.Field + "\" holds a stored secret longer than " + strconv.Itoa(long.Limit) +
+				" bytes, which this version no longer saves; type it again, at most " + strconv.Itoa(long.Limit) + " bytes"
+			e.Field = long.Field
+		case long.Stored:
+			e.Message = "a stored secret is longer than " + strconv.Itoa(long.Limit) +
+				" bytes, which this version no longer saves; type it again, at most " + strconv.Itoa(long.Limit) + " bytes"
 		case plainName.MatchString(long.Field):
 			e.Message = "the field \"" + long.Field + "\" is longer than " + strconv.Itoa(long.Limit) + " bytes"
 			e.Field = long.Field
 		}
 		writeError(w, http.StatusBadRequest, e)
+	case errors.Is(err, standalone.ErrTooManyFields):
+		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest,
+			"the connection holds more than "+strconv.Itoa(standalone.MaxFields)+" values and secrets"))
 	case errors.Is(err, standalone.ErrTooManySaved):
-		writeError(w, http.StatusConflict, coreError(codeStoreFull,
-			"there are already "+strconv.Itoa(standalone.MaxSaved)+" saved connections; delete one to save another"))
+		e := coreError(codeStoreFull,
+			"there are already "+strconv.Itoa(standalone.MaxSaved)+" saved connections; delete one to save another")
+		e.Bound, e.Limit = boundCount, standalone.MaxSaved
+		writeError(w, http.StatusConflict, e)
 	case errors.Is(err, standalone.ErrStoreFull):
-		writeError(w, http.StatusConflict, coreError(codeStoreFull,
-			"the saved connections together would pass "+sizeText(standalone.MaxStoreBytes)+"; delete or shorten one first"))
+		e := coreError(codeStoreFull,
+			"the saved connections together would pass "+sizeText(standalone.MaxStoreBytes)+"; delete or shorten one first")
+		e.Bound, e.Limit = boundSize, standalone.MaxStoreBytes
+		writeError(w, http.StatusConflict, e)
 	case errors.As(err, &locked):
 		e := coreError(codeTooManyAttempts, "too many wrong passwords; wait before trying again")
 		retryAfter(w, &e, int((locked.RetryAfter+time.Second-1)/time.Second))
@@ -375,7 +411,9 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, coreError(codeEditedElsewhere,
 			"the connection was changed since this edit began; load it again and make the change once more"))
 	case errors.Is(err, standalone.ErrPasswordTooLong):
-		writeError(w, http.StatusUnprocessableEntity, coreError(codePasswordTooLong, "the password must be at most 1024 bytes long"))
+		e := coreError(codePasswordTooLong, "the password must be at most "+strconv.Itoa(standalone.MaxPasswordBytes)+" bytes long")
+		e.Field, e.Limit = "password", standalone.MaxPasswordBytes
+		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.Is(err, work.ErrTooManyConsoles):
 		writeError(w, http.StatusConflict, coreError(codeTooManyConsoles,
 			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))

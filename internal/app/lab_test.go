@@ -448,14 +448,20 @@ func engineFlow(t *testing.T, b *browser, env map[string]string, e engineCase) {
 	if len(asked.Statements) != 1 || asked.Statements[0].Effect != "destructive" || asked.Confirmation == "" {
 		t.Fatalf("confirmation: %+v", asked)
 	}
+	// Each wrong confirmation is asked about again, and spends the one then
+	// current (a run the console takes with a confirmation spends it,
+	// whatever becomes of the run): the token given first confirms nothing
+	// after them, and a new one is asked for.
 	tampered := []byte(asked.Confirmation)
 	tampered[len(tampered)/2] ^= 1
 	b.must("POST", app+"/run", map[string]string{"script": "DELETE FROM items", "confirmation": string(tampered)}, http.StatusConflict, nil)
 	b.must("POST", app+"/run", map[string]string{"script": "DROP TABLE items", "confirmation": asked.Confirmation}, http.StatusConflict, nil)
+	b.must("POST", app+"/run", map[string]string{"script": "DELETE FROM items", "confirmation": asked.Confirmation}, http.StatusConflict, nil)
 	b.must("POST", conn+"/count", map[string]any{"relation": rel}, http.StatusOK, &counted)
 	if counted.Rows != 4 {
 		t.Fatalf("a statement ran without its confirmation: %d rows left", counted.Rows)
 	}
+	b.must("POST", app+"/run", map[string]string{"script": "DELETE FROM items"}, http.StatusConflict, &asked)
 	var deleted runAnswer
 	b.must("POST", app+"/run", map[string]string{"script": "DELETE FROM items", "confirmation": asked.Confirmation}, http.StatusOK, &deleted)
 	if len(deleted.Results) != 1 || deleted.Results[0].Error != nil || deleted.Results[0].Sets[0].Affected != 4 {

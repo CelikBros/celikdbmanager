@@ -268,15 +268,21 @@ func TestConfirmation(t *testing.T) {
 	}
 	token := cr.Token
 
+	// Each of these is asked about again. Each run the console takes with a
+	// confirmation spends the confirmation then current (see begin), so each
+	// is sent with a token given for it, made wrong in one way.
+	ask(k2, script, token) // another console, which has run as many scripts
 	tampered := []byte(token)
 	tampered[3] ^= 1
 	ask(k, script, string(tampered))
-	ask(k, script, token+"A")
-	ask(k, script+" ", token)              // another script
-	ask(k, "drop table t", token)          // another script
-	ask(k2, script, token)                 // another console
-	ask(k, strings.ToUpper(script), token) // another script, same statements to the eye
+	ask(k, script, ask(k, script, "").Token+"A")
+	ask(k, script+" ", ask(k, script, "").Token)              // another script
+	ask(k, "drop table t", ask(k, script, "").Token)          // another script
+	ask(k, strings.ToUpper(script), ask(k, script, "").Token) // another script, same statements to the eye
+	// The token given before them all was spent by the tampered one.
+	ask(k, script, token)
 
+	token = ask(k, script, "").Token
 	res := runs(k, script, token)
 	if len(res.Results) != 3 {
 		t.Fatalf("results: %+v", res.Results)

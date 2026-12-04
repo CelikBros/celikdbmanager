@@ -68,8 +68,9 @@ type Console struct {
 	done    chan struct{}
 	// last is when the console was opened or last ran something.
 	last time.Time
-	// runs counts the scripts that ran. A confirmation token covers it, so
-	// a token is good for one run only.
+	// runs counts the scripts that ran and the runs the console took with
+	// a confirmation, whatever became of them (see begin). A confirmation
+	// token covers it, so a token is good for one run only.
 	runs uint64
 	// inTx is what the console said after its last run. It is kept so that
 	// the status can be answered while a script runs, without asking the
@@ -157,19 +158,36 @@ func (k *Console) closeEngine() {
 	})
 }
 
-// begin marks the console as running, or answers why it cannot run.
-func (k *Console) begin(ctx context.Context) (context.Context, error) {
+// begin marks the console as running, or answers why it cannot run, and
+// returns the console's run count as this run found it.
+//
+// This is where the console takes the run, and where a confirmation the run
+// carries is spent (confirming): the count goes up at once, so the token, which
+// signs the count, is good for this run alone, whatever becomes of it from here
+// on (stopped while its place is asked, its place not the one shown, the place
+// not known or not answered in time, the script refused, the engine failing).
+// What is refused before this point leaves a token as it was: a request the
+// server refuses (too_many_answers, a malformed body, an empty script) never
+// reaches the console, and a run refused here (the console closed, or busy
+// with another run) takes nothing. A run without a confirmation counts only
+// when it runs (see Run), so asking for a confirmation twice gives the same
+// token.
+func (k *Console) begin(ctx context.Context, confirming bool) (context.Context, uint64, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed {
-		return nil, ErrUnknownConsole
+		return nil, 0, ErrUnknownConsole
 	}
 	if k.running {
-		return nil, ErrBusy
+		return nil, 0, ErrBusy
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	k.running, k.cancel, k.done = true, cancel, make(chan struct{})
-	return runCtx, nil
+	runs := k.runs
+	if confirming {
+		k.runs++
+	}
+	return runCtx, runs, nil
 }
 
 func (k *Console) end(ran bool) {
@@ -328,8 +346,10 @@ func changesSession(e engine.Effect) bool {
 // under a key that lives only as long as the process, over the connection and
 // console identifiers, the console's run count, the SHA-256 of the script and
 // the place the confirmation showed (see Where.sign). It is good only for
-// exactly that script, on this console, before anything else runs on it, while
-// the console's place is still the one shown.
+// exactly that script, on this console, for the next run the console takes
+// with a confirmation, before anything else runs on it, while the console's
+// place is still the one shown; that run spends it, whatever becomes of the run
+// (see begin).
 func (k *Console) token(script string, runs uint64, where Where) string {
 	sum := sha256.Sum256([]byte(script))
 	mac := hmac.New(sha256.New, k.w.tokenKey)
@@ -397,13 +417,21 @@ type RunResult struct {
 // When a statement needs confirmation (see asks), the console's place is asked
 // (and only then), and when confirmation is not a valid token for this script
 // at this place, nothing runs and the error is a *ConfirmationRequired
-// carrying the statements, the place and a token. One script runs at
-// a time: a second answers ErrBusy. The run ends when ctx ends or Stop is
-// called.
+// carrying the statements, the place and a token. A confirmation is spent once
+// the console takes the run, whatever becomes of the run (see begin). One
+// script runs at a time: a second answers ErrBusy. The run ends when ctx ends
+// or Stop is called.
 func (k *Console) Run(ctx context.Context, script, confirmation string, limits engine.Limits) (*RunResult, error) {
-	runCtx, err := k.begin(ctx)
+	confirming := confirmation != ""
+	runCtx, runs, err := k.begin(ctx, confirming)
 	if err != nil {
 		return nil, err
+	}
+	// next is the count the console's next run will find: a confirmation
+	// asked for now is signed for it.
+	next := runs
+	if confirming {
+		next++
 	}
 	ran := false
 	defer func() { k.end(ran) }()
@@ -433,9 +461,6 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 		return nil, ErrScriptTooLarge
 	}
 
-	k.mu.Lock()
-	runs := k.runs
-	k.mu.Unlock()
 	last := 0 // the place of the last statement that asks, counted from 1
 	for i, st := range statements {
 		if asks(st.Effect) {
@@ -477,13 +502,17 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 				return nil, ErrScriptTooLarge
 			}
 			return nil, &ConfirmationRequired{Statements: shown, Indexes: indexes, Total: len(statements),
-				Token: k.token(script, runs, where), About: k.about, OpenedPath: k.OpenedPath(), Where: where}
+				Token: k.token(script, next, where), About: k.about, OpenedPath: k.OpenedPath(), Where: where}
 		}
 	}
 
-	k.mu.Lock()
-	k.runs++
-	k.mu.Unlock()
+	if !confirming {
+		// A run with a confirmation counted when the console took it
+		// (begin); one without counts now that it runs.
+		k.mu.Lock()
+		k.runs++
+		k.mu.Unlock()
+	}
 	ran = true
 
 	out := &RunResult{Statements: len(statements)}

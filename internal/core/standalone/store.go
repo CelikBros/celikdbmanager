@@ -84,21 +84,42 @@ func (k KDF) valid() bool {
 //     API it is not met (a driver's form has a few fields, each at most
 //     MaxValueBytes, which JSON escaping makes at most six times longer); it is
 //     there for a driver with a form of many fields.
-//   - MaxStoreBytes: the store file, as written and as read. OpenStore reads
-//     at most this many bytes of it and refuses a larger file, changing
-//     nothing; a save that would write a larger file is refused. It also bounds
-//     the connections' cost (recordCost): the sum over them, plus 3, is at
-//     most MaxStoreBytes in any store that opened or was saved, and that sum
-//     bounds the list answer (see recordCost).
+//   - MaxFields: how many values and secrets one connection holds together.
+//     A driver's connection form has at most eight fields today, and the API
+//     takes only a form's own fields, so 64
+//     leaves eight times that room for a driver with a larger form. It bounds
+//     what one connection's maps hold in memory, which its length on disk
+//     does not: a map entry takes about 70 to 150 bytes of memory, and a
+//     value written as "k":"" seven bytes of file (the eighth review's
+//     finding: one connection of 1.15 million empty values was 16.1 MB of
+//     file and 89 MiB of memory). A store with a connection past it is
+//     refused at start (ErrTooManyFields); a save past it is refused.
+//   - MaxStoreBytes: the store file, as written and as read, and what the
+//     connections cost (recordCost). OpenStore reads at most this many bytes
+//     of the file and refuses a larger one, and refuses a store whose
+//     connections cost more, changing nothing; a save after which either the
+//     file as written or the cost would pass it is refused. The cost bounds
+//     the list answer and the memory the connections take (see recordCost).
 //
 // The worst store within the other bounds: 200 connections of 64 KiB each,
-// about 12.5 MiB of cost and of file, under MaxStoreBytes, so such a store
-// always opens and saves.
+// each with MaxFields values and secrets, cost about 14.9 MiB, under
+// MaxStoreBytes, so such a store always opens and saves.
+//
+// Measured (Windows 11, Go 1.27.1, 4 December 2026): the connections of a store
+// hold at most 0.73 of their cost in memory (connections of 29 secrets each,
+// the most for their cost among the shapes TestAStoresMemoryIsBoundedByItsCost
+// measures), so about 11.7 MiB at most for a store at MaxStoreBytes, and a
+// list's copy of them at most 0.43 of it. Eight lists at once of the store
+// whose list answer is the largest that opens (260 connections made past the
+// other bounds, about 16 MB of answer each) peaked at 279 to 372 MiB of heap
+// objects and 380 to 452 MiB in the runtime's total, 122 MiB live while
+// written (see httpapi's server.go).
 const (
 	MaxSaved       = 200
 	MaxValueBytes  = 1024
 	MaxSecretBytes = 4096
 	MaxRecordBytes = 64 << 10
+	MaxFields      = 64
 	MaxStoreBytes  = 16 << 20
 )
 
@@ -110,17 +131,28 @@ type TooLongError struct {
 	Field string
 	// Limit is the bound passed, in bytes.
 	Limit int
+	// Stored says that the value past the bound is not one the draft
+	// carries but a secret stored for the connection (by an older version)
+	// that the edit would keep: it must be sent again, within the bound.
+	Stored bool
 }
 
 func (e *TooLongError) Error() string {
-	if e.Field == "" {
+	switch {
+	case e.Field == "":
 		return fmt.Sprintf("the connection as stored would be longer than %d bytes", e.Limit)
+	case e.Stored:
+		return fmt.Sprintf("a stored secret is longer than %d bytes", e.Limit)
 	}
 	return fmt.Sprintf("a value is longer than %d bytes", e.Limit)
 }
 
 // Errors of the store.
 var (
+	// ErrTooManyFields: the connection holds more than MaxFields values and
+	// secrets together. A save is refused, changing nothing; a store that
+	// holds such a connection is refused at start, left as it is.
+	ErrTooManyFields = errors.New("a connection holds more values than the store takes")
 	// ErrTooManySaved: the store holds MaxSaved connections or more, so a
 	// new one is not saved. Nothing was changed.
 	ErrTooManySaved = errors.New("the store holds as many connections as it may")
@@ -207,12 +239,61 @@ type Store struct {
 
 	mu   sync.Mutex
 	file storeFile
-	// cost is the sum of recordCost over file.Connections, plus 3.
+	// cost is the sum of recordCost over file.Connections, plus baseCost.
 	cost int
 }
 
+// baseCost is what a store counts with no connection: the store file's fixed
+// part (its format and the wrapped key, about 260 bytes as this program writes
+// them, at most 275 with the largest parameters a key may have) and the list
+// answer's brackets and newline (3 bytes), with room.
+const baseCost = 512
+
+// Cost returns what the saved connections cost against MaxStoreBytes (see
+// recordCost).
+func (s *Store) Cost() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cost
+}
+
+// What a connection's memory counts beside its length as written (see
+// recordCost). Measured with Go 1.27.1 on 4 December 2026 (a connection read
+// from the store, and the copy a list of the connections makes of it):
+//
+//   - recordMemory: the connection itself, its place in the store's list,
+//     its identifier and the headers of its two maps: about 210 bytes held by
+//     the store and 140 by a copy, for a connection whose file text is 109
+//     bytes.
+//   - entryMemory: one entry of a map: its slot (key and value, 32 bytes for
+//     a value, 64 for a secret's two lists) in a table that may be half
+//     empty after it grew, its control byte, and a secret's two buffers. The
+//     most measured was 175 bytes an entry, for 29 secrets; its file text is
+//     seven bytes or more.
+//   - groupEntries: a map with any entry holds a group of eight slots, so
+//     such a map counts at least eight entries (one secret holds about 620
+//     bytes).
+//
+// The texts themselves (keys, values, sealed secrets) take no more memory than
+// their file text, which is counted already. TestAStoresMemoryIsBoundedByItsCost
+// holds it, for the store's own copy and for a list's.
+const (
+	recordMemory = 256
+	entryMemory  = 192
+	groupEntries = 8
+)
+
+// entries is what a map of n entries counts (see groupEntries).
+func entries(n int) int {
+	if n == 0 {
+		return 0
+	}
+	return max(n, groupEntries)
+}
+
 // recordCost is what a stored connection counts against MaxStoreBytes: its
-// length as encoding/json writes it without indentation, plus 5.
+// length as encoding/json writes it without indentation, plus 5, plus the
+// memory it takes beside that text (recordMemory and entryMemory).
 //
 // It bounds the connection's entry in the list answer (httpapi's
 // connectionJSON, written by encoding/json with the same escaping): that entry
@@ -220,20 +301,39 @@ type Store struct {
 // the sealed secrets ("secrets":{"key":{"nonce":"…","sealed":"…"}} or null)
 // the list of their keys ("secrets_set":["key"] or []), which is never longer
 // but for its key's 4 more letters; and one comma between entries. With the
-// list's brackets and the newline after it (3 bytes), the list answer is at
-// most the store's cost, so at most MaxStoreBytes (16 MiB), whatever store
-// opened. TestTheListOfConnectionsIsBoundedByTheStore holds it.
+// list's brackets and the newline after it (counted in baseCost), the list
+// answer is at most the store's cost, so at most MaxStoreBytes (16 MiB),
+// whatever store opened. TestTheListOfConnectionsIsBoundedByTheStore holds it.
+//
+// It bounds the memory the connection takes, in the store and in each copy a
+// list of the connections makes (see recordMemory), so the connections of a
+// store that opened hold at most MaxStoreBytes, and so does each list's copy.
+// TestAStoresMemoryIsBoundedByItsCost holds it.
+//
+// And it bounds the connection's part of the store file as written: its text
+// and a comma. With the file's fixed part counted in baseCost, the store file
+// as this program writes it is never longer than the store's cost: both are
+// written by encoding/json with the same escaping (a quote is two bytes in
+// both, a control character or U+2028 six, and so is "<").
+// TestTheFileAsWrittenIsNeverLongerThanTheCost holds it.
 func recordCost(c storedConn) (int, error) {
+	_, cost, err := measure(c)
+	return cost, err
+}
+
+// measure returns a connection's length as written (what MaxRecordBytes
+// bounds) and its cost (see recordCost).
+func measure(c storedConn) (text, cost int, err error) {
 	data, err := json.Marshal(c)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return len(data) + 5, nil
+	return len(data), len(data) + 5 + recordMemory + entryMemory*(entries(len(c.Values))+entries(len(c.Secrets))), nil
 }
 
 // checkDraft refuses a draft with a value or a secret longer than the store
-// takes (see MaxValueBytes). The connection as a whole is checked once it is
-// sealed (see checkRecord).
+// takes (see MaxValueBytes). The connection as a whole, and how many values it
+// holds, are checked once it is sealed (see checkRecord).
 func checkDraft(d Draft) error {
 	if len(d.Name) > MaxValueBytes {
 		return &TooLongError{Field: "name", Limit: MaxValueBytes}
@@ -262,16 +362,38 @@ func checkDraft(d Draft) error {
 }
 
 // checkRecord returns what a connection about to be stored counts (see
-// recordCost), or refuses it when, as stored, it passes MaxRecordBytes.
+// recordCost), or refuses it when it holds more than MaxFields values and
+// secrets, or when, as stored, it passes MaxRecordBytes.
 func checkRecord(c storedConn) (int, error) {
-	cost, err := recordCost(c)
+	if len(c.Values)+len(c.Secrets) > MaxFields {
+		return 0, ErrTooManyFields
+	}
+	text, cost, err := measure(c)
 	if err != nil {
 		return 0, err
 	}
-	if cost-5 > MaxRecordBytes {
+	if text > MaxRecordBytes {
 		return 0, &TooLongError{Limit: MaxRecordBytes}
 	}
 	return cost, nil
+}
+
+// checkKept refuses an edit that would keep a stored secret longer than
+// MaxSecretBytes (stored by an older version): the person must type it again,
+// within the bound. The draft's own secrets were checked already (checkDraft).
+// A sealed secret is its text and the 16 bytes of its tag.
+func checkKept(kept map[string]sealedValue) error {
+	keys := make([]string, 0, len(kept))
+	for k := range kept {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if len(kept[k].Sealed)-chacha20poly1305.Overhead > MaxSecretBytes {
+			return &TooLongError{Field: k, Limit: MaxSecretBytes, Stored: true}
+		}
+	}
+	return nil
 }
 
 // OpenStore reads the store in dir, or starts an empty one if there is none.
@@ -281,7 +403,7 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 	if !kdf.valid() {
 		return nil, errors.New("the key derivation parameters are out of bounds")
 	}
-	s := &Store{path: filepath.Join(dir, StoreFile), kdf: kdf, file: storeFile{Format: FormatVersion}, cost: 3}
+	s := &Store{path: filepath.Join(dir, StoreFile), kdf: kdf, file: storeFile{Format: FormatVersion}, cost: baseCost}
 	data, err := readBounded(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
@@ -308,8 +430,13 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 	}
 	// What the connections count is checked as well as the file's size: a
 	// file written by hand, without the escaping this program writes, is
-	// shorter on disk than the answers that repeat it (see recordCost).
+	// shorter on disk than the answers that repeat it, and a connection of
+	// many short values takes far more memory than file (see recordCost).
 	for _, c := range f.Connections {
+		if n := len(c.Values) + len(c.Secrets); n > MaxFields {
+			return nil, fmt.Errorf("the store file %s holds a connection with %d values and secrets, more than %d, the most "+
+				"this program opens; it was left as it is: %w", s.path, n, MaxFields, ErrTooManyFields)
+		}
 		cost, err := recordCost(c)
 		if err != nil {
 			return nil, fmt.Errorf("the store file %s cannot be read: %w", s.path, errBadStoreFormat)
@@ -317,8 +444,8 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 		s.cost += cost
 	}
 	if s.cost > MaxStoreBytes {
-		return nil, fmt.Errorf("the store file %s holds more than %s of connections as this program writes them, "+
-			"the most it opens; it was left as it is: %w", s.path, mib(MaxStoreBytes), ErrStoreTooLarge)
+		return nil, fmt.Errorf("the store file %s holds connections that, as this program writes and holds them, "+
+			"pass %s, the most it opens; it was left as it is: %w", s.path, mib(MaxStoreBytes), ErrStoreTooLarge)
 	}
 	s.file = f
 	return s, nil
@@ -609,7 +736,10 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 // The draft is held to the store's bounds (see MaxSaved) as a new connection
 // is, whatever the stored connection holds: a connection stored past them (by
 // an older version) can be edited down to them, never saved again as it is.
-// The number of connections is not checked: an edit adds none.
+// That holds for a stored secret the edit keeps too: one longer than
+// MaxSecretBytes is refused (TooLongError with Stored set, naming its field),
+// and the person types it again. The number of connections is not checked: an
+// edit adds none.
 func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys map[string]bool) (Connection, error) {
 	if err := checkDraft(d); err != nil {
 		return Connection{}, err
@@ -641,10 +771,15 @@ func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys
 	}
 	c := storedConn{ID: id, Name: d.Name, Version: old.Version + 1, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
 	same := old.public().SameSettings(d.Driver, values)
+	kept := make(map[string]sealedValue)
 	for field, v := range old.Secrets {
 		if _, given := d.Secrets[field]; !given && same && secretKeys[field] {
+			kept[field] = v
 			c.Secrets[field] = v
 		}
+	}
+	if err := checkKept(kept); err != nil {
+		return Connection{}, err
 	}
 	for field, v := range sealedNow {
 		c.Secrets[field] = v
@@ -749,18 +884,20 @@ func (s *Store) write(f storeFile) error {
 	if f.Connections == nil {
 		f.Connections = []storedConn{}
 	}
-	// Without indentation: the file is then never longer than what its
-	// connections count (see recordCost) once it holds a few dozen of them,
-	// so a store kept within MaxStoreBytes by Create and Update is not
-	// refused by OpenStore for its size on disk.
+	// Without indentation, the escaping being the one recordCost counts
+	// with: the file is then never longer than what its connections cost
+	// (see recordCost).
 	data, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	// A file OpenStore would refuse is never written. Create and Update
-	// keep the connections' cost within MaxStoreBytes, so this is reached
-	// only by a store made past the bounds: it is the last guard, not the
-	// rule.
+	// The rule for the file: a file OpenStore would refuse for its size is
+	// never written, whatever the cost says. With the cost as it is counted
+	// now (see recordCost) the cost refuses first; this decides should the
+	// two ever drift apart, so that a save never shuts the person out at the
+	// next start (the eighth review: a store whose cost then counted 16,776,944
+	// bytes and whose file was 16,777,179). TestNoFileLargerThanTheBoundIsWritten
+	// holds it.
 	if len(data) > MaxStoreBytes {
 		return ErrStoreFull
 	}

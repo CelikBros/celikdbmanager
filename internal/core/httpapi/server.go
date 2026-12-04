@@ -71,11 +71,24 @@ const (
 
 // What the answers in the making or being written hold, at worst, and why.
 //
-// One answer whose size the data decide (a run, a read page, a listing, a
-// description, the activity list, the saved connections) is bounded by its
-// budget, 16 MiB as cost.go counts it (work.RunBudget, answerBudget,
-// standalone.MaxStoreBytes), and the JSON written for it is at most that
-// plus a fixed part of a few KiB. What one holds:
+// What is written: one answer whose size the data decide (a run, a read page,
+// a listing, a description, the activity list, the saved connections) is
+// bounded by its budget, 16 MiB as cost.go counts it (work.RunBudget,
+// answerBudget, standalone.MaxStoreBytes), and the JSON written for it is at
+// most that plus a fixed part of a few KiB.
+//
+// What is held while it is made is bounded only for a run, a read page and the
+// saved connections: a run's and a page's rows are taken in one at a time
+// against the budget, and the saved connections are bounded by the store
+// (standalone's recordCost counts the memory of each connection and of a
+// list's copy of it). A listing, a description and the activity list are
+// bounded in what is written, not in what is held while they are made: the
+// driver hands over its whole answer (every object, column or statement), the
+// core cuts it to the budget only then, and the contract does not bound how
+// many it may hand over, so what such a call holds grows with what the engine
+// returns (the eighth review: eight listings at once, of 4,096 objects with a
+// comment of 16 KiB each, peaked at 797 MiB). The figures below are for runs,
+// pages and the saved connections only. For one of them:
 //
 //   - While it is written (the long part: a client that reads slowly), the
 //     encoded answer, once: at most 16 MiB and the fixed part. The values it
@@ -90,15 +103,34 @@ const (
 //     which grows by doubling to at most twice the answer, 32 MiB; and the
 //     answer's own copy, 16 MiB: 72 MiB at the instant the encoding ends.
 //
-// So the answers of a sign-in hold at most 8 × 16 MiB = 128 MiB while they are
-// written, for at most 2 minutes each, and at most 8 × 72 MiB = 576 MiB at an
+// So, by that arithmetic, eight answers hold at most 8 × 16 MiB = 128 MiB of
+// live objects while they are written, and at most 8 × 72 MiB = 576 MiB at an
 // instant at which all eight end their encoding together. (One sign-in is
 // current at a time; the answers of a sign-in that ended still count until
-// they are written, so the bound is the program's.) Go's collector lets the
-// heap grow to twice what is held before it collects, so the system may see up
-// to twice these figures. Every other answer is at most tens of KiB (see
-// handleLarge), and their number is bounded by the program's connection bound
-// (app's MaxConnections, 128): a few MiB.
+// they are written, so the bound is the program's.)
+//
+// Measured, eight pages of about 16 MiB each made at once and then written to
+// readers that stop reading (the stub's table "distinct", over the loopback
+// address; Windows 11, Go 1.27.1; by the eighth review and again for this
+// comment, 4 December 2026):
+//
+//   - While written: 127.5 to 127.6 MiB live after a collection, as the
+//     arithmetic says. Without a forced collection the heap stood at 148 to
+//     475 MiB (what the making left, not yet collected) and the runtime's
+//     total at 265 to 724 MiB (memory taken while they were made, not yet
+//     given back to the system).
+//   - Made at once: 466 to 628 MiB of heap objects at the peak, past the
+//     arithmetic's 576 by the garbage of the making that the collector had
+//     not yet taken; 612 to 836 MiB in the runtime's total.
+//   - Eight lists of the saved connections of the largest store that opens
+//     (about 16 MB of answer each): 279 to 372 MiB of heap objects at the
+//     peak, 380 to 452 MiB in the runtime's total, 122 MiB live while written.
+//
+// Go's collector lets the heap grow to about twice what is live before it
+// collects (GOGC 100), which is why the figures without a collection pass the
+// live ones. Every other answer is at most tens of KiB (see handleLarge), and
+// their number is bounded by the program's connection bound (app's
+// MaxConnections, 128): a few MiB.
 
 // bodyTimeout bounds the time for reading a request's body. It bounds the
 // reading only, never the handler's run (see readBody).
@@ -296,14 +328,68 @@ func (s *Server) handleAttempt(pattern string, h func(*call)) {
 // the data decide, up to a budget of 16 MiB: it counts against maxAnswers from
 // the moment its body is in until its answer is written or its connection is
 // cut. The routes that are not counted answer at most tens of KiB (the drivers'
-// texts; an open connection, with its saved connection of at most 64 KiB), and
-// among them are those a person needs when eight answers are under way: the presence
+// texts), or one saved connection (one connection, an open connection), which
+// is at most about 64 KiB when it was saved within the store's bounds and
+// otherwise counts against maxAnswers itself (see connectionPlace); among them
+// are those a person needs when eight answers are under way: the presence
 // report, a console's status, stopping a script or a statement, closing.
 func (s *Server) handleLarge(pattern string, h func(*call)) {
 	s.handle(pattern, signedIn, h)
 	rt := s.routeOf[pattern]
 	rt.large = true
 	s.routeOf[pattern] = rt
+}
+
+// smallConnection is the most a saved connection may be, as connectionBound
+// counts it, for an answer that holds it not to count against maxAnswers.
+//
+// A connection saved by this version is, as the API writes it, at most
+// standalone.MaxRecordBytes (64 KiB) and 4 bytes (see standalone's
+// recordCost), and connectionBound counts every byte of its texts as six (the
+// most encoding/json makes of one) and 6 bytes for each of its at most 64
+// values and secrets, so it counts such a connection at most 128 + 6 × 64 KiB
+// + 64 × 6 = 393,728 bytes, under 512 KiB. Only a connection an older version
+// stored past the bounds (which a store that opens may hold, up to its whole
+// 16 MiB) counts more.
+const smallConnection = 512 << 10
+
+// connectionBound is the most the JSON of c can be as writeJSON writes it,
+// counted without writing it: every byte of its texts as six (a control
+// character, "<", ">", "&", U+2028 and an invalid byte are written as six
+// bytes, every other byte as at most two), its quotes, colons and commas, and
+// 128 bytes for its fixed part (the field names, the version, the brackets).
+func connectionBound(c *connectionJSON) int {
+	if c == nil {
+		return len("null")
+	}
+	n := 128 + 6*(len(c.ID)+len(c.Name)+len(c.Driver))
+	for k, v := range c.Values {
+		n += 6*(len(k)+len(v)) + 6
+	}
+	for _, k := range c.SecretsSet {
+		n += 6*len(k) + 3
+	}
+	return n
+}
+
+// connectionPlace takes a place among the answers under way (maxAnswers) for
+// an answer that holds the saved connection c, when c is past smallConnection:
+// a connection an older version stored past the bounds makes an answer whose
+// size its data decide, as a list's does. It returns the function that gives
+// the place back once the answer is written (a no-op when no place was
+// needed), or false, having answered too_many_answers, when every place is
+// taken.
+func (s *Server) connectionPlace(w http.ResponseWriter, c *connectionJSON) (func(), bool) {
+	if connectionBound(c) <= smallConnection {
+		return func() {}, true
+	}
+	select {
+	case s.answers <- struct{}{}:
+		return func() { <-s.answers }, true
+	default:
+		fail(w, errTooManyAnswers)
+		return nil, false
+	}
 }
 
 // signedInCall returns the sign-in a request is made under and its workspace,
