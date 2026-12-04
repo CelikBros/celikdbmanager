@@ -605,7 +605,80 @@ func classify(text string, tokens []token, r reading) engine.Effect {
 			return engine.EffectUnknown
 		}
 	}
+	if e == engine.EffectStructure && changesRights(view(tokens)) {
+		return engine.EffectUnknown
+	}
 	return e
+}
+
+// changesRights reports whether a change of structure changes who may see or
+// change rows, or whose rights a definition runs with: the sixth review's C,
+// decided on 4 December 2026 to ask as every GRANT and REVOKE does (the
+// reviewer's CREATE POLICY ... TO PUBLIC USING (true) and ALTER TABLE ...
+// DISABLE ROW LEVEL SECURITY let another role see rows it could not see
+// before, without a question). From the documentation of PostgreSQL 17:
+//   - CREATE POLICY and ALTER POLICY ("CREATE POLICY", "Row Security
+//     Policies");
+//   - ALTER TABLE ... ENABLE, DISABLE, FORCE or NO FORCE ROW LEVEL SECURITY,
+//     and ENABLE or DISABLE [REPLICA | ALWAYS] TRIGGER or RULE in every form
+//     ("ALTER TABLE"): any ENABLE, DISABLE or FORCE in an ALTER TABLE or
+//     ALTER FOREIGN TABLE;
+//   - OWNER TO in any ALTER, of any kind of object: the owner holds every
+//     right on the object and may grant them, and a view runs with its
+//     owner's rights ("ALTER ... OWNER TO", "Privileges"); and CREATE SCHEMA
+//     ... AUTHORIZATION, which names the owner of the schema made;
+//   - SECURITY DEFINER, [EXTERNAL] SECURITY DEFINER, in CREATE or ALTER of a
+//     function, procedure or routine: it runs with its owner's rights
+//     ("CREATE FUNCTION");
+//   - the options security_barrier and security_invoker of a view, in CREATE
+//     VIEW ... WITH (...), and in ALTER VIEW or ALTER TABLE ... SET (...) or
+//     RESET (...) ("CREATE VIEW", "Rules and Privileges").
+//
+// ALTER DEFAULT PRIVILEGES asks already, as GRANT does.
+func changesRights(v view) bool {
+	first := v.word(0)
+	if first != "CREATE" && first != "ALTER" {
+		return false
+	}
+	if v.word(1) == "POLICY" {
+		return true
+	}
+	table := first == "ALTER" && (v.word(1) == "TABLE" || (v.word(1) == "FOREIGN" && v.word(2) == "TABLE"))
+	for i, t := range v {
+		if t.kind != tokWord {
+			continue
+		}
+		switch t.word {
+		case "ENABLE", "DISABLE", "FORCE":
+			if table {
+				return true
+			}
+		case "OWNER":
+			if first == "ALTER" && v.word(i+1) == "TO" {
+				return true
+			}
+		case "AUTHORIZATION":
+			if first == "CREATE" && v.word(1) == "SCHEMA" {
+				return true
+			}
+		case "DEFINER":
+			if v.word(i-1) == "SECURITY" {
+				return true
+			}
+		case "SECURITY_BARRIER", "SECURITY_INVOKER":
+			return true
+		}
+	}
+	for _, t := range v {
+		if t.kind == tokQuoted || t.unicode {
+			// A quoted option name ("security_invoker"), or one whose
+			// escapes this file does not read.
+			if name := unquotedName(t); t.unicode || name == "security_barrier" || name == "security_invoker" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // semicolonsAllowed reports whether every semicolon of a statement stands
@@ -672,9 +745,13 @@ func semicolonsAllowed(tokens []token) bool {
 // pg_stat_get_ and binary_upgrade_ families): the others only read, wait,
 // return random values, are reached only from inside the server (handlers,
 // with arguments of type internal), or need the superuser for a step of
-// initdb or of an upgrade. Reading a file of the server (pg_read_file,
-// pg_read_binary_file, pg_ls_dir) stays a read: it is a read, done with the
-// person's own rights.
+// initdb or of an upgrade. Reading a file of the server through a built-in
+// function the server lets the person call (pg_read_file,
+// pg_read_binary_file, pg_ls_dir, pg_stat_file: for a superuser, a member of
+// pg_read_server_files, or a role granted EXECUTE on it; "Generic File Access
+// Functions") is classed a read, on purpose: it reads and changes nothing,
+// with the person's own rights, and the server decides whether they may (the
+// sixth review's D).
 //
 // Checked on the lab's 17.12 on 4 December 2026 against every extension its
 // packages offer (pg_available_extensions: 45, plpgsql included), each

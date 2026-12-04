@@ -123,8 +123,12 @@ type Console interface {
 	// reach them, and says in its code what is left.
 	Run(ctx context.Context, stmt Statement, limits Limits) (Outcome, error)
 
-	// InTransaction reports whether the person has a transaction open. The
-	// core shows it, and ends an idle console that holds one.
+	// InTransaction reports whether the person has a transaction open, as
+	// the server holds it after the last statement; nothing the person sets
+	// in the session changes the answer. The core shows it, and ends an idle
+	// console that holds one. Once the console's connection is lost, by any
+	// path, it answers false (the server has rolled the transaction back),
+	// and Run and Place answer CodeConnectionLost from then on.
 	InTransaction() bool
 
 	// Place reports where a statement run on the console now would run, and
@@ -141,6 +145,11 @@ type Console interface {
 	// asking would change the person's transaction (a query that would fix
 	// the snapshot of a transaction that has none yet). The core then says
 	// that the place is not known. Other errors carry their usual codes.
+	//
+	// A server that does not answer within the bound costs the console its
+	// connection, and with it an open transaction, as a statement's time
+	// limit does: Place answers CodeTimeLimit, and the console is lost from
+	// then on (InTransaction).
 	Place(ctx context.Context) (Place, error)
 
 	// Close rolls back an open transaction and gives the connection up.
@@ -162,7 +171,9 @@ type Place struct {
 	// among them where it stands in that order: a place the server adds by
 	// itself may come before it. Empty when the engine has no such list. The
 	// driver says which places the server adds by itself and how they are
-	// written.
+	// written. It holds at most MaxSearch names; when the server's list is
+	// longer, Place answers CodeNotNow instead, and the core says that the
+	// place is not known.
 	Search []string
 
 	// User is the user the server checks rights for now: what SET ROLE and
@@ -173,6 +184,10 @@ type Place struct {
 // PlaceTimeout bounds Console.Place: the question is small, and a server that
 // does not answer it in this time is treated as not answering.
 const PlaceTimeout = 5 * time.Second
+
+// MaxSearch bounds Place.Search: a confirmation must be able to show the whole
+// list.
+const MaxSearch = 100
 
 // Statement is one statement of a script.
 type Statement struct {

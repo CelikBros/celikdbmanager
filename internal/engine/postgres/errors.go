@@ -104,8 +104,25 @@ func (s *session) wrap(ctx context.Context, err error) error {
 // it lies outside the text. The internal position (field p) points into
 // another text, the internal query of a function the statement called, and is
 // not reported as a position of the statement.
-func inStatement(text string, position int32) int {
-	if position <= 0 {
+//
+// The server counts the characters of the text as it holds it, in the
+// database's encoding (server). In a database whose encoding is SQL_ASCII
+// every byte is a character to the server, so there the position is a count
+// of bytes (the sixth review's G: for SELECT 'ééé', nosuchcol the server says
+// 18, the byte offset of nosuchcol plus one; read as characters it pointed at
+// byte 20). In every other encoding the text was converted from
+// UTF-8 character by character, and the count of characters is the count of
+// UTF-8 characters. While the connection's client_encoding is not UTF8 the
+// server read the driver's UTF-8 bytes as another encoding's characters, and
+// no position is given (-1).
+func inStatement(text string, position int32, server, client string) int {
+	if position <= 0 || client != "UTF8" {
+		return -1
+	}
+	if server == "SQL_ASCII" {
+		if int(position)-1 <= len(text) {
+			return int(position) - 1
+		}
 		return -1
 	}
 	n := int32(1)

@@ -19,6 +19,11 @@ import "testing"
 // CREATE TABLESPACE and CREATE or ALTER LOGFILE GROUP are no longer in the
 // grammar of 11.8; their texts are refused by the server and ask here.
 var grammarKinds = []struct{ rule, example string }{
+	// The sixth review's C: the definer clause of the kinds that take one.
+	{"create: VIEW with DEFINER", "CREATE DEFINER = u@h.example VIEW v AS SELECT 1"},
+	{"create_routine: PROCEDURE with DEFINER", "CREATE DEFINER = `u`@`localhost` PROCEDURE p() SELECT 1"},
+	{"create: TRIGGER with DEFINER", "CREATE DEFINER = root@localhost TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1"},
+	{"alter: VIEW with DEFINER", "ALTER DEFINER = CURRENT_USER VIEW v AS SELECT 2"},
 	{"alter: TABLE", "ALTER TABLE t ADD COLUMN c int"},
 	{"alter: ONLINE TABLE", "ALTER ONLINE TABLE t ADD c int"},
 	{"alter: DATABASE", "ALTER DATABASE d CHARACTER SET utf8mb4"},

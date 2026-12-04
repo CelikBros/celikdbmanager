@@ -229,8 +229,25 @@ func TestAPositionInCharactersBecomesBytes(t *testing.T) {
 	}{
 		{"abc", 1, 0}, {"abc", 3, 2}, {"abc", 4, 3}, {"abc", 5, -1}, {"abc", 0, -1}, {"çx", 2, 2}, {"😀x", 2, 4}, {"", 1, 0},
 	} {
-		if got := inStatement(cs.text, cs.position); got != cs.want {
-			t.Errorf("position %d in %q: %d, want %d", cs.position, cs.text, got, cs.want)
+		for _, server := range []string{"UTF8", "LATIN1", "EUC_JP"} {
+			if got := inStatement(cs.text, cs.position, server, "UTF8"); got != cs.want {
+				t.Errorf("position %d in %q under %s: %d, want %d", cs.position, cs.text, server, got, cs.want)
+			}
+		}
+		if got := inStatement(cs.text, cs.position, "UTF8", "LATIN1"); got != -1 {
+			t.Errorf("position %d in %q under client_encoding LATIN1: %d, want -1", cs.position, cs.text, got)
+		}
+	}
+	// In a SQL_ASCII database the server counts bytes (the sixth review's G).
+	for _, cs := range []struct {
+		text     string
+		position int32
+		want     int
+	}{
+		{"SELECT 'ééé', nosuchcol", 18, 17}, {"çx", 3, 2}, {"çx", 4, 3}, {"çx", 5, -1}, {"abc", 0, -1},
+	} {
+		if got := inStatement(cs.text, cs.position, "SQL_ASCII", "UTF8"); got != cs.want {
+			t.Errorf("position %d in %q under SQL_ASCII: %d, want %d", cs.position, cs.text, got, cs.want)
 		}
 	}
 }

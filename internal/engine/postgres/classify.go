@@ -329,10 +329,14 @@ var explainValues = map[string]bool{
 // statement through EXPLAIN ("analyze") SELECT 1 INTO t and EXPLAIN
 // (U&"analyze", costs off) CREATE TABLE t AS SELECT 1, a quoted name being the
 // option ANALYZE for the server.
+//
+// ANALYZE (or ANALYSE) runs the statement. It is never a read here, and that
+// rests on two checks only: it is not in explainOptions, and in the old form
+// only VERBOSE may stand before the statement. A search for the word anywhere
+// in the statement was dropped in the sixth round: no test could tell it from
+// those two (the sixth review's mutation of it survived), and it made a column
+// named analyze in the query ask.
 func explain(v view) engine.Effect {
-	if v.has("ANALYZE", "ANALYSE") {
-		return engine.EffectUnknown
-	}
 	i := 1
 	switch {
 	case v.other(1, "("):
@@ -1028,25 +1032,52 @@ func systemObjects(v view) bool {
 	return false
 }
 
-// laterSettings are the settings whose change makes later statements of the
-// session do what their text does not say ("Server Configuration": "Client
-// Connection Defaults" and "Developer Options", PostgreSQL 17):
-// session_replication_role set to replica fires no ordinary trigger and no
-// foreign key's check, so rows break the constraints the tables state;
-// zero_damaged_pages destroys the rows of a damaged page as it reads it;
-// allow_system_table_mods lets statements change the system catalogues;
-// ignore_checksum_failure and ignore_system_indexes read damaged pages and
-// ignore the catalogues' indexes. The fourth review's L7. A SET, SET SESSION,
-// SET LOCAL or RESET of one asks, as does set_config of one (setConfig).
+// laterSettings are the settings whose change asks (the sixth review's J, a
+// rule for both drivers): a setting that only a privileged user may change,
+// and a setting that switches off a check the server otherwise makes. A SET,
+// SET SESSION, SET LOCAL or RESET of one asks, as does set_config of one
+// (setConfig).
+//
+// The privileged ones are those of context superuser in pg_settings of the
+// lab's PostgreSQL 17.12 ("pg_settings": "superuser: These settings can be
+// set ... by superusers and users with the appropriate SET privilege"), 48 of
+// them, among them session_replication_role (replica fires no ordinary
+// trigger and no foreign key's check, the fourth review's L7),
+// zero_damaged_pages (destroys the rows of a damaged page as it reads it),
+// allow_system_table_mods (statements may change the system catalogues),
+// ignore_checksum_failure, the log_ and track_ settings that keep the
+// session's work out of the server's log and statistics, and
+// session_preload_libraries and dynamic_library_path, which load code.
+// TestEveryPrivilegedSettingAsks fails when the server knows one more.
+// ignore_system_indexes (context backend: set only at the start of a
+// connection) is held too. check_function_bodies off makes CREATE FUNCTION
+// skip the check of the body ("Client Connection Defaults"), so it asks
+// although any user may set it.
 var laterSettings = map[string]bool{
-	"session_replication_role": true, "zero_damaged_pages": true, "allow_system_table_mods": true,
-	"ignore_checksum_failure": true, "ignore_system_indexes": true,
+	"allow_in_place_tablespaces": true, "allow_system_table_mods": true, "backtrace_functions": true,
+	"commit_delay": true, "composite_type_mismatch": true, "compute_query_id": true, "deadlock_timeout": true,
+	"debug_discard_caches": true, "dynamic_library_path": true, "event_triggers": true,
+	"extension_destdir": true, "ignore_checksum_failure": true, "jit_dump_bitcode": true, "lc_messages": true,
+	"lo_compat_privileges": true, "log_duration": true, "log_error_verbosity": true, "log_executor_stats": true,
+	"log_lock_waits": true, "log_min_duration_sample": true, "log_min_duration_statement": true,
+	"log_min_error_statement": true, "log_min_messages": true, "log_parameter_max_length": true,
+	"log_parser_stats": true, "log_planner_stats": true, "log_replication_commands": true,
+	"log_statement": true, "log_statement_sample_rate": true, "log_statement_stats": true,
+	"log_temp_files": true, "log_transaction_sample_rate": true, "max_stack_depth": true,
+	"output_plugin_libraries": true, "session_preload_libraries": true, "session_replication_role": true,
+	"temp_file_limit": true, "track_activities": true, "track_counts": true, "track_functions": true,
+	"track_io_timing": true, "track_wal_io_timing": true, "update_process_title": true, "wal_compression": true,
+	"wal_consistency_checking": true, "wal_init_zero": true, "wal_recycle": true, "zero_damaged_pages": true,
+	"ignore_system_indexes": true, "check_function_bodies": true,
 }
 
-// laterSetting reports whether a SET or RESET names a setting of laterSettings.
+// laterSetting reports whether a SET or RESET names a setting of laterSettings,
+// or a name this file cannot read exactly: a U&"..." name, whose escapes may
+// spell any setting (the sixth review's B: SET U&"sessionfreplicationfrole"
+// was classed a change of the session).
 func laterSetting(v view) bool {
 	for i, t := range v {
-		if v.name(i) && laterSettings[unquotedName(t)] {
+		if t.unicode || (v.name(i) && laterSettings[unquotedName(t)]) {
 			return true
 		}
 	}

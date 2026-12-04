@@ -65,6 +65,7 @@ func (s *session) pool(ctx context.Context, database string) (*pgxpool.Pool, err
 		return nil, invalid("the connection settings could not be prepared")
 	}
 	s.settings.fill(&cfg.ConnConfig.Config, database, s.application)
+	cfg.ConnConfig.RuntimeParams["search_path"] = ownSearchPath
 	cfg.MaxConns = 4
 	cfg.MinConns = 0
 	cfg.MaxConnIdleTime = 2 * time.Minute

@@ -104,10 +104,57 @@ func (c *console) Split(script string) ([]engine.Statement, error) {
 	return splitScript(script, m)
 }
 
+// InTransaction says what the server held after the console's last statement
+// or question. Once the connection is lost (lose) it is false: the server ends
+// a connection's transaction with the connection.
 func (c *console) InTransaction() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.inTx
+	return c.inTx && !c.broken && !c.closed
+}
+
+// errConsoleLost is every call's answer once the console's connection is lost
+// or closed.
+var errConsoleLost = &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+
+// alive says whether the console's connection is still open, as the library
+// knows it: the library marks a connection closed when a read or a write on it
+// fails, or when its context ends during a statement ("context support" in its
+// README), and database/sql closes a Conn whose driver answered ErrBadConn
+// ("Conn.Raw": ErrConnDone once closed).
+func (p *pinned) alive() bool {
+	open := true
+	if err := p.conn.Raw(func(dc any) error {
+		if v, ok := dc.(driver.Validator); ok && !v.IsValid() {
+			open = false
+		}
+		return nil
+	}); err != nil {
+		open = false
+	}
+	return open
+}
+
+// lose gives the console's connection up: from now on every call answers
+// errConsoleLost and InTransaction is false. The connection is closed at once,
+// so that the server ends what it held then, and not later; what the console
+// says is then what the server holds. It is called with c.run held, when the
+// connection did not answer or the driver's own question about it failed.
+func (c *console) lose() {
+	c.mu.Lock()
+	c.broken = true
+	c.inTx = false
+	c.mu.Unlock()
+	c.discard()
+}
+
+// failed is what a call answers when its question failed with err: err, and
+// the connection is given up when the library has closed it.
+func (c *console) failed(err error) error {
+	if !c.p.alive() {
+		c.lose()
+	}
+	return err
 }
 
 // refresh asks the server, after a statement, what the statement left behind:
@@ -127,17 +174,17 @@ func (c *console) InTransaction() bool {
 // survives it: a SELECT that reads no table does not clear it (checked on the
 // lab's 11.8).
 func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
-	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@in_transaction, @@character_set_results"
-	if !c.s.mariadb {
-		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@autocommit, @@character_set_results"
-	}
+	query := c.refreshText()
 	var (
 		affected, warnings, flag int64
 		sqlMode, charset         string
 		database, results        sql.NullString
 	)
 	read := func() error {
-		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag, &results)
+		found, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag, &results)
+		if err == nil && !found {
+			err = &engine.Error{Code: engine.CodeEngine, Message: "the server did not say what the statement left behind", Position: -1}
+		}
 		return err
 	}
 	err := read()
@@ -154,7 +201,7 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 		// max_error_count of them (64 by default), while @@warning_count
 		// counts them all ("SHOW WARNINGS", "max_error_count"); those the
 		// server or the bound left out are counted in one last message.
-		err = c.p.each(ctx, fmt.Sprintf("SHOW WARNINGS LIMIT %d", maxMessages), nil, func(rows *sql.Rows) error {
+		err = c.p.each(ctx, c.warningsText(), nil, func(rows *sql.Rows) error {
 			var level, message string
 			var code int64
 			if err := rows.Scan(&level, &code, &message); err != nil {
@@ -171,7 +218,7 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 		// list of the statement before it in place (checked on the lab's
 		// 11.8). A query over a derived table empties it, so that the next
 		// statement's warnings are its own.
-		if err := c.p.each(ctx, "SELECT 1 FROM (SELECT 1) AS cleared", nil, ignoreRows); err != nil {
+		if err := c.p.each(ctx, c.clearText(), nil, ignoreRows); err != nil {
 			return -1, nil, err
 		}
 	}
@@ -250,17 +297,23 @@ func (c *console) account(effect engine.Effect, text string, autocommitOff bool)
 // the connection has it now (max_statement_time, MariaDB, in seconds;
 // max_execution_time, MySQL, in milliseconds), and the character set the
 // values will be sent in (character_set_results, unconverted). It is one round
-// trip before every statement.
+// trip before every statement. The texts are readingText's (owntexts.go).
 func (c *console) reading(ctx context.Context) (mode, string, error) {
-	query := "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_statement_time, @@character_set_results"
-	if !c.s.mariadb {
-		query = "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_execution_time, @@character_set_results"
-	}
 	var (
 		sqlMode, charset, limit string
 		database, results       sql.NullString
 	)
-	if _, err := c.p.one(ctx, query, nil, &sqlMode, &charset, &database, &limit, &results); err != nil {
+	found, err := c.p.one(ctx, c.readingText(false), nil, &sqlMode, &charset, &database, &limit, &results)
+	if isNumber(err, errStatementTimeout) && c.s.mariadb {
+		// The person's own max_statement_time stopped the question: it is
+		// asked again without it, and the limit is set again (limit "").
+		found, err = c.p.one(ctx, c.readingText(true), nil, &sqlMode, &charset, &database, &limit, &results)
+		limit = ""
+	}
+	if err == nil && !found {
+		err = &engine.Error{Code: engine.CodeEngine, Message: "the server did not say how the connection reads a text", Position: -1}
+	}
+	if err != nil {
 		return mode{}, "", c.s.wrap(ctx, err)
 	}
 	m := modeOf(sqlMode).withCharset(charset).inDatabase(database.String)
@@ -382,7 +435,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	c.mu.Unlock()
 	if gone {
 		c.run.Unlock()
-		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+		return nil, errConsoleLost
 	}
 	ctx, cancel := withLimit(ctx, limits)
 
@@ -390,7 +443,9 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// moment: a statement before it in the same script may have changed
 	// sql_mode or the character set after the script was split.
 	m, limit, err := c.reading(ctx)
-	if err == nil {
+	if err != nil {
+		err = c.failed(err)
+	} else {
 		err = check(stmt, m)
 	}
 	if err != nil {
@@ -415,7 +470,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	}
 	if set := c.serverLimit(want, limit); set != "" {
 		if err := c.p.each(ctx, set, nil, ignoreRows); err != nil {
-			err = c.s.wrap(ctx, err)
+			err = c.failed(c.s.wrap(ctx, err))
 			cancel()
 			c.run.Unlock()
 			return nil, err
@@ -560,16 +615,17 @@ func (o *outcome) finish(err error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	affected, messages, rerr := o.c.refresh(ctx, o.stmt.Effect, o.stmt.Text)
 	cancel()
-	o.c.mu.Lock()
 	if rerr != nil {
-		// The connection did not answer: it is gone, and with it any
-		// transaction it held.
-		o.c.broken = true
-		o.c.inTx = false
+		// The connection did not answer, or the server would not say what the
+		// statement left behind: without that the console cannot say whether
+		// a transaction is open, nor read the next statement. The connection
+		// is given up, and with it any transaction it held.
+		o.c.lose()
 		if err == nil {
 			err = o.c.s.wrap(nil, rerr)
 		}
 	}
+	o.c.mu.Lock()
 	o.c.current = nil
 	now := o.c.results
 	o.c.mu.Unlock()

@@ -441,6 +441,14 @@ type cluster struct {
 // PostgreSQL 17 programs.
 func privateCluster(t *testing.T) cluster {
 	t.Helper()
+	return startCluster(t, "cdmtest_fix2_", 55499, "UTF8")
+}
+
+// startCluster starts a throwaway cluster under /tmp/<prefix>*, in the given
+// encoding, with the superuser <prefix>admin, on the given port of a socket in
+// its own directory.
+func startCluster(t *testing.T, prefix string, port int, encoding string) cluster {
+	t.Helper()
 	lab(t)
 	bin := "/usr/lib/postgresql/17/bin"
 	if _, err := os.Stat(bin + "/initdb"); err != nil || os.Geteuid() != 0 {
@@ -455,7 +463,7 @@ func privateCluster(t *testing.T) cluster {
 	}
 	uid, _ := strconv.Atoi(pg.Uid)
 	gid, _ := strconv.Atoi(pg.Gid)
-	dir, err := os.MkdirTemp("/tmp", "cdmtest_fix2_")
+	dir, err := os.MkdirTemp("/tmp", prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +473,7 @@ func privateCluster(t *testing.T) cluster {
 	}
 	secret := make([]byte, 24)
 	_, _ = rand.Read(secret)
-	c := cluster{dir: dir, user: "cdmtest_fix2_admin", password: hex.EncodeToString(secret), port: 55499}
+	c := cluster{dir: dir, user: prefix + "admin", password: hex.EncodeToString(secret), port: port}
 	pwfile := filepath.Join(dir, "pw")
 	if err := os.WriteFile(pwfile, []byte(c.password+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -483,7 +491,7 @@ func privateCluster(t *testing.T) cluster {
 	}
 	data := filepath.Join(dir, "data")
 	as(bin+"/initdb", "-D", data, "-U", c.user, "--pwfile="+pwfile, "--auth=scram-sha-256",
-		"--encoding=UTF8", "--locale=C", "--no-sync")
+		"--encoding="+encoding, "--locale=C", "--no-sync")
 	_ = os.Remove(pwfile)
 	as(bin+"/pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "-o",
 		fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories='%s' -p %d -c fsync=off", dir, c.port), "start")

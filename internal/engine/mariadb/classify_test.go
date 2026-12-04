@@ -24,6 +24,11 @@ var grantMode = modeOf("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_C
 
 // recognised are the forms that run without the confirmation window.
 var recognised = []form{
+	{"C (sixth review): SQL SECURITY without DEFINER keeps its class", engine.EffectStructure, []string{
+		"CREATE SQL SECURITY DEFINER VIEW v AS SELECT 1", "CREATE SQL SECURITY INVOKER VIEW v AS SELECT 1",
+		"CREATE PROCEDURE p() SQL SECURITY DEFINER SELECT 1", "ALTER SQL SECURITY INVOKER VIEW v AS SELECT 2",
+		"CREATE ALGORITHM = MERGE VIEW v AS SELECT 1",
+	}},
 	{"SELECT, VALUES, TABLE, WITH ... SELECT", engine.EffectRead, []string{
 		"SELECT * FROM t", "select a, b from d.t where c in (select c from u) order by a limit 5",
 		"SELECT * FROM t FOR UPDATE", "SELECT * FROM t LOCK IN SHARE MODE", "SELECT t.delete, `update`, `delete` FROM t",
@@ -78,9 +83,7 @@ var recognised = []form{
 		"CREATE SEQUENCE s START WITH 1",
 	}},
 	{"CREATE VIEW, PROCEDURE, FUNCTION, TRIGGER, PACKAGE: definitions that run later", engine.EffectStructure, []string{
-		"CREATE VIEW v AS SELECT * FROM t", "CREATE ALGORITHM = MERGE DEFINER = CURRENT_USER SQL SECURITY INVOKER VIEW v AS SELECT 1",
-		"CREATE PROCEDURE p() BEGIN DELETE FROM t; END", "CREATE DEFINER = `u`@`localhost` PROCEDURE p() SELECT 1",
-		"CREATE DEFINER = 'u'@'%' FUNCTION f() RETURNS int RETURN 1", "CREATE FUNCTION f(a int) RETURNS int DETERMINISTIC RETURN a",
+		"CREATE VIEW v AS SELECT * FROM t", "CREATE PROCEDURE p() BEGIN DELETE FROM t; END", "CREATE FUNCTION f(a int) RETURNS int DETERMINISTIC RETURN a",
 		"CREATE AGGREGATE FUNCTION f(a int) RETURNS int BEGIN RETURN 1; END",
 		"CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1",
 		"CREATE OR REPLACE PROCEDURE p() DELETE FROM t",
@@ -100,7 +103,7 @@ var recognised = []form{
 	}},
 	{"ALTER DATABASE options, VIEW, FUNCTION, PROCEDURE, SEQUENCE", engine.EffectStructure, []string{
 		"ALTER DATABASE d CHARACTER SET utf8mb4", "ALTER SCHEMA DEFAULT COLLATE utf8mb4_bin", "ALTER DATABASE d COMMENT = 'x'",
-		"ALTER VIEW v AS SELECT 2", "ALTER DEFINER = CURRENT_USER VIEW v AS SELECT 2", "ALTER PROCEDURE p COMMENT 'x'",
+		"ALTER VIEW v AS SELECT 2", "ALTER PROCEDURE p COMMENT 'x'",
 		"ALTER FUNCTION f SQL SECURITY INVOKER", "ALTER SEQUENCE s RESTART WITH 5",
 	}},
 	{"RENAME TABLE", engine.EffectStructure, []string{"RENAME TABLE t TO u", "RENAME TABLES t TO u, v TO w"}},
@@ -148,8 +151,7 @@ var recognised = []form{
 	}},
 	{"numbers, hosts and column names that touch nothing: structure", engine.EffectStructure, []string{
 		"ALTER TABLE t AUTO_INCREMENT = 1e1", "ALTER TABLE t AUTO_INCREMENT=10, MAX_ROWS=1000",
-		"CREATE DEFINER = u@h.example VIEW v AS SELECT 1", "CREATE SEQUENCE s ENGINE=InnoDB", "ALTER SEQUENCE s RESTART 1",
-		"CREATE DEFINER = u@127.0.0.1 VIEW v AS SELECT 1", "CREATE DEFINER = 'u'@'10.0.0.1' VIEW v AS SELECT 1",
+		"CREATE SEQUENCE s ENGINE=InnoDB", "ALTER SEQUENCE s RESTART 1",
 		"CREATE TABLE files (id int, file_name varchar(100), uri text, module int, table_type int)",
 		"ALTER TABLE t ADD COLUMN file_name int",
 	}},
@@ -174,6 +176,27 @@ var recognised = []form{
 
 // asking are the forms that ask: destructive ones and unknown ones.
 var asking = []form{
+	{"J (sixth review): privileged variables and variables that switch a check off", engine.EffectUnknown, []string{
+		"SET sql_log_off = 1", "SET SESSION skip_replication = 1", "SET @@server_id = 7", "SET gtid_domain_id = 1",
+		"SET @@session.gtid_seq_no = 100", "SET binlog_format = 'STATEMENT'", "SET log_slow_query = 0",
+		"SET foreign_key_checks = 0", "SET unique_checks = 0", "SET check_constraint_checks = 0",
+		"SET a = 1, `FOREIGN_KEY_CHECKS` = 0", "SET pseudo_thread_id = 1", "SET wsrep_on = 0", "SET LOCAL binlog_row_image = 'MINIMAL'",
+	}},
+	{"C (sixth review): an explicit DEFINER changes whose rights a definition runs with", engine.EffectUnknown, []string{
+		"CREATE ALGORITHM = MERGE DEFINER = CURRENT_USER SQL SECURITY INVOKER VIEW v AS SELECT 1",
+		"CREATE DEFINER = `u`@`localhost` PROCEDURE p() SELECT 1",
+		"CREATE DEFINER = 'u'@'%' FUNCTION f() RETURNS int RETURN 1",
+		"ALTER DEFINER = CURRENT_USER VIEW v AS SELECT 2",
+		"CREATE DEFINER = u@h.example VIEW v AS SELECT 1",
+		"CREATE DEFINER = u@127.0.0.1 VIEW v AS SELECT 1",
+		"CREATE DEFINER = 'u'@'10.0.0.1' VIEW v AS SELECT 1",
+		"CREATE DEFINER = CURRENT_USER() VIEW v AS SELECT 1",
+		"CREATE OR REPLACE DEFINER = root@localhost VIEW v AS SELECT 1",
+		"CREATE DEFINER = root@localhost TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1",
+		"CREATE DEFINER = CURRENT_ROLE PROCEDURE p() SELECT 1",
+		"ALTER ALGORITHM = MERGE DEFINER = root@localhost VIEW v AS SELECT 1",
+		"CREATE definer = root@localhost SQL SECURITY DEFINER VIEW v AS SELECT 1",
+	}},
 	{"UPDATE and DELETE without a WHERE of their own", engine.EffectDestructive, []string{
 		"UPDATE t SET a = 1", "UPDATE t SET a = (SELECT b FROM u WHERE u.id = 1)", "DELETE FROM t", "DELETE FROM t LIMIT 1",
 		"DELETE t FROM t JOIN u ON t.id = u.id", "DELETE FROM t # WHERE a = 1",

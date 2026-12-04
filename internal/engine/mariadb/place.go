@@ -20,9 +20,14 @@ import (
 // every set the server sends results in. A stored function of the same name as
 // a built-in one is reached only with its database's name ("Function Name
 // Parsing and Resolution", MySQL; "CREATE FUNCTION", MariaDB), so the names
-// below are the server's own.
-const placeQuery = "SELECT HEX(CONVERT(DATABASE() USING utf8mb4)), HEX(CONVERT(CURRENT_USER() USING utf8mb4)), " +
-	"HEX(CONVERT(CURRENT_ROLE() USING utf8mb4))"
+// below are the server's own. HEX writes its digits in the connection's
+// character set, and character_set_results would convert them again (under
+// utf16 every digit arrives as two bytes): each comes as CONVERT(... USING
+// binary), unconverted, and the question carries LIMIT 1 against
+// sql_select_limit (owntexts.go; the sixth review's H).
+const placeQuery = "SELECT CONVERT(HEX(CONVERT(DATABASE() USING utf8mb4)) USING binary), " +
+	"CONVERT(HEX(CONVERT(CURRENT_USER() USING utf8mb4)) USING binary), " +
+	"CONVERT(HEX(CONVERT(CURRENT_ROLE() USING utf8mb4)) USING binary) LIMIT 1"
 
 // Place reports where a statement run now would run, as the server says.
 //
@@ -58,7 +63,10 @@ const placeQuery = "SELECT HEX(CONVERT(DATABASE() USING utf8mb4)), HEX(CONVERT(C
 // "InnoDB Isolation Levels", MariaDB). TestAPlaceDisturbsNothing checks the
 // lot. The context is honoured, bounded by engine.PlaceTimeout, as the
 // driver's other questions honour theirs (guard: KILL QUERY, and the
-// connection only five seconds later).
+// connection only five seconds later). A server that does not answer at all
+// within that costs the console its connection, and with it an open
+// transaction: Place answers CodeTimeLimit, and every later call
+// errConsoleLost (lose; TestFALostConsoleSaysSo).
 func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	if !c.run.TryLock() {
 		return engine.Place{}, notNow("a statement of this console is running, or its result is still open")
@@ -68,15 +76,18 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	gone := c.closed || c.broken
 	c.mu.Unlock()
 	if gone {
-		return engine.Place{}, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+		return engine.Place{}, errConsoleLost
 	}
 	ctx, cancel := context.WithTimeout(ctx, engine.PlaceTimeout)
 	defer cancel()
 
 	var database, user, role sql.NullString
-	found, err := c.p.one(ctx, placeQuery, nil, &database, &user, &role)
+	found, err := c.p.one(ctx, c.placeText(), nil, &database, &user, &role)
 	if err != nil {
-		return engine.Place{}, c.s.wrap(ctx, err)
+		// A server that does not answer within the bound is sent KILL QUERY,
+		// and five seconds later the library closes the connection (guard):
+		// the console is lost from then on (engine.Console.Place).
+		return engine.Place{}, c.failed(c.s.wrap(ctx, err))
 	}
 	unexpected := &engine.Error{Code: engine.CodeEngine, Message: "the server's answer about the place has an unexpected form", Position: -1}
 	if !found || !user.Valid {

@@ -230,11 +230,12 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	// TimeZone (a timestamp with time zone is shown in the session's zone,
 	// which is what the person set or the database chose), lc_monetary and
 	// lc_numeric (money is written in the locale the database was made for),
-	// search_path (which objects an unqualified name reaches), and
-	// standard_conforming_strings (read on every connection and followed by
-	// the lexer, sql.go). The console starts from the same values; a SET of
-	// any of them in the console afterwards is the person's own act, and the
-	// console shows what the server then writes.
+	// and standard_conforming_strings (read on every connection and followed
+	// by the lexer, sql.go). search_path is fixed on the connections of a
+	// session's pool only (ownSearchPath), not on a console's. A console
+	// starts from the same values as the pool; after the person's own SET of
+	// extra_float_digits, bytea_output, DateStyle or IntervalStyle the console
+	// shows what the server then writes.
 	cfg.RuntimeParams = map[string]string{
 		"application_name": application, "client_encoding": "UTF8", "extra_float_digits": "1",
 		"bytea_output": "hex", "DateStyle": "ISO", "IntervalStyle": "postgres",
@@ -273,6 +274,29 @@ func checkEncoding(reported string) error {
 		reported))}
 }
 
+// ownSearchPath is the search path of every connection of a session's pool,
+// the connections that ask the driver's own questions (List, Describe, Read,
+// Count, Activity, Stop, Open): pg_catalog, and the session's temporary schema
+// named last. Sent at start-up, it outranks a default that the owner of a
+// database or of a role may set with ALTER DATABASE ... SET, ALTER ROLE ...
+// SET and ALTER ROLE ... IN DATABASE ... SET ("Setting Parameters";
+// PGC_S_CLIENT above PGC_S_DATABASE_USER in src/backend/utils/misc/guc.c),
+// so no schema of anybody's can come before pg_catalog and put a function,
+// operator or type of its own in place of the server's: the sixth review's A
+// had a database owner's set_config and obj_description run as the superuser
+// who listed the database. Named last, pg_temp is searched after pg_catalog
+// for relations and types, and never for functions and operators ("Schemas",
+// "The Schema Search Path"); the pool makes no temporary object. The person's
+// own tables are reached only by names written with their schema, quoted
+// (qualified, read.go), so nothing of the person's is reached by the search
+// path. What the pin costs: a Read's or Count's filter compares with the
+// operators of pg_catalog, so a column of a type an extension made (citext,
+// hstore and the like, whose operators live in the extension's schema) is
+// compared by the built-in operator its type is cast to without asking, or
+// the server refuses the filter. TestADefaultSearchPathRunsNothingOfItsOwn
+// proves it on a private cluster.
+const ownSearchPath = "pg_catalog, pg_temp"
+
 func (st settings) connConfig(database, application string) (*pgx.ConnConfig, error) {
 	cfg, err := pgx.ParseConfig(placeholder)
 	if err != nil {
@@ -295,7 +319,7 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 		return nil, err
 	}
 	var user, version string
-	err = pool.QueryRow(ctx, "SELECT current_user::text, current_setting('server_version')").Scan(&user, &version)
+	err = pool.QueryRow(ctx, "SELECT current_user::pg_catalog.text, pg_catalog.current_setting('server_version')").Scan(&user, &version)
 	if err != nil {
 		_ = s.Close()
 		return nil, s.wrap(ctx, err)

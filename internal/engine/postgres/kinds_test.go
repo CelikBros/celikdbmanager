@@ -13,6 +13,16 @@ import "testing"
 // window by accident. TestEveryKindOfTheGrammarIsInATable fails when an
 // example is in neither table; the tables hold each example's class.
 var grammarKinds = []struct{ rule, example string }{
+	// The sixth review's C: forms of kinds below that change rights.
+	{"AlterTableStmt: ROW LEVEL SECURITY", "ALTER TABLE t DISABLE ROW LEVEL SECURITY"},
+	{"AlterTableStmt: ENABLE, DISABLE TRIGGER", "ALTER TABLE t DISABLE TRIGGER ALL"},
+	{"AlterTableStmt: ENABLE, DISABLE RULE", "ALTER TABLE t DISABLE RULE r"},
+	{"AlterTableStmt: SET (security_barrier)", "ALTER TABLE v SET (security_barrier = false)"},
+	{"AlterTableStmt: OWNER TO", "ALTER TABLE t OWNER TO r"},
+	{"CreateFunctionStmt: SECURITY DEFINER", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'"},
+	{"AlterFunctionStmt: SECURITY DEFINER", "ALTER FUNCTION f(int) SECURITY DEFINER"},
+	{"ViewStmt: security_invoker", "CREATE VIEW v WITH (security_invoker = true) AS SELECT 1"},
+	{"CreateSchemaStmt: AUTHORIZATION", "CREATE SCHEMA AUTHORIZATION r"},
 	{"AlterEventTrigStmt", "ALTER EVENT TRIGGER e DISABLE"},
 	{"AlterCollationStmt", "ALTER COLLATION c REFRESH VERSION"},
 	{"AlterDatabaseStmt", "ALTER DATABASE d ALLOW_CONNECTIONS false"},

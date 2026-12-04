@@ -43,7 +43,16 @@ type console struct {
 type known struct {
 	reading reading
 	tx      byte
+	// lost says that the connection has ended, by any path: a statement's
+	// time limit or the person's stop given up on, Place's bound, the
+	// server ending the session (idle_in_transaction_session_timeout,
+	// pg_terminate_backend), a broken network. The server rolls back what
+	// the connection held when it ends.
+	lost bool
 }
+
+// errConsoleLost is every answer of a console whose connection has ended.
+var errConsoleLost = &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
 	if len(scope) > 2 {
@@ -83,7 +92,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if len(scope) == 2 {
 		// The schema becomes the place unqualified names are looked up in:
 		// "Schemas", section "The Schema Search Path".
-		res := conn.ExecParams(ctx, `SELECT set_config('search_path', $1, false)`,
+		res := conn.ExecParams(ctx, searchPathText,
 			[][]byte{[]byte(quote(scope[1]))}, nil, nil, nil).Read()
 		if res.Err != nil {
 			return fail(res.Err)
@@ -100,8 +109,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	// value; the server reports the new value, Run reads the next statement
 	// by it, and from then on a reload reaches the session again, within the
 	// window Run describes.
-	res := conn.ExecParams(ctx, `SELECT set_config('standard_conforming_strings', current_setting('standard_conforming_strings'), false)`,
-		nil, nil, nil, nil).Read()
+	res := conn.ExecParams(ctx, holdStringsText, nil, nil, nil, nil).Read()
 	if res.Err != nil {
 		return fail(res.Err)
 	}
@@ -131,7 +139,8 @@ func (c *console) note() known {
 			backslashes: c.conn.ParameterStatus("standard_conforming_strings") != "on",
 			foreign:     c.conn.ParameterStatus("client_encoding") != "UTF8",
 		},
-		tx: c.conn.TxStatus(),
+		tx:   c.conn.TxStatus(),
+		lost: c.conn.IsClosed(),
 	}
 	c.mu.Lock()
 	c.known = k
@@ -155,7 +164,7 @@ func (c *console) InTransaction() bool {
 	// "Message Formats", ReadyForQuery.
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.known.tx != 'I'
+	return c.known.tx != 'I' && !c.known.lost && !c.closed
 }
 
 // takeNotices returns the notices that arrived since the last were taken.
@@ -288,8 +297,9 @@ func check(stmt engine.Statement, r reading) error {
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
 	c.run.Lock()
 	if c.conn.IsClosed() {
+		c.note()
 		c.run.Unlock()
-		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+		return nil, errConsoleLost
 	}
 	parent := ctx
 	ctx, cancel := withLimit(ctx, limits)
@@ -334,7 +344,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	var err error
 	if idle && limits.Timeout > 0 {
 		ms := (limits.Timeout + 2*time.Second).Milliseconds()
-		_, err = c.conn.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", ms)).ReadAll()
+		_, err = c.conn.Exec(ctx, timeoutText(ms)).ReadAll()
 	} else {
 		err = c.conn.Ping(ctx)
 	}
@@ -349,7 +359,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	c.lastNotices()
 
 	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now(),
-		encoding: c.conn.ParameterStatus("client_encoding"), text: stmt.Text}
+		encoding: c.conn.ParameterStatus("client_encoding"), server: c.conn.ParameterStatus("server_encoding"), text: stmt.Text}
 	// Only a statement that reads, outside a transaction, is stopped at the
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
@@ -427,8 +437,10 @@ type outcome struct {
 	late []string
 	err  error
 	// text is the statement as it was sent: the server's position of an
-	// error counts its characters (inStatement).
-	text string
+	// error counts its characters (inStatement), in the database's encoding,
+	// server.
+	text   string
+	server string
 }
 
 // fail maps the end of a statement to the contract's error.
@@ -440,7 +452,7 @@ func (o *outcome) fail(err error) error {
 	var e *engine.Error
 	var pgErr *pgconn.PgError
 	if errors.As(wrapped, &e) && errors.As(err, &pgErr) {
-		e.Position = inStatement(o.text, pgErr.Position)
+		e.Position = inStatement(o.text, pgErr.Position, o.server, o.encoding)
 	}
 	if errors.As(wrapped, &e) && e.State == "57014" && o.parent.Err() == nil && o.ctx.Err() == nil {
 		// The server stopped the statement and no request of ours had

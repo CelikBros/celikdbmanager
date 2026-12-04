@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -21,12 +24,20 @@ import (
 // "The System Catalog Schema") and answer for the server. current_user is a
 // key word of the grammar, not a function, and cannot be replaced.
 //
-// Every value comes as the hexadecimal digits of its UTF-8 bytes: the person
-// may have changed client_encoding (the server would then send the names in
-// that encoding) or bytea_output, and hexadecimal digits read the same in
-// every client encoding the server offers. Operators are looked up in the
-// search path too, so they are named with OPERATOR(pg_catalog.…) ("Operator
-// Invocation").
+// Every value comes as the hexadecimal digits of its bytes: the person may
+// have changed client_encoding (the server would then send the names in that
+// encoding) or bytea_output, and hexadecimal digits read the same in every
+// client encoding the server offers. The bytes are those of UTF-8, and in a
+// database whose encoding is SQL_ASCII the bytes the name holds: there
+// convert_to to UTF8 checks the bytes and fails on a name that is not UTF-8
+// ("invalid byte sequence"; pg_do_encoding_conversion in
+// src/backend/utils/mb/mbutils.c validates what comes from SQL_ASCII), and
+// inside a transaction that failure would end the person's transaction (the
+// sixth review's G). convert_to to SQL_ASCII from SQL_ASCII converts and
+// checks nothing. Operators are looked up in the search path too, so they are
+// named with OPERATOR(pg_catalog.…) ("Operator Invocation"), and the CASE
+// that picks the encoding is a searched CASE: the simple form, CASE x WHEN y,
+// compares with an "=" looked up in the search path.
 //
 // current_schema() and current_schemas() make the session's temporary schema
 // when the search path names pg_temp before any schema that exists and the
@@ -42,16 +53,21 @@ import (
 // whose text holds pg_temp, in any case, counts. CASE evaluates only the
 // branch it takes ("Conditional Expressions", CASE), and the functions are
 // not immutable, so the planner does not evaluate them beforehand.
-const placeQuery = `SELECT pg_catalog.encode(pg_catalog.convert_to(pg_catalog.current_database(), 'UTF8'), 'hex'),
-pg_catalog.encode(pg_catalog.convert_to(current_user, 'UTF8'), 'hex'),
+const placeQuery = `SELECT pg_catalog.encode(pg_catalog.convert_to(pg_catalog.current_database(), ` + nameEncoding + `), 'hex'),
+pg_catalog.encode(pg_catalog.convert_to(current_user, ` + nameEncoding + `), 'hex'),
 CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid
  AND pg_catalog.strpos(pg_catalog.lower(pg_catalog.current_setting('search_path')), 'pg_temp') OPERATOR(pg_catalog.>) 0
  THEN 'pending'
- ELSE pg_catalog.encode(pg_catalog.convert_to(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::pg_catalog.text, 'UTF8'), 'hex') END,
+ ELSE pg_catalog.encode(pg_catalog.convert_to(pg_catalog.array_to_json(pg_catalog.current_schemas(true))::pg_catalog.text, ` + nameEncoding + `), 'hex') END,
 CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid
  AND pg_catalog.strpos(pg_catalog.lower(pg_catalog.current_setting('search_path')), 'pg_temp') OPERATOR(pg_catalog.>) 0
  THEN NULL
- ELSE pg_catalog.encode(pg_catalog.convert_to(pg_catalog.current_schema(), 'UTF8'), 'hex') END`
+ ELSE pg_catalog.encode(pg_catalog.convert_to(pg_catalog.current_schema(), ` + nameEncoding + `), 'hex') END`
+
+// nameEncoding is the encoding placeQuery asks names in: UTF8, and SQL_ASCII
+// in a database whose encoding is SQL_ASCII.
+const nameEncoding = `CASE WHEN pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'SQL_ASCII' ` +
+	`THEN 'SQL_ASCII' ELSE 'UTF8' END`
 
 // Place reports where a statement run now would run, as the server says.
 //
@@ -87,8 +103,8 @@ CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oi
 // identifier ... is changed").
 //
 // The question is one query by the simple protocol, the same as the round trip
-// Run makes before every statement (inside a transaction, one more:
-// SHOW transaction_isolation). It reads no table, writes nothing, makes no
+// Run makes before every statement (inside a transaction, one more before it:
+// isolationText, two SHOWs). It reads no table, writes nothing, makes no
 // temporary schema, sends the person no notice, and takes no lock a statement
 // could wait for. What it costs:
 //   - Like any message of the simple protocol, it ends the unnamed prepared
@@ -101,8 +117,32 @@ CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oi
 //     of the whole transaction ("Transaction Isolation"), and the question
 //     would fix it earlier than the person's own first statement. The
 //     driver cannot tell whether that has happened yet, so in such a
-//     transaction it asks the server only "SHOW transaction_isolation", which
-//     takes no snapshot, and answers CodeNotNow.
+//     transaction it asks the server only isolationText, which takes no
+//     snapshot, and answers CodeNotNow.
+//   - Inside a READ COMMITTED (or READ UNCOMMITTED) transaction the question
+//     is a query of the transaction, and may be its first. After it the
+//     server refuses what must come before any query of a transaction:
+//     SET TRANSACTION ISOLATION LEVEL ("must be called before any query")
+//     and SET TRANSACTION READ WRITE in a transaction begun READ ONLY
+//     ("SET TRANSACTION": "cannot be ... after first query"; the sixth
+//     review's E, TestEAPlaceIsTheTransactionsFirstQuery). The person sets
+//     those right after BEGIN, or in BEGIN itself, before asking.
+//   - Inside a transaction whose statements have a time limit
+//     (statement_timeout) shorter than engine.PlaceTimeout, the question is
+//     not asked and Place answers CodeNotNow: stopped by that limit, the
+//     question would fail, and a failed statement ends the transaction. The
+//     server offers no way to spare a statement of the limit ("Abort any
+//     statement that takes more than the specified amount of time",
+//     statement_timeout, "Client Connection Defaults"), and the driver cannot
+//     learn the limit without a statement (it is not among the settings the
+//     server reports by itself, "ParameterStatus"): isolationText, two SHOWs,
+//     runs under it. Stopped, it would fail the person's transaction; the
+//     shortest limit there is, 1 ms, did not stop it in 1,000 tries on the
+//     lab's 17.12 (TestHTinyTimeLimitsInATransaction), and Run's own round
+//     trip, the library's empty query, neither. lock_timeout holds only for
+//     waits on a lock, which neither takes. idle_in_transaction_session_timeout
+//     and transaction_timeout end the session by themselves, whatever the
+//     driver asks.
 //   - In a failed transaction the server refuses every query but the end of
 //     the transaction ("Message Flow", "Simple Query": "current transaction
 //     is aborted"), so Place answers CodeNotNow without asking.
@@ -112,13 +152,20 @@ CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oi
 //     failed statement that marks the person's transaction failed; the
 //     person's next statement then says so. A cancel that arrives while the
 //     server waits for a message is ignored by the server.
+//   - A server that does not answer within the bound at all costs the
+//     console its connection: when the context ends the library sends the
+//     server a cancel request, and when the server has not answered five
+//     seconds later it gives the connection up (driver.go,
+//     CancelRequestContextWatcherHandler with DeadlineDelay), and with it the
+//     server ends an open transaction. Place answers CodeTimeLimit, and every
+//     later call errConsoleLost (TestFALostConsoleSaysSo).
 func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	if !c.run.TryLock() {
 		return engine.Place{}, notNow("a statement of this console is running, or its result is still open")
 	}
 	defer c.run.Unlock()
 	if c.conn.IsClosed() {
-		return engine.Place{}, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
+		return engine.Place{}, errConsoleLost
 	}
 	ctx, cancel := context.WithTimeout(ctx, engine.PlaceTimeout)
 	defer cancel()
@@ -128,18 +175,23 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	case 'E':
 		return engine.Place{}, notNow("the console's transaction has failed; the server answers nothing but its end (ROLLBACK)")
 	case 'T':
-		results, err := c.conn.Exec(ctx, "SHOW transaction_isolation").ReadAll()
+		results, err := c.conn.Exec(ctx, isolationText).ReadAll()
 		if err != nil {
 			return engine.Place{}, c.s.wrap(ctx, err)
 		}
-		if len(results) != 1 || len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 1 {
-			return engine.Place{}, notNow("the server did not say the transaction's isolation level")
+		if len(results) != 2 || len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 1 ||
+			len(results[1].Rows) != 1 || len(results[1].Rows[0]) != 1 {
+			return engine.Place{}, notNow("the server did not say the transaction's isolation level and time limit")
 		}
 		switch level := string(results[0].Rows[0][0]); level {
 		case "read committed", "read uncommitted":
 		default:
 			return engine.Place{}, notNow("in a transaction of the isolation level " + bound(level) +
 				", asking would fix the transaction's snapshot before the person's own statement")
+		}
+		if limit, ok := duration(string(results[1].Rows[0][0])); !ok || (limit > 0 && limit < engine.PlaceTimeout) {
+			return engine.Place{}, notNow("the statements of this transaction have a time limit of " + bound(string(results[1].Rows[0][0])) +
+				"; a question stopped by it would end the person's transaction")
 		}
 	}
 
@@ -177,10 +229,37 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	if err := json.Unmarshal([]byte(values[2]), &search); err != nil {
 		return engine.Place{}, &engine.Error{Code: engine.CodeEngine, Message: "the server's search path has an unexpected form", Position: -1}
 	}
+	if len(search) > engine.MaxSearch {
+		return engine.Place{}, notNow(fmt.Sprintf("the search path holds %d schemas, more than the %d a place may name", len(search), engine.MaxSearch))
+	}
 	for _, name := range search {
 		p.Search = append(p.Search, validName(name))
 	}
 	return p, nil
+}
+
+// duration reads a time as SHOW writes a setting in milliseconds: a whole
+// number and a unit (ms, s, min, h, d), or 0 ("Parameter Names and Values":
+// "Numeric with Unit").
+func duration(shown string) (time.Duration, bool) {
+	shown = strings.TrimSpace(shown)
+	if shown == "0" {
+		return 0, true
+	}
+	i := 0
+	for i < len(shown) && shown[i] >= '0' && shown[i] <= '9' {
+		i++
+	}
+	n, err := strconv.ParseInt(shown[:i], 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	unit := map[string]time.Duration{"us": time.Microsecond, "ms": time.Millisecond, "s": time.Second,
+		"min": time.Minute, "h": time.Hour, "d": 24 * time.Hour}[shown[i:]]
+	if unit == 0 {
+		return 0, false
+	}
+	return time.Duration(n) * unit, true
 }
 
 // validName makes a name the server sent valid UTF-8. In a database whose encoding

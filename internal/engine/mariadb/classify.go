@@ -305,9 +305,18 @@ func (v view) account(i int) int {
 // SQL SECURITY .... It returns the position of the kind, or -1 where a clause
 // does not read as one of these. The second review's L1 hid an EVENT behind a
 // DEFINER named function: the account is read as an account here.
+//
+// An explicit DEFINER = clause makes the statement ask (the sixth review's C,
+// decided on 4 December 2026): a view, routine, trigger or event runs with its
+// definer's rights under SQL SECURITY DEFINER, the default ("CREATE VIEW",
+// "CREATE PROCEDURE", "Stored Routine Privileges"), so naming another account
+// changes whose rights the definition runs with. Without the clause the
+// definer is the account that runs the statement, and SQL SECURITY alone
+// keeps its class.
 type headOf struct {
 	kind            int
 	replace, ignore bool
+	definer         bool
 }
 
 func head(v view) headOf {
@@ -333,6 +342,7 @@ func head(v view) headOf {
 			if !v.other(i+1, "=") {
 				return h
 			}
+			h.definer = true
 			if i = v.account(i + 2); i < 0 {
 				return h
 			}
@@ -609,21 +619,42 @@ func show(v view) engine.Effect {
 	return engine.EffectUnknown
 }
 
-// laterVariables are the session's variables whose change makes later
-// statements do what their text does not say, or ends the connection, from
-// "Server System Variables" and "Replication and Binary Logging System
-// Variables" (MariaDB 11.8): default_storage_engine (with its old name
-// storage_engine) and default_tmp_storage_engine choose the engine of a table
-// made without ENGINE, BLACKHOLE among them, which keeps no row;
-// enforce_storage_engine replaces the engine a statement names; sql_log_bin
-// keeps the session's changes out of the binary log, so that replicas and a
-// restore from the log never see them; completion_type set to RELEASE (2)
-// makes every later COMMIT and ROLLBACK end the connection, as COMMIT RELEASE
-// does. A SET that names one, in any spelling (SET x, SET SESSION x, SET LOCAL
-// x, SET @@x, SET @@session.x, `x`, or one of several assignments), asks.
+// laterVariables are the session's variables whose change asks (the sixth
+// review's J, a rule for both drivers): a variable that only a privileged
+// account may set for its session, one that switches off a check or a record
+// the server otherwise keeps, and one whose change makes later statements do
+// what their text does not say or ends the connection ("Server System
+// Variables", "Replication and Binary Logging System Variables", MariaDB
+// 11.8):
+//   - privileged: the session variables an account without rights is refused
+//     to set on the lab's MariaDB 11.8 (ER_SPECIFIC_ACCESS_DENIED_ERROR,
+//     tried one by one from information_schema.SYSTEM_VARIABLES; 14 of 211):
+//     binlog_annotate_row_events, binlog_direct_non_transactional_updates,
+//     binlog_format, binlog_row_image, enforce_storage_engine (replaces the
+//     engine a statement names), gtid_domain_id, gtid_seq_no, innodb_tmpdir,
+//     log_disabled_statements, pseudo_thread_id, server_id, sql_log_bin
+//     (keeps the session's changes out of the binary log, so that replicas
+//     and a restore from the log never see them), sql_log_off, wsrep_on.
+//     TestEveryPrivilegedVariableAsks fails when the server refuses one more.
+//   - switching a check or a record off: foreign_key_checks, unique_checks,
+//     check_constraint_checks (rows that break the table's rules are
+//     stored), skip_replication (the session's changes are marked to be
+//     skipped by replicas), log_slow_query (the session's slow statements
+//     leave the slow log).
+//   - later statements: default_storage_engine (with its old name
+//     storage_engine) and default_tmp_storage_engine choose the engine of a
+//     table made without ENGINE, BLACKHOLE among them, which keeps no row;
+//     completion_type set to RELEASE (2) makes every later COMMIT and
+//     ROLLBACK end the connection, as COMMIT RELEASE does.
+//
+// A SET that names one, in any spelling (SET x, SET SESSION x, SET LOCAL x,
+// SET @@x, SET @@session.x, `x`, or one of several assignments), asks.
 var laterVariables = []string{
-	"DEFAULT_STORAGE_ENGINE", "STORAGE_ENGINE", "DEFAULT_TMP_STORAGE_ENGINE", "ENFORCE_STORAGE_ENGINE",
-	"SQL_LOG_BIN", "COMPLETION_TYPE",
+	"BINLOG_ANNOTATE_ROW_EVENTS", "BINLOG_DIRECT_NON_TRANSACTIONAL_UPDATES", "BINLOG_FORMAT", "BINLOG_ROW_IMAGE",
+	"ENFORCE_STORAGE_ENGINE", "GTID_DOMAIN_ID", "GTID_SEQ_NO", "INNODB_TMPDIR", "LOG_DISABLED_STATEMENTS",
+	"PSEUDO_THREAD_ID", "SERVER_ID", "SQL_LOG_BIN", "SQL_LOG_OFF", "WSREP_ON",
+	"FOREIGN_KEY_CHECKS", "UNIQUE_CHECKS", "CHECK_CONSTRAINT_CHECKS", "SKIP_REPLICATION", "LOG_SLOW_QUERY",
+	"DEFAULT_STORAGE_ENGINE", "STORAGE_ENGINE", "DEFAULT_TMP_STORAGE_ENGINE", "COMPLETION_TYPE",
 }
 
 // names reports whether the statement holds one of the names, as a word or
@@ -827,7 +858,7 @@ func engines(v view) bool {
 //     data-changing queries inside them ask (changesData).
 func create(v view, semicolons bool) engine.Effect {
 	h := head(v)
-	if h.kind < 0 {
+	if h.kind < 0 || h.definer {
 		return engine.EffectUnknown
 	}
 	kind := v.word(h.kind)
@@ -896,7 +927,7 @@ func create(v view, semicolons bool) engine.Effect {
 
 func alter(v view) engine.Effect {
 	h := head(v)
-	if h.kind < 0 {
+	if h.kind < 0 || h.definer {
 		return engine.EffectUnknown
 	}
 	switch v.word(h.kind) {
@@ -1056,8 +1087,10 @@ func unquoted(t token) string {
 // MySQL and none of these plugins). Checked on the lab's MariaDB 11.8 on
 // 4 December 2026: its function plugins (INET6, UUID and SYS_GUID functions)
 // only compute, and mysql.func holds no function. MariaDB's other built-in
-// functions read (LOAD_FILE reads a file of the server with the person's own
-// FILE right: a read), wait (SLEEP, MASTER_POS_WAIT, MASTER_GTID_WAIT) or
+// functions read (LOAD_FILE reads a file of the server, and is classed a read
+// on purpose: it changes nothing, and the server lets only an account with the
+// FILE right read, from where secure_file_priv allows, "LOAD_FILE"; the sixth
+// review's D), wait (SLEEP, MASTER_POS_WAIT, MASTER_GTID_WAIT) or
 // compute (BENCHMARK runs its expression, whose own calls are looked at). A
 // stored function the person wrote may act too, and nothing in the text tells.
 //
