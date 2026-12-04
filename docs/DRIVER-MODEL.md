@@ -343,6 +343,27 @@ engines) is *planned*.
   values unconverted, and on MariaDB runs without the person's statement time limit; the
   sixth review found `SET sql_select_limit = 0` making an open transaction invisible. A
   test sets some forty settings on MariaDB and twenty on PostgreSQL and asks again.
+- The seventh independent review (4 December 2026, of the code before the sign-in rule
+  below) found one critical defect and several in the statement check, **not closed yet**;
+  the seventh fix round is under way. Critical: the PostgreSQL grid reads every value that
+  is not binary through a cast to text, and a cast is the type owner's to define. A database
+  user who is not a superuser and owns a type (a composite, an enum, a range, an array of
+  one) can make the cast run a function of their own; whoever then reads a table with such
+  a column in the grid runs that function with their own rights, with no filter set. It
+  was run: the function made its owner a superuser when the reader was one. The same casts
+  made the grid show some values in another spelling than the server writes (`char(n)`
+  without its blanks, `inet` with a mask, `bool` as a word). In the statement check, on
+  PostgreSQL: a change to one of the server's own functions, types, aggregates or
+  collations by its unqualified name does not ask, nor does anything after `SET search_path`
+  to a system schema; `ALTER TABLE ... INHERIT` lets rows be read past row level security
+  without asking; `ALTER TYPE ... RENAME VALUE` and a privileged setting carried in a
+  routine's own `SET` do not ask. On MariaDB: `ALTER PROCEDURE ... SQL SECURITY DEFINER`
+  and `SET system_versioning_insert_history` do not ask. Each needs the right to run the
+  statement; what is missing is the question before it runs. The review also showed that
+  for a tool user who is not a superuser the functions of a row level security policy run
+  as that user when a table is read, as in any client; that stays, as a known limit beside
+  a type's output function and a view's functions. All 33 of the review's mutations of the
+  sixth round's rules were caught by a test.
 - Statements that change who may see or change rows, or whose rights a definition runs
   with, ask, as every `GRANT` does. PostgreSQL: `CREATE` and `ALTER POLICY`; row level
   security, triggers and rules switched on or off; every `OWNER TO`; `CREATE SCHEMA …
@@ -656,7 +677,35 @@ project takes from them. Each item is *decided, not built* unless it says otherw
   MariaDB's `unix_socket` plugin does the same for the accounts that carry it. A driver
   therefore refuses a sign-in that the server lets through without checking a password, and
   says why. The tool never runs as `root`, `postgres` or `mysql`, and the name of the system
-  account it runs under must not be the name of a database user.
+  account it runs under must not be the name of a database user. *The refusal is built (the
+  contract's code `no_password_check`, stated on `Driver.Open`; the conformance suite holds
+  every driver to it); the rule on the system account's name comes with packaging.* It
+  holds for every connection a driver makes, the first and every later one (another
+  database's pool, a console, the connections behind the activity list and Stop), because
+  the server's rule can differ by database and can change while a session is open. A
+  sign-in without a password is refused before any connection is made. There is no option
+  to turn it off.
+  - PostgreSQL: the client library is told to accept only the exchanges that ask for the
+    password (`password`, `md5`, `scram-sha-256`); when the server says "signed in" without
+    one, or asks for something else, the connection is ended before anything runs on it.
+    `pam`, `ldap` and `radius` ask for the password in the same way as `password` and are
+    let through. Proven on PostgreSQL 17 on private servers: `trust` on the socket and on
+    127.0.0.1, `peer`, `scram-sha-256`, `md5`, `password`, a second database under another
+    rule, a rule changed while a session was open; the server's log shows no statement on a
+    refused connection. Not run on a server: `ident`, `cert`, `gss`, `sspi`, `pam`, `ldap`,
+    `radius`.
+  - MariaDB: the packets of a sign-in do not tell (the `unix_socket` plugin needs nothing
+    from the client), so each new connection first asks the server how it was signed in,
+    with one read-only `SELECT @@external_user, CURRENT_USER()`, and is closed when a plugin
+    took the user from outside the server, when the account is the anonymous one, or when
+    the server runs without its accounts (`skip-grant-tables`). Proven on MariaDB 11.8 on a
+    private server: `unix_socket`, both orders of `unix_socket OR` a password (let in by the
+    password: accepted; let in by the socket: refused), an account without a password, the
+    anonymous account, `skip-grant-tables`, an account changed while a session was open; the
+    server's general log shows that one question and nothing else on a refused connection.
+    Known and left: that one question, and the server's own `init_connect`, run before the
+    refusal. MySQL itself has never been run; whether its `auth_socket` sets
+    `external_user` is not known, and if it does not, such a sign-in would not be caught.
 - **What the lab's socket run proves, and what it does not.** `lab/setup-debian.sh` adds a
   line to PostgreSQL's access file that asks the two test users for their password on the
   socket. The suite's run "through the socket" is proof under that line only. On a stock
