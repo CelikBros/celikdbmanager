@@ -271,6 +271,12 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	if err != nil {
 		return nil, err
 	}
+	if st.password.Reveal() == "" {
+		// No connection is made: an account without a password signs in
+		// with the empty one, and the server would not tell
+		// (passwordChecked; engine.Driver.Open).
+		return nil, errNoPassword
+	}
 	s, err := newSession(st)
 	if err != nil {
 		return nil, err
@@ -347,11 +353,19 @@ func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 // lexer follows (withCharset), or send results in it. Checked on the lab's
 // MariaDB 11.8 on a private server (TestEveryConnectionReadsUTF8MB4,
 // review5_test.go).
+//
+// Before that, each connection must rest on the person's password
+// (passwordChecked); one that does not is closed before anything else runs
+// on it.
 type checked struct{ driver.Connector }
 
 func (c checked) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
+		return nil, err
+	}
+	if err := passwordChecked(ctx, conn); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 	if err := charsets(ctx, conn); err != nil {

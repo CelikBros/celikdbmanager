@@ -89,13 +89,14 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 	unreachable := network(env, env["USER"], tlsOff)
 	unreachable.Values[fieldPort] = "1"
 	return conformance.Harness{
-		Driver:      New(),
-		Login:       conformance.Login{Target: login, Secrets: password(env["PASSWORD"])},
-		Plain:       conformance.Login{Target: network(env, env["PLAIN_USER"], tlsEncrypt), Secrets: password(env["PLAIN_PASSWORD"])},
-		Unreachable: unreachable,
-		Prepare:     prepare,
-		Sleep:       func(seconds int) string { return fmt.Sprintf("SELECT pg_sleep(%d)", seconds) },
-		Rows:        func(n int) string { return fmt.Sprintf("SELECT generate_series(1, %d)", n) },
+		Driver:          New(),
+		Login:           conformance.Login{Target: login, Secrets: password(env["PASSWORD"])},
+		Plain:           conformance.Login{Target: network(env, env["PLAIN_USER"], tlsEncrypt), Secrets: password(env["PLAIN_PASSWORD"])},
+		Unreachable:     unreachable,
+		NoPasswordCheck: noPasswordLogins(login),
+		Prepare:         prepare,
+		Sleep:           func(seconds int) string { return fmt.Sprintf("SELECT pg_sleep(%d)", seconds) },
+		Rows:            func(n int) string { return fmt.Sprintf("SELECT generate_series(1, %d)", n) },
 		LongTexts: func(n int) []string {
 			x := strings.Repeat("x", n)
 			return []string{"DROP TABLE IF EXISTS long_texts", "CREATE TABLE long_texts (c text DEFAULT '" + x + "')",

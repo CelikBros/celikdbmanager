@@ -446,8 +446,9 @@ func privateCluster(t *testing.T) cluster {
 
 // startCluster starts a throwaway cluster under /tmp/<prefix>*, in the given
 // encoding, with the superuser <prefix>admin, on the given port of a socket in
-// its own directory.
-func startCluster(t *testing.T, prefix string, port int, encoding string) cluster {
+// its own directory. Each of settings ("name=value") is given to the server
+// at its start as well.
+func startCluster(t *testing.T, prefix string, port int, encoding string, settings ...string) cluster {
 	t.Helper()
 	lab(t)
 	bin := "/usr/lib/postgresql/17/bin"
@@ -493,8 +494,11 @@ func startCluster(t *testing.T, prefix string, port int, encoding string) cluste
 	as(bin+"/initdb", "-D", data, "-U", c.user, "--pwfile="+pwfile, "--auth=scram-sha-256",
 		"--encoding="+encoding, "--locale=C", "--no-sync")
 	_ = os.Remove(pwfile)
-	as(bin+"/pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "-o",
-		fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories='%s' -p %d -c fsync=off", dir, c.port), "start")
+	options := fmt.Sprintf("-c listen_addresses='' -c unix_socket_directories='%s' -p %d -c fsync=off", dir, c.port)
+	for _, setting := range settings {
+		options += " -c " + setting
+	}
+	as(bin+"/pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "-o", options, "start")
 	t.Cleanup(func() {
 		cmd := exec.Command("runuser", "-u", "postgres", "--", bin+"/pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")
 		_ = cmd.Run()

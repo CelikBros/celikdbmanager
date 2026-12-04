@@ -99,11 +99,12 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 	unreachable := network(env, env["USER"], tlsOff)
 	unreachable.Values[fieldPort] = "1"
 	return conformance.Harness{
-		Driver:      New(),
-		Login:       conformance.Login{Target: login, Secrets: password(env["PASSWORD"])},
-		Plain:       conformance.Login{Target: network(env, env["PLAIN_USER"], tlsEncrypt), Secrets: password(env["PLAIN_PASSWORD"])},
-		Unreachable: unreachable,
-		Prepare:     prepare,
+		Driver:          New(),
+		Login:           conformance.Login{Target: login, Secrets: password(env["PASSWORD"])},
+		Plain:           conformance.Login{Target: network(env, env["PLAIN_USER"], tlsEncrypt), Secrets: password(env["PLAIN_PASSWORD"])},
+		Unreachable:     unreachable,
+		NoPasswordCheck: noPasswordLogins(env, login),
+		Prepare:         prepare,
 		// A killed SLEEP() fails with ER_QUERY_INTERRUPTED on MariaDB 11.8,
 		// and so does one ended by max_statement_time (checked in the lab).
 		Sleep: func(seconds int) string { return fmt.Sprintf("SELECT SLEEP(%d)", seconds) },

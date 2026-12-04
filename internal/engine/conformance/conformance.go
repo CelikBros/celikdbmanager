@@ -57,6 +57,14 @@ type Harness struct {
 	Plain Login
 	// Unreachable is a target nobody listens on.
 	Unreachable engine.Target
+	// NoPasswordCheck returns sign-ins that must be refused with
+	// engine.CodeNoPasswordCheck (engine.Driver.Open): Login's target without
+	// a password, and sign-ins the test engine lets through without asking
+	// for and checking the password given, one for each way the engine has
+	// of doing so that the harness can offer. It may start servers of its
+	// own, stopped when t ends. Nil only for an engine that does not sign in
+	// with a password.
+	NoPasswordCheck func(t *testing.T) []Login
 	// Prepare builds the fixture, replacing an older one, and returns the
 	// container it is in.
 	Prepare func(t *testing.T, s engine.Session) engine.Path
@@ -177,6 +185,31 @@ func signIn(t *testing.T, h Harness, s engine.Session) {
 		for _, value := range values {
 			if value != "" && strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), value) {
 				t.Fatal("the error carries a password")
+			}
+		}
+	})
+
+	t.Run("a sign-in that does not rest on the password is refused", func(t *testing.T) {
+		if h.NoPasswordCheck == nil {
+			t.Skip("the engine does not sign in with a password")
+		}
+		logins := h.NoPasswordCheck(t)
+		if len(logins) == 0 {
+			t.Fatal("the harness offers no sign-in to refuse")
+		}
+		for i, login := range logins {
+			bad, err := h.Driver.Open(context.Background(), login.Target, login.Secrets)
+			if bad != nil {
+				_ = bad.Close()
+				t.Errorf("sign-in %d (%v): a session came back", i, login.Target.Values)
+			}
+			if code := engine.CodeOf(err); code != engine.CodeNoPasswordCheck {
+				t.Errorf("sign-in %d (%v): code %q, want %q: %v", i, login.Target.Values, code, engine.CodeNoPasswordCheck, err)
+			}
+			for _, secret := range login.Secrets {
+				if value := secret.Reveal(); value != "" && strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), value) {
+					t.Fatalf("sign-in %d: the error carries the password", i)
+				}
 			}
 		}
 	})

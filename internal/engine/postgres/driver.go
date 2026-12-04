@@ -244,6 +244,34 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 		return checkEncoding(conn.ParameterStatus("client_encoding"))
 	}
 	cfg.AfterConnect = nil
+	// A sign-in must rest on the person's password (CodeNoPasswordCheck).
+	// The server says how it signs a connection in by the messages it sends
+	// before AuthenticationOk ("Message Flow", "Start-up";
+	// "Message Formats"): AuthenticationCleartextPassword (pg_hba.conf's
+	// password, and pam, ldap and radius, which check the same cleartext
+	// password elsewhere), AuthenticationMD5Password (md5) or
+	// AuthenticationSASL with SCRAM-SHA-256 (scram-sha-256, and md5 for a
+	// role whose password is stored as a SCRAM secret) ask for the password
+	// and check it ("Password Authentication"). trust, peer, ident and cert
+	// send AuthenticationOk at once, without asking for anything ("Client
+	// Authentication", "The pg_hba.conf File"); gss and sspi ask for a
+	// ticket, not the password. require_auth names the exchanges the client
+	// accepts: with password, md5 and scram-sha-256 the library refuses an
+	// AuthenticationOk before it has answered one of them, and a request for
+	// any other exchange, closes the connection and returns "require_auth
+	// check failed" (pgconn's connect loop and require_auth.go, pgx v5.13.0,
+	// which follows libpq's require_auth, "Parameter Key Words"). That
+	// happens before ReadyForQuery, so neither ValidateConnect nor anything
+	// of the driver's runs on such a connection. Every connection the driver
+	// makes is filled here, the pools of every database (Activity and Stop
+	// use the home database's) and the consoles, so the rule holds per
+	// connection, as pg_hba.conf differs per database and address.
+	// noPasswordCheck turns the error into the contract's code. Run on the
+	// lab's 17 for trust (socket and TCP), peer, scram-sha-256, md5 and
+	// password (TestASignInWithoutAPasswordIsRefused); ident, cert, gss,
+	// sspi, pam, ldap and radius are not run.
+	cfg.RequireAuth = "password,md5,scram-sha-256"
+	cfg.OAuthTokenProvider = nil
 	cfg.KerberosSrvName = ""
 	cfg.KerberosSpn = ""
 	// When a request ends, ask the server to stop the statement and keep the
@@ -311,6 +339,11 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	st, err := readTarget(target, secrets)
 	if err != nil {
 		return nil, err
+	}
+	if st.password.Reveal() == "" {
+		// No connection is made: a sign-in without a password rests on no
+		// password whatever the server's rule (engine.Driver.Open).
+		return nil, errNoPassword
 	}
 	s := newSession(st)
 	pool, err := s.pool(ctx, st.database)

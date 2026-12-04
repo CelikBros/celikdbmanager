@@ -58,6 +58,9 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if errors.As(err, &large) {
 		return errRowTooLarge
 	}
+	if noPasswordCheck(err) {
+		return errNoPasswordCheck
+	}
 	out := &engine.Error{Code: engine.CodeEngine, Position: -1}
 
 	var pgErr *pgconn.PgError
@@ -176,4 +179,34 @@ func isDial(err error) bool {
 func isClosed(err error) bool {
 	var op *net.OpError
 	return errors.As(err, &op) || errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "conn closed")
+}
+
+// errNoPasswordCheck answers a sign-in the server let through without asking
+// for the password, or for which it asked for something else (fill,
+// RequireAuth). The connection is closed already.
+var errNoPasswordCheck = &engine.Error{Code: engine.CodeNoPasswordCheck, Position: -1, Message: "the server let the sign-in " +
+	"through without asking for the password, or asked for something other than the password; this tool signs in only " +
+	"where the server checks the password. The server's rule for this user, database and address (pg_hba.conf) must " +
+	"name scram-sha-256, md5 or password, not trust, peer, ident, cert, gss or sspi. Nothing was run on that connection"}
+
+// errNoPassword answers a sign-in without a password, before any connection
+// is made (Driver.Open). The server itself refuses an empty password under
+// every method that asks for one ("CREATE ROLE": "Specifying an empty string
+// will also set the password to null"; on the lab's 17 such a role is refused
+// the empty password under scram-sha-256 with 28P01,
+// TestASignInWithoutAPasswordIsRefused); under a rule that does not ask, it
+// would let the sign-in through.
+var errNoPassword = &engine.Error{Code: engine.CodeNoPasswordCheck, Position: -1, Message: "no password was given. This " +
+	"tool signs in only with a password the server checks: the server's rule for this user, database and address " +
+	"(pg_hba.conf) must name scram-sha-256, md5 or password, and the role must have a password"}
+
+// noPasswordCheck reports the library's refusal under RequireAuth: its
+// connect loop closes the connection and wraps the reason as "require_auth
+// check failed" (pgconn's connect loop, pgx v5.13.0). The library has no
+// type of its own for it; the words are pinned by
+// TestASignInWithoutAPasswordIsRefused in the lab and by
+// TestTheLibrarysRefusalIsRecognised.
+func noPasswordCheck(err error) bool {
+	var connect *pgconn.ConnectError
+	return errors.As(err, &connect) && strings.Contains(err.Error(), "require_auth check failed")
 }

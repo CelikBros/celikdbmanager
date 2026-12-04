@@ -10,6 +10,18 @@ type Code string
 const (
 	// CodeSignIn: the engine refused the user name or password.
 	CodeSignIn Code = "sign_in_refused"
+	// CodeNoPasswordCheck: the engine let the sign-in through without asking
+	// for and checking the password the person gave (a rule that trusts the
+	// address, the system account of the process that connects, a
+	// certificate or another system's ticket; an account without a password;
+	// a server started without its accounts), or no password was given. The
+	// driver closed that connection before anything of its own ran on it, or,
+	// for a missing password, made none. It is refused on every connection a
+	// driver makes, always: a sign-in must rest on the person's password
+	// (Driver.Open). The remedy lies with the server's administrator: the
+	// server's rule for this user and address must ask for the password, and
+	// the account must have one.
+	CodeNoPasswordCheck Code = "no_password_check"
 	// CodeUnreachable: no connection could be made to the address.
 	CodeUnreachable Code = "unreachable"
 	// CodeTLS: the connection could not be protected as the target asks.

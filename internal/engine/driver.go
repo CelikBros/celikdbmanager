@@ -36,6 +36,14 @@ type Driver interface {
 	// for the sign-in and are kept only as long as the session needs them to
 	// reach another container on the same server; they are never written
 	// anywhere and never appear in an error.
+	//
+	// Where the engine signs in with a password, a sign-in must rest on the
+	// person's password: Open, and every later connection the session makes
+	// for any of its work, fails with CodeNoPasswordCheck when no password
+	// was given (before any connection is made) or when the server let the
+	// connection through without asking for and checking the password given
+	// (the connection is closed before anything of the driver's runs on it).
+	// There is no way to turn this off.
 	Open(ctx context.Context, target Target, secrets Secrets) (Session, error)
 }
 
