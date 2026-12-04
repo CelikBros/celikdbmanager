@@ -355,7 +355,9 @@ engines) is *planned*.
   asked without looking inside it (a composite whose every field is NULL is not NULL).
   A comparison (equal, not equal, less, greater) is written only where the server itself
   decides it: a column of one of the server's own types, a domain over one of them compared
-  as its base type, an enum through the enum functions. A column of any other type that a
+  as its base type without the domain's length or precision (so the same filter answers the
+  same rows on the domain as on a plain column of the base type), an enum through the enum
+  functions. A column of any other type that a
   database user or an extension made is compared only by its text (contains, starts with)
   and by whether it is empty; the other comparisons are refused with a message that says
   so, where the sixth review's limit said "compared as its text or refused". The screens
@@ -363,8 +365,9 @@ engines) is *planned*.
   compared. A test makes a hostile schema as a user who is not a superuser (casts of every
   context in both directions, operators and functions named like the driver's, domains
   with checks, a range, arrays of each) and reads it as a superuser and as a plain user
-  through every filter, sort and count: nothing of the owner's runs through a type, a cast
-  or an operator. MariaDB has no counterpart: it has no user types, casts or operators, and
+  through every filter, sort and count: the driver's SQL calls nothing of the owner's
+  through a type, a cast or an operator (what the server's planning runs is the next
+  point). MariaDB has no counterpart: it has no user types, casts or operators, and
   a stored function named like a built-in is called only when qualified; a test shows it.
 - **What still runs as the reader when a PostgreSQL table is read, in this tool as in any
   client.** The rule above is about the driver's own expressions. It does not make reading
@@ -381,19 +384,37 @@ engines) is *planned*.
   superuser who opens a table of a user they do not trust hands that user the server, with
   this tool as with any other. Not built yet: saying so on the screen before a superuser
   first reads a relation whose owner is not one.
-- The eighth independent review of the drivers also found, **not closed yet** (the eighth
-  fix round is under way): a name written with the database in front
-  (`postgres.pg_catalog.pg_auth_members`) gets past the rules for the server's own objects,
-  so a write to a catalogue or a change of a built-in function does not ask; `CREATE OR
-  REPLACE VIEW` resets whose rights the view runs with on both engines and does not ask; a
-  filter on a domain over `char(n)` or `bit(n)` compares only the first character or bit;
-  a column named like one of the grid's own output columns (`case`) breaks the sort; the
-  cleartext password exchange is accepted on a connection that is not protected. Known and
-  left from it: a database's owner, who need not be a superuser, can make a system schema
-  the default search path of that database, and a console opened there is in it without
-  any statement the check could see; taking a very short password out of an error text
-  shows where it stood; a MariaDB server that accepts a connection and never speaks holds
-  the sign-in until the caller's time limit.
+- The eighth independent review of the drivers also found what the eighth fix round closed,
+  as the next two points say. Known and left from it: a database's owner, who need not be a
+  superuser, can make a system schema the default search path of that database, and a
+  console opened there is in it without any statement the check could see; taking a very
+  short password out of an error text shows where it stood; a MariaDB server that accepts a
+  connection and never speaks holds the sign-in until the caller's time limit; a type that a
+  user names `citext` is taken for the extension's.
+- What asks since the eighth fix round. PostgreSQL: a statement that names a system schema
+  in any part of any name, however quoted and wherever the name stands, so also with the
+  database in front (`postgres.pg_catalog.pg_auth_members` was written to without a
+  question, and a built-in function was renamed) and after `IF NOT EXISTS`; a name followed
+  by a parenthesis counts as a call of a function only where a call can stand. `CREATE OR
+  REPLACE VIEW` and `CREATE OR REPLACE TRIGGER` ask always: the first drops the view's
+  options, among them whose rights it reads with (a role refused the table read it through
+  the view after the replace), the second switches a disabled trigger on. Replacing a
+  function, a procedure or an aggregate keeps its owner and rights and resets the rest to
+  what the statement says, which asks already where it widens; they stay a change of
+  structure. MariaDB: `CREATE OR REPLACE` of a view, a procedure, a function, a package or
+  a trigger asks always, because it makes the account that runs it the definer and resets
+  `SQL SECURITY` (run: an account refused the table read it through each after the
+  replace); of an event, a user, a role or a server it asked already, and of a table, a
+  sequence, an index or a database it is destructive. The price: a call of a built-in
+  function written directly after `ON` in a join asks too.
+- Also closed by the eighth fix round. The grid's sort names each column with its table on
+  both engines: a column named like one of the grid's own output columns (`case`, `NULL`)
+  was sorted by something else, or the read was refused. PostgreSQL's cleartext password
+  exchange is accepted only through a local socket or over TLS with the certificate
+  verified; elsewhere the request is refused before the password is sent, with a message
+  that says what to change. MariaDB's library never sends the password in clear text; its
+  refusal still carries the library's own wording. The password field of both connection
+  forms is required, since a sign-in without one is refused before any connection.
 - What asks since the seventh fix round. PostgreSQL: an `ALTER` or `COMMENT` of a function,
   procedure, routine, aggregate, type, domain, collation, conversion, operator or text
   search object, unless its name is qualified with a schema that is not the server's own,
