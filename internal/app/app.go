@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -53,8 +52,10 @@ type Config struct {
 	Listen string
 	// Data is the data directory; DefaultDataDir when empty.
 	Data string
-	// Log receives the request log; os.Stderr when nil.
-	Log io.Writer
+	// RequestLog receives the request log, which is for finding a problem:
+	// one line per request, bounded in length and in number (see httpapi's
+	// requestLog). Nil, the default, turns it off.
+	RequestLog io.Writer
 	// KDF overrides the key derivation parameters for a new setup (tests
 	// only: the real ones take 64 MiB and a noticeable time per attempt).
 	KDF *standalone.KDF
@@ -69,7 +70,8 @@ type App struct {
 	api       *httpapi.Server
 	auth      *standalone.Auth
 	data      string
-	// lock holds the data directory for this process (see lockDataDir).
+	// lock holds the data directory for this process (see lockDataDir) and
+	// in its place (see openDataDir); closing it lets both go.
 	lock io.Closer
 }
 
@@ -119,9 +121,6 @@ func New(cfg Config) (a *App, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Log == nil {
-		cfg.Log = os.Stderr
-	}
 	if cfg.Data == "" {
 		dir, err := DefaultDataDir()
 		if err != nil {
@@ -151,11 +150,26 @@ func New(cfg Config) (a *App, err error) {
 	}
 	// The directory holds the store: it is resolved to its real path once,
 	// made the program's own and closed to other accounts (see
-	// openDataDir), and only that path is used from here on.
-	cfg.Data, err = openDataDir(cfg.Data)
+	// openDataDir), and only that path is used from here on. It is held
+	// until the program stops.
+	data, err := openDataDir(cfg.Data)
 	if err != nil {
 		return nil, err
 	}
+	cfg.Data = data.path
+	defer func() {
+		if err != nil {
+			// A refusal leaves nothing behind that this start made: the
+			// program's own files in a directory it made, and the
+			// directories themselves.
+			_ = data.Close()
+			if len(data.made) > 0 {
+				_ = removeOwnFile(data.path, setupCodeFile)
+				_ = removeOwnFile(data.path, lockFile)
+				data.removeMade()
+			}
+		}
+	}()
 	lock, err := lockDataDir(cfg.Data)
 	if err != nil {
 		return nil, err
@@ -201,19 +215,19 @@ func New(cfg Config) (a *App, err error) {
 	port := strconv.Itoa(raw[0].Addr().(*net.TCPAddr).Port)
 
 	api := httpapi.New(httpapi.Options{
-		Registry: reg,
-		Auth:     auth,
-		Port:     port,
-		Hosts:    hostsFor(raw),
-		Log:      cfg.Log,
-		Web:      webui.FS(),
+		Registry:   reg,
+		Auth:       auth,
+		Port:       port,
+		Hosts:      hostsFor(raw),
+		RequestLog: cfg.RequestLog,
+		Web:        webui.FS(),
 	})
 	return &App{
 		listeners: listeners,
 		api:       api,
 		auth:      auth,
 		data:      cfg.Data,
-		lock:      lock,
+		lock:      closers{lock, data},
 		server: &http.Server{
 			Handler:           api,
 			ReadHeaderTimeout: headerTimeout,
@@ -229,12 +243,27 @@ func New(cfg Config) (a *App, err error) {
 			// while a handler runs.
 			IdleTimeout:    idleTimeout,
 			MaxHeaderBytes: maxHeaderBytes,
-			// The server's own messages (a recovered panic among them)
-			// may quote what a request carried; the log holds only the
-			// request lines.
+			// The server's own messages are not written anywhere. Left
+			// nil, they would go to the standard logger, which writes
+			// to standard error without a bound, and they may quote
+			// what a request carried: a recovered handler panic with
+			// its stack, an accept error, a broken TLS handshake, a
+			// superfluous WriteHeader. A connection's protocol errors
+			// are answered to the connection itself and not logged.
 			ErrorLog: log.New(io.Discard, "", 0),
 		},
 	}, nil
+}
+
+// closers closes each of its members, in order.
+type closers []io.Closer
+
+func (cs closers) Close() error {
+	var errs []error
+	for _, c := range cs {
+		errs = append(errs, c.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func closeAll(listeners []net.Listener) {
@@ -273,13 +302,6 @@ func (a *App) Announce(w io.Writer, terminal bool) {
 	if terminal {
 		fmt.Fprintf(w, "Setup code: %s\n", code)
 	}
-}
-
-// IsTerminal reports whether f is a terminal (a character device: a console,
-// a terminal, or the null device), not a file or a pipe that collects output.
-func IsTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 // DataDir is the data directory in use.

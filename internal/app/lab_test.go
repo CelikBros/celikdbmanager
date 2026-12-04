@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -271,8 +272,12 @@ func TestTheProgramAgainstTheLabEngines(t *testing.T) {
 			}
 		}
 	}
+	// A request line holds the time, method, path, status and duration; the
+	// one other kind of line counts the requests of a busy second that were
+	// left out.
+	counted := regexp.MustCompile(`^\S+ \d+ requests not logged \(more than 20 in one second\)$`)
 	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
-		if len(strings.Fields(line)) != 5 {
+		if len(strings.Fields(line)) != 5 && !counted.MatchString(line) {
 			t.Fatalf("a log line with more than method, path, status and duration: %q", line)
 		}
 	}

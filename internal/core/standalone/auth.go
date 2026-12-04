@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"iter"
 	"strings"
 	"sync"
 	"time"
@@ -323,13 +324,51 @@ func (a *Auth) begin(key *DataKey) (Credentials, *Session) {
 }
 
 // hashOf returns the SHA-256 of a value a sign-in handed out, or false when
-// the value cannot be one.
+// the value cannot be one. It allocates nothing: a request may carry many
+// values to look at (see LookupAny).
 func hashOf(value string) ([sha256.Size]byte, bool) {
-	raw, err := base64.RawURLEncoding.DecodeString(value)
-	if err != nil || len(raw) != 32 {
+	// A value is 32 random bytes in unpadded base64: 43 characters.
+	var src [43]byte
+	var raw [32]byte
+	if len(value) != len(src) {
 		return [sha256.Size]byte{}, false
 	}
-	return sha256.Sum256(raw), true
+	copy(src[:], value)
+	if n, err := base64.RawURLEncoding.Decode(raw[:], src[:]); err != nil || n != len(raw) {
+		return [sha256.Size]byte{}, false
+	}
+	return sha256.Sum256(raw[:]), true
+}
+
+// LookupAny is Lookup for a request that carries several cookies of the
+// sign-in's name (a browser sends every one that applies, see httpapi's
+// session): it returns the session that the page key and any one of the
+// cookies belong to, or nil. The page key is hashed once, and each cookie
+// costs one decoding and one hash, with nothing allocated, so that a request
+// head full of cookies stays cheap.
+func (a *Auth) LookupAny(cookies iter.Seq[string], pageKey string) *Session {
+	pageHash, ok := hashOf(pageKey)
+	if !ok {
+		return nil
+	}
+	a.mu.Lock()
+	s := a.current
+	var cookieWant [sha256.Size]byte
+	if s != nil {
+		cookieWant = s.cookie
+	}
+	pageMatches := s != nil && subtle.ConstantTimeCompare(s.page[:], pageHash[:]) == 1
+	a.mu.Unlock()
+	if !pageMatches {
+		return nil
+	}
+	for c := range cookies {
+		if h, ok := hashOf(c); ok && subtle.ConstantTimeCompare(cookieWant[:], h[:]) == 1 {
+			// Lookup decides, under the lock, with the idle limit.
+			return a.Lookup(c, pageKey)
+		}
+	}
+	return nil
 }
 
 // Lookup returns the session both values belong to, or nil. It does not count

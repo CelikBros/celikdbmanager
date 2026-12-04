@@ -53,7 +53,7 @@ func start(t *testing.T, log *lockedLog) (*App, string) {
 	t.Helper()
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(t.TempDir(), "data")
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: log, KDF: &cheap})
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +155,7 @@ func TestAStoreSetUpMakesNoSetupCode(t *testing.T) {
 	if _, err := store.SetUp("a long enough password"); err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func serve(t *testing.T, a *App) {
 func TestTwoProgramsDoNotShareADataDirectory(t *testing.T) {
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,12 +188,12 @@ func TestTwoProgramsDoNotShareADataDirectory(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- first.Serve(ctx) }()
 
-	_, err = New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	_, err = New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err == nil || !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), dir) {
 		t.Fatalf("a second program on the same data directory: %v", err)
 	}
 	// Another directory is no matter.
-	other, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "other"), Log: io.Discard, KDF: &cheap})
+	other, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "other"), RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestTwoProgramsDoNotShareADataDirectory(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	third, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	third, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatalf("the directory was not let go: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestAListenerOffLoopbackIsRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { listenTCP = real })
 	dir := filepath.Join(t.TempDir(), "data")
-	_, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
+	_, err := New(Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
 	if hasIPv6Loopback() && (err == nil || !strings.Contains(err.Error(), "192.0.2.10")) {
 		t.Fatalf("a listener off loopback: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestAListenerOffLoopbackIsRefused(t *testing.T) {
 	}
 	// The refusal let the data directory go.
 	listenTCP = real
-	a, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
+	a, err := New(Config{Listen: "localhost:0", Data: dir, RequestLog: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}

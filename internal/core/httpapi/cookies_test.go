@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -90,16 +92,97 @@ func TestACookieFromAnotherPortDoesNotKeepThePersonOut(t *testing.T) {
 			t.Errorf("%s: %d", name, status)
 		}
 	}
-	// More than eight sign-in cookies are refused, whatever they hold.
-	nine := []string{"a", "b", "c", "d", "e", "f", "g", "h", e.cookie}
-	status, body := e.overTCP(addr, "GET", "/api/v1/connections", e.pageKey, nine)
-	if status != http.StatusForbidden || !strings.Contains(body, `"code":"forbidden"`) || !strings.Contains(body, "more than 8") {
-		t.Fatalf("nine sign-in cookies: %d %s", status, body)
+}
+
+// foreignCookies returns n sign-in cookie values another port might set, each
+// shaped like a real one (43 characters of base64), so that each costs the
+// whole check.
+func foreignCookies(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf("%032d", i)))
 	}
-	var st stateJSON
-	_, body = e.overTCP(addr, "GET", "/api/v1/state", e.pageKey, nine)
-	if err := json.Unmarshal([]byte(body), &st); err != nil || st.SignedIn {
-		t.Fatalf("the state with nine sign-in cookies: %s", body)
+	return out
+}
+
+// fillHead returns as many foreign sign-in cookies as fit, with the valid one
+// last, in a request head of at most limit bytes besides the request line
+// and the other headers (allowance).
+func fillHead(valid string, limit, allowance int) []string {
+	per := len(standalone.SessionCookie) + 1 + 43 + 2
+	n := (limit - allowance - len("Cookie: \r\n")) / per
+	return append(foreignCookies(n-1), valid)
+}
+
+// The second review's case: there is no cap on the sign-in cookies. Twenty
+// foreign ones around the valid one, and a head filled to the program's limit
+// (64 KiB) with foreign ones and the valid one last, are both accepted, and the
+// state says signed in.
+func TestManyForeignCookiesDoNotKeepThePersonOut(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	addr := e.serveOverTCP(10 * time.Second)
+	foreign := foreignCookies(20)
+	around := append(append(append([]string{}, foreign[:10]...), e.cookie), foreign[10:]...)
+	full := fillHead(e.cookie, 64<<10, 1024)
+	if len(full) < 1000 {
+		t.Fatalf("only %d cookies fill the head", len(full))
+	}
+	for name, cookies := range map[string][]string{"twenty around it": around, "a full head": full} {
+		if status, body := e.overTCP(addr, "GET", "/api/v1/connections", e.pageKey, cookies); status != http.StatusOK {
+			t.Errorf("%s (%d cookies): %d %s", name, len(cookies), status, body)
+		}
+		var st stateJSON
+		_, body := e.overTCP(addr, "GET", "/api/v1/state", e.pageKey, cookies)
+		if err := json.Unmarshal([]byte(body), &st); err != nil || !st.SignedIn {
+			t.Errorf("the state with %s: %s", name, body)
+		}
+		// The same cookies with the valid one taken out sign nothing in.
+		var without []string
+		for _, c := range cookies {
+			if c != e.cookie {
+				without = append(without, c)
+			}
+		}
+		if status, _ := e.overTCP(addr, "GET", "/api/v1/connections", e.pageKey, without); status != http.StatusUnauthorized {
+			t.Errorf("%s without the valid one: %d", name, status)
+		}
+	}
+}
+
+// A head full of foreign sign-in cookies is cheap to look through: no key
+// derivation, and nothing allocated for each cookie beyond what Go's own cookie
+// parsing makes. The figures are stated in the test's output.
+func TestAHeadFullOfForeignCookiesIsCheap(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	cookies := fillHead(e.cookie, 64<<10, 1024)
+	parts := make([]string, len(cookies))
+	for i, c := range cookies {
+		parts[i] = standalone.SessionCookie + "=" + c
+	}
+	req := e.request("GET", "/api/v1/state", nil)
+	req.Header.Set("Cookie", strings.Join(parts, "; "))
+	req.Header.Set(PageKeyHeader, e.pageKey)
+	if e.srv.session(req) == nil {
+		t.Fatal("the valid cookie, last of a full head, was not found")
+	}
+	// What Go's own parsing costs, to tell it apart from the program's.
+	parseAllocs := testing.AllocsPerRun(20, func() { _ = req.CookiesNamed(standalone.SessionCookie) })
+	allocs := testing.AllocsPerRun(20, func() { _ = e.srv.session(req) })
+	const runs = 50
+	start := time.Now()
+	for range runs {
+		_ = e.srv.session(req)
+	}
+	each := time.Since(start) / runs
+	t.Logf("%d sign-in cookies (%d bytes): %v and %.0f allocations a request, of which %.0f are Go's cookie parsing",
+		len(cookies), len(req.Header.Get("Cookie")), each, allocs, parseAllocs)
+	if extra := allocs - parseAllocs; extra > 8 {
+		t.Errorf("looking through %d cookies allocates %.0f times beyond the parsing", len(cookies), extra)
+	}
+	if each > 20*time.Millisecond {
+		t.Errorf("looking through %d cookies takes %v", len(cookies), each)
 	}
 }
 

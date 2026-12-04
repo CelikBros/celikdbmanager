@@ -93,6 +93,12 @@ func realPath(path string) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(h)
+	return finalPath(h)
+}
+
+// finalPath returns the final path of an open file or directory, written as a
+// path is given (without the \\?\ prefix).
+func finalPath(h windows.Handle) (string, error) {
 	buf := make([]uint16, windows.MAX_PATH)
 	for {
 		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalized|volumeNameDOS)
@@ -166,13 +172,9 @@ func ownerError(owner *windows.SID) error {
 	return fmt.Errorf("it belongs to another account (%s), which could open it to others again", owner)
 }
 
-// checkOwner fails unless the directory belongs to the running account (see
-// acceptedOwner).
-func checkOwner(path string) error {
-	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
-	if err != nil {
-		return err
-	}
+// checkOwnerOf fails unless the owner a security descriptor names may stay
+// the owner (see acceptedOwner).
+func checkOwnerOf(sd *windows.SECURITY_DESCRIPTOR) error {
 	owner, _, err := sd.Owner()
 	if err != nil {
 		return err
@@ -220,33 +222,14 @@ func checkOwnFile(path string) error {
 	if err != nil {
 		return err
 	}
-	owner, _, err := sd.Owner()
-	if err != nil {
-		return err
-	}
-	ok, err := acceptedOwner(owner)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ownerError(owner)
-	}
-	return nil
+	return checkOwnerOf(sd)
 }
 
-// protectDataDir closes the data directory to other accounts. A directory
-// made under another one takes over that one's access list, and under C:\ that
-// lets every account of the machine read and change the store. So the
-// directory gets an access list of its own, protected from what its parent
-// says: full control for the account the program runs as and for SYSTEM, and
-// nothing for anybody else, passed on to every file and directory inside
-// ("SetNamedSecurityInfo", "ACL inheritance", Microsoft Learn). It is then
-// read back and checked; the program does not start when it does not hold.
-func protectDataDir(dir string) error {
-	owners, err := dataDirOwners()
-	if err != nil {
-		return err
-	}
+// privateDirACL is the data directory's own access list: full control for the
+// account the program runs as and for SYSTEM, and nothing for anybody else,
+// passed on to every file and directory inside ("ACL inheritance", Microsoft
+// Learn).
+func privateDirACL(owners []*windows.SID) (*windows.ACL, error) {
 	entries := make([]windows.EXPLICIT_ACCESS, 0, len(owners))
 	for _, sid := range owners {
 		entries = append(entries, windows.EXPLICIT_ACCESS{
@@ -260,16 +243,7 @@ func protectDataDir(dir string) error {
 			},
 		})
 	}
-	acl, err := windows.ACLFromEntries(entries, nil)
-	if err != nil {
-		return err
-	}
-	err = windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, acl, nil)
-	if err != nil {
-		return err
-	}
-	return checkPrivate(dir, owners, true)
+	return windows.ACLFromEntries(entries, nil)
 }
 
 // protectOwnFile brings one of the program's own files under the directory's
@@ -309,6 +283,11 @@ func checkPrivate(path string, owners []*windows.SID, protected bool) error {
 	if err != nil {
 		return err
 	}
+	return checkPrivateSD(sd, owners, protected)
+}
+
+// checkPrivateSD is checkPrivate for an access list already read.
+func checkPrivateSD(sd *windows.SECURITY_DESCRIPTOR, owners []*windows.SID, protected bool) error {
 	control, _, err := sd.Control()
 	if err != nil {
 		return err

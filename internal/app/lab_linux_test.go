@@ -165,7 +165,7 @@ func checkSwap(t *testing.T, base string, tries int) {
 	}()
 	started, refused := 0, 0
 	for range tries {
-		a, err := New(Config{Listen: "127.0.0.1:0", Data: data, Log: io.Discard, KDF: &cheapKDF})
+		a, err := New(Config{Listen: "127.0.0.1:0", Data: data, RequestLog: io.Discard, KDF: &cheapKDF})
 		if err != nil {
 			refused++
 			continue

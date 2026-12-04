@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,11 +29,15 @@ import (
 //     example) is refused.
 //   - A volume root or file-system root is refused, as given and as resolved.
 //   - A directory that does not exist is made, closed to other accounts from
-//     its first moment. An existing directory must belong to the running
-//     account (see checkOwner), and may hold only the program's own files
-//     (the store, the lock file and the store's temporary files); one holding
-//     anything else is refused before anything in it is changed, so that the
-//     program never rewrites the access of a tree of somebody's files.
+//     its first moment, and so is each missing directory above it, one at a
+//     time, after the deepest one that exists has been checked (see
+//     dataDir.make); a refusal removes what the start made. An existing
+//     directory must belong to the running account (on Windows, see
+//     acceptedOwner), and may hold only the program's own files (the store,
+//     the lock file, the setup code and the store's temporary files); one
+//     holding anything else is refused before anything in it is changed, so
+//     that the program never rewrites the access of a tree of somebody's
+//     files.
 //   - The directory is then closed to other accounts, its contents checked
 //     again (nothing may have come in meanwhile), and each of the program's
 //     own files is checked (a plain file of the running account with no other
@@ -40,6 +45,11 @@ import (
 //   - On Unix, every directory above it must be closed to other accounts as
 //     well, and the checks and changes are made through one handle of the
 //     directory rather than by name (see datadir_unix.go).
+//   - On Windows, the directory is opened once, before it is first checked,
+//     and that handle is held for as long as the program runs: the checks and
+//     the change of its access list are made through it, and while it is held
+//     neither the directory nor any directory above it can be renamed or
+//     removed (see heldDir in datadir_windows.go).
 
 // setupCodeFile holds the one-time setup code until setup has succeeded.
 const setupCodeFile = "setup-code.txt"
@@ -71,56 +81,146 @@ func errRoot(path string) error {
 		product.Name, path)
 }
 
+// dataDir is the data directory as the program holds it.
+type dataDir struct {
+	// path is the resolved path everything uses.
+	path string
+	// held is what keeps the directory where it is while the program runs
+	// (on Windows, its handle, see heldDir); closing it lets it go.
+	held io.Closer
+	// made are the directories this start made, the data directory and the
+	// missing ones above it, from the top down.
+	made []string
+}
+
+// Close lets the directory go.
+func (d *dataDir) Close() error {
+	if d.held == nil {
+		return nil
+	}
+	err := d.held.Close()
+	d.held = nil
+	return err
+}
+
+// removeMade removes the directories this start made, the deepest first. A
+// directory that is not empty is left as it is.
+func (d *dataDir) removeMade() {
+	for i := len(d.made) - 1; i >= 0; i-- {
+		_ = os.Remove(d.made[i])
+	}
+	d.made = nil
+}
+
+// afterStep, when set (by tests), is called between the steps of preparing the
+// data directory, with the name of the step just done.
+var afterStep func(step string)
+
+func step(name string) {
+	if afterStep != nil {
+		afterStep(name)
+	}
+}
+
 // openDataDir prepares the data directory given at start (see the comment at
-// the top of this file) and returns the resolved path that everything after
-// uses.
-func openDataDir(given string) (dir string, err error) {
+// the top of this file) and returns it, held. On a refusal nothing this start
+// made is left behind.
+func openDataDir(given string) (_ *dataDir, err error) {
 	abs, err := filepath.Abs(given)
 	if err != nil {
-		return "", fmt.Errorf("the data directory %s cannot be found: %w", given, err)
+		return nil, fmt.Errorf("the data directory %s cannot be found: %w", given, err)
 	}
 	if isRoot(abs) {
-		return "", errRoot(abs)
+		return nil, errRoot(abs)
 	}
-	made := ""
+	d := &dataDir{}
 	defer func() {
-		if err != nil && made != "" {
-			// A directory this start made, and so still empty, is not
-			// left behind by a refusal.
-			_ = os.Remove(made)
+		if err != nil {
+			_ = d.Close()
+			d.removeMade()
 		}
 	}()
 	if _, err := os.Lstat(abs); errors.Is(err, fs.ErrNotExist) {
-		// Made through the path as given; it is resolved below, with the
-		// directory that already existed.
-		if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
-			return "", fmt.Errorf("the data directory %s cannot be made: %w", abs, err)
+		if err := d.make(abs); err != nil {
+			return nil, err
 		}
-		if err := createPrivateDir(abs); err != nil {
-			return "", fmt.Errorf("the data directory %s cannot be made: %w", abs, err)
-		}
-		made = abs
 	} else if err != nil {
-		return "", fmt.Errorf("the data directory %s cannot be read: %w", abs, err)
+		return nil, fmt.Errorf("the data directory %s cannot be read: %w", abs, err)
 	}
 
-	dir, err = realPath(abs)
+	dir, err := realPath(abs)
 	if err != nil {
-		return "", fmt.Errorf("the data directory %s cannot be found: %w", abs, err)
+		return nil, fmt.Errorf("the data directory %s cannot be found: %w", abs, err)
 	}
 	if isRoot(dir) {
-		return "", errRoot(dir)
+		return nil, errRoot(dir)
 	}
 	if err := checkNoLinks(dir); err != nil {
-		return "", fmt.Errorf("the data directory %s is refused: %w; give a directory on a path without links", dir, err)
+		return nil, fmt.Errorf("the data directory %s is refused: %w; give a directory on a path without links", dir, err)
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("the data directory %s is not a directory", dir)
+		return nil, fmt.Errorf("the data directory %s is not a directory", dir)
 	}
-	if err := secureDataDir(dir); err != nil {
-		return "", err
+	step("resolved")
+	held, err := secureDataDir(dir)
+	if err != nil {
+		return nil, err
 	}
-	return dir, nil
+	d.path, d.held = dir, held
+	return d, nil
+}
+
+// make makes a data directory that does not exist yet, and each missing
+// directory above it, one at a time, each closed to other accounts from its
+// first moment (see createPrivateDir). The deepest directory above it that
+// exists is looked at first, before anything is made: it is resolved, it may
+// hold no link that resolving leaves (see checkNoLinks), and on Unix it and
+// every directory above it must keep to the rule for the directories above
+// the data directory (see checkMadeUnder). What is made is recorded, so that a
+// refusal removes it.
+func (d *dataDir) make(abs string) error {
+	var missing []string
+	top := abs
+	for {
+		_, err := os.Lstat(top)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("the data directory %s cannot be made: %s cannot be read: %w", abs, top, err)
+		}
+		missing = append(missing, top)
+		parent := filepath.Dir(top)
+		if parent == top {
+			return fmt.Errorf("the data directory %s cannot be made: %s does not exist", abs, top)
+		}
+		top = parent
+	}
+	real, err := realPath(top)
+	if err != nil {
+		return fmt.Errorf("the data directory %s cannot be made: %s cannot be found: %w", abs, top, err)
+	}
+	if info, err := os.Stat(real); err != nil || !info.IsDir() {
+		return fmt.Errorf("the data directory %s cannot be made: %s is not a directory", abs, top)
+	}
+	if err := checkNoLinks(real); err != nil {
+		return fmt.Errorf("the data directory %s is refused: %w; give a directory on a path without links", abs, err)
+	}
+	if err := checkMadeUnder(abs, real); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		rel, err := filepath.Rel(top, missing[i])
+		if err != nil {
+			return fmt.Errorf("the data directory %s cannot be made: %w", abs, err)
+		}
+		path := filepath.Join(real, rel)
+		if err := createPrivateDir(path); err != nil {
+			return fmt.Errorf("the data directory %s cannot be made: %s: %w", abs, path, err)
+		}
+		d.made = append(d.made, path)
+	}
+	return nil
 }
 
 func errUnreadable(dir string, err error) error {

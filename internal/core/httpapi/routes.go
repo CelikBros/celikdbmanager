@@ -112,7 +112,7 @@ func (s *Server) state(c *call) {
 		SetupRequired: !s.auth.Store().IsSetUp(),
 		Languages:     append([]string{}, engine.Languages...),
 	}
-	if sess, _ := s.session(c.r); sess != nil {
+	if sess := s.session(c.r); sess != nil {
 		out.SignedIn = true
 		out.IdleRemaining = int(s.auth.Remaining(sess) / time.Second)
 	}
@@ -170,7 +170,7 @@ func (s *Server) signOut(c *call) {
 		fail(c.w, err)
 		return
 	}
-	if sess, _ := s.session(c.r); sess != nil {
+	if sess := s.session(c.r); sess != nil {
 		s.auth.SignOut(sess)
 	}
 	s.clearCookie(c)

@@ -9,14 +9,12 @@ package httpapi
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"mime"
 	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
@@ -70,8 +68,11 @@ type Options struct {
 	// first is the address a refusal tells the person to open. When empty,
 	// the program is taken to hold both: 127.0.0.1, ::1 and localhost.
 	Hosts []string
-	// Log receives one line per request: method, path, status, duration.
-	Log io.Writer
+	// RequestLog receives the request log: one line per request, with its
+	// method, path, status and duration only, bounded in length and in
+	// number (see requestLog). Nil turns the request log off, which is how
+	// the program runs unless it is started to find a problem.
+	RequestLog io.Writer
 	// Now is the clock for idle limits; time.Now when nil.
 	Now func() time.Time
 	// Web holds the built screens; nil or without index.html, a plain page
@@ -105,8 +106,8 @@ type Server struct {
 	attempts  chan struct{}
 	anonymous chan struct{}
 
-	logMu sync.Mutex
-	log   io.Writer
+	// log is the request log; nil when it is off.
+	log *requestLog
 }
 
 // New returns the server.
@@ -121,7 +122,7 @@ func New(o Options) *Server {
 		bodyTimeout: o.BodyTimeout,
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
-		log:         o.Log,
+		log:         newRequestLog(o.RequestLog, time.Now),
 		routeOf:     make(map[string]route),
 		attempts:    make(chan struct{}, maxAttempts),
 		anonymous:   make(chan struct{}, maxAnonymous),
@@ -131,9 +132,6 @@ func New(o Options) *Server {
 	}
 	if s.now == nil {
 		s.now = time.Now
-	}
-	if s.log == nil {
-		s.log = io.Discard
 	}
 	if s.bodyTimeout == 0 {
 		s.bodyTimeout = bodyTimeout
@@ -225,10 +223,7 @@ func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Works
 	if !s.auth.Store().IsSetUp() {
 		return nil, nil, standalone.ErrNotSetUp
 	}
-	sess, err := s.session(r)
-	if err != nil {
-		return nil, nil, err
-	}
+	sess := s.session(r)
 	if sess == nil {
 		return nil, nil, work.ErrEnded
 	}
@@ -239,51 +234,45 @@ func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Works
 	return sess, ws, nil
 }
 
-// maxSessionCookies is the most sign-in cookies a request may carry. A browser
-// sends every cookie of the name that applies to the request: the program's
-// own, and any that a page on another port of the same host name set (cookies
-// do not keep ports apart, RFC 6265bis, section 8.5), with another path or
-// before the program's own was set. One more than this is refused.
-const maxSessionCookies = 8
-
-// errTooManyCookies refuses a request that carries more than maxSessionCookies
-// sign-in cookies.
-var errTooManyCookies = errors.New("too many sign-in cookies")
-
 // session returns the signed-in session the request's cookie and page key
 // belong to, or nil. It does not count as activity.
 //
-// Every sign-in cookie the request carries is looked at, at most
-// maxSessionCookies of them, never one chosen by its position: the request is
-// signed in when one of them names the live sign-in and the page key header
+// A browser sends every cookie of the name that applies to the request: the
+// program's own, and any that a page on another port of the same host name set
+// (cookies do not keep ports apart, RFC 6265bis, section 8.5), with another
+// path or before the program's own was set. Every one of them is looked at,
+// never one chosen by its position, and there is no cap on how many: a cap
+// would let another port keep the person out by setting that many. The request
+// is signed in when one of them names the live sign-in and the page key header
 // names the same sign-in (both compared in constant time, see
-// standalone.Auth.Lookup). A cookie that names no sign-in is passed over, not
-// refused, so that a cookie another program on the same host name set cannot
-// keep the person out.
+// standalone.Auth.LookupAny). A cookie that names no sign-in is passed over,
+// not refused. The request's head, at most 64 KiB, is the only bound: about
+// 1,100 cookies. Each costs one base64 decoding and one SHA-256 of 32 bytes,
+// with no key derivation and nothing allocated beyond Go's own cookie parsing,
+// so a head full of them is cheap (TestAHeadFullOfForeignCookiesIsCheap
+// measures it).
 //
 // What remains: a page on another port of the same host name can still
 // overwrite the program's cookie itself (same name, path and host), which
 // signs the person out and no more, and it receives the cookie's value, which
 // is of no use without the page key, kept by the browser for this program's
 // own origin only.
-func (s *Server) session(r *http.Request) (*standalone.Session, error) {
+func (s *Server) session(r *http.Request) *standalone.Session {
 	cookies := r.CookiesNamed(standalone.SessionCookie)
 	if len(cookies) == 0 {
-		return nil, nil
-	}
-	if len(cookies) > maxSessionCookies {
-		return nil, errTooManyCookies
+		return nil
 	}
 	keys := r.Header.Values(PageKeyHeader)
 	if len(keys) != 1 {
-		return nil, nil
+		return nil
 	}
-	for _, c := range cookies {
-		if sess := s.auth.Lookup(c.Value, keys[0]); sess != nil {
-			return sess, nil
+	return s.auth.LookupAny(func(yield func(string) bool) {
+		for _, c := range cookies {
+			if !yield(c.Value) {
+				return
+			}
 		}
-	}
-	return nil, nil
+	}, keys[0])
 }
 
 // Sweep ends a sign-in that has been idle past its limit and closes consoles
@@ -332,8 +321,10 @@ func (rec *recorder) Unwrap() http.ResponseWriter { return rec.ResponseWriter }
 // is still within its own limits. So the deadline is taken away as soon as the
 // body is in. (Go's server, as of Go 1.27.1, also clears the deadline itself
 // when it starts that read, in net/http's connReader.startBackgroundRead; this
-// code does not rely on it.) A connection that does not support deadlines (a
-// test's recorder) is read without one.
+// code does not rely on it, and TestTheBodyDeadlineIsTakenAwayOnceTheBodyIsIn
+// looks at the deadlines this code sets, not at what Go's server does.) A
+// connection that does not support deadlines (a test's recorder) is read
+// without one.
 func readBody(w http.ResponseWriter, rc *http.ResponseController, r *http.Request, limit int64, bounded bool) error {
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	switch {
@@ -391,12 +382,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusOK
 		}
 		// Method, path, status and duration only: never a query string,
-		// a body, a header or a cookie. The path is logged escaped, so a
-		// line cannot be broken or forged through it.
-		s.logMu.Lock()
-		fmt.Fprintf(s.log, "%s %s %s %d %dms\n", time.Now().UTC().Format(time.RFC3339),
-			r.Method, r.URL.EscapedPath(), status, time.Since(start).Milliseconds())
-		s.logMu.Unlock()
+		// a body, a header or a cookie (see requestLog).
+		s.log.request(r.Method, r.URL.EscapedPath(), status, time.Since(start))
 	}()
 
 	h := rec.Header()
@@ -452,7 +439,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case hasBody:
-		if sess, _ := s.session(r); sess == nil {
+		if sess := s.session(r); sess == nil {
 			select {
 			case s.anonymous <- struct{}{}:
 				defer func() { <-s.anonymous }()

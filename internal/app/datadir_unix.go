@@ -5,6 +5,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,8 +85,22 @@ func ancestors(path string) []string {
 // checkAncestors refuses a data directory with a directory above it that
 // another account could change (see the comment at the top of this file).
 func checkAncestors(dir string) error {
+	return checkAbove(dir, ancestors(dir))
+}
+
+// checkMadeUnder applies the same rule before a data directory that does not
+// exist yet is made: to the deepest directory above it that exists (resolved,
+// as top), which is to hold it, and to every directory above that one.
+// Nothing is made under a directory the program would then refuse.
+func checkMadeUnder(dir, top string) error {
+	return checkAbove(dir, append(ancestors(top), top))
+}
+
+// checkAbove applies the rule for the directories above the data directory dir
+// to dirs, from the root down.
+func checkAbove(dir string, dirs []string) error {
 	euid := os.Geteuid()
-	for _, anc := range ancestors(dir) {
+	for _, anc := range dirs {
 		var st unix.Stat_t
 		if err := unix.Lstat(anc, &st); err != nil {
 			return fmt.Errorf("the data directory %s is refused: the directory %s above it cannot be read: %w", dir, anc, err)
@@ -223,8 +238,17 @@ func protectOpened(fd int) error {
 }
 
 // secureDataDir checks the resolved data directory and closes it to other
-// users (see the comment at the top of this file and of datadir.go).
-func secureDataDir(dir string) error {
+// users (see the comment at the top of this file and of datadir.go). Nothing
+// needs holding afterwards: the directories above it, which another account
+// cannot change, keep its path naming it.
+func secureDataDir(dir string) (io.Closer, error) {
+	if err := secureDir(dir); err != nil {
+		return nil, err
+	}
+	return io.NopCloser(nil), nil
+}
+
+func secureDir(dir string) error {
 	if err := checkAncestors(dir); err != nil {
 		return err
 	}
@@ -233,6 +257,7 @@ func secureDataDir(dir string) error {
 		return fmt.Errorf("the data directory %s cannot be opened: %w", dir, err)
 	}
 	defer d.close()
+	step("held")
 	var st unix.Stat_t
 	if err := unix.Fstat(d.fd, &st); err != nil {
 		return errUnreadable(dir, err)
@@ -240,9 +265,11 @@ func secureDataDir(dir string) error {
 	if int(st.Uid) != os.Geteuid() {
 		return errOwner(dir, fmt.Errorf("it belongs to another user (uid %d), who could open it to others again", st.Uid))
 	}
+	step("owner checked")
 	if err := d.checkContents(); err != nil {
 		return err
 	}
+	step("contents checked")
 	if err := unix.Fchmod(d.fd, 0o700); err != nil {
 		return errProtect(dir, err)
 	}
@@ -252,10 +279,12 @@ func secureDataDir(dir string) error {
 	if err := checkModeStat(&st, 0o700); err != nil {
 		return errProtect(dir, err)
 	}
+	step("protected")
 	// What came in before the directory was closed is looked at as well.
 	if err := d.checkContents(); err != nil {
 		return err
 	}
+	step("contents checked again")
 	names, err := d.names()
 	if err != nil {
 		return errUnreadable(dir, err)
@@ -281,6 +310,7 @@ func writeOwnFile(dir, name string, data []byte) error {
 	if err := unix.Unlinkat(d.fd, name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return err
 	}
+	step("own file removed")
 	fd, err := unix.Openat(d.fd, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return err

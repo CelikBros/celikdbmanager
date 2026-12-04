@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -40,46 +43,148 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// The program started with its output collected (pipes, as a service manager
-// or a redirect collects it): where it runs is on standard output, the request
-// log on standard error, and the setup code in neither, only in its file.
-func TestTheCommandKeepsTheSetupCodeOutOfCollectedOutput(t *testing.T) {
-	data := filepath.Join(t.TempDir(), "data")
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "CDM_RUN_MAIN=1", "CDM_MAIN_ARGS=-listen 127.0.0.1:0 -data "+data)
-	stdout, err := cmd.StdoutPipe()
+// command is the real program, started with its output collected.
+type command struct {
+	cmd    *exec.Cmd
+	lines  chan string
+	out    []string
+	stderr *syncBuffer
+}
+
+// startCommand starts the program with args and waits for its first two lines
+// on standard output. It is stopped at the test's end, or by stop.
+func startCommand(t *testing.T, args string) *command {
+	t.Helper()
+	c := &command{cmd: exec.Command(os.Args[0]), lines: make(chan string, 8), stderr: &syncBuffer{}}
+	c.cmd.Env = append(os.Environ(), "CDM_RUN_MAIN=1", "CDM_MAIN_ARGS="+args)
+	stdout, err := c.cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	stderr := &syncBuffer{}
-	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	c.cmd.Stderr = c.stderr
+	if err := c.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
-	lines := make(chan string, 8)
+	t.Cleanup(c.stop)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
-			lines <- sc.Text()
+			c.lines <- sc.Text()
 		}
-		close(lines)
+		close(c.lines)
 	}()
-	var out []string
-	for len(out) < 2 {
+	for len(c.out) < 2 {
 		select {
-		case l, ok := <-lines:
+		case l, ok := <-c.lines:
 			if !ok {
-				t.Fatalf("the program ended: %q %s", out, stderr.String())
+				t.Fatalf("the program ended: %q %s", c.out, c.stderr.String())
 			}
-			out = append(out, l)
+			c.out = append(c.out, l)
 		case <-time.After(30 * time.Second):
-			t.Fatalf("the program said %q", out)
+			t.Fatalf("the program said %q", c.out)
 		}
 	}
+	return c
+}
+
+// stop ends the program and waits until its output is all in.
+func (c *command) stop() {
+	if c.cmd.ProcessState == nil {
+		_ = c.cmd.Process.Kill()
+		_ = c.cmd.Wait()
+	}
+}
+
+// addr is the address the program said it runs at.
+func (c *command) addr(t *testing.T) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(c.out[0], "is running at http://")
+	addr, _, ok2 := strings.Cut(rest, "/")
+	if !ok || !ok2 {
+		t.Fatalf("first line: %q", c.out[0])
+	}
+	return addr
+}
+
+// flood is the second review's flood: for a while, over 16 connections at
+// once, pipelined requests to a wrong host, each with a path of 60,000 bytes.
+// It returns how many requests were answered.
+func flood(t *testing.T, addr string, d time.Duration) int {
+	t.Helper()
+	req := "GET /" + strings.Repeat("%25", 20000) + " HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+	var answered atomic.Int64
+	var wg sync.WaitGroup
+	end := time.Now().Add(d)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(end) {
+				conn, err := net.Dial("tcp", addr)
+				if err != nil {
+					return
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					data, _ := io.ReadAll(conn)
+					answered.Add(int64(bytes.Count(data, []byte("HTTP/1.1 421 "))))
+				}()
+				for range 100 {
+					if _, err := io.WriteString(conn, req); err != nil {
+						break
+					}
+				}
+				_ = conn.(*net.TCPConn).CloseWrite()
+				<-done
+				conn.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	return int(answered.Load())
+}
+
+// Without -log-requests the program writes no line for a request, however many
+// come; with it, the review's flood (which wrote about 190 MB a second before)
+// writes a bounded log: at most 20 lines of at most 266 bytes a second, and a
+// line that counts what was left out.
+func TestTheRequestLogIsOffUnlessAskedForAndBoundedWhenOn(t *testing.T) {
+	const perSecond = 20*266 + 100
+	for _, on := range []bool{false, true} {
+		args := "-listen 127.0.0.1:0 -data " + filepath.Join(t.TempDir(), "data")
+		if on {
+			args += " -log-requests"
+		}
+		c := startCommand(t, args)
+		start := time.Now()
+		answered := flood(t, c.addr(t), 2*time.Second)
+		took := time.Since(start)
+		// The count of the last second comes a second later at most.
+		time.Sleep(1100 * time.Millisecond)
+		c.stop()
+		size := len(c.stderr.String())
+		bound := (int(took/time.Second) + 2) * perSecond
+		t.Logf("-log-requests %v: %d requests answered in %v, %d bytes on standard error", on, answered, took, size)
+		if answered < 100 {
+			t.Fatalf("only %d requests were answered; the flood proves nothing", answered)
+		}
+		if !on && size != 0 {
+			t.Fatalf("without -log-requests, standard error holds %d bytes: %.300q", size, c.stderr.String())
+		}
+		if on && (size > bound || !strings.Contains(c.stderr.String(), "requests not logged")) {
+			t.Fatalf("with -log-requests, %d bytes (at most %d): %.2000s", size, bound, c.stderr.String())
+		}
+	}
+}
+
+// The program started with its output collected (pipes, as a service manager
+// or a redirect collects it): where it runs is on standard output, and the
+// setup code in neither standard output nor standard error, only in its file.
+func TestTheCommandKeepsTheSetupCodeOutOfCollectedOutput(t *testing.T) {
+	data := filepath.Join(t.TempDir(), "data")
+	c := startCommand(t, "-listen 127.0.0.1:0 -log-requests -data "+data)
+	out, lines, stderr := c.out, c.lines, c.stderr
 	if !strings.Contains(out[0], "is running at http://127.0.0.1:") {
 		t.Fatalf("first line: %q", out[0])
 	}

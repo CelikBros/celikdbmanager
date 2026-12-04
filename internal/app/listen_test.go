@@ -33,7 +33,7 @@ func hasIPv6Loopback() bool {
 // and serves it until the test ends.
 func startAt(t *testing.T, listen string) (*App, error) {
 	t.Helper()
-	a, err := New(Config{Listen: listen, Data: filepath.Join(t.TempDir(), "data"), Log: io.Discard, KDF: &cheapKDF})
+	a, err := New(Config{Listen: listen, Data: filepath.Join(t.TempDir(), "data"), RequestLog: io.Discard, KDF: &cheapKDF})
 	if err == nil {
 		serve(t, a)
 	}
@@ -111,7 +111,7 @@ func TestBothLoopbackAddressesAreHeldByDefault(t *testing.T) {
 	// A second program on the same port is refused and says which address.
 	// It leaves nothing behind, not even its data directory.
 	second := filepath.Join(t.TempDir(), "data")
-	_, err = New(Config{Listen: "localhost:" + ps, Data: second, Log: io.Discard, KDF: &cheapKDF})
+	_, err = New(Config{Listen: "localhost:" + ps, Data: second, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err == nil || !strings.Contains(err.Error(), "127.0.0.1:"+ps) || !strings.Contains(err.Error(), "taken") {
 		t.Fatalf("a second program on the same port: %v", err)
 	}
@@ -156,13 +156,13 @@ func TestAPortTakenOnEitherAddressIsRefused(t *testing.T) {
 			t.Fatal("no port free on one address and taken on the other")
 		}
 		dir := filepath.Join(t.TempDir(), "data")
-		_, err := New(Config{Listen: "localhost:" + ps, Data: dir, Log: io.Discard, KDF: &cheapKDF})
+		_, err := New(Config{Listen: "localhost:" + ps, Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 		if err == nil || !strings.Contains(err.Error(), taken+":"+ps) || !strings.Contains(err.Error(), "taken") {
 			t.Fatalf("the port taken on %s: %v", taken, err)
 		}
 		_ = other.Close()
 		// The refusal left nothing held: the port and the directory are free.
-		a, err := New(Config{Listen: "localhost:" + ps, Data: dir, Log: io.Discard, KDF: &cheapKDF})
+		a, err := New(Config{Listen: "localhost:" + ps, Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 		if err != nil {
 			t.Fatalf("after the other program stopped: %v", err)
 		}

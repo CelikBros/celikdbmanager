@@ -68,7 +68,7 @@ func TestTheSetupCodeIsKeptInAFileUntilSetup(t *testing.T) {
 	log := &lockedLog{}
 	start := func() *App {
 		t.Helper()
-		a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: log, KDF: &cheapKDF})
+		a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: log, KDF: &cheapKDF})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestASetupCodeFileThatIsNotAFileIsRefused(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, setupCodeFile), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: &lockedLog{}, KDF: &cheapKDF}); err == nil {
+	if _, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF}); err == nil {
 		t.Fatal("a directory in the setup code file's place was taken")
 	}
 	// Anything else in the directory names the setup code file among the
@@ -145,7 +145,7 @@ func TestASetupCodeFileThatIsNotAFileIsRefused(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: &lockedLog{}, KDF: &cheapKDF})
+	_, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: &lockedLog{}, KDF: &cheapKDF})
 	if err == nil || !strings.Contains(err.Error(), setupCodeFile) {
 		t.Fatalf("a foreign file: %v", err)
 	}

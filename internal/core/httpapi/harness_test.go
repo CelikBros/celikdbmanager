@@ -88,7 +88,7 @@ func newEnvAt(t *testing.T, dir string, web fstest.MapFS) *env {
 	if code != "" {
 		e.secrets = append(e.secrets, code, strings.ReplaceAll(code, "-", ""))
 	}
-	o := Options{Registry: reg, Auth: auth, Port: port, Log: e.log, Now: clock.Now}
+	o := Options{Registry: reg, Auth: auth, Port: port, RequestLog: e.log, Now: clock.Now}
 	if web != nil {
 		o.Web = web
 	}

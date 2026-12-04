@@ -75,7 +75,7 @@ func TestARequestLongerThanTheServersTimeoutsIsNotCut(t *testing.T) {
 	oldHeader, oldIdle := headerTimeout, idleTimeout
 	headerTimeout, idleTimeout = 200*time.Millisecond, 200*time.Millisecond
 	t.Cleanup(func() { headerTimeout, idleTimeout = oldHeader, oldIdle })
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: t.TempDir() + "/data", Log: io.Discard, KDF: &cheapKDF})
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: t.TempDir() + "/data", RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}

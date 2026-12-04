@@ -18,7 +18,7 @@ var cheapKDF = standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 // ends.
 func startOn(t *testing.T, dir string) (*App, error) {
 	t.Helper()
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheapKDF})
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err == nil {
 		serve(t, a)
 	}
@@ -96,7 +96,7 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 	// One that holds the program's own files, a temporary file a stopped
 	// program left among them: the leftover is removed.
 	own := filepath.Join(t.TempDir(), "own")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: own, Log: io.Discard, KDF: &cheapKDF})
+	first, err := New(Config{Listen: "127.0.0.1:0", Data: own, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}

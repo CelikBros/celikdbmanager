@@ -268,9 +268,6 @@ func fail(w http.ResponseWriter, err error) {
 			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))
 	case errors.Is(err, work.ErrNotOpen):
 		writeError(w, http.StatusConflict, coreError(codeNotOpen, "the connection is not open; open it first"))
-	case errors.Is(err, errTooManyCookies):
-		writeError(w, http.StatusForbidden, coreError(codeForbidden,
-			"the browser sent the sign-in cookie more than 8 times; clear this site's cookies and sign in again"))
 	case errors.Is(err, work.ErrEnded), errors.Is(err, standalone.ErrKeyDropped):
 		writeError(w, http.StatusUnauthorized, coreError(codeSignInRequired, "sign in to continue"))
 	case errors.Is(err, standalone.ErrNotSetUp):

@@ -104,7 +104,7 @@ func TestTheDataDirectoryIsClosedToOtherAccounts(t *testing.T) {
 
 	cheap := standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
 	dir := filepath.Join(parent, "data")
-	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheap})
+	a, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func grantEverybody(t *testing.T, path string) {
 // files under the directory's protection.
 func TestTheProgramsOwnFilesAreClosedAtEveryStart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
-	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, Log: io.Discard, KDF: &cheapKDF})
+	first, err := New(Config{Listen: "127.0.0.1:0", Data: dir, RequestLog: io.Discard, KDF: &cheapKDF})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +353,7 @@ func TestOnlyThisAccountOrTheAdministratorsGroupMayOwnTheDirectory(t *testing.T)
 		}
 	}
 	// A directory this account made is its own.
-	if err := checkOwner(t.TempDir()); err != nil {
+	if err := checkOwnerByHandle(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -363,12 +363,35 @@ func TestOnlyThisAccountOrTheAdministratorsGroupMayOwnTheDirectory(t *testing.T)
 	// of another account needs that account or an elevated administrator, so
 	// the test uses one the system already has.
 	sys := os.Getenv("SystemRoot")
-	if err := checkOwner(sys); err == nil {
+	// Whose it is, read without the program's own check, so that a broken
+	// check cannot make the test skip.
+	sd, err := windows.GetNamedSecurityInfo(sys, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, _ := sd.Owner()
+	admins, _ := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if owner == nil || owner.Equals(user.User.Sid) || owner.Equals(admins) {
 		t.Skipf("%s belongs to this account here; the start with a foreign owner cannot be tried", sys)
+	}
+	if err := checkOwnerByHandle(sys); err == nil {
+		t.Fatalf("%s, which belongs to %s, passed the owner check", sys, owner)
 	}
 	if _, err := startOn(t, sys); err == nil || !strings.Contains(err.Error(), "belongs to another account") {
 		t.Fatalf("a directory of another account: %v", err)
 	}
+}
+
+// checkOwnerByHandle opens a directory as the program holds its data
+// directory and checks its owner through the handle.
+func checkOwnerByHandle(path string) error {
+	h, err := openHeld(path, heldAccess)
+	if err != nil {
+		return err
+	}
+	d := &heldDir{h: h, path: path}
+	defer d.Close()
+	return d.checkOwner()
 }
 
 // checkPrivate is what refuses a directory or file that did not come out
