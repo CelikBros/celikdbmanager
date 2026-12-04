@@ -377,10 +377,10 @@ engines) is *planned*.
   statistics and of a partition key, the `CHECK` constraints of a parent's children when
   the read has a filter, and a foreign table's column of a domain with a check; and, as
   written before, for a view's functions and rules, a base type's output function, and
-  the functions of a row level security policy when the reader is not a superuser.
-  PostgreSQL's own advice is that a superuser does not read objects of users it does not
-  trust. Not built yet: saying so on the screen before a superuser first reads a relation
-  whose owner is not one.
+  the functions of a row level security policy when the reader is not a superuser. So a
+  superuser who opens a table of a user they do not trust hands that user the server, with
+  this tool as with any other. Not built yet: saying so on the screen before a superuser
+  first reads a relation whose owner is not one.
 - The eighth independent review of the drivers also found, **not closed yet** (the eighth
   fix round is under way): a name written with the database in front
   (`postgres.pg_catalog.pg_auth_members`) gets past the rules for the server's own objects,
