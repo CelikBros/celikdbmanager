@@ -12,12 +12,14 @@ and through the socket (the socket run under an access rule the lab adds: see "D
 taken from CelikPanel's experience"). The MariaDB / MySQL driver (`internal/engine/mariadb`) passes it the
 same two ways on a real MariaDB 11.8.9 from the same system. It has never been run against
 MySQL: every branch written for MySQL is untested. The feature-by-engine table generated from
-the two drivers is `docs/FEATURES.md`. The core for running on its own is written and not
-yet reviewed independently: the stand-alone sign-in and encrypted store
-(`internal/core/standalone`), the person's open work (`internal/core/work`) and the JSON API
-(`internal/core/httpapi`), started by `cmd/celikdbmanager`. Its test through HTTP passes on
-the same two real engines. There are no web screens yet, and nothing for the CelikPanel
-ticket. Every
+the two drivers is `docs/FEATURES.md`. The core for running on its own is written: the
+stand-alone sign-in and encrypted store (`internal/core/standalone`), the person's open work
+(`internal/core/work`) and the JSON API (`internal/core/httpapi`), started by
+`cmd/celikdbmanager`. Its test through HTTP passes on the same two real engines. The first
+web screens are written (`web`) and built into the program. The statement check, the core
+and the screens have each been reviewed independently more than once; what the reviews
+found, what was closed and what is still open is written in the sections on known limits
+below. Nothing is released, and there is nothing for the CelikPanel ticket. Every
 section below marked *planned* describes a part that is designed and not written. An engine
 fact in the table of differences counts as proven only for an engine whose driver passes the
 suite; for the others it is stated from general knowledge of the engine and waits for its
@@ -261,16 +263,45 @@ engines) is *planned*.
   nested executed comment on MariaDB that hid a condition). Since its fix round a class that
   does not ask is given only to a statement form that is written down in the driver
   (`classify.go`, with its two tables of forms in `classify_test.go`); every other form is
-  unknown and asks. So the check now asks more often than needed: a query that opens with a
-  parenthesis, a column named like a data-changing word (`delete`, `load`, `call`) used
-  without quotes, `EXPLAIN` of a statement that changes data. A third independent review is
-  owed.
+  unknown and asks. So the check now asks more often than needed: on MariaDB / MySQL a query
+  that opens with a parenthesis; a column named like a data-changing word (`delete`, `call`,
+  and on MariaDB / MySQL `load`) used without quotes; `EXPLAIN` of a statement that changes
+  data. The third independent review (4 December 2026) found one critical and two high
+  defects on the lab's engines (under `latin1` a statement classed as a structure change
+  emptied a table; `crosstab` ran a query that removed a large object; a `SET STATEMENT`
+  wrapper made a `GRANT` create an account without a password). Its fix round is in and is
+  described in the items below. The fourth independent review found one critical defect
+  that is **not closed yet**: MariaDB reads a decimal or floating-point number written
+  directly before a word as a number and a word, and the check does not, so
+  `ALTER TABLE t AUTO_INCREMENT=1e1ENGINE=…` changes a table's engine as a structure change
+  (with an engine that keeps no rows the rows are gone) and `SELECT …, 1.5INTO OUTFILE …`
+  writes a file as a read. It also found that values are shown re-encoded when the client
+  encoding or result character set is not UTF-8, and smaller things; the fix round is under
+  way.
+- MariaDB / MySQL: the statement check reads a text only under the client character sets
+  `utf8mb4`, `utf8mb3` and `utf8`. Under any other one, `latin1` and `ascii` included, every
+  statement is unknown and asks (`withCharset` in `internal/engine/mariadb/sql.go`).
+- MariaDB: `SET STATEMENT … FOR` keeps the class of the statement after `FOR` only when it
+  sets variables of a short list, which bound time and memory or tune the plan
+  (`statementVariables` in `classify.go`); any other variable, `sql_mode` among them, asks.
+  `GRANT` and `REVOKE` on the server's own databases (`mysql`, `performance_schema`, `sys`)
+  ask.
+- PostgreSQL: `EXPLAIN` without `ANALYZE` is recognised only as `EXPLAIN [VERBOSE]` or with
+  an option list of plain, documented options (`VERBOSE`, `COSTS`, `SETTINGS`,
+  `GENERIC_PLAN`, `BUFFERS`, `SUMMARY`, `MEMORY`, `FORMAT`) and plain values; any other
+  option list asks. A cursor over a query that only reads does not ask: `DECLARE … CURSOR
+  FOR` such a query, `FETCH`, `MOVE` and `CLOSE`.
 - A function the person wrote is not looked into: a SELECT that calls one which changes data
   is classed as a read. The same holds for a function of an extension or plugin the driver
   does not list. Built-in functions known to act (ending sessions, large objects, sequences,
   files, locks, settings, running a query given as text) make a statement something other
   than a read; the lists were checked against the lab's engines and are not complete beyond
   them. A rule or trigger the person defined runs later, with the statement that fires it.
+- Every function that runs SQL text given in an argument asks, whether or not it runs that
+  text read-only, because a function the text calls can still act. On PostgreSQL these are
+  `crosstab` and its numbered forms, `connectby`, every `dblink` function, `xpath_table`,
+  `query_to_xml` and its relatives, `cursor_to_xml`, `ts_stat`, `ts_rewrite`, and those of
+  pg_cron and pg_background (the acting list in `internal/engine/postgres/sql.go`).
 - MariaDB / MySQL: a statement classed as a read that is stopped (at the row limit, at the
   time limit or by the person) keeps what a function it called had already written to a
   table that cannot roll back (Aria, MyISAM, MEMORY).
@@ -280,6 +311,27 @@ engines) is *planned*.
   `$1`-style parameters are refused; the console sends no copy data and no parameter values.
 - MariaDB / MySQL console: one extra question to the server before every statement (its
   `sql_mode` and character set), beside the one after it.
+- An Activity ID names one run of one statement, and `Stop` reaches only that statement
+  (MariaDB: `KILL QUERY ID`; PostgreSQL: a cancel bound to the server process's start and
+  the statement's start). On PostgreSQL stopping a statement that has ended answers not
+  found; on MariaDB the connection part of the ID is not compared yet, and stopping an ended
+  statement answers as if it had been stopped (fourth review, fix under way). On
+  PostgreSQL a statement that ends and is followed by the next one of the same connection
+  within the microseconds between the check and the cancel can still be cancelled in its
+  place. MySQL has no number for a statement: there the ID is the connection's number and
+  the second the statement started, and `Stop` ends the connection's statement only when one
+  that started within a second of that is running. Two statements of one connection that
+  start within the same second cannot be told apart, and a statement that starts between the
+  check and the kill can still be ended. Not run: the lab has no MySQL.
+- Bounds: a row or a message from the server is at most 64 MiB (MariaDB / MySQL: `maxRow` in
+  `rowbound.go`; PostgreSQL: the protocol library's limit on a message body, `maxMessage` in
+  `bounds.go`). A larger one closes the connection; the error says the row was too large,
+  the session opens a new connection for its next piece of work, and a console cannot go
+  on. A single text of a listing, a description, the activity list or an error is cut at
+  16 KiB and marked (`bounds.go` in each driver); names are not cut, the engine bounds
+  them. The number of entries of a listing (objects, columns, choices) is not bounded by the
+  driver: that needs a change of the contract.
+- Never run: MySQL itself, and MariaDB's Mroonga plugin (its functions ask by their prefix).
 
 ## The two ways of running
 
@@ -301,14 +353,25 @@ limits were not closed (a directory reached through a junction stayed open; colu
 messages were not counted); the second fix round rebuilt both, as described below. A third
 independent review of that round found no critical or high defect and three medium ones
 (another account could answer at the `localhost` name; a cookie set from another port could
-keep the person out; connections were not bounded); its fix round is described below, and a
-review of that round is owed.
+keep the person out; connections were not bounded); its fix round is described below. A
+fourth independent review found one high defect (the request log was unbounded: a flood of
+requests wrote about 190 MB a second) and two medium ones (a cap on sign-in cookies let a
+page on another port keep the person out; on Windows the data directory was checked and used
+by its path); the fourth fix round is described below, and a review of that round is owed.
 
 - First run: the administrator password can be set only with a one-time setup code. The
-  program writes the code to `setup-code.txt` in the data directory and prints it only when
-  it was started in a terminal, never into output that is collected; the file is removed
-  when the password is set. Listening on a loopback address is not a boundary, so without
-  the code any account of the machine could set the password first.
+  program writes the code to `setup-code.txt` in the data directory and prints it only where
+  the system itself says that the output is a console or a terminal
+  (`internal/app/terminal*.go`); the file is removed when the password is set. Listening on
+  a loopback address is not a boundary, so without the code any account of the machine could
+  set the password first. Known and left: a terminal whose output something else records (a
+  container's log, a session recorder) still receives the code.
+- Request log: off unless the program is started with `-log-requests`, which is for finding
+  a problem. It writes to standard error the method, path, status and duration of each
+  request and nothing else of it; a path is cut at 200 bytes and a method at 16, at most 20
+  lines are written in a second, and one line counts the rest. The server's own messages are
+  written nowhere. Known and left: with the log on, a clock set back keeps the log to
+  counting requests until the clock catches up.
 - The program holds its port on both loopback addresses, 127.0.0.1 and ::1 (on 127.0.0.1
   alone only where the machine has no IPv6 loopback), and refuses to start when either is
   taken; the name `localhost` is accepted only when both are held, and the address it
@@ -317,7 +380,9 @@ review of that round is owed.
   all, the person's browser cannot connect.
 - Cookies are shared by every port of a host name. A page on another port can overwrite the
   sign-in cookie, which signs the person out and no more, and receives its value, which is
-  of no use without the page key that the browser keeps for the program's own origin.
+  of no use without the page key that the browser keeps for the program's own origin. Every
+  sign-in cookie a request carries is tried, with no cap; the request head, at most 64 KiB,
+  is the only bound, and each cookie costs one decoding and one hash.
 - The data directory is closed to other accounts: mode 0700 on Unix; on Windows an access
   list of its own for the account the program runs as and SYSTEM, checked at every start. Its
   path is resolved once to the real directory (junctions and links followed) and only that
@@ -326,8 +391,18 @@ review of that round is owed.
   is left untouched. On Windows the default directory is the local application data folder,
   not the roaming one. One program at a time holds a data directory. On Unix a directory
   with an ancestor that another account can change is refused, and the directory is checked
-  and changed through one open handle, never by name again. Not handled: a file handle
-  another account opened before the directory was closed stays open.
+  and changed through one open handle, never by name again. On Windows the directory is
+  opened once, without delete sharing; through that handle it is checked (the directory
+  itself, not a reparse point, its final path equal to the resolved path, its owner) and
+  closed to other accounts, and the handle is held until the program stops, so neither the
+  directory nor a directory above it can be renamed or removed meanwhile. Missing
+  directories above a new data directory are made one at a time, each closed from its first
+  moment, after the deepest existing one has been checked (on Unix with the rule for the
+  directories above applied before anything is made); a refused start removes what it made.
+  Not handled: a file handle another account opened before the directory was closed stays
+  open. Known and left: on Windows, a directory that the running account itself, or an
+  administrator, puts in the data directory's place before the handle is opened is the one
+  used.
 - A stored secret is sealed together with its record (connection, field, driver and every
   value), so a record changed outside the program does not open, and an edit that changes
   the driver or a value needs the secret again.
@@ -355,6 +430,7 @@ review of that round is owed.
 - The core calls one engine session from several requests at once, and the drivers allow it;
   the contract does not say so yet. The race detector has never been run (it needs a C
   compiler, which the development machine lacks).
+- macOS and the BSDs: the program is built for them and has never been run there.
 
 ## Libraries
 
@@ -395,8 +471,9 @@ project takes from them. Each item is *decided, not built* unless it says otherw
 - **A cookie is not enough by itself.** Cookies are shared by every port of one host name, so
   another program on the same host name receives the tool's cookie. Beside the cookie, every
   request carries a second value that only the tool's own page holds (kept in the page's own
-  storage, which is separated by port). More than one cookie under the tool's name is refused.
-  *Built (`standalone.Credentials`, the `X-CDM-Key` header).*
+  storage, which is separated by port). Every cookie under the tool's name that a request
+  carries is tried, and the request is signed in only when one of them and the second value
+  name the same sign-in. *Built (`standalone.Credentials`, the `X-CDM-Key` header).*
 - **Listening on a loopback address is not a boundary.** Every account on the machine reaches
   it. Every request needs the tool's own sign-in (or, inside CelikPanel, what the ticket
   gave), and nothing is served before it except the sign-in itself.
