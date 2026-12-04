@@ -332,38 +332,63 @@ engines) is *planned*.
   person's, names each function, type and operator with `pg_catalog` (`owntexts.go`). A
   test shadows every name the driver's texts use with a trap (some 1,100 functions,
   operators, tables and types) under each way of setting a default search path, makes one
-  pass through everything a session and a console do, and nothing of the traps runs. Known
-  and left: a filter of the grid compares with the catalogue's own operators, so a column
-  of an extension's type (`citext` and the like) is compared as its text or the server
-  refuses the filter; a type's own output function and a view's functions run as whoever
-  reads them, as in any client.
+  pass through everything a session and a console do, and nothing of the traps runs. What
+  the grid asks of a column, and what is known and left there, is said further below.
 - What the person sets in a console does not change the answers to the driver's own
   questions on that connection (whether a transaction is open, the row count, the
   warnings, the place). MariaDB / MySQL: each question carries its own `LIMIT`, asks its
   values unconverted, and on MariaDB runs without the person's statement time limit; the
   sixth review found `SET sql_select_limit = 0` making an open transaction invisible. A
   test sets some forty settings on MariaDB and twenty on PostgreSQL and asks again.
-- The seventh independent review (4 December 2026, of the code before the sign-in rule
-  below) found one critical defect and several in the statement check, **not closed yet**;
-  the seventh fix round is under way. Critical: the PostgreSQL grid reads every value that
-  is not binary through a cast to text, and a cast is the type owner's to define. A database
-  user who is not a superuser and owns a type (a composite, an enum, a range, an array of
-  one) can make the cast run a function of their own; whoever then reads a table with such
-  a column in the grid runs that function with their own rights, with no filter set. It
-  was run: the function made its owner a superuser when the reader was one. The same casts
-  made the grid show some values in another spelling than the server writes (`char(n)`
-  without its blanks, `inet` with a mask, `bool` as a word). In the statement check, on
-  PostgreSQL: a change to one of the server's own functions, types, aggregates or
-  collations by its unqualified name does not ask, nor does anything after `SET search_path`
-  to a system schema; `ALTER TABLE ... INHERIT` lets rows be read past row level security
-  without asking; `ALTER TYPE ... RENAME VALUE` and a privileged setting carried in a
-  routine's own `SET` do not ask. On MariaDB: `ALTER PROCEDURE ... SQL SECURITY DEFINER`
-  and `SET system_versioning_insert_history` do not ask. Each needs the right to run the
-  statement; what is missing is the question before it runs. The review also showed that
-  for a tool user who is not a superuser the functions of a row level security policy run
-  as that user when a table is read, as in any client; that stays, as a known limit beside
-  a type's output function and a view's functions. All 33 of the review's mutations of the
-  sixth round's rules were caught by a test.
+- The seventh independent review (4 December 2026) found one critical defect and several
+  in the statement check; its fix round is in, and a review of that round is owed.
+  Critical: the PostgreSQL grid read every value that is not binary through a cast to text,
+  and a cast is the type owner's to define. A database user who is not a superuser and owns
+  a type (a composite, an enum, a range, an array of one) could make the cast run a function
+  of their own; whoever then read a table with such a column in the grid ran that function
+  with their own rights, with no filter set. It was run: the function made its owner a
+  superuser when the reader was one.
+- What the PostgreSQL grid asks of a person's column now (`read.go`). A value's text is
+  what the server itself writes for it, the type's output function (through `format`'s
+  `%s`), never a cast; it is the text a console's result shows, so `char(n)` keeps its
+  blanks, `inet` has no added mask and a boolean is `t` or `f`. Whether a value is NULL is
+  asked without looking inside it (a composite whose every field is NULL is not NULL).
+  A comparison (equal, not equal, less, greater) is written only where the server itself
+  decides it: a column of one of the server's own types, a domain over one of them compared
+  as its base type, an enum through the enum functions. A column of any other type that a
+  database user or an extension made is compared only by its text (contains, starts with)
+  and by whether it is empty; the other comparisons are refused with a message that says
+  so, where the sixth review's limit said "compared as its text or refused". The screens
+  learn of the refusal when they try; the contract does not yet say per column what can be
+  compared. A test makes a hostile schema as a user who is not a superuser (casts of every
+  context in both directions, operators and functions named like the driver's, domains
+  with checks, a range, arrays of each) and reads it as a superuser and as a plain user
+  through every filter, sort and count: nothing of the owner's runs. MariaDB has no
+  counterpart: it has no user types, casts or operators, and a stored function named like a
+  built-in is called only when qualified; a test shows it. Known and left, as in any
+  client: a base type's output function (only a superuser can make one), a view's functions
+  and rules, and, for a reader who is not a superuser, the functions of a row level
+  security policy.
+- What asks since the seventh fix round. PostgreSQL: an `ALTER` or `COMMENT` of a function,
+  procedure, routine, aggregate, type, domain, collation, conversion, operator or text
+  search object, unless its name is qualified with a schema that is not the server's own,
+  because an unqualified name finds the server's own first (`ALTER FUNCTION lower(text)
+  RENAME` ran unasked); a search path that names a system schema, in every spelling and
+  through `set_config` (`pg_temp` is not one, and a routine's own `SET search_path` does not
+  ask for that alone); `ALTER TABLE ... INHERIT`, `NO INHERIT`, `ATTACH PARTITION` and
+  `DETACH PARTITION`, which change who sees rows (it was run: rows read past row level
+  security through the parent); `ALTER TYPE ... RENAME VALUE`; a routine's own `SET` of a
+  privileged setting. MariaDB: an `ALTER` that sets `SQL SECURITY`, and setting
+  `system_versioning_insert_history`. No list of the server's built-in names is kept,
+  since it would be bound to one version; the price is that an unqualified `ALTER` or
+  `COMMENT` of a person's own function or type asks too, and so does a search path that
+  names `pg_catalog` at its end. Known and left: a console whose current schema is a system
+  schema by the role's or the database's default, or after the person confirmed moving
+  there, is not asked about again for what follows. Decided and kept: `SET SESSION
+  AUTHORIZATION` is a session statement as `SET ROLE` is (a confirmation names the user
+  statements run as); MariaDB's `SET timestamp` is one too, since any account may set it.
+  All 33 of the seventh review's mutations of the sixth round's rules were caught by a
+  test.
 - Statements that change who may see or change rows, or whose rights a definition runs
   with, ask, as every `GRANT` does. PostgreSQL: `CREATE` and `ALTER POLICY`; row level
   security, triggers and rules switched on or off; every `OWNER TO`; `CREATE SCHEMA …
