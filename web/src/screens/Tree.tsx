@@ -5,7 +5,7 @@ import { connectionPath, type Client } from '../lib/api.ts';
 import type { DbObject, Level, Ref } from '../lib/wire.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
-import { Shown } from '../ui/Shown.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
 
 // What the driver lists, level by level, loaded when a container is opened
 // (POST /connections/{id}/list; the path travels in the body). Names are shown
@@ -14,6 +14,22 @@ import { Shown } from '../ui/Shown.tsx';
 // neighbours as a mark (ui/Shown.tsx). A name too long for the list is cut
 // with an ellipsis; its whole is in the item's title, and in the heading of
 // the view it opens.
+//
+// The list refreshes by itself: every open container is listed again every
+// 30 seconds, and at once when it is opened again, while what is shown stays
+// in place (open containers stay open, the picked table stays picked). When
+// the table or view that is picked is no longer listed, the tree says so.
+// Reading the list extends nothing (lib/api.ts).
+
+/** How often the open containers are listed again. */
+export const TREE_REFRESH_MS = 30_000;
+
+/** Whether a listing of the picked relation's container still holds it. */
+type Named = { name: string; kind: string };
+
+export function stillListed(objects: Named[], ref: Named): boolean {
+  return objects.some((o) => o.name === ref.name && o.kind === ref.kind);
+}
 
 /** What a tree item's title says: the whole name, then the database's comment. */
 export function itemTitle(o: Pick<DbObject, 'name' | 'comment'>): string {
@@ -42,20 +58,37 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([keyOf([])]));
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
+  // The newest request for each container: an older answer arriving after a
+  // newer one is dropped.
+  const asked = useRef(new Map<string, number>());
 
   const load = useCallback(
     async (path: string[], quiet = false) => {
       const k = keyOf(path);
-      if (!quiet) setNodes((n) => ({ ...n, [k]: { status: 'loading' } }));
+      const n = (asked.current.get(k) ?? 0) + 1;
+      asked.current.set(k, n);
+      if (!quiet) setNodes((all) => ({ ...all, [k]: { status: 'loading' } }));
       try {
         const out = await client.post<{ objects: DbObject[]; more?: boolean }>(connectionPath(connId, '/list'), { path });
-        setNodes((n) => ({ ...n, [k]: { status: 'loaded', objects: out.objects, more: out.more === true } }));
+        if (asked.current.get(k) !== n) return;
+        setNodes((all) => ({ ...all, [k]: { status: 'loaded', objects: out.objects, more: out.more === true } }));
       } catch (error) {
-        setNodes((n) => ({ ...n, [k]: { status: 'failed', error } }));
+        if (asked.current.get(k) !== n) return;
+        // A refresh that fails keeps the list shown; one asked for shows why.
+        setNodes((all) => (quiet && all[k]?.status === 'loaded' ? all : { ...all, [k]: { status: 'failed', error } }));
       }
     },
     [client, connId],
   );
+
+  const refreshOpen = useCallback(() => {
+    for (const k of expandedRef.current) void load(JSON.parse(k) as string[], true);
+  }, [load]);
+
+  useEffect(() => {
+    const timer = setInterval(refreshOpen, TREE_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [refreshOpen]);
 
   useEffect(() => {
     void load([]);
@@ -64,8 +97,8 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
   // After a run that may have changed the structure, list the open containers again.
   useEffect(() => {
     if (version === 0) return;
-    for (const k of expandedRef.current) void load(JSON.parse(k) as string[], true);
-  }, [version, load]);
+    refreshOpen();
+  }, [version, refreshOpen]);
 
   const toggle = (path: string[]) => {
     const k = keyOf(path);
@@ -76,7 +109,9 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
       else next.add(k);
       return next;
     });
-    if (!open && nodes[k]?.status !== 'loaded') void load(path);
+    // Opened again, a container is listed again at once; what it showed
+    // before stays until the answer comes.
+    if (!open) void load(path, nodes[k]?.status === 'loaded');
     onContainer(path);
   };
 
@@ -167,8 +202,20 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
     );
   };
 
+  const pickedNode = selectedRelation ? nodes[keyOf(selectedRelation.path)] : undefined;
+  const pickedGone = selectedRelation !== null && pickedNode?.status === 'loaded' && !pickedNode.more && !stillListed(pickedNode.objects, selectedRelation);
+
   return (
     <nav className="tree" aria-label={t('tree.label')} data-testid="tree">
+      {pickedGone && selectedRelation && (
+        <p className="field-warning tree-gone" role="status" data-testid="tree-gone">
+          <Say
+            k="tree.gone"
+            data={{ name: selectedRelation.name }}
+            vars={{ kind: selectedRelation.kind === 'view' ? t('kind.view') : selectedRelation.kind === 'table' ? t('kind.table') : plainMarked(selectedRelation.kind) }}
+          />
+        </p>
+      )}
       {renderChildren([])}
     </nav>
   );

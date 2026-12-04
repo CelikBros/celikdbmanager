@@ -10,7 +10,7 @@ import { Connections } from '../screens/Connections.tsx';
 import { SignIn, type EndNote } from '../screens/SignIn.tsx';
 import { Workspace } from '../screens/Workspace.tsx';
 import { forgetPresence, sessionStore } from '../lib/watch.ts';
-import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Shown } from '../ui/Shown.tsx';
 import { useSessionWatch } from './session.ts';
 
@@ -31,6 +31,10 @@ export function App() {
   const [editFirst, setEditFirst] = useState<Connection | null>(null);
   /** The sign-in began in this page, not before a reload. */
   const freshRef = useRef(false);
+  /** After setup or sign-in, the focus goes to the first screen's heading once it shows. */
+  const focusPending = useRef(false);
+  /** The program did not answer two state readings in a row: what the page shows is covered. */
+  const [unreachable, setUnreachable] = useState(false);
 
   useEffect(() => followDevice(), []);
   useEffect(() => {
@@ -77,12 +81,26 @@ export function App() {
     setOpen(null);
     setEditFirst(null);
     setEndNote({ kind: reason, minutes });
+    setUnreachable(false);
     setPhase('signin');
   }, []);
-  const { warnLeft } = useSessionWatch(client, phase === 'app', () => freshRef.current, onEnded);
+  const { warnLeft } = useSessionWatch(client, phase === 'app', () => freshRef.current, onEnded, setUnreachable);
+
+  // The focus never stays on the page's body after setup or sign-in: it goes
+  // to the main heading of the screen that shows, or its first control.
+  useEffect(() => {
+    if (!focusPending.current || phase !== 'app' || drivers === null) return;
+    const main = document.getElementById('main');
+    const target = main?.querySelector<HTMLElement>('h1') ?? main?.querySelector<HTMLElement>('button, input, select, textarea, a[href]');
+    if (!target) return;
+    focusPending.current = false;
+    if (target.tagName === 'H1' && !target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
+    target.focus();
+  }, [phase, drivers, open]);
 
   const signedIn = () => {
     freshRef.current = true;
+    focusPending.current = true;
     setEndNote(null);
     setOpen(null);
     setEditFirst(null);
@@ -176,7 +194,12 @@ export function App() {
         </div>
       )}
 
-      <main id="main" className="main" tabIndex={-1}>
+      {phase === 'app' && unreachable && (
+        <div className="narrow gone-cover" data-testid="not-answering">
+          <Guidance tone="failed" title={t('gone.title')} why={t('gone.why')} next={t('gone.next')} />
+        </div>
+      )}
+      <main id="main" className="main" tabIndex={-1} hidden={phase === 'app' && unreachable}>
         {phase === 'loading' && <Busy>{t('app.loading')}</Busy>}
         {phase === 'no_answer' && (
           <div className="narrow">

@@ -33,27 +33,54 @@
 //     where none is seen in the text;
 //   - an unpaired surrogate, which the browser would draw as U+FFFD.
 //
-// The price: an emoji built with U+200D or U+FE0F shows those as marks. A
-// value is shown as it is stored.
+//   - every space character other than the plain space U+0020 (Unicode
+//     category Zs: the no-break space U+00A0, U+1680, U+2000–U+200A, U+202F,
+//     U+205F, U+3000), and the blank Braille pattern U+2800, which draws as a
+//     space: each looks like a plain space and is not one.
+//
+// What else is shown as a mark, so that two different texts never look the
+// same (the second review, decision M-d):
+//   - a plain space at the start or the end of the text, every space of a
+//     text made only of spaces, and every space of a run of two or more, so
+//     that "a b" and "a  b" differ on screen. Such a space is shown as "␣"
+//     (kind 'space');
+//   - a combining mark (category M) at the start of the text, after a line
+//     break, a space or a tab, or right after a mark; and every combining
+//     mark after the second in a row. A long stack of them draws over the
+//     lines around it;
+//   - in a run of letters that mixes Latin letters with Cyrillic or Greek
+//     ones, the letters of the scripts in the minority (on a tie, the
+//     non-Latin ones): "r\u0435port" with a Cyrillic "\u0435" shows that letter as
+//     U+0435. A text wholly in one script is untouched; Turkish letters are
+//     Latin.
+//
+// The price: an emoji built with U+200D or U+FE0F shows those as marks; a
+// word in an Indic script with three combining signs in a row shows the third
+// as a mark; SQL indented with spaces shows the indentation as "␣". A value is
+// shown as it is stored, and unmarkText gives it back exactly.
 
 /** Everything marked, before the exceptions for tab and line break. */
-const MARKED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
+const MARKED = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Zs}\u2800]/u;
 
-/** The same test as a global pattern, to find marked characters in a whole text. */
-const MARKED_ANY = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+const COMBINING = /\p{M}/u;
+const LETTER = /\p{L}/u;
+const LATIN = /\p{Script=Latin}/u;
+const CYRILLIC = /\p{Script=Cyrillic}/u;
+const GREEK = /\p{Script=Greek}/u;
 
 const TAB = 0x09;
 const LF = 0x0a;
 const CR = 0x0d;
+const SPACE = 0x20;
 
 /** How a code point is written in a mark: "U+202E", "U+E0041". */
 export function codeName(cp: number): string {
   return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
-/** Whether the character is marked rather than drawn (a tab and a line feed never are; a CR is handled by markPieces). */
+/** Whether the character is always marked rather than drawn (a tab, a line feed and the plain space never are; a CR is handled by markPieces). */
 export function isMarked(cp: number): boolean {
-  if (cp === TAB || cp === LF) return false;
+  if (cp === TAB || cp === LF || cp === SPACE) return false;
   return MARKED.test(String.fromCodePoint(cp));
 }
 
@@ -61,8 +88,66 @@ export type Piece =
   | { kind: 'text'; text: string }
   /** A character shown as its mark. */
   | { kind: 'mark'; code: string }
+  /** A plain space that is easy to miss, shown as "␣". */
+  | { kind: 'space' }
   /** A line break shown as a mark, in one-line mode. */
-  | { kind: 'break' };
+  | { kind: 'break'; crlf: boolean };
+
+type Script = 'latin' | 'cyrillic' | 'greek';
+
+function scriptOf(ch: string): Script | null {
+  if (LATIN.test(ch)) return 'latin';
+  if (CYRILLIC.test(ch)) return 'cyrillic';
+  if (GREEK.test(ch)) return 'greek';
+  return null;
+}
+
+/** The positions of letters shown as marks because they stand among letters of another script. */
+function minorityLetters(chars: string[]): Set<number> {
+  const out = new Set<number>();
+  let i = 0;
+  while (i < chars.length) {
+    if (!LETTER.test(chars[i]!)) {
+      i++;
+      continue;
+    }
+    let j = i;
+    const count: Record<Script, number> = { latin: 0, cyrillic: 0, greek: 0 };
+    while (j < chars.length && (LETTER.test(chars[j]!) || COMBINING.test(chars[j]!))) {
+      const s = scriptOf(chars[j]!);
+      if (s && LETTER.test(chars[j]!)) count[s]++;
+      j++;
+    }
+    if (count.latin > 0 && (count.cyrillic > 0 || count.greek > 0)) {
+      // The majority script stays; on a tie Latin stays, then Cyrillic.
+      const order: Script[] = ['latin', 'cyrillic', 'greek'];
+      const major = order.reduce((best, s) => (count[s] > count[best] ? s : best), 'latin' as Script);
+      for (let k = i; k < j; k++) {
+        const s = LETTER.test(chars[k]!) ? scriptOf(chars[k]!) : null;
+        if (s !== null && s !== major) out.add(k);
+      }
+    }
+    i = j;
+  }
+  return out;
+}
+
+/** The positions of plain spaces shown as marks: leading, trailing, all of a text of spaces, and runs of two or more. */
+function shownSpaces(chars: string[]): Set<number> {
+  const out = new Set<number>();
+  let i = 0;
+  while (i < chars.length) {
+    if (chars[i] !== ' ') {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < chars.length && chars[j] === ' ') j++;
+    if (j - i >= 2 || i === 0 || j === chars.length) for (let k = i; k < j; k++) out.add(k);
+    i = j;
+  }
+  return out;
+}
 
 /**
  * Cuts a text into the parts drawn as they are and the marks. With oneLine, a
@@ -79,31 +164,76 @@ export function markPieces(text: string, oneLine = false): Piece[] {
   // Iterating a string by code points; an unpaired surrogate comes as one
   // code unit, which the pattern (\p{Cs}) marks.
   const chars = [...text];
+  const minority = minorityLetters(chars);
+  const spaces = shownSpaces(chars);
+  /** Whether the last thing drawn can carry a combining mark: a character drawn as text. */
+  let carrier = false;
+  /** Combining marks drawn in a row on the current character. */
+  let stacked = 0;
+  const mark = (code: string) => {
+    flush();
+    out.push({ kind: 'mark', code });
+    carrier = false;
+    stacked = 0;
+  };
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!;
     const cp = ch.codePointAt(0)!;
     if (cp === LF || (cp === CR && chars[i + 1] === '\n')) {
-      if (cp === CR) i++; // the LF of a CR LF
+      const crlf = cp === CR;
+      if (crlf) i++; // the LF of a CR LF
       if (oneLine) {
         flush();
-        out.push({ kind: 'break' });
+        out.push({ kind: 'break', crlf });
       } else {
-        run += cp === CR ? '\r\n' : '\n';
+        run += crlf ? '\r\n' : '\n';
       }
+      carrier = false;
+      stacked = 0;
       continue;
     }
-    if (isMarked(cp)) {
+    if (isMarked(cp) || minority.has(i)) {
+      mark(codeName(cp));
+      continue;
+    }
+    if (spaces.has(i)) {
       flush();
-      out.push({ kind: 'mark', code: codeName(cp) });
+      out.push({ kind: 'space' });
+      carrier = false;
+      stacked = 0;
       continue;
     }
+    if (COMBINING.test(ch)) {
+      if (!carrier || stacked >= 2) {
+        mark(codeName(cp));
+        continue;
+      }
+      stacked++;
+      run += ch;
+      continue;
+    }
+    // A space or a tab carries no combining mark: one after it is shown.
+    carrier = cp !== SPACE && cp !== TAB;
+    stacked = 0;
     run += ch;
   }
   flush();
   return out;
 }
 
-/** Whether a text holds anything that markPieces would mark (line breaks aside). */
+/** The text the pieces were cut from, exactly: marks, spaces and breaks given back. */
+export function unmarkPieces(pieces: Piece[]): string {
+  return pieces
+    .map((p) => {
+      if (p.kind === 'text') return p.text;
+      if (p.kind === 'space') return ' ';
+      if (p.kind === 'break') return p.crlf ? '\r\n' : '\n';
+      return String.fromCodePoint(parseInt(p.code.slice(2), 16));
+    })
+    .join('');
+}
+
+/** Whether a text holds a character that markPieces marks (line breaks and spaces aside): what the notices are about. */
 export function hasMarked(text: string): boolean {
   return markPieces(text).some((p) => p.kind === 'mark');
 }
@@ -113,16 +243,18 @@ export const PLAIN_OPEN = '⟦';
 export const PLAIN_CLOSE = '⟧';
 /** A line break written as plain text. */
 export const PLAIN_BREAK = '↵';
+/** A space shown as a mark, on screen and as plain text. */
+export const SPACE_MARK = '␣';
 
 /**
  * The text with every mark written as plain text, for the places where the
  * browser takes no markup: the text of an option, a title or a label read
  * aloud. "a⟦U+202E⟧b"; a line break becomes "↵", since none of those places
- * shows one.
+ * shows one, and a space that is easy to miss "␣".
  */
 export function plainMarked(text: string): string {
   return markPieces(text, true)
-    .map((p) => (p.kind === 'text' ? p.text : p.kind === 'break' ? PLAIN_BREAK : `${PLAIN_OPEN}${p.code}${PLAIN_CLOSE}`))
+    .map((p) => (p.kind === 'text' ? p.text : p.kind === 'break' ? PLAIN_BREAK : p.kind === 'space' ? SPACE_MARK : `${PLAIN_OPEN}${p.code}${PLAIN_CLOSE}`))
     .join('');
 }
 
@@ -133,5 +265,7 @@ export function markedIn(text: string): string[] {
     .map((p) => p.code);
 }
 
-/** Exported for the browser checks, which run the same pattern in the page. */
-export const MARKED_SOURCE = MARKED_ANY.source;
+/** What a field's value holds that is easy to miss: characters shown as marks, or a space at its start or end. */
+export function fieldNotes(value: string): { marked: boolean; edgeSpace: boolean } {
+  return { marked: hasMarked(value), edgeSpace: value !== '' && (value.startsWith(' ') || value.endsWith(' ')) };
+}

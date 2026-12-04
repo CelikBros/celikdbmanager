@@ -102,12 +102,12 @@ function contrast(a: string, b: string): number {
 
 // Every text colour on every ground the layout puts it on.
 const PAIRS: Array<[string, string[]]> = [
-  ['--text', ['--bg', '--surface', '--surface-2', '--selected', '--accent-soft', '--code-bg', '--danger-soft', '--warn-soft', '--ok-soft']],
-  ['--text-muted', ['--bg', '--surface', '--surface-2', '--code-bg', '--danger-soft', '--warn-soft', '--ok-soft', '--selected']],
+  ['--text', ['--bg', '--surface', '--surface-2', '--surface-3', '--selected', '--accent-soft', '--code-bg', '--danger-soft', '--warn-soft', '--ok-soft']],
+  ['--text-muted', ['--bg', '--surface', '--surface-2', '--surface-3', '--code-bg', '--danger-soft', '--warn-soft', '--ok-soft', '--selected']],
   ['--accent', ['--surface', '--bg']],
-  ['--accent-text', ['--accent']],
+  ['--accent-text', ['--accent', '--accent-hover']],
   ['--danger', ['--surface', '--danger-soft']],
-  ['--danger-text', ['--danger']],
+  ['--danger-text', ['--danger', '--danger-hover']],
   ['--warn', ['--warn-soft', '--surface']],
   ['--ok', ['--ok-soft', '--surface']],
   ['--null-text', ['--null-bg']],

@@ -5,6 +5,7 @@ import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import { changesStructure } from '../lib/run.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import type { Connection, Driver, Opened, Ref, RunAnswer } from '../lib/wire.ts';
+import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
@@ -88,15 +89,17 @@ export function Workspace({ client, connection, driver, onLeave, onEdit }: {
     <div className="workspace" data-testid="workspace">
       <div className="ws-head">
         <div>
-          <h1 className="ws-title">
+          <h1 className="ws-title" tabIndex={-1}>
             <Shown text={connection.name} className="name" />
           </h1>
+          <p className="small" data-testid="ws-identity">
+            <ConnectionIdentity connection={connection} driver={driver} />
+          </p>
           {opened && (
             <p className="muted small" data-testid="server">
               <Say k="ws.server" data={{ product: opened.server.product, version: opened.server.version, user: opened.server.user }} />
             </p>
           )}
-          {!opened && driver && <p className="muted small">{driver.name}</p>}
         </div>
         <div className="ws-status">
           {sql.view.inTransaction && (
@@ -162,7 +165,7 @@ export function Workspace({ client, connection, driver, onLeave, onEdit }: {
             <div className="view-switch" role="group" aria-label={t('ws.views')}>
               {relation && canRead && (
                 <button type="button" className="switch-button" aria-pressed={view === 'table'} onClick={() => setView('table')} data-testid="view-table">
-                  {t('ws.view.table')} <Shown text={relation.name} oneLine className="name" />
+                  {t(relation.kind === 'view' ? 'ws.view.view' : 'ws.view.table')} <Shown text={relation.name} oneLine className="name" />
                 </button>
               )}
               {canSql && (
@@ -179,7 +182,15 @@ export function Workspace({ client, connection, driver, onLeave, onEdit }: {
             {view === 'table' && relation && canRead && <Grid key={JSON.stringify(relation)} client={client} connId={connection.id} relation={relation} features={features} />}
             {view === 'table' && !relation && <p className="muted">{t('ws.pick_table')}</p>}
             {view === 'sql' && canSql && (
-              <SqlConsole view={sql.view} session={sql.session} scope={runScope} selected={container} scopeFallback={scopeFallback} />
+              <SqlConsole
+                view={sql.view}
+                session={sql.session}
+                scope={runScope}
+                selected={container}
+                scopeFallback={scopeFallback}
+                connection={connection}
+                driver={driver}
+              />
             )}
             {view === 'activity' && canActivity && <Activity client={client} connId={connection.id} onReopen={open} />}
             {view === 'sql' && !canSql && <p className="muted">{t('ws.pick_table')}</p>}
@@ -196,6 +207,9 @@ export function Workspace({ client, connection, driver, onLeave, onEdit }: {
           onConfirm={() => void close()}
           onCancel={() => setAskClose(false)}
         >
+          <p data-testid="ws-close-which">
+            <Shown text={connection.name} oneLine className="name" /> · <ConnectionIdentity connection={connection} driver={driver} />
+          </p>
           <p>{sql.view.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
           {sql.view.scope && (
             <p className="muted small">

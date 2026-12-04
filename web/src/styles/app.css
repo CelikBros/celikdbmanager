@@ -93,9 +93,17 @@ code,
 }
 
 /* A text from a script, a database or an engine (ui/Shown.tsx): isolated, so
-   that its own right-to-left letters can never reorder the text around it. */
+   that its own right-to-left letters can never reorder the text around it,
+   and clipped to its own box at a fixed line height, so that marks stacked on
+   a letter can never draw over the screens' own text above or below it. */
 .shown {
   unicode-bidi: isolate;
+  display: inline-block;
+  max-width: 100%;
+  overflow: clip;
+  overflow-clip-margin: 0;
+  line-height: 1.4;
+  vertical-align: bottom;
 }
 
 /* A character that draws nothing or reorders its neighbours, shown as its
@@ -121,7 +129,8 @@ code,
   user-select: all;
 }
 
-.mark-break {
+.mark-break,
+.mark-space {
   font-family: var(--font);
 }
 
@@ -297,6 +306,10 @@ input[type='radio'] {
   background: var(--surface-2);
 }
 
+.btn:active:not(:disabled):not([aria-disabled='true']) {
+  background: var(--surface-3);
+}
+
 .btn:disabled,
 .btn[aria-disabled='true'] {
   cursor: not-allowed;
@@ -312,9 +325,13 @@ input[type='radio'] {
   font-weight: 600;
 }
 
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent);
+/* Each kind keeps its own colours in every state: these rules are as
+   specific as the plain button's and come after it. */
+.btn-primary:hover:not(:disabled):not([aria-disabled='true']),
+.btn-primary:active:not(:disabled):not([aria-disabled='true']) {
+  background: var(--accent-hover);
   border-color: var(--text);
+  color: var(--accent-text);
 }
 
 .btn-danger {
@@ -324,9 +341,11 @@ input[type='radio'] {
   font-weight: 600;
 }
 
-.btn-danger:hover:not(:disabled) {
-  background: var(--danger);
+.btn-danger:hover:not(:disabled):not([aria-disabled='true']),
+.btn-danger:active:not(:disabled):not([aria-disabled='true']) {
+  background: var(--danger-hover);
   border-color: var(--text);
+  color: var(--danger-text);
 }
 
 .btn-small {
@@ -664,6 +683,12 @@ input[type='radio'] {
   margin: 0;
 }
 
+.ws-title .name,
+.dialog-title .name {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .ws-status {
   display: flex;
   flex-wrap: wrap;
@@ -943,6 +968,12 @@ input[type='radio'] {
   justify-content: flex-end;
 }
 
+/* A number's box stands at the right of a column wider than the box, so
+   that the number ends where its header ends. */
+.num .cell-box {
+  margin-left: auto;
+}
+
 .cell-content {
   min-width: 0;
   overflow: hidden;
@@ -953,19 +984,25 @@ input[type='radio'] {
   flex: none;
 }
 
-.cell-null {
+/* NULL and the empty text are the screens' own labels, drawn as boxed
+   marks, never as text a value could hold. */
+.cell-null,
+.cell-empty {
+  display: inline-block;
   font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-size: 0.78rem;
   font-weight: 700;
+  font-style: normal;
+  line-height: 1.25;
   color: var(--null-text);
   background: var(--null-bg);
+  border: 1px solid var(--null-text);
   padding: 0 0.3rem;
+  white-space: nowrap;
 }
 
 .cell-empty {
-  font-size: 0.82rem;
-  font-style: italic;
-  color: var(--text-muted);
+  border-style: dashed;
 }
 
 .cell-binary {
@@ -1203,4 +1240,10 @@ input[type='radio'] {
   .table-wrap {
     max-height: 55vh;
   }
+}
+
+/* Where a statement the confirmation window lists starts in the script. */
+.statement-place {
+  margin-right: 0.5rem;
+  font-weight: 600;
 }

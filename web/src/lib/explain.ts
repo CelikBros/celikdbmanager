@@ -27,6 +27,8 @@ export interface Explained {
   who: Who;
   /** The program's or the engine's own words, when they add something. */
   words: string;
+  /** Whose words they are: the database's for an engine's error, else the program's. */
+  wordsFrom: 'program' | 'database';
   /** For the technical details. */
   code: string;
   state: string;
@@ -105,7 +107,7 @@ export function isEngineError(err: ApiError): boolean {
 
 export function explain(err: unknown): Explained {
   if (!(err instanceof ApiError)) {
-    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', code: 'unknown', state: '' };
+    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '' };
   }
   const engine = isEngineError(err);
   const table = engine ? ENGINE : TOOL;
@@ -117,6 +119,8 @@ export function explain(err: unknown): Explained {
     next: `err.${family}.${code}.next` as TextKey,
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
+    // result_too_large arrives among the engine's answers but is the program's own.
+    wordsFrom: engine && err.code !== 'result_too_large' ? 'database' : 'program',
     code: err.code,
     state: err.state,
   };

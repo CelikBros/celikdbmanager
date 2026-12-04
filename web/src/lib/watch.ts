@@ -6,8 +6,12 @@
 //     last report is kept in the page's session storage, so that a reload
 //     does not make the person wait a minute for the next report while the
 //     limit runs on; a reload itself reports nothing;
-//   - GET /state is read now and then to learn how long the sign-in has left;
-//     reading it extends nothing (routes.go, state);
+//   - GET /state is read every STATE_MS (more often near the limit) to learn
+//     how long the sign-in has left; reading it extends nothing (routes.go,
+//     state). When two readings in a row get no answer, the page covers what
+//     it shows with "The program is not answering" (onUnreachable(true)), so
+//     that no data stays readable behind it; the cover goes when a reading
+//     answers again with the sign-in still on (onUnreachable(false));
 //   - the page keeps the deadline on its own clock (idle.ts). When that
 //     deadline has passed by END_MARGIN_MS and the program does not confirm
 //     the sign-in at once (it does not answer within CHECK_MS, or answers that
@@ -33,6 +37,10 @@ export const END_MARGIN_MS = 10_000;
 export const CHECK_MS = 5_000;
 /** How often the page looks at its own clock (also the warning's countdown). */
 export const TICK_MS = 1_000;
+/** How often the state is read at the most. */
+export const STATE_MS = 10_000;
+/** After this many readings in a row without an answer, the page covers what it shows. */
+export const MISSES_TO_COVER = 2;
 
 export interface Timers {
   now: () => number;
@@ -54,6 +62,8 @@ export interface WatchOptions {
   onEnded: (reason: EndReason, limitMinutes: number | null) => void;
   /** Milliseconds left when the page should warn; null when it should not. */
   onWarn: (left: number | null) => void;
+  /** true: the program did not answer twice in a row; false: it answers again. */
+  onUnreachable?: (unreachable: boolean) => void;
 }
 
 type Reading = { kind: 'alive'; remaining: number } | { kind: 'gone' } | { kind: 'no_answer' } | { kind: 'failed' };
@@ -66,6 +76,8 @@ export class SessionWatcher {
   private poll: unknown = null;
   private tick: unknown = null;
   private checking = false;
+  private misses = 0;
+  private covered = false;
   private readonly undo: Array<() => void> = [];
   private readonly reads = new Set<AbortController>();
 
@@ -109,6 +121,25 @@ export class SessionWatcher {
     this.reads.clear();
     this.clock.reset();
     this.o.onWarn(null);
+    this.misses = 0;
+    this.setCovered(false);
+  }
+
+  private setCovered(covered: boolean): void {
+    if (this.covered === covered) return;
+    this.covered = covered;
+    this.o.onUnreachable?.(covered);
+  }
+
+  /** Counts readings without an answer; one that answers ends the count. */
+  private counted(r: Reading): void {
+    if (r.kind === 'no_answer') {
+      this.misses += 1;
+      if (this.misses >= MISSES_TO_COVER) this.setCovered(true);
+    } else if (r.kind === 'alive') {
+      this.misses = 0;
+      this.setCovered(false);
+    }
   }
 
   private kept(): number | null {
@@ -166,10 +197,11 @@ export class SessionWatcher {
       this.end(this.clock.reason(this.o.timers.now()));
       return;
     }
+    this.counted(r);
     if (r.kind === 'alive') this.clock.observe(r.remaining, this.o.timers.now());
     // A failed reading: the next one, or the page's own clock, decides.
     if (this.poll !== null) this.o.timers.clearTimeout(this.poll);
-    this.poll = this.o.timers.setTimeout(() => void this.readState(), this.clock.nextPoll(this.o.timers.now()));
+    this.poll = this.o.timers.setTimeout(() => void this.readState(), Math.min(STATE_MS, this.clock.nextPoll(this.o.timers.now())));
   }
 
   private async onTick(): Promise<void> {
@@ -183,6 +215,7 @@ export class SessionWatcher {
       const r = await this.read();
       this.checking = false;
       if (!this.running) return;
+      this.counted(r);
       if (r.kind === 'alive') {
         this.clock.observe(r.remaining, this.o.timers.now());
       } else {

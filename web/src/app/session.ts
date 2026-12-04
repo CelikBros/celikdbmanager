@@ -19,12 +19,16 @@ export function useSessionWatch(
   /** Whether the sign-in began just now; read when the watch starts. */
   fresh: () => boolean,
   onEnded: (reason: EndReason, limitMinutes: number | null) => void,
+  /** true while the program has not answered two state readings in a row. */
+  onUnreachable: (unreachable: boolean) => void = () => undefined,
 ): SessionWatch {
   const [warnLeft, setWarnLeft] = useState<number | null>(null);
   const endedRef = useRef(onEnded);
   endedRef.current = onEnded;
   const freshRef = useRef(fresh);
   freshRef.current = fresh;
+  const unreachableRef = useRef(onUnreachable);
+  unreachableRef.current = onUnreachable;
 
   useEffect(() => {
     if (!active) return;
@@ -35,6 +39,7 @@ export function useSessionWatch(
       storage: sessionStore(),
       onEnded: (reason, minutes) => endedRef.current(reason, minutes),
       onWarn: setWarnLeft,
+      onUnreachable: (u) => unreachableRef.current(u),
     });
     watcher.start(freshRef.current());
     return () => watcher.stop();

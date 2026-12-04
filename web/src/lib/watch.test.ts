@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { ApiError, NO_ANSWER } from './api.ts';
 import type { EndReason } from './idle.ts';
 import { PRESENCE_GAP_MS } from './presence.ts';
-import { END_MARGIN_MS, PRESENCE_STORAGE, SessionWatcher, type Timers, type WatchClient } from './watch.ts';
+import { END_MARGIN_MS, PRESENCE_STORAGE, SessionWatcher, STATE_MS, type Timers, type WatchClient } from './watch.ts';
 import type { State } from './wire.ts';
 
 // The page's watch over its sign-in, driven by a fake clock: the program's
@@ -67,10 +67,12 @@ function fakeProgram(clock: FakeClock) {
   let mode: Mode = 'answers';
   const presence: number[] = [];
   const forgotten: number[] = [];
+  const reads: number[] = [];
   const ended = new Set<() => void>();
   const client: WatchClient = {
     get: (async (path: string, signal?: AbortSignal) => {
       assert.equal(path, '/api/v1/state');
+      reads.push(clock.t);
       if (mode === 'refuses') throw new ApiError(0, { code: NO_ANSWER });
       if (mode === 'hangs') {
         return new Promise((_resolve, reject) => {
@@ -98,6 +100,7 @@ function fakeProgram(clock: FakeClock) {
     client,
     presence,
     forgotten,
+    reads,
     set mode(m: Mode) {
       mode = m;
     },
@@ -133,6 +136,7 @@ function setup(opts: { stored?: Record<string, string> } = {}) {
   const t = fakeTarget();
   const ends: Array<{ reason: EndReason; minutes: number | null; at: number }> = [];
   const warnings: Array<number | null> = [];
+  const covers: Array<{ covered: boolean; at: number }> = [];
   const watcher = new SessionWatcher({
     client: program.client,
     timers: clock,
@@ -140,8 +144,9 @@ function setup(opts: { stored?: Record<string, string> } = {}) {
     storage: store.storage,
     onEnded: (reason, minutes) => ends.push({ reason, minutes, at: clock.t }),
     onWarn: (left) => warnings.push(left),
+    onUnreachable: (covered) => covers.push({ covered, at: clock.t }),
   });
-  return { clock, program, store, t, ends, warnings, watcher };
+  return { clock, program, store, t, ends, warnings, watcher, covers };
 }
 
 test('nobody at the page: no presence report at all over 30 minutes of the page clock, and the sign-in ends at the limit', async () => {
@@ -237,4 +242,45 @@ test('a fresh sign-in counts as a report: the first event waits a minute', async
   await settle();
   assert.equal(program.presence.length, 1);
   watcher.stop();
+});
+
+test('the state is read every 10 seconds, and reading it reports no presence', async () => {
+  const { clock, program, watcher } = setup();
+  watcher.start(true);
+  await settle(); // the first reading answers before any time passes
+  await clock.advance(5 * 60_000);
+  const gaps = program.reads.slice(1).map((t, i) => t - program.reads[i]!);
+  assert.ok(gaps.length >= 29, `${program.reads.length} readings in 5 minutes`);
+  for (const g of gaps) assert.ok(g <= STATE_MS, `a gap of ${g} ms in ${JSON.stringify(gaps)}`);
+  assert.deepEqual(program.presence, []);
+  watcher.stop();
+});
+
+test('two readings in a row without an answer cover the page; an answer with the sign-in on removes the cover', async () => {
+  const { clock, program, watcher, covers, ends } = setup();
+  watcher.start(true);
+  await clock.advance(30_000);
+  program.mode = 'refuses';
+  await clock.advance(STATE_MS + 500);
+  assert.equal(covers.length, 0, 'one reading without an answer covers nothing');
+  await clock.advance(STATE_MS);
+  assert.equal(covers.length, 1);
+  assert.equal(covers[0]!.covered, true);
+  assert.ok(covers[0]!.at - 30_000 - 1_000_000 <= 2 * STATE_MS + 500, 'within two readings');
+  program.mode = 'answers';
+  await clock.advance(STATE_MS);
+  assert.deepEqual(covers.map((c) => c.covered), [true, false], 'the cover goes when the program answers again');
+  assert.deepEqual(ends, [], 'the sign-in was still on, so nothing ended');
+  watcher.stop();
+});
+
+test('a program that hangs covers the page too', async () => {
+  const { clock, program, watcher, covers } = setup();
+  watcher.start(true);
+  await clock.advance(20_000);
+  program.mode = 'hangs';
+  await clock.advance(3 * STATE_MS);
+  assert.equal(covers.at(-1)?.covered, true);
+  watcher.stop();
+  assert.equal(covers.at(-1)?.covered, false, 'stopping the watch removes the cover');
 });

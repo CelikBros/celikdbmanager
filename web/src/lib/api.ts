@@ -160,7 +160,11 @@ export class Client {
       statements: answer.statements,
       confirmation: answer.confirmation,
     });
-    if (err.status === 401 && err.code === 'sign_in_required') {
+    // Any 401 means this page is not signed in (any more): the page ends
+    // its signed-in screens at once, whatever the code says. The listeners
+    // exist only while the page is signed in, so a wrong password on the
+    // sign-in screen ends nothing.
+    if (err.status === 401) {
       this.forgetKey();
       for (const listener of this.endedListeners) listener();
     }

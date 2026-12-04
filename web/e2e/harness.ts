@@ -21,7 +21,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createWriteStream, mkdirSync, rmSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -71,8 +71,10 @@ export interface Program {
   port: number;
   /** Everything the program wrote to its output so far. */
   output: () => string;
-  /** The one-time setup code the program printed, if it printed one. */
+  /** The one-time setup code: from setup-code.txt in the data directory, or the line the program printed. */
   setupCode: () => string | null;
+  /** Where the program keeps the setup code. */
+  setupCodeFile: () => string;
   stop: () => Promise<void>;
 }
 
@@ -101,21 +103,32 @@ export async function startProgram(name: string): Promise<Program> {
     port,
     output: () => out,
     setupCode: () => {
-      for (const line of out.split(/\r?\n/)) {
-        if (!/setup code/i.test(line)) continue;
-        const tokens = line.trim().split(/\s+/);
-        const last = tokens[tokens.length - 1] ?? '';
-        if (/^[A-Za-z0-9_-]{6,}$/.test(last)) return last;
+      // The program keeps the code in setup-code.txt in its data directory
+      // until setup succeeds; it prints the code itself only to a terminal.
+      const file = join(data, 'setup-code.txt');
+      if (existsSync(file)) {
+        const code = readFileSync(file, 'utf8').trim();
+        if (/^[A-Za-z0-9_-]{6,}$/.test(code)) return code;
       }
-      return null;
+      const printed = /^Setup code:\s*([A-Za-z0-9_-]{6,})\s*$/m.exec(out);
+      return printed ? printed[1]! : null;
     },
+    setupCodeFile: () => join(data, 'setup-code.txt'),
     stop: async () => {
-      if (child.exitCode !== null) return;
-      const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-      child.kill();
-      await Promise.race([ended, new Promise((r) => setTimeout(r, 15_000))]);
+      // On Windows the running program holds its data directory: it can be
+      // removed only after the program has exited, so the removal waits for
+      // the exit (and says so if the program does not end).
+      if (child.exitCode === null && child.signalCode === null) {
+        const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+        child.kill();
+        const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), 30_000))]);
+        if (timedOut) {
+          child.kill('SIGKILL');
+          await ended;
+        }
+      }
       log.end();
-      rmSync(data, { recursive: true, force: true });
+      if (existsSync(data)) rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     },
   };
 }
@@ -220,6 +233,11 @@ INSERT INTO public.${id(HIDDEN.table)} VALUES (1, 'one line'), (2, ${q(HIDDEN.li
 CREATE TABLE public.${id(HIDDEN.reversed)} (id integer);
 CREATE TABLE public.${id(HIDDEN.long)} (id integer);
 `);
+}
+
+/** Runs SQL in the fixture's PostgreSQL database as the fixture's own user (another session than the program's). */
+export function pgAs(f: Fixture, sql: string): void {
+  psql(`SET client_encoding = 'UTF8';\n\\c ${f.name}\nSET client_encoding = 'UTF8';\nSET ROLE ${f.name};\n${sql}\n`);
 }
 
 /** Drops what makeFixture made, and only that; safe to call twice. */

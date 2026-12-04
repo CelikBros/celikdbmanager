@@ -1,49 +1,44 @@
 // Stopping a running statement from the list of what runs on the server
-// (screens/Activity.tsx). An entry's id names the server process that runs
-// it; the same process runs the next statement as soon as this one ends. So
-// the Stop window follows the list: it stays open only while each refresh
-// still shows the same statement, and the stop request is sent only for a
-// statement seen in a refresh made when the person confirmed.
-//
-// "The same statement" is the same id, the same statement text and the same
-// start time. A driver that works out the start time from the time a
-// statement has run so far (MariaDB's and MySQL's process list give only
-// that) gives a start time that moves by a few milliseconds from one reading
-// to the next, and by up to a second where the elapsed time is in whole
-// seconds; so start times within SAME_START_MS count as the same.
-//
-// Known limit of the page alone: two statements of the same text, run one
-// after the other by the same process within SAME_START_MS of each other,
-// look the same. Only the program can close that, by stopping a statement
-// only if it started when the page says (see stopBody).
+// (screens/Activity.tsx). An entry's id names one run of one statement: the
+// program gives it a new id when the connection runs its next statement, and
+// its start time stays the same from one reading to the next
+// (internal/core/httpapi, activity). So the Stop window follows the list by
+// id alone: it stays open only while each refresh still shows that id, and
+// the stop request is sent only for an id seen in a refresh made when the
+// person confirmed. A statement that ended in between is answered with
+// not_found by the program, which means the same: nothing was stopped.
 
+import { ApiError } from './api.ts';
 import type { ActivityEntry } from './wire.ts';
 
-/** Start times this close count as the same statement's. */
-export const SAME_START_MS = 1_500;
-
-export function sameStatement(a: ActivityEntry, b: ActivityEntry): boolean {
-  if (a.id !== b.id || a.statement !== b.statement) return false;
-  const x = Date.parse(a.since);
-  const y = Date.parse(b.since);
-  if (Number.isNaN(x) || Number.isNaN(y)) return a.since === b.since;
-  return Math.abs(x - y) <= SAME_START_MS;
-}
-
 /** Whether the list still shows the statement. */
-export function stillRuns(list: ActivityEntry[], entry: ActivityEntry): boolean {
-  return list.some((a) => sameStatement(a, entry));
+export function stillRuns(list: ActivityEntry[], entry: Pick<ActivityEntry, 'id'>): boolean {
+  return list.some((a) => a.id === entry.id);
 }
+
+export function stopBody(entry: Pick<ActivityEntry, 'id'>): { id: string } {
+  return { id: entry.id };
+}
+
+export type StopOutcome = { kind: 'stopped' } | { kind: 'ended' } | { kind: 'failed'; error: unknown };
 
 /**
- * Whether POST .../activity/stop takes the statement's start time. Today it
- * takes only the id (internal/core/httpapi/routes.go, stopBody) and refuses
- * any other field, so the page sends the id alone; when the program takes
- * "since" and stops a statement only if it started then, set this to true and
- * the page sends it (lib/activity.test.ts says what is sent either way).
+ * Confirm in the Stop window: the list is read once more, and the request is
+ * sent only if the statement is still in it. An answer that the statement is
+ * not found means it ended meanwhile.
  */
-export const STOP_SENDS_START = false;
-
-export function stopBody(entry: ActivityEntry, sendsStart = STOP_SENDS_START): { id: string; since?: string } {
-  return sendsStart ? { id: entry.id, since: entry.since } : { id: entry.id };
+export async function stopStatement(
+  target: Pick<ActivityEntry, 'id'>,
+  io: { read: () => Promise<{ list: ActivityEntry[] } | { error: unknown }>; send: (body: { id: string }) => Promise<unknown> },
+): Promise<StopOutcome> {
+  const fresh = await io.read();
+  if ('error' in fresh) return { kind: 'failed', error: fresh.error };
+  if (!stillRuns(fresh.list, target)) return { kind: 'ended' };
+  try {
+    await io.send(stopBody(target));
+    return { kind: 'stopped' };
+  } catch (err) {
+    if (err instanceof ApiError && err.code === 'not_found') return { kind: 'ended' };
+    return { kind: 'failed', error: err };
+  }
 }

@@ -150,3 +150,33 @@ test('a run that may change the structure lists the tree again', () => {
   assert.equal(changesStructure(r('destructive')), true);
   assert.equal(changesStructure(r('unknown')), true);
 });
+
+test('any 401 ends the signed-in page at once, whatever its code says', async () => {
+  for (const code of ['sign_in_required', 'unknown_code', '']) {
+    const { env, store } = fakeEnv(() => json(401, { error: { code, message: '', state: '', position: -1 } }));
+    store.set(PAGE_KEY_STORAGE, 'k');
+    const c = new Client(env);
+    let ended = 0;
+    c.onSignInEnded(() => ended++);
+    await c.get('/api/v1/connections').catch(() => undefined);
+    assert.equal(ended, 1, `code ${JSON.stringify(code)}`);
+    assert.equal(store.has(PAGE_KEY_STORAGE), false);
+  }
+  const { env } = fakeEnv(() => json(403, { error: { code: 'forbidden', message: '', state: '', position: -1 } }));
+  const c = new Client(env);
+  let ended = 0;
+  c.onSignInEnded(() => ended++);
+  await c.get('/api/v1/connections').catch(() => undefined);
+  assert.equal(ended, 0, 'a 403 is not the end of the sign-in');
+});
+
+test('no request follows a redirect: each one fails instead of going to another address', async () => {
+  const { env, seen } = fakeEnv(() => json(200, {}));
+  const c = new Client(env);
+  await c.get('/api/v1/state');
+  await c.post('/api/v1/connections/a/read', {});
+  await c.put('/api/v1/connections/a', {});
+  await c.del('/api/v1/connections/a');
+  assert.equal(seen.length, 4);
+  for (const s of seen) assert.equal(s.init.redirect, 'error', `${s.init.method} ${s.url}`);
+});

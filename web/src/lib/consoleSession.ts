@@ -14,13 +14,40 @@
 // answer alone, and Confirm sends that same script with the token. The script
 // being written is a different thing: editing it while the window is open
 // changes nothing that is sent.
+//
+// When the console ends behind an open window (its 10 minutes without use,
+// found by a status reading or by the confirmed run itself), the window
+// closes and the screen says that the SQL window was closed and nothing ran,
+// and whether an open transaction was rolled back with it. A confirmed script
+// is never sent again in a new console: its token belonged to the old one,
+// and a transaction it was meant for is gone. Confirm never does nothing
+// without saying why.
+//
+// A script whose request would pass the program's 1 MiB limit on a request's
+// size (internal/core/httpapi, maxBody) is not sent: the screen says to split
+// it.
 
 import { ApiError, connectionPath, consolePath, type Client } from './api.ts';
 import { hasMarked } from './marks.ts';
 import { runScript } from './run.ts';
 import type { ConsoleStatus, RunAnswer, Statement } from './wire.ts';
 
-export type ConsoleNote = 'cancelled' | 'closed_tx' | null;
+/**
+ * cancelled: the person cancelled the window. closed: the SQL window was closed
+ * on the program's side and nothing of the script ran. closed_tx: the same,
+ * and the transaction that was open in it was rolled back.
+ */
+export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | null;
+
+/** The program refuses a request body larger than this (internal/core/httpapi/server.go, maxBody). */
+export const MAX_REQUEST_BYTES = 1 << 20;
+
+/** The size in bytes of the run request that would carry this script. */
+export function runRequestBytes(script: string, confirmation = ''): number {
+  const body: { script: string; confirmation?: string } = { script };
+  if (confirmation !== '') body.confirmation = confirmation;
+  return new TextEncoder().encode(JSON.stringify(body)).length;
+}
 
 export interface Confirmation {
   /** The script the token was given for: what the window shows and what Confirm sends. */
@@ -45,6 +72,8 @@ export interface ConsoleView {
   confirm: Confirmation | null;
   confirmBusy: boolean;
   note: ConsoleNote;
+  /** The size of a script refused before sending because it is too large; null otherwise. */
+  tooLarge: number | null;
   stopping: boolean;
 }
 
@@ -60,6 +89,7 @@ export const EMPTY_CONSOLE: ConsoleView = {
   confirm: null,
   confirmBusy: false,
   note: null,
+  tooLarge: null,
   stopping: false,
 };
 
@@ -105,11 +135,21 @@ export class ConsoleSession {
     this.set({ script });
   }
 
-  /** The console was found closed on the program's side. */
+  /**
+   * The console was found closed on the program's side. An open window closes
+   * with it, and the screen says what happened.
+   */
   private lost(): boolean {
     const hadTx = this.view.inTransaction;
+    const hadWindow = this.view.confirm !== null;
     this.id = null;
-    this.set({ scope: null, inTransaction: false, note: hadTx ? 'closed_tx' : this.view.note });
+    this.set({
+      scope: null,
+      inTransaction: false,
+      confirm: null,
+      confirmBusy: false,
+      note: hadTx ? 'closed_tx' : hadWindow ? 'closed' : this.view.note,
+    });
     return hadTx;
   }
 
@@ -163,14 +203,15 @@ export class ConsoleSession {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found' && this.id !== null) {
         // The console was closed on the program's side before this run
-        // began, so nothing of the script ran. Run it again in a new console
+        // began, so nothing of the script ran. A script not yet confirmed
+        // runs again in a new console, which asks again where it must, but
         // only if no transaction was lost with the old one: otherwise its
         // statements would run outside the transaction the person meant
-        // them for. A confirmation token belongs to the old console; the new
-        // one asks again.
+        // them for. A confirmed script is not sent again: its token
+        // belonged to the old console. Either way the screen says so.
         const hadTx = this.lost();
-        if (!hadTx && !retried) return this.go(script, scope, '', true);
-        this.fail(null);
+        if (!hadTx && !retried && token === '') return this.go(script, scope, '', true);
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: hadTx ? 'closed_tx' : 'closed' });
         return;
       }
       this.fail(err);
@@ -186,15 +227,29 @@ export class ConsoleSession {
     if (this.view.running || this.view.confirm) return;
     const script = this.view.script;
     if (script.trim() === '') return;
-    this.set({ running: true, startedAt: this.now(), error: null, note: null, confirm: null, answer: null, stopping: false });
+    const bytes = runRequestBytes(script);
+    if (bytes > MAX_REQUEST_BYTES) {
+      this.set({ error: null, note: null, answer: null, tooLarge: bytes });
+      return;
+    }
+    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false });
     void this.go(script, scope, '');
   }
 
   /** The person confirmed in the window: the script the window was built from runs, with its token. */
   confirmRun(): void {
     const c = this.view.confirm;
+    if (!c) return; // no window, nothing to confirm
     const scope = this.view.scope;
-    if (!c || scope === null || this.view.running) return;
+    if (scope === null || this.id === null) {
+      // The console ended behind the window: say so instead of doing nothing.
+      this.lost();
+      return;
+    }
+    if (runRequestBytes(c.script, c.token) > MAX_REQUEST_BYTES) {
+      this.set({ confirm: null, tooLarge: runRequestBytes(c.script, c.token) });
+      return;
+    }
     this.set({ confirm: null, running: true, startedAt: this.now(), error: null });
     void this.go(c.script, scope, c.token);
   }

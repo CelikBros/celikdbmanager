@@ -2,24 +2,24 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
-import { stillRuns, stopBody } from '../lib/activity.ts';
+import { stillRuns, stopStatement, type StopOutcome } from '../lib/activity.ts';
 import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import type { ActivityEntry } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
-import { Shown } from '../ui/Shown.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
 
 // The statements running on the server that this database user may see
 // (GET .../activity), refreshed by itself while shown; reading it extends
-// nothing. Stop asks in the tool's own window (POST .../activity/stop). The
-// window follows the list (lib/activity.ts): when a refresh no longer shows
-// the statement it was opened for, it closes and says that the statement has
-// already ended and nothing was stopped; Confirm reads the list once more and
-// sends the request only if the statement is still in it.
+// nothing. Stop asks in the program's own window (POST .../activity/stop),
+// which names the statement, who runs it, where, and since when. The window
+// follows the list by the statement's id (lib/activity.ts): when a refresh no
+// longer shows it, it closes and says that the statement has already ended
+// and nothing was stopped; Confirm reads the list once more and sends the
+// request only if the statement is still in it.
 
 const REFRESH_MS = 3_000;
 
-type StopResult = { kind: 'stopped' } | { kind: 'ended' } | { kind: 'failed'; error: unknown };
 
 interface ActivityList {
   activity: ActivityEntry[];
@@ -27,14 +27,14 @@ interface ActivityList {
 }
 
 export function Activity({ client, connId, onReopen }: { client: Client; connId: string; onReopen: () => Promise<void> }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [list, setList] = useState<ActivityEntry[] | null>(null);
   const [more, setMore] = useState(false);
   const [readAt, setReadAt] = useState<number | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [stopping, setStopping] = useState<ActivityEntry | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
-  const [stopResult, setStopResult] = useState<StopResult | null>(null);
+  const [stopResult, setStopResult] = useState<StopOutcome | null>(null);
   const [now, setNow] = useState(Date.now());
   const reopenRef = useRef(onReopen);
   reopenRef.current = onReopen;
@@ -91,25 +91,18 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
     busyRef.current = true;
     try {
       // The request goes only for a statement seen in a refresh made now.
-      const fresh = await load();
-      if ('error' in fresh) {
-        setStopResult({ kind: 'failed', error: fresh.error });
-        return;
-      }
-      if (!stillRuns(fresh.list, target)) {
-        setStopResult({ kind: 'ended' });
-        return;
-      }
-      await client.post(connectionPath(connId, '/activity/stop'), stopBody(target));
-      setStopResult({ kind: 'stopped' });
-    } catch (err) {
-      setStopResult({ kind: 'failed', error: err });
+      setStopResult(await stopStatement(target, { read: load, send: (body) => client.post(connectionPath(connId, '/activity/stop'), body) }));
     } finally {
       busyRef.current = false;
       setStopBusy(false);
       setStopping(null);
       void load();
     }
+  };
+
+  const startedAt = (a: ActivityEntry) => {
+    const started = Date.parse(a.since);
+    return Number.isNaN(started) ? '' : new Date(started).toLocaleTimeString(locale);
   };
 
   const since = (a: ActivityEntry) => {
@@ -149,7 +142,7 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
             </thead>
             <tbody>
               {list.map((a) => (
-                <tr key={`${a.id} ${a.since}`} data-testid="activity-row">
+                <tr key={a.id} data-testid="activity-row">
                   <td>
                     {a.statement !== '' ? (
                       <pre className="sql-text activity-sql">
@@ -203,6 +196,9 @@ export function Activity({ client, connId, onReopen }: { client: Client; connId:
               <Shown text={stopping.statement} />
             </pre>
           )}
+          <p data-testid="activity-confirm-who">
+            <Say k="activity.confirm.who" data={{ user: stopping.user, container: stopping.container }} vars={{ time: startedAt(stopping) }} />
+          </p>
           <p className="note">{t('activity.confirm.follows')}</p>
         </ConfirmDialog>
       )}

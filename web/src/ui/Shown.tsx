@@ -2,14 +2,14 @@ import { Fragment, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import type { TextKey } from '../i18n/i18n.ts';
-import { markPieces } from '../lib/marks.ts';
+import { markPieces, SPACE_MARK } from '../lib/marks.ts';
 
 // The one way a text that comes from a person's script, a database or an
 // engine is shown: its characters as text nodes, every character that draws
-// nothing or changes the order of its neighbours as a visible mark
-// (lib/marks.ts), inside an element isolated for bidirectional text
-// (styles/app.css, .shown), so that one value can never reorder the text
-// around it.
+// nothing, looks like another or changes the order of its neighbours as a
+// visible mark (lib/marks.ts), inside an element isolated for bidirectional
+// text that clips its own drawing (styles/app.css, .shown), so that one value
+// can never reorder, or draw over, the text around it.
 
 export function Shown({ text, oneLine = false, className }: { text: string; oneLine?: boolean; className?: string }) {
   const { t } = useI18n();
@@ -23,8 +23,12 @@ export function Shown({ text, oneLine = false, className }: { text: string; oneL
           <span key={i} className="mark" data-mark={p.code} title={t('mark.char', { code: p.code })}>
             {p.code}
           </span>
+        ) : p.kind === 'space' ? (
+          <span key={i} className="mark mark-space" data-mark="U+0020" title={t('mark.space')}>
+            {SPACE_MARK}
+          </span>
         ) : (
-          <span key={i} className="mark mark-break" data-mark="break" title={t('mark.break')}>
+          <span key={i} className="mark mark-break" data-mark="break" data-crlf={p.crlf ? 'true' : undefined} title={t('mark.break')}>
             ↵
           </span>
         ),

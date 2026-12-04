@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ApiError } from './api.ts';
-import { ConsoleSession, type ConsoleClient } from './consoleSession.ts';
+import { ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type ConsoleClient } from './consoleSession.ts';
 import type { RunAnswer } from './wire.ts';
 
 // The confirmation flow of the SQL console, driven without a screen: what the
@@ -19,21 +19,38 @@ const settle = async () => {
 
 const done: RunAnswer = { statements: 1, results: [], in_transaction: false };
 
-/** A program that asks to confirm every script it is sent without a token, and runs it with the token it gave. */
+/**
+ * A program that asks to confirm every script it is sent without a token, and
+ * runs it with the token it gave, on the console that gave it. A console can be
+ * closed on its side (close()), as its 10 minutes without use do; a script
+ * starting with BEGIN leaves a transaction open.
+ */
 function fakeProgram() {
   const sent: Sent[] = [];
-  const tokens = new Map<string, string>();
+  const tokens = new Map<string, { script: string; console: string }>();
+  const closed = new Set<string>();
+  const inTx = new Set<string>();
   let n = 0;
+  let consoles = 0;
+  const notFound = () => new ApiError(404, { code: 'not_found', message: 'no such console' });
+  const consoleOf = (path: string) => /\/consoles\/([^/]+)/.exec(path)?.[1] ?? '';
   const client: ConsoleClient = {
     post: (async (path: string, body?: unknown) => {
       const b = body as Sent['body'];
       sent.push({ path, body: b });
-      if (path.endsWith('/consoles')) return { console: 'k1' };
+      if (path.endsWith('/consoles')) return { console: `k${++consoles}` };
       if (path.endsWith('/run')) {
+        const k = consoleOf(path);
+        if (closed.has(k)) throw notFound();
         const script = b?.script ?? '';
-        if (b?.confirmation && tokens.get(b.confirmation) === script) return done;
+        const given = b?.confirmation ? tokens.get(b.confirmation) : undefined;
+        if (script.startsWith('BEGIN')) {
+          inTx.add(k);
+          return { ...done, in_transaction: true };
+        }
+        if (given && given.script === script && given.console === k) return { ...done, in_transaction: inTx.has(k) };
         const token = `tok-${++n}`;
-        tokens.set(token, script);
+        tokens.set(token, { script, console: k });
         throw new ApiError(409, { code: 'confirmation_required', message: '' }, {
           statements: [{ text: script, offset: 0, effect: 'destructive' }],
           confirmation: token,
@@ -41,11 +58,15 @@ function fakeProgram() {
       }
       return undefined;
     }) as ConsoleClient['post'],
-    get: (async () => ({ running: false, in_transaction: false })) as ConsoleClient['get'],
+    get: (async (path: string) => {
+      const k = consoleOf(path);
+      if (closed.has(k)) throw notFound();
+      return { running: false, in_transaction: inTx.has(k) };
+    }) as ConsoleClient['get'],
     del: (async () => undefined) as ConsoleClient['del'],
   };
   const runs = () => sent.filter((s) => s.path.endsWith('/run'));
-  return { client, sent, runs };
+  return { client, sent, runs, close: (k: string) => closed.add(k) };
 }
 
 const REVIEWER = 'DELETE FROM public.users /*‮ 1 = di EREHW ⁦*/⁩';
@@ -113,4 +134,105 @@ test('a script without marked characters does not say it has them', async () => 
   await settle();
   assert.equal(s.state.confirm?.marked, false);
   assert.deepEqual(p.sent[0], { path: '/api/v1/connections/c/consoles', body: { path: ['db'] } });
+});
+
+test('the console closes behind the open window: Confirm sends nothing again, the window closes and the screen says nothing ran', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  assert.ok(s.state.confirm);
+  p.close('k1');
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.confirm, null, 'the window is closed');
+  assert.equal(s.state.note, 'closed', 'the screen says the SQL window was closed and nothing ran');
+  assert.equal(s.state.running, false);
+  const runs = p.runs();
+  assert.equal(runs.length, 2, 'the confirmed run was tried once, on the old console, and not sent again');
+  assert.ok(runs.every((r) => r.path.includes('/consoles/k1/')), 'nothing was sent to a new console');
+});
+
+test('a status reading that finds the console closed closes the open window, and says whether a transaction was rolled back', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('BEGIN');
+  s.run([]);
+  await settle();
+  assert.equal(s.state.inTransaction, true);
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  assert.ok(s.state.confirm);
+  p.close('k1');
+  await s.poll();
+  assert.equal(s.state.confirm, null, 'the window closes with its console');
+  assert.equal(s.state.note, 'closed_tx');
+  assert.equal(s.state.inTransaction, false);
+  s.confirmRun();
+  await settle();
+  assert.equal(p.runs().length, 2, 'Confirm after that sends nothing');
+});
+
+test('a new console carries no token of the old one, and a lost transaction stops the run instead of running it outside it', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  s.cancelConfirm();
+  p.close('k1');
+  s.run([]);
+  await settle();
+  const runs = p.runs();
+  assert.equal(runs.length, 3);
+  assert.ok(runs[2]!.path.includes('/consoles/k2/'), 'the second try runs in a new console');
+  assert.deepEqual(runs[2]!.body, { script: 'DELETE FROM t' }, 'with no token');
+  assert.ok(s.state.confirm, 'the new console asks again');
+
+  const q = fakeProgram();
+  const t = new ConsoleSession(q.client, 'c');
+  t.edit('BEGIN');
+  t.run([]);
+  await settle();
+  q.close('k1');
+  t.edit('UPDATE t SET a = 1 WHERE id = 1');
+  t.run([]);
+  await settle();
+  assert.equal(q.runs().length, 2, 'not run again in a new console, outside the transaction it was meant for');
+  assert.equal(t.state.note, 'closed_tx');
+  assert.equal(t.state.inTransaction, false);
+});
+
+test('a script whose request would pass 1 MiB is not sent, and the screen says how large it is', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  const big = 'SELECT 1 -- ' + 'x'.repeat(MAX_REQUEST_BYTES);
+  s.edit(big);
+  s.run([]);
+  await settle();
+  assert.equal(p.sent.length, 0, 'nothing was sent');
+  assert.equal(s.state.tooLarge, runRequestBytes(big));
+  assert.ok(s.state.tooLarge! > MAX_REQUEST_BYTES);
+  // Counted in bytes as sent: a script of two-byte letters just under the limit in characters is refused.
+  const wide = 'ş'.repeat(MAX_REQUEST_BYTES / 2);
+  assert.ok(wide.length < MAX_REQUEST_BYTES && runRequestBytes(wide) > MAX_REQUEST_BYTES);
+  s.edit('SELECT 1');
+  s.run([]);
+  await settle();
+  assert.equal(s.state.tooLarge, null, 'a script that fits clears the note');
+});
+
+test('the text area edited while the run is on its way: the window shows the script that was sent, not the edit', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM a');
+  s.run([]);
+  s.edit('DELETE FROM b'); // before the program's answer
+  await settle();
+  assert.equal(s.state.confirm?.script, 'DELETE FROM a');
+  s.confirmRun();
+  await settle();
+  assert.deepEqual(p.runs()[1]!.body, { script: 'DELETE FROM a', confirmation: s.state.confirm?.token ?? p.runs()[1]!.body?.confirmation });
 });

@@ -100,7 +100,7 @@ export function ErrorGuide({ error, action, testId, children }: { error: unknown
     >
       {e.words !== '' && (
         <p className="guide-words">
-          <span className="muted">{t('guide.words')} </span>
+          <span className="muted">{t(e.wordsFrom === 'database' ? 'guide.words_db' : 'guide.words')} </span>
           <Shown text={e.words} className="engine-words" />
         </p>
       )}

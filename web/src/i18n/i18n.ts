@@ -17,8 +17,11 @@ export function fill(text: string, vars?: Vars): string {
   return text.replace(/\{([a-z_]+)\}/g, (whole, name: string) => (name in vars ? String(vars[name]) : whole));
 }
 
+/** The product's name, as every text that names the product writes it ({product}). */
+export const PRODUCT = en['app.title'];
+
 export function translate(lang: Lang, key: TextKey, vars?: Vars): string {
-  return fill(catalogues[lang][key] ?? catalogues.en[key] ?? key, vars);
+  return fill(catalogues[lang][key] ?? catalogues.en[key] ?? key, { product: PRODUCT, ...vars });
 }
 
 /** The placeholders a text uses, sorted. */

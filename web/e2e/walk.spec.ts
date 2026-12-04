@@ -264,7 +264,8 @@ for (const e of ENGINES) {
     assert.equal(await odd.locator('.name').textContent(), ODD.table);
     await openTreePath(e.home(f));
     const mixed = await visible(page.locator(`[data-testid="tree-relation"][data-name=${css(ODD.mixed)}]`));
-    assert.equal(await mixed.locator('.name').textContent(), ODD.mixed, 'two spaces stay two spaces');
+    assert.equal(await mixed.locator('.name').textContent(), ODD.mixed.replace('  ', '␣␣'), 'two spaces stay two, shown as marks');
+    assert.equal(await mixed.locator('.name [data-mark="U+0020"]').count(), 2);
     await visible(page.locator(`[data-testid="tree-relation"][data-name="items_view"]`));
     await shot(page, `${n}-${e.shotPrefix}-tree`);
 
@@ -321,7 +322,7 @@ for (const e of ENGINES) {
     await byId('view-sql').click();
     await runSql('SELECT id, name, note FROM items WHERE id <= 5 ORDER BY id');
     await waitRunEnd();
-    await textMatches(byId('result-rows'), /Rows: 5/);
+    await textMatches(byId('result-rows'), /Rows returned: 5/);
     await runSql("UPDATE items SET note = 'changed' WHERE id = 2");
     await waitRunEnd();
     await textMatches(byId('result-done'), /Rows changed: 1/);

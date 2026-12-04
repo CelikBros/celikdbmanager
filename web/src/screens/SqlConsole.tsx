@@ -2,23 +2,31 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText, type TextKey } from '../i18n/i18n.ts';
+import { sizeText } from '../lib/cells.ts';
 import { firstLine, lineAndColumn } from '../lib/cells.ts';
 import type { ConsoleSession, ConsoleView } from '../lib/consoleSession.ts';
 import { statementError } from '../lib/explain.ts';
 import { hasMarked } from '../lib/marks.ts';
-import type { Effect, RunAnswer } from '../lib/wire.ts';
+import type { Connection, Driver, Effect, RunAnswer } from '../lib/wire.ts';
 import { ResultTable } from '../ui/Cells.tsx';
+import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 
 // The SQL console: a plain text area, Run and Stop. Each statement says what
 // it did. A destructive statement, or one the driver could not class, runs
-// only after the tool's own confirmation window, which lists exactly the
-// statements concerned and the whole script that will run, every character
-// that draws nothing or reorders its neighbours shown as a mark
-// (ui/Shown.tsx). The text area cannot mark them, so a notice under it says
-// when the script holds any.
+// only after the program's own confirmation window. The window names the
+// connection (its name, kind, server, user and database) and where the SQL
+// runs, lists exactly the statements concerned, each with the line of the
+// script it starts on, and shows the whole script that will run, every
+// character that draws nothing, looks like another or reorders its
+// neighbours shown as a mark (ui/Shown.tsx). The text area cannot mark them,
+// so a notice under it says when the script holds any.
+//
+// The program's answer gives each statement's place as a byte offset in the
+// script, not its number among the script's statements, so the window says
+// the line a statement starts on.
 
 export function effectKey(effect: Effect): TextKey {
   return `effect.${effect}`;
@@ -39,7 +47,14 @@ export function ScopeText({ scope, fallback }: { scope: string[]; fallback: stri
   );
 }
 
-export function SqlConsole({ view, session, scope, selected, scopeFallback }: {
+/** Where a statement starts in its script, as a line of the script's lines. */
+export function statementLine(script: string, offset: number): { line: number; lines: number } | null {
+  const at = lineAndColumn(script, offset);
+  if (!at) return null;
+  return { line: at.line, lines: script.split('\n').length };
+}
+
+export function SqlConsole({ view, session, scope, selected, scopeFallback, connection, driver }: {
   view: ConsoleView;
   session: ConsoleSession;
   /** Where the next run goes. */
@@ -47,8 +62,10 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback }: {
   /** The container picked in the tree. */
   selected: string[];
   scopeFallback: string;
+  connection: Connection;
+  driver: Driver | null;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [now, setNow] = useState(Date.now());
   const areaId = useId();
   const reasonId = useId();
@@ -146,6 +163,17 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback }: {
         <Busy testId="sql-running">{t('sql.running', { time: clockText(view.startedAt ? (now - view.startedAt) / 1000 : 0) })}</Busy>
       )}
       {view.note === 'cancelled' && <Guidance tone="neutral" testId="sql-cancelled" title={t('sql.cancelled')} />}
+      {view.tooLarge !== null && (
+        <Guidance
+          tone="failed"
+          testId="sql-too-large"
+          title={t('sql.too_large.title', { size: sizeText(view.tooLarge, locale) })}
+          next={t('sql.too_large.next')}
+        />
+      )}
+      {view.note === 'closed' && (
+        <Guidance tone="failed" testId="sql-closed" title={t('sql.closed.title')} why={t('sql.closed.why')} next={t('sql.closed.next')} />
+      )}
       {view.note === 'closed_tx' && (
         <Guidance tone="failed" testId="sql-closed-tx" title={t('sql.closed_tx.title')} why={t('sql.closed_tx.why')} next={t('sql.closed_tx.next')} />
       )}
@@ -163,22 +191,33 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback }: {
           returnFocus={areaRef}
           testId="sql-confirm"
         >
+          <div className="confirm-where" data-testid="confirm-where">
+            <p>
+              <span className="muted">{t('sql.confirm.connection')}</span> <Shown text={connection.name} oneLine className="name" />
+              <br />
+              <ConnectionIdentity connection={connection} driver={driver} />
+            </p>
+            <p>
+              <span className="muted">{t('sql.runs_in')}</span> <ScopeText scope={view.scope ?? scope} fallback={scopeFallback} />
+            </p>
+          </div>
           {view.confirm.marked && (
             <p className="field-warning" data-testid="confirm-marked-notice">
               {t('sql.confirm.marked')}
             </p>
           )}
           <p>{t('sql.confirm.lead', { n: view.confirm.statements.length })}</p>
-          <ol className="confirm-list" data-testid="confirm-statements">
+          <ul className="confirm-list" data-testid="confirm-statements">
             {view.confirm.statements.map((s, i) => (
-              <li key={i}>
+              <li key={i} data-testid="confirm-statement">
+                <StatementPlace script={view.confirm!.script} offset={s.offset} />
                 <span className={`effect effect-${s.effect}`}>{t(effectKey(s.effect))}</span>
                 <pre className="sql-text">
                   <Shown text={s.text} />
                 </pre>
               </li>
             ))}
-          </ol>
+          </ul>
           <p>{t('sql.confirm.whole')}</p>
           <pre className="sql-text confirm-script" data-testid="confirm-script">
             <Shown text={view.confirm.script} />
@@ -266,6 +305,17 @@ function afterText(t: (key: TextKey, vars?: Record<string, string | number>) => 
   if (notRun === null) return cut ? t('sql.after_cut') : t('sql.after_error');
   if (notRun === 0) return cut ? t('sql.after_cut_last') : t('sql.after_error_last');
   return cut ? t('sql.after_cut_n', { n: notRun }) : t('sql.after_error_n', { n: notRun });
+}
+
+function StatementPlace({ script, offset }: { script: string; offset: number }) {
+  const { t, lang } = useI18n();
+  const at = statementLine(script, offset);
+  if (!at) return null;
+  return (
+    <span className="statement-place" data-testid="confirm-at">
+      {t('sql.confirm.at', { line: numberText(at.line, lang), lines: numberText(at.lines, lang) })}
+    </span>
+  );
 }
 
 function Position({ text, position }: { text: string; position: number }) {

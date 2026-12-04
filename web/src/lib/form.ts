@@ -199,10 +199,19 @@ export function summary(fields: Field[], values: Values): string {
 
 /** The parts of summary, each shown on its own so that one cannot reorder another. */
 export function summaryParts(fields: Field[], values: Values): string[] {
+  return summaryItems(fields, values).map((i) => i.value);
+}
+
+/**
+ * The parts of summary with the field each comes from, so that a screen can
+ * say which value is the server, the user and the database: two connections
+ * with the same name are told apart by these.
+ */
+export function summaryItems(fields: Field[], values: Values): { key: string; label: string; value: string }[] {
   return fields
     .filter((f) => (f.kind === 'text' || f.kind === 'number' || f.kind === 'path') && isShown(f, values, fields))
-    .map((f) => values[f.key] ?? '')
-    .filter((v) => v !== '');
+    .map((f) => ({ key: f.key, label: f.label, value: values[f.key] ?? '' }))
+    .filter((i) => i.value !== '');
 }
 
 /**

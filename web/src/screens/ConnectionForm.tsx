@@ -20,11 +20,11 @@ import {
   type Values,
 } from '../lib/form.ts';
 import { Latest } from '../lib/latest.ts';
-import { plainMarked } from '../lib/marks.ts';
+import { fieldNotes, plainMarked } from '../lib/marks.ts';
 import type { Connection, Driver, Field, Server } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
-import { Say } from '../ui/Shown.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
 
 // The connection form is drawn from the driver's own fields: their kinds,
 // defaults, choices, conditions and secrets come from GET /drivers. The screen
@@ -223,7 +223,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
             maxLength={NAME_LENGTH * 2}
             autoComplete="off"
             aria-invalid={problems.name ? true : undefined}
-            aria-describedby={`conn-name-help${problems.name ? ' conn-name-problem' : ''}`}
+            aria-describedby={`conn-name-help${problems.name ? ' conn-name-problem' : ''}${fieldNotes(name).marked || fieldNotes(name).edgeSpace ? ' conn-name-note' : ''}`}
             onChange={(e) => {
               setName(e.target.value);
               changedForm();
@@ -233,6 +233,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
               });
             }}
           />
+          <FieldNote id="conn-name-note" value={name} />
           {problems.name && (
             <p id="conn-name-problem" className="field-problem">
               {t(problems.name, { max: NAME_LENGTH })}
@@ -502,10 +503,32 @@ function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSe
         spellCheck={false}
         value={value}
         aria-invalid={problem ? true : undefined}
-        aria-describedby={described}
+        aria-describedby={[described, fieldNotes(value).marked || fieldNotes(value).edgeSpace ? `${id}-note` : ''].filter(Boolean).join(' ') || undefined}
         onChange={(e) => onValue(e.target.value)}
       />
+      <FieldNote id={`${id}-note`} value={value} />
       {problemLine}
+    </div>
+  );
+}
+
+/**
+ * Under a text field: says when its value starts or ends with a space (which
+ * is not saved) or holds characters that draw nothing or look like others,
+ * and then shows the value as it will be saved, with those as marks.
+ */
+export function FieldNote({ id, value }: { id: string; value: string }) {
+  const { t } = useI18n();
+  const n = fieldNotes(value);
+  if (!n.marked && !n.edgeSpace) return null;
+  return (
+    <div id={id} className="field-warning" data-testid="field-note">
+      {n.edgeSpace && <p data-testid="field-note-space">{t('form.note.edge_space')}</p>}
+      {n.marked && (
+        <p data-testid="field-note-marked">
+          {t('form.note.marked')} <Shown text={value.trim()} oneLine className="mono" />
+        </p>
+      )}
     </div>
   );
 }

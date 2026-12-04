@@ -31,6 +31,10 @@ type CountState = { status: 'none' } | { status: 'busy' } | { status: 'done'; an
 export function Grid({ client, connId, relation, features }: { client: Client; connId: string; relation: Ref; features: Feature[] }) {
   const { t, lang } = useI18n();
   const [described, setDescribed] = useState<Described | null>(null);
+  // A failed description is shown as the error it is: without it the filter
+  // and the key columns are missing, and the screen says why.
+  const [describeError, setDescribeError] = useState<unknown>(null);
+  const [describeRound, setDescribeRound] = useState(0);
   const [sort, setSort] = useState<Order | null>(null);
   const [filter, setFilter] = useState<Condition | null>(null);
   const [offset, setOffset] = useState(0);
@@ -47,6 +51,7 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
   useEffect(() => {
     let gone = false;
     setDescribed(null);
+    setDescribeError(null);
     client
       .post<Described>(connectionPath(connId, '/describe'), relation)
       .then((d) => {
@@ -54,11 +59,13 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
         setDescribed(d);
         setDraftColumn(d.columns[0]?.name ?? '');
       })
-      .catch(() => undefined);
+      .catch((err: unknown) => {
+        if (!gone) setDescribeError(err);
+      });
     return () => {
       gone = true;
     };
-  }, [client, connId, relation]);
+  }, [client, connId, relation, describeRound]);
 
   // --- the page ------------------------------------------------------------
   const reads = useRef(new Latest());
@@ -167,6 +174,17 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
         </div>
       </div>
       {countNow.status === 'failed' && <ErrorGuide error={countNow.error} testId="count-failed" />}
+      {describeError !== null && (
+        <ErrorGuide
+          error={describeError}
+          testId="describe-failed"
+          action={
+            <button type="button" className="btn" onClick={() => setDescribeRound((n) => n + 1)}>
+              {t('action.try_again')}
+            </button>
+          }
+        />
+      )}
 
       <form className="filter" onSubmit={applyFilter} aria-labelledby={filterId} data-testid="filter">
         <span id={filterId} className="filter-label">

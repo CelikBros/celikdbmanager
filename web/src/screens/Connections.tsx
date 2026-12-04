@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
-import { summaryParts } from '../lib/form.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
+import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
@@ -144,16 +144,7 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
               <li key={c.id} className="conn-row" data-testid="conn-row">
                 <div className="conn-main">
                   <Shown text={c.name} oneLine className="conn-name name" />
-                  <span className="conn-meta">
-                    <span className="conn-engine">{d ? d.name : <Shown text={c.driver} oneLine />}</span>
-                    {d &&
-                      summaryParts(d.form, c.values).map((part, i) => (
-                        <span key={i} className="muted">
-                          {' · '}
-                          <Shown text={part} oneLine />
-                        </span>
-                      ))}
-                  </span>
+                  <ConnectionIdentity connection={c} driver={d ?? null} />
                 </div>
                 <div className="conn-actions">
                   <button type="button" className="btn btn-primary" onClick={() => onOpen(c)} disabled={!d} data-testid="conn-open">
@@ -181,6 +172,9 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
           onConfirm={() => void remove()}
           onCancel={() => setDeleting(null)}
         >
+          <p data-testid="conn-delete-which">
+            <ConnectionIdentity connection={deleting} driver={driverOf(deleting) ?? null} />
+          </p>
           <p>{t('conn.delete.body')}</p>
         </ConfirmDialog>
       )}

@@ -71,7 +71,11 @@ export function CellDetail({ column, cell, onClose }: { column: Column; cell: Ce
               <Shown text={v.text} />
             </pre>
           )}
-          {v.cut && <p className="note">{t('cell.detail.cut', { size: sizeText(v.size, locale) })}</p>}
+          {v.cut && (
+            <p className="note" data-testid="cell-detail-cut">
+              {t('cell.detail.cut', { shown: sizeText(new TextEncoder().encode(v.text).length, locale), size: sizeText(v.size, locale) })}
+            </p>
+          )}
         </>
       )}
     </section>
