@@ -231,7 +231,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"DO $$ BEGIN DELETE FROM t; END $$":                     engine.EffectUnknown,
 		"CALL p()":                                              engine.EffectUnknown,
 		"COPY t FROM STDIN":                                     engine.EffectUnknown,
-		"(SELECT 1)":                                            engine.EffectUnknown,
+		"(SELECT 1)":                                            engine.EffectRead,
 	}
 	for text, want := range cases {
 		st := split(text, reading{})

@@ -161,6 +161,27 @@ func changesData(v view) bool {
 // words classes a statement by its words.
 func words(tokens []token) engine.Effect {
 	v := view(tokens)
+	if v.other(0, "(") {
+		// A statement that opens with a parenthesis is a query in
+		// parentheses ("SELECT", select_with_parens in gram.y): (SELECT 1)
+		// UNION (SELECT 2), ((SELECT 1)), (TABLE t) LIMIT 1. No other
+		// statement opens so; (DELETE ...), (INSERT ...), (EXPLAIN ...) and
+		// (CREATE ...) are syntax errors (checked on the lab's 17.12). A
+		// data-modifying WITH inside runs, and a SELECT INTO inside makes a
+		// table: (SELECT 1 INTO x) did; both ask.
+		i := 0
+		for v.other(i, "(") {
+			i++
+		}
+		switch v.word(i) {
+		case "SELECT", "VALUES", "TABLE", "WITH":
+			if changesData(v) || v.has("INTO") {
+				return engine.EffectUnknown
+			}
+			return engine.EffectRead
+		}
+		return engine.EffectUnknown
+	}
 	switch v.word(0) {
 	case "SELECT", "VALUES", "TABLE", "WITH":
 		// "SELECT", "VALUES", "TABLE" (a form of SELECT), and "WITH

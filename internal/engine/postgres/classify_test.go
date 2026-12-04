@@ -23,6 +23,10 @@ var recognised = []form{
 		"SELECT * FROM t FOR UPDATE", "SELECT * FROM t FOR NO KEY UPDATE SKIP LOCKED", "SELECT t.delete FROM t",
 		"SELECT pg_read_file('/etc/hostname')", "SELECT currval('s'), lastval()",
 	}},
+	{"a query in parentheses", engine.EffectRead, []string{
+		"(SELECT 1)", "(SELECT 1) UNION (SELECT 2)", "((SELECT 1))", "(VALUES (1))", "(TABLE t) LIMIT 1",
+		"(SELECT n FROM t) FOR UPDATE", "(WITH x AS (SELECT 1) SELECT * FROM x) ORDER BY 1",
+	}},
 	{"VALUES, TABLE", engine.EffectRead, []string{"VALUES (1), (2)", "TABLE t"}},
 	{"a WITH query that only reads", engine.EffectRead, []string{
 		"WITH x AS (SELECT 1) SELECT * FROM x",
@@ -144,6 +148,13 @@ var recognised = []form{
 	}},
 	{"built-in functions that change the session or lock", engine.EffectSession, []string{
 		"SELECT set_config('work_mem', '8MB', false)", "SELECT pg_advisory_lock(1)", "SELECT setseed(0.5)",
+		"SELECT set_limit(0.5)", "SELECT postgres_fdw_disconnect('s')", "SELECT postgres_fdw_disconnect_all()",
+	}},
+	{"functions of the engine's extensions that only read or compute, as tried on the lab", engine.EffectRead, []string{
+		"SELECT * FROM crosstab('SELECT a, b, c FROM t ORDER BY 1') AS c(a text, b text)",
+		"SELECT * FROM connectby('t', 'id', 'parent', '1', 0) AS c(k int, p int, l int)",
+		"SELECT xslt_process('<a/>', '<xsl:stylesheet/>')", "SELECT bt_index_check('i')", "SELECT * FROM pgstattuple('t')",
+		"SELECT gen_random_bytes(4)", "SELECT uuid_generate_v4()", "SELECT similarity('a', 'b')",
 	}},
 }
 
@@ -174,6 +185,19 @@ var asking = []form{
 		"SELECT query_to_xml('DELETE FROM t RETURNING 1', true, false, '')", "SELECT cron.schedule('* * * * *', 'DELETE FROM t')",
 		"SELECT lo_unlink(1)", "SELECT pg_terminate_backend(1)", "SELECT dblink_exec('db', 'DELETE FROM t')",
 		"SELECT pg_stop_making_pinned_objects()",
+	}},
+	{"a query in parentheses that changes data or makes a table", engine.EffectUnknown, []string{
+		"(WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d)", "(SELECT 1 INTO x)", "((SELECT 1) UNION (SELECT 2 INTO x))",
+		"(SELECT * FROM xpath_table('id', 'doc', 't', '/x', 'true; delete from u; select id, doc from t') AS x(id int, v text))",
+		"(SELECT 1) UNION (SELECT dblink_exec('x', 'DELETE FROM t'))",
+	}},
+	{"functions of the engine's extensions that act (the lab's sweep of 4 December 2026)", engine.EffectUnknown, []string{
+		"SELECT * FROM xpath_table('id','doc','t','/x','true; delete from u; select id, doc from t') AS x(id int, v text)",
+		"SELECT * FROM public.xpath_table('id', 'doc', 't', '/x', 'true') AS x(id int, v text)",
+		"SELECT heap_force_kill('u', ARRAY['(0,1)'::tid])", "SELECT heap_force_freeze('u', ARRAY['(0,1)'::tid])",
+		"SELECT pg_truncate_visibility_map('u')", "SELECT pg_buffercache_evict(1)", "SELECT pg_prewarm('u')",
+		"SELECT autoprewarm_start_worker()", "SELECT autoprewarm_dump_now()", "SELECT pg_stat_statements_reset()",
+		"SELECT * FROM dblink('db', 'DELETE FROM t RETURNING 1') AS d(a int)",
 	}},
 	{"H5: MERGE that acts on the rows its condition does not match", engine.EffectDestructive, []string{
 		"MERGE INTO t USING (SELECT 1 AS id WHERE false) s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE",
@@ -217,7 +241,7 @@ var asking = []form{
 	}},
 	{"words this file does not know where they decide", engine.EffectUnknown, []string{
 		"CREATE WIDGET w", "COMMENT ON WIDGET w IS 'x'", "COMMENT ON TABLE t", "GRANT SELECT ON 'x' TO r", "REFRESH x",
-		"ALTER WIDGET w", "SHOW", "SET", "(SELECT 1)",
+		"ALTER WIDGET w", "SHOW", "SET", "(DELETE FROM t)", "(EXPLAIN SELECT 1)", "((CREATE TABLE x (a int)))",
 	}},
 	{"removal at large", engine.EffectDestructive, []string{
 		"DROP TABLE t", "TRUNCATE t", "UPDATE t SET a = 1", "DELETE FROM t", "DELETE FROM t RETURNING 1 AS where",

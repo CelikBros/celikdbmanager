@@ -613,3 +613,53 @@ func TestAReloadDoesNotChangeTheReading(t *testing.T) {
 		t.Errorf("client_encoding after RESET ALL: %s", got[0])
 	}
 }
+
+// TestAnExtensionFunctionThatRunsTextAsks: xpath_table of the xml2 extension
+// runs a query it builds from its arguments. On a private cluster, where the
+// extension can be installed, the statement asks; run with the class a check
+// that missed it would give (a read), it is refused and the other table keeps
+// its rows. Run as what it is, after the person's confirmation, the engine
+// removes them: the class is not too cautious.
+func TestAnExtensionFunctionThatRunsTextAsks(t *testing.T) {
+	cl := privateCluster(t)
+	s := cl.open(t)
+	opened, err := s.Console(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	c := opened.(*console)
+	for _, text := range []string{
+		"CREATE EXTENSION xml2",
+		"CREATE TABLE t (id int PRIMARY KEY, doc text)",
+		"INSERT INTO t VALUES (1, '<x>a</x>'), (2, '<x>b</x>')",
+		"CREATE TABLE u (n int)",
+		"INSERT INTO u VALUES (1), (2), (3)",
+	} {
+		if _, _, _, err := outcomeOf(c, split1(t, c, text)); err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+	}
+	left := func() string { return must(t, c, "SELECT count(*) FROM u")[0] }
+	const input = "SELECT * FROM xpath_table('id','doc','t','/x','true; delete from u; select id, doc from t') AS x(id int, v text)"
+	for _, text := range []string{input, "(" + input + ")"} {
+		st := split1(t, c, text)
+		if st.Effect != engine.EffectUnknown {
+			t.Errorf("%q is classed %d: it would run without asking", text, st.Effect)
+		}
+		_, _, _, err := outcomeOf(c, engine.Statement{Text: text, Effect: engine.EffectRead})
+		if engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("%q run as a read: %v, want code %q", text, err, engine.CodeStatement)
+		}
+		if got := left(); got != "3" {
+			t.Fatalf("after %q run as a read u holds %s rows", text, got)
+		}
+	}
+	cells, _, _, err := outcomeOf(c, split1(t, c, input))
+	if err != nil || len(cells) != 2 {
+		t.Fatalf("the input run as what it is: %v %v", cells, err)
+	}
+	if got := left(); got != "0" {
+		t.Errorf("run as what it is, the input left %s rows in u: the test proves nothing", got)
+	}
+}

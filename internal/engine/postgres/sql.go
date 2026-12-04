@@ -396,7 +396,7 @@ func split(script string, r reading) []engine.Statement {
 // classify says what one statement does, from its words. See the top of the
 // file: doubt is always EffectUnknown.
 func classify(text string, tokens []token, r reading) engine.Effect {
-	if r.foreign || len(tokens) == 0 || tokens[0].kind != tokWord ||
+	if r.foreign || len(tokens) == 0 || (tokens[0].kind != tokWord && !isOther(tokens[0], "(")) ||
 		!utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
 		return engine.EffectUnknown
 	}
@@ -429,7 +429,8 @@ func semicolonsAllowed(tokens []token) bool {
 	return !b.inside
 }
 
-// acting lists built-in functions that act when they are called. A statement
+// acting lists functions, built in or of the extensions the engine ships, that
+// act when they are called. A statement
 // that calls one is not a read: one that ends, stops or signals sessions,
 // removes or changes large objects, writes or removes files, changes
 // replication state, resets statistics, changes the server's state, or runs a
@@ -455,9 +456,58 @@ func semicolonsAllowed(tokens []token) bool {
 // with arguments of type internal), or need the superuser for a step of
 // initdb or of an upgrade. Reading a file of the server (pg_read_file,
 // pg_read_binary_file, pg_ls_dir) stays a read: it is a read, done with the
-// person's own rights. A function the person wrote may act too, and nothing in
-// the text tells.
+// person's own rights.
+//
+// Checked on the lab's 17.12 on 4 December 2026 against every extension its
+// packages offer (pg_available_extensions: 45, plpgsql included), each
+// installed in a private throwaway cluster: 1108 functions, 172 of them
+// volatile. Every function that takes text which could be a query, a command
+// or a path, or that could change data, a file, another session or the
+// server's state, was called (46 calls):
+//   - xpath_table (xml2) runs a query it builds from its arguments: a DELETE
+//     written into its condition removed every row of another table (found
+//     when the second fix round was judged). Unknown.
+//   - crosstab and connectby (tablefunc) run their query read-only: the same
+//     trick ends in "DELETE is not allowed in a non-volatile function". Reads.
+//   - xslt_process (xml2) refused a stylesheet that writes a file (exsl:document;
+//     "failed to apply stylesheet", no file written). A read.
+//   - heap_force_kill and heap_force_freeze (pg_surgery) removed and changed a
+//     row; pg_truncate_visibility_map (pg_visibility), pg_buffercache_evict
+//     (pg_buffercache), pg_prewarm, autoprewarm_start_worker and
+//     autoprewarm_dump_now (pg_prewarm; the last wrote autoprewarm.blocks)
+//     change the server's state. Unknown.
+//   - set_limit (pg_trgm) sets the session's pg_trgm.similarity_threshold;
+//     postgres_fdw_disconnect and postgres_fdw_disconnect_all close this
+//     session's own connections to foreign servers (its remote backend
+//     ended). Session.
+//   - dblink and its relatives run statements in another database
+//     (dblink_exec deleted rows): actingCall.
+//   - The trigger functions of autoinc, insert_username, moddatetime, refint,
+//     tcn and lo refuse a direct call ("not fired by trigger manager").
+//   - The others only read (amcheck, pageinspect, pgstattuple, pgrowlocks,
+//     pg_visibility, pg_freespacemap, pg_walinspect, pg_buffercache's views,
+//     pg_stat_statements' view, sslinfo, postgres_fdw_get_connections) or
+//     compute (pgcrypto, uuid-ossp, hstore, pg_trgm, fuzzystrmatch, citext,
+//     ltree, cube, seg, isn, intarray, intagg, earthdistance, unaccent,
+//     tablefunc's normal_rand, the dictionaries, bloom, btree_gin, btree_gist,
+//     the tablesample methods).
+//
+// The limit: a function of an extension that is not in the lab's packages,
+// like a function the person wrote, can act from inside a statement this file
+// classes a read, and nothing in the text tells. Only the functions named here
+// and in actingCall are known.
 var acting = map[string]engine.Effect{
+	"xpath_table":                            engine.EffectUnknown,
+	"heap_force_kill":                        engine.EffectUnknown,
+	"heap_force_freeze":                      engine.EffectUnknown,
+	"pg_truncate_visibility_map":             engine.EffectUnknown,
+	"pg_buffercache_evict":                   engine.EffectUnknown,
+	"pg_prewarm":                             engine.EffectUnknown,
+	"autoprewarm_start_worker":               engine.EffectUnknown,
+	"autoprewarm_dump_now":                   engine.EffectUnknown,
+	"set_limit":                              engine.EffectSession,
+	"postgres_fdw_disconnect":                engine.EffectSession,
+	"postgres_fdw_disconnect_all":            engine.EffectSession,
 	"ts_rewrite":                             engine.EffectUnknown,
 	"pg_stop_making_pinned_objects":          engine.EffectUnknown,
 	"schedule":                               engine.EffectUnknown,
