@@ -107,6 +107,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// A killed SLEEP() fails with ER_QUERY_INTERRUPTED on MariaDB 11.8,
 		// and so does one ended by max_statement_time (checked in the lab).
 		Sleep: func(seconds int) string { return fmt.Sprintf("SELECT SLEEP(%d)", seconds) },
+		Rows:  func(n int) string { return fmt.Sprintf("SELECT seq FROM seq_1_to_%d", n) },
 	}
 }
 
@@ -430,7 +431,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"SELECT * FROM t FOR UPDATE":                             engine.EffectRead,
 		"SELECT a INTO @x FROM t":                                engine.EffectSession,
 		"SELECT * FROM t INTO OUTFILE '/tmp/x'":                  engine.EffectUnknown,
-		"SELECT (SELECT 1 INTO @x)":                              engine.EffectRead,
+		"SELECT (SELECT 1 INTO @x)":                              engine.EffectSession,
 		"WITH x AS (SELECT 1) SELECT * FROM x":                   engine.EffectRead,
 		"WITH x AS (SELECT 1) DELETE FROM t":                     engine.EffectUnknown,
 		"SHOW TABLES":                                            engine.EffectRead,
@@ -449,7 +450,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"DELETE FROM t # WHERE a = 1":                            engine.EffectDestructive,
 		`DELETE FROM t WHERE a = 'x\' WHERE'`:                    engine.EffectWrite,
 		"/*! DROP TABLE t */":                                    engine.EffectDestructive,
-		"SELECT 1 /*! , (DELETE FROM t) */":                      engine.EffectRead,
+		"SELECT 1 /*! , (DELETE FROM t) */":                      engine.EffectUnknown,
 		"/*!40101 SET NAMES utf8mb4 */":                          engine.EffectUnknown, // versioned: see sql.go
 		"/*M!100100 TRUNCATE t */":                               engine.EffectUnknown,
 		"TRUNCATE t":                                             engine.EffectDestructive,
@@ -479,7 +480,7 @@ func TestWhatAStatementDoes(t *testing.T) {
 		"SET PASSWORD = PASSWORD('x')":                           engine.EffectUnknown,
 		"SET DEFAULT ROLE r":                                     engine.EffectUnknown,
 		"SET STATEMENT max_statement_time = 1 FOR SELECT 1":      engine.EffectRead,
-		"SET STATEMENT max_statement_time = 1 FOR DELETE FROM t": engine.EffectDestructive,
+		"SET STATEMENT max_statement_time = 1 FOR DELETE FROM t": engine.EffectUnknown,
 		"USE d":                             engine.EffectSession,
 		"CALL p()":                          engine.EffectUnknown,
 		"EXECUTE s":                         engine.EffectUnknown,

@@ -23,8 +23,8 @@ import (
 // the server refuses a text that holds more than one command ("Message Flow",
 // "Extended Query": the query string of a Parse message cannot include more
 // than one SQL statement; checked on the lab's 17.12). A text this file cuts
-// wrongly therefore fails as a whole and runs nothing; the classes below must
-// still never be more optimistic than the text.
+// wrongly therefore fails as a whole and runs nothing; the classes (classify.go)
+// must still never be more optimistic than the text.
 
 type tokenKind int
 
@@ -429,147 +429,6 @@ func semicolonsAllowed(tokens []token) bool {
 	return !b.inside
 }
 
-// words classes a statement by its words.
-func words(tokens []token) engine.Effect {
-	// scan reports whether the statement holds one of the words: anywhere,
-	// or (topOnly) outside every pair of parentheses.
-	scan := func(topOnly bool, words ...string) bool {
-		depth := 0
-		for _, t := range tokens {
-			if t.kind == tokOther {
-				if t.word == "(" {
-					depth++
-				} else if t.word == ")" && depth > 0 {
-					depth--
-				}
-				continue
-			}
-			if t.kind != tokWord || (topOnly && depth > 0) {
-				continue
-			}
-			for _, w := range words {
-				if t.word == w {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	has := func(words ...string) bool { return scan(false, words...) }
-	top := func(words ...string) bool { return scan(true, words...) }
-	second := ""
-	if len(tokens) > 1 && tokens[1].kind == tokWord {
-		second = tokens[1].word
-	}
-
-	switch tokens[0].word {
-	case "SELECT", "VALUES", "TABLE":
-		// SELECT ... INTO makes a table.
-		if top("INTO") {
-			return engine.EffectStructure
-		}
-		return engine.EffectRead
-	case "WITH":
-		// A WITH query may change rows in any of its parts; telling which
-		// rows would take a parser.
-		if has("INSERT", "UPDATE", "DELETE", "MERGE") {
-			return engine.EffectUnknown
-		}
-		if top("INTO") {
-			return engine.EffectStructure
-		}
-		return engine.EffectRead
-	case "SHOW":
-		return engine.EffectRead
-	case "EXPLAIN":
-		// EXPLAIN ANALYZE runs the statement it explains.
-		if has("ANALYZE", "ANALYSE") {
-			return engine.EffectUnknown
-		}
-		return engine.EffectRead
-	case "INSERT", "MERGE":
-		// MERGE chooses its rows by the ON condition the person wrote.
-		return engine.EffectWrite
-	case "UPDATE", "DELETE":
-		if condition(tokens) {
-			return engine.EffectWrite
-		}
-		return engine.EffectDestructive
-	case "TRUNCATE", "DROP":
-		return engine.EffectDestructive
-	case "ALTER":
-		// ALTER SYSTEM changes the server's configuration file.
-		if second == "SYSTEM" {
-			return engine.EffectUnknown
-		}
-		// A changed column type rewrites every value, by the USING
-		// expression or by a cast that may round or cut ("ALTER TABLE",
-		// SET DATA TYPE; checked on the lab's 17.12).
-		if has("DROP", "TYPE") {
-			return engine.EffectDestructive
-		}
-		return engine.EffectStructure
-	case "REFRESH":
-		// REFRESH MATERIALIZED VIEW ... WITH NO DATA empties the view
-		// ("REFRESH MATERIALIZED VIEW").
-		for i := 0; i+2 < len(tokens); i++ {
-			if isWord(tokens[i], "WITH") && isWord(tokens[i+1], "NO") && isWord(tokens[i+2], "DATA") {
-				return engine.EffectDestructive
-			}
-		}
-		return engine.EffectStructure
-	case "CREATE", "COMMENT", "GRANT", "REVOKE", "REINDEX", "CLUSTER", "VACUUM", "ANALYZE", "ANALYSE":
-		return engine.EffectStructure
-	case "BEGIN", "START", "END", "ABORT", "SAVEPOINT", "RELEASE":
-		return engine.EffectTransaction
-	case "COMMIT", "ROLLBACK":
-		// COMMIT PREPARED and ROLLBACK PREPARED end a prepared
-		// transaction, possibly another session's ("COMMIT PREPARED",
-		// "ROLLBACK PREPARED").
-		if second == "PREPARED" {
-			return engine.EffectUnknown
-		}
-		return engine.EffectTransaction
-	case "SET", "RESET", "LISTEN", "UNLISTEN", "DEALLOCATE":
-		return engine.EffectSession
-	case "DISCARD":
-		// DISCARD ALL and DISCARD TEMP drop the connection's temporary
-		// tables ("DISCARD").
-		if second == "ALL" || second == "TEMP" || second == "TEMPORARY" {
-			return engine.EffectUnknown
-		}
-		return engine.EffectSession
-	}
-	// PREPARE (also PREPARE TRANSACTION), EXECUTE, DO, CALL, COPY, LOCK,
-	// NOTIFY, and everything else.
-	return engine.EffectUnknown
-}
-
-// condition reports whether an UPDATE or DELETE has a WHERE clause of its own:
-// the word WHERE outside parentheses, not as a name (after a point, as in
-// t.where, or after AS, as in RETURNING a AS where) and not as the last word.
-func condition(tokens []token) bool {
-	depth := 0
-	for i, t := range tokens {
-		if t.kind == tokOther {
-			if t.word == "(" {
-				depth++
-			} else if t.word == ")" && depth > 0 {
-				depth--
-			}
-			continue
-		}
-		if depth > 0 || !isWord(t, "WHERE") || i == 0 || i == len(tokens)-1 {
-			continue
-		}
-		if prev := tokens[i-1]; isOther(prev, ".") || isWord(prev, "AS") {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
 // acting lists built-in functions that act when they are called. A statement
 // that calls one is not a read: one that ends, stops or signals sessions,
 // removes or changes large objects, writes or removes files, changes
@@ -581,11 +440,31 @@ func condition(tokens []token) bool {
 // Functions" (signaling, backup control, recovery control, replication
 // management, index maintenance, configuration settings, advisory locks),
 // "Sequence Manipulation Functions", "XML Functions" (mapping tables to XML),
-// "Text Search Functions" (ts_stat); "Server-Side Functions" of "Large
-// Objects"; "Statistics Functions" of "Monitoring Database Activity"; "NOTIFY";
-// and the extensions dblink, adminpack and pg_stat_statements. A function the
-// person wrote may act too, and nothing in the text tells.
+// "Text Search Functions" (ts_stat, and ts_rewrite, whose second form runs a
+// query given as text: the second review's H1 removed a large object through
+// it, checked on the lab's 17.12); "Server-Side Functions" of "Large Objects";
+// "Statistics Functions" of "Monitoring Database Activity"; "NOTIFY"; "Random
+// Functions" (setseed); and the extensions dblink, adminpack,
+// pg_stat_statements, pg_cron and pg_background, the last two of which run a
+// statement given as text (later, or in another session).
+//
+// Checked on the lab's 17.12 on 4 December 2026 against every volatile
+// function of pg_catalog (pg_proc.provolatile = 'v', 184 names without the
+// pg_stat_get_ and binary_upgrade_ families): the others only read, wait,
+// return random values, are reached only from inside the server (handlers,
+// with arguments of type internal), or need the superuser for a step of
+// initdb or of an upgrade. Reading a file of the server (pg_read_file,
+// pg_read_binary_file, pg_ls_dir) stays a read: it is a read, done with the
+// person's own rights. A function the person wrote may act too, and nothing in
+// the text tells.
 var acting = map[string]engine.Effect{
+	"ts_rewrite":                             engine.EffectUnknown,
+	"pg_stop_making_pinned_objects":          engine.EffectUnknown,
+	"schedule":                               engine.EffectUnknown,
+	"schedule_in_database":                   engine.EffectUnknown,
+	"alter_job":                              engine.EffectUnknown,
+	"pg_background_launch":                   engine.EffectUnknown,
+	"setseed":                                engine.EffectSession,
 	"pg_cancel_backend":                      engine.EffectUnknown,
 	"pg_terminate_backend":                   engine.EffectUnknown,
 	"pg_reload_conf":                         engine.EffectUnknown,

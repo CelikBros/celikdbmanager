@@ -63,6 +63,9 @@ type Harness struct {
 	// Sleep returns a statement that runs for about that many seconds and
 	// then returns one row.
 	Sleep func(seconds int) string
+	// Rows returns a query that returns the numbers from 1 to n, one row
+	// each, produced as they are sent.
+	Rows func(n int) string
 }
 
 // Limits are the limits the suite works under where a check is not about them.
@@ -889,6 +892,41 @@ func limits(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		}
 		if engine.CodeOf(err) != engine.CodeStopped {
 			t.Errorf("a stopped statement: %v, want code %q", err, engine.CodeStopped)
+		}
+	})
+
+	t.Run("a result closed before its end stops promptly", func(t *testing.T) {
+		// A caller may stop taking rows before the row limit (the core
+		// stops at a budget of bytes). The rest of a large read must not
+		// be read off the wire until the time limit.
+		limits := Limits
+		limits.MaxRows = 1 << 30
+		ctx := context.Background()
+		st, err := c.Split(h.Rows(200000000))
+		if err != nil || len(st) != 1 || st[0].Effect != engine.EffectRead {
+			t.Fatalf("the query splits into %+v %v", st, err)
+		}
+		start := time.Now()
+		out, err := c.Run(ctx, st[0], limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := out.Next(ctx)
+		if err != nil || r.Rows == nil {
+			_ = out.Close()
+			t.Fatalf("the first result: %+v %v", r, err)
+		}
+		for i := 0; i < 5 && r.Rows.Next(ctx); i++ {
+		}
+		_ = r.Rows.Close()
+		if !r.Rows.More() {
+			t.Error("rows left unread are not reported")
+		}
+		if err := out.Close(); err != nil {
+			t.Errorf("closing the outcome: %v", err)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Errorf("closing a large result early took %v", took)
 		}
 	})
 

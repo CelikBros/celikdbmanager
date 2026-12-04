@@ -95,6 +95,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Unreachable: unreachable,
 		Prepare:     prepare,
 		Sleep:       func(seconds int) string { return fmt.Sprintf("SELECT pg_sleep(%d)", seconds) },
+		Rows:        func(n int) string { return fmt.Sprintf("SELECT generate_series(1, %d)", n) },
 	}
 }
 
@@ -247,6 +248,8 @@ func TestNothingIsTakenFromTheEnvironment(t *testing.T) {
 	t.Setenv("PGDATABASE", "something")
 	t.Setenv("PGSSLMODE", "require")
 	t.Setenv("PGAPPNAME", "other")
+	t.Setenv("PGCLIENTENCODING", "SJIS")
+	t.Setenv("PGOPTIONS", "-c client_encoding=SJIS -c standard_conforming_strings=off")
 	st, err := readTarget(engine.Target{Driver: ID, Values: map[string]string{
 		fieldVia: viaNetwork, fieldHost: "db.example", fieldPort: "5433", fieldTLS: tlsOff, fieldUser: "me",
 	}}, nil)

@@ -1,0 +1,262 @@
+package postgres
+
+import (
+	"testing"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// The two tables below are the specification of classify.go: every form that
+// runs without a window, with its class and examples, and the forms that ask.
+// A form missing from the first table asks.
+
+type form struct {
+	form     string
+	class    engine.Effect
+	examples []string
+}
+
+// recognised are the forms that run without the confirmation window.
+var recognised = []form{
+	{"SELECT", engine.EffectRead, []string{
+		"SELECT * FROM t", "SELECT 1", "select a, b from s.t where c in (select c from u) order by a limit 5",
+		"SELECT * FROM t FOR UPDATE", "SELECT * FROM t FOR NO KEY UPDATE SKIP LOCKED", "SELECT t.delete FROM t",
+		"SELECT pg_read_file('/etc/hostname')", "SELECT currval('s'), lastval()",
+	}},
+	{"VALUES, TABLE", engine.EffectRead, []string{"VALUES (1), (2)", "TABLE t"}},
+	{"a WITH query that only reads", engine.EffectRead, []string{
+		"WITH x AS (SELECT 1) SELECT * FROM x",
+		"WITH RECURSIVE r (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT * FROM r",
+		"WITH x AS MATERIALIZED (SELECT * FROM t FOR UPDATE) SELECT * FROM x",
+	}},
+	{"SELECT INTO (a new table from a query)", engine.EffectStructure, []string{
+		"SELECT * INTO t2 FROM t", "WITH x AS (SELECT 1) SELECT * INTO TEMP t2 FROM x",
+	}},
+	{"SHOW", engine.EffectRead, []string{"SHOW work_mem", "SHOW ALL", `SHOW "search_path"`}},
+	{"EXPLAIN without ANALYZE", engine.EffectRead, []string{"EXPLAIN SELECT 1", "EXPLAIN (COSTS false, VERBOSE) SELECT * FROM t"}},
+	{"INSERT, upserts included (the contract's EffectWrite)", engine.EffectWrite, []string{
+		"INSERT INTO t VALUES (1)", "INSERT INTO t (a, b) SELECT a, b FROM u WHERE c", "INSERT INTO t VALUES (1) RETURNING *",
+		"INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING", "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 0",
+		"INSERT INTO t SELECT * FROM u FOR UPDATE",
+		// The second review's H4: stays a write by the owner's decision.
+		"INSERT INTO t SELECT * FROM t ON CONFLICT (id) DO UPDATE SET a = 0, n = NULL",
+	}},
+	{"UPDATE and DELETE with a WHERE of their own", engine.EffectWrite, []string{
+		"UPDATE t SET a = 1 WHERE id = 1", "UPDATE t SET a = u.a FROM u WHERE t.id = u.id",
+		"DELETE FROM t WHERE id = 1", "DELETE FROM t USING u WHERE t.id = u.id RETURNING t.*",
+	}},
+	{"MERGE whose rows are chosen by its condition", engine.EffectWrite, []string{
+		"MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET a = u.a WHEN NOT MATCHED THEN INSERT VALUES (u.id, u.a)",
+		"MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id WHEN MATCHED THEN DELETE",
+		"MERGE INTO t USING u ON t.id = u.id WHEN NOT MATCHED BY TARGET THEN INSERT VALUES (u.id) WHEN MATCHED THEN DO NOTHING",
+	}},
+	{"CREATE TABLE", engine.EffectStructure, []string{
+		"CREATE TABLE t (a int)", "CREATE TEMP TABLE t (a int) ON COMMIT DELETE ROWS", "CREATE UNLOGGED TABLE t (a int)",
+		"CREATE TABLE IF NOT EXISTS t (a int REFERENCES u ON DELETE CASCADE ON UPDATE SET NULL)",
+		"CREATE TABLE t (LIKE u INCLUDING ALL)", "CREATE TABLE t PARTITION OF u FOR VALUES IN (1)",
+		"CREATE TABLE t (a int GENERATED ALWAYS AS (b * 2) STORED, b int)", "CREATE GLOBAL TEMPORARY TABLE t (a int) ON COMMIT DROP",
+	}},
+	{"CREATE TABLE AS and CREATE MATERIALIZED VIEW from a query that changes nothing", engine.EffectStructure, []string{
+		"CREATE TABLE t AS SELECT * FROM u", "CREATE TEMP TABLE t AS WITH x AS (SELECT 1) SELECT * FROM x",
+		"CREATE TABLE t AS VALUES (1)", "CREATE TABLE t AS TABLE u", "CREATE TABLE t AS (SELECT 1) WITH NO DATA",
+		"CREATE MATERIALIZED VIEW m AS SELECT * FROM t", "CREATE MATERIALIZED VIEW IF NOT EXISTS m AS SELECT 1 WITH NO DATA",
+	}},
+	{"CREATE of a view, index, schema, sequence, type, domain", engine.EffectStructure, []string{
+		"CREATE VIEW v AS SELECT 1", "CREATE OR REPLACE VIEW v AS SELECT a FROM t", "CREATE RECURSIVE VIEW v (n) AS VALUES (1)",
+		"CREATE TEMP VIEW v AS SELECT 1", "CREATE INDEX ON t (a)", "CREATE UNIQUE INDEX CONCURRENTLY i ON t (a) WHERE b",
+		"CREATE SCHEMA s", "CREATE SCHEMA s CREATE TABLE t (a int) CREATE VIEW v AS SELECT a FROM t",
+		"CREATE SEQUENCE s START 10", "CREATE TYPE e AS ENUM ('a', 'b')", "CREATE TYPE c AS (a int, b text)",
+		"CREATE DOMAIN d AS int CHECK (VALUE > 0)",
+	}},
+	{"CREATE of a function, procedure, trigger, rule, policy: their bodies run later", engine.EffectStructure, []string{
+		"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ DELETE FROM t RETURNING 1 $$",
+		"CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC DELETE FROM t; SELECT 1; END",
+		"CREATE PROCEDURE p() LANGUAGE sql AS $$ TRUNCATE t $$",
+		"CREATE TRIGGER g BEFORE UPDATE OR DELETE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+		"CREATE CONSTRAINT TRIGGER g AFTER INSERT ON t FOR EACH ROW EXECUTE PROCEDURE f()",
+		"CREATE RULE r AS ON DELETE TO t DO INSTEAD NOTHING", "CREATE POLICY p ON t FOR DELETE USING (a = current_user)",
+	}},
+	{"CREATE of a database, aggregate, collation, statistics, cast, conversion, operator, text search object", engine.EffectStructure, []string{
+		"CREATE DATABASE d", "CREATE AGGREGATE a (int) (SFUNC = int4pl, STYPE = int)", `CREATE COLLATION c (provider = icu, locale = 'tr')`,
+		"CREATE STATISTICS s ON a, b FROM t", "CREATE CAST (int AS d) WITH INOUT", "CREATE DEFAULT CONVERSION c FOR 'LATIN1' TO 'UTF8' FROM f",
+		"CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq)", "CREATE TEXT SEARCH CONFIGURATION c (COPY = english)",
+	}},
+	{"ALTER TABLE, actions that keep every value", engine.EffectStructure, []string{
+		"ALTER TABLE t ADD COLUMN c int", "ALTER TABLE IF EXISTS ONLY s.t * ADD c int DEFAULT 0, ADD CONSTRAINT k UNIQUE (c)",
+		"ALTER TABLE t ADD COLUMN c int GENERATED ALWAYS AS (a * 2) STORED",
+		"ALTER TABLE t ALTER COLUMN c SET DEFAULT 1", "ALTER TABLE t ALTER c SET NOT NULL", "ALTER TABLE t ALTER COLUMN type SET STATISTICS 100",
+		"ALTER TABLE t ALTER COLUMN c SET STORAGE EXTERNAL", "ALTER TABLE t ALTER COLUMN c SET COMPRESSION lz4",
+		"ALTER TABLE t ALTER COLUMN c SET (n_distinct = 10)", "ALTER TABLE t ALTER COLUMN c RESET (n_distinct)",
+		"ALTER TABLE t ALTER COLUMN c ADD GENERATED ALWAYS AS IDENTITY", "ALTER TABLE t ALTER COLUMN c SET GENERATED BY DEFAULT",
+		"ALTER TABLE t ALTER COLUMN c RESTART WITH 10", "ALTER TABLE t ALTER COLUMN c SET INCREMENT BY 2",
+		"ALTER TABLE t ALTER CONSTRAINT k DEFERRABLE", "ALTER TABLE t VALIDATE CONSTRAINT k",
+		"ALTER TABLE t DISABLE TRIGGER g", "ALTER TABLE t ENABLE ALWAYS TRIGGER g", "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+		"ALTER TABLE t FORCE ROW LEVEL SECURITY", "ALTER TABLE t NO FORCE ROW LEVEL SECURITY", "ALTER TABLE t CLUSTER ON i",
+		"ALTER TABLE t SET WITHOUT CLUSTER", "ALTER TABLE t SET ACCESS METHOD heap", "ALTER TABLE t SET TABLESPACE x",
+		"ALTER TABLE t SET LOGGED", "ALTER TABLE t SET (fillfactor = 70)", "ALTER TABLE t RESET (fillfactor)",
+		"ALTER TABLE t INHERIT u", "ALTER TABLE t NO INHERIT u", "ALTER TABLE t OF ty", "ALTER TABLE t NOT OF",
+		"ALTER TABLE t OWNER TO r", "ALTER TABLE t REPLICA IDENTITY FULL", "ALTER TABLE t RENAME TO u",
+		"ALTER TABLE t RENAME COLUMN a TO b", "ALTER TABLE t SET SCHEMA s",
+		"ALTER TABLE t ATTACH PARTITION p FOR VALUES IN (1)", "ALTER TABLE t DETACH PARTITION p CONCURRENTLY",
+	}},
+	{"ALTER INDEX, VIEW, MATERIALIZED VIEW, SEQUENCE, SCHEMA, DATABASE (name and owner)", engine.EffectStructure, []string{
+		"ALTER INDEX i RENAME TO j", "ALTER INDEX i SET TABLESPACE x", "ALTER INDEX i ALTER COLUMN 1 SET STATISTICS 100",
+		"ALTER INDEX i ATTACH PARTITION j", "ALTER VIEW v ALTER COLUMN c SET DEFAULT 1", "ALTER VIEW v OWNER TO r",
+		"ALTER VIEW v SET (security_barrier = true)", "ALTER MATERIALIZED VIEW m RENAME TO n", "ALTER MATERIALIZED VIEW m CLUSTER ON i",
+		"ALTER SEQUENCE s RESTART WITH 1", "ALTER SEQUENCE s INCREMENT BY 2 MAXVALUE 100", "ALTER SEQUENCE s OWNED BY t.id",
+		"ALTER SEQUENCE s SET LOGGED", "ALTER SCHEMA s RENAME TO s2", "ALTER SCHEMA s OWNER TO r",
+		"ALTER DATABASE d RENAME TO e", "ALTER DATABASE d OWNER TO r",
+	}},
+	{"ALTER TYPE, DOMAIN, FUNCTION, PROCEDURE, ROUTINE, AGGREGATE, TRIGGER, RULE, POLICY, STATISTICS, COLLATION, OPERATOR, TEXT SEARCH", engine.EffectStructure, []string{
+		"ALTER TYPE e ADD VALUE 'c' BEFORE 'b'", "ALTER TYPE e RENAME VALUE 'a' TO 'z'", "ALTER TYPE c ADD ATTRIBUTE x int",
+		"ALTER TYPE c OWNER TO r", "ALTER TYPE c SET SCHEMA s", "ALTER DOMAIN d SET DEFAULT 1", "ALTER DOMAIN d ADD CONSTRAINT k CHECK (VALUE > 1)",
+		"ALTER DOMAIN d VALIDATE CONSTRAINT k", "ALTER FUNCTION f(int) IMMUTABLE", "ALTER FUNCTION f SET search_path = s",
+		"ALTER FUNCTION f(int, text) RENAME TO g", "ALTER PROCEDURE p() SECURITY DEFINER", "ALTER ROUTINE r() OWNER TO x",
+		"ALTER AGGREGATE a(int) RENAME TO b", "ALTER TRIGGER g ON t RENAME TO h", "ALTER RULE r ON t RENAME TO q",
+		"ALTER POLICY p ON t USING (true)", "ALTER STATISTICS s SET STATISTICS 100", "ALTER COLLATION c REFRESH VERSION",
+		"ALTER OPERATOR === (int, int) OWNER TO r", "ALTER TEXT SEARCH DICTIONARY d (StopWords = english)",
+	}},
+	{"COMMENT ON an object", engine.EffectStructure, []string{
+		"COMMENT ON TABLE t IS 'x'", "COMMENT ON COLUMN t.c IS NULL", "COMMENT ON FUNCTION f(int) IS 'x'", "COMMENT ON ROLE r IS 'x'",
+		"COMMENT ON MATERIALIZED VIEW m IS 'x'",
+	}},
+	{"GRANT and REVOKE of rights on objects", engine.EffectStructure, []string{
+		"GRANT SELECT ON t TO r", "GRANT SELECT (a, b), UPDATE (a) ON TABLE t TO r WITH GRANT OPTION",
+		"GRANT ALL ON ALL TABLES IN SCHEMA s TO r", "GRANT USAGE ON SCHEMA s TO PUBLIC", "GRANT EXECUTE ON FUNCTION f(int) TO r",
+		"GRANT CONNECT ON DATABASE d TO r", "REVOKE INSERT ON t FROM r CASCADE", "REVOKE GRANT OPTION FOR SELECT ON t FROM r",
+	}},
+	{"REFRESH MATERIALIZED VIEW, REINDEX, CLUSTER, VACUUM, ANALYZE", engine.EffectStructure, []string{
+		"REFRESH MATERIALIZED VIEW m", "REFRESH MATERIALIZED VIEW CONCURRENTLY m WITH DATA", "REINDEX TABLE t",
+		"CLUSTER t USING i", "VACUUM (ANALYZE) t", "VACUUM FULL t", "ANALYZE t", "ANALYSE",
+	}},
+	{"transaction control", engine.EffectTransaction, []string{
+		"BEGIN", "BEGIN ISOLATION LEVEL SERIALIZABLE", "START TRANSACTION READ ONLY", "COMMIT", "COMMIT AND CHAIN",
+		"END", "ROLLBACK", "ABORT", "SAVEPOINT a", "RELEASE SAVEPOINT a", "RELEASE a", "ROLLBACK TO SAVEPOINT a",
+	}},
+	{"settings of the session", engine.EffectSession, []string{
+		"SET search_path TO x", "SET LOCAL work_mem = '8MB'", "SET SESSION statement_timeout = 0", "SET TIME ZONE 'UTC'",
+		"SET ROLE r", "SET CONSTRAINTS ALL DEFERRED", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+		"SET standard_conforming_strings = off", "RESET work_mem", "RESET ALL", "LISTEN c", "UNLISTEN *",
+		"DEALLOCATE ALL", "DISCARD PLANS", "DISCARD SEQUENCES",
+	}},
+	{"built-in functions that act, by what they do", engine.EffectWrite, []string{
+		"SELECT nextval('s')", "SELECT setval('s', 1)", "SELECT lo_create(0)", "SELECT pg_notify('c', 'x')",
+	}},
+	{"built-in functions that change the session or lock", engine.EffectSession, []string{
+		"SELECT set_config('work_mem', '8MB', false)", "SELECT pg_advisory_lock(1)", "SELECT setseed(0.5)",
+	}},
+}
+
+// asking are the forms that open the confirmation window, with their class.
+var asking = []form{
+	{"C1: a table or view made from a query that changes data", engine.EffectUnknown, []string{
+		"CREATE TABLE x AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+		"CREATE TEMP TABLE x AS WITH d AS (DELETE FROM t RETURNING *) SELECT 1",
+		"CREATE TABLE x AS WITH d AS (UPDATE t SET a = 0 RETURNING *) SELECT * FROM d",
+		"CREATE TABLE x AS WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d",
+		"CREATE TABLE x AS WITH d AS (MERGE INTO t USING u ON true WHEN MATCHED THEN DELETE RETURNING *) SELECT 1",
+		"CREATE UNLOGGED TABLE IF NOT EXISTS x (a) AS (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)",
+		"CREATE MATERIALIZED VIEW m AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+		"WITH d AS (DELETE FROM t RETURNING *) SELECT * INTO x FROM d",
+	}},
+	{"L5: a table made from a prepared statement", engine.EffectUnknown, []string{
+		"CREATE TABLE x AS EXECUTE p", "CREATE TEMP TABLE x AS EXECUTE p (1)", "CREATE TABLE x AS something",
+	}},
+	{"a query that changes data, or runs what it explains", engine.EffectUnknown, []string{
+		"WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "WITH x AS (SELECT 1) DELETE FROM t WHERE id = 1",
+		"WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x", "EXPLAIN ANALYZE SELECT 1", "EXPLAIN (ANALYZE, BUFFERS) SELECT 1",
+		"EXPLAIN (ANALYSE false) SELECT 1", "EXPLAIN DELETE FROM t WHERE id = 1", "EXPLAIN EXECUTE p",
+		"SELECT 1 AS delete", "INSERT INTO t (call) VALUES (1)", "UPDATE t SET a = 1 WHERE execute = 1",
+	}},
+	{"H1: built-in functions that run a query given as text, or act on the server", engine.EffectUnknown, []string{
+		"SELECT ts_rewrite('a'::tsquery, 'SELECT CASE WHEN lo_unlink(424242001) = 1 THEN ''a''::tsquery END, ''b''::tsquery')",
+		"SELECT ts_rewrite('a'::tsquery, 'SELECT setval(''s'', 1)')", "SELECT * FROM ts_stat('SELECT v FROM t')",
+		"SELECT query_to_xml('DELETE FROM t RETURNING 1', true, false, '')", "SELECT cron.schedule('* * * * *', 'DELETE FROM t')",
+		"SELECT lo_unlink(1)", "SELECT pg_terminate_backend(1)", "SELECT dblink_exec('db', 'DELETE FROM t')",
+		"SELECT pg_stop_making_pinned_objects()",
+	}},
+	{"H5: MERGE that acts on the rows its condition does not match", engine.EffectDestructive, []string{
+		"MERGE INTO t USING (SELECT 1 AS id WHERE false) s ON t.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE",
+		"MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN UPDATE SET a = 1 WHEN NOT MATCHED BY SOURCE THEN UPDATE SET a = 0",
+	}},
+	{"a MERGE whose source changes data", engine.EffectUnknown, []string{
+		"MERGE INTO t USING (WITH d AS (DELETE FROM u RETURNING *) SELECT * FROM d) s ON t.id = s.id WHEN MATCHED THEN DO NOTHING",
+		"MERGE INTO t USING u",
+	}},
+	{"M1 and the other ALTER TABLE actions that rewrite or remove", engine.EffectDestructive, []string{
+		"ALTER TABLE t ALTER COLUMN g SET EXPRESSION AS (0)", "ALTER TABLE t ALTER g SET EXPRESSION AS (a + 1)",
+		"ALTER TABLE t ALTER COLUMN a TYPE int USING 0", "ALTER TABLE t ALTER COLUMN c SET DATA TYPE int",
+		"ALTER TABLE t ADD c int, ALTER COLUMN d TYPE text", "ALTER TABLE t DROP COLUMN c", "ALTER TABLE t DROP CONSTRAINT k",
+		"ALTER TABLE t ALTER COLUMN c DROP DEFAULT", "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
+		"ALTER TABLE t ALTER COLUMN c DROP EXPRESSION", "ALTER TABLE t ALTER COLUMN c DROP IDENTITY",
+		"ALTER TYPE c DROP ATTRIBUTE x CASCADE", "ALTER TYPE c ALTER ATTRIBUTE x SET DATA TYPE text CASCADE",
+		"ALTER DOMAIN d DROP CONSTRAINT k", "ALTER OPERATOR FAMILY f USING btree DROP OPERATOR 1 (int, int)",
+	}},
+	{"ALTER forms that put data at risk or reach beyond the table", engine.EffectUnknown, []string{
+		"ALTER TABLE t SET UNLOGGED", "ALTER SEQUENCE s SET UNLOGGED", "ALTER TABLE ALL IN TABLESPACE a SET TABLESPACE b",
+		"ALTER TABLE t OPTIONS (ADD x 'y')", "ALTER TABLE t ALTER COLUMN c OPTIONS (x 'y')", "ALTER TABLE t FROBNICATE",
+		"ALTER TABLE t ADD c int, FROBNICATE",
+	}},
+	{"L4: accounts, other servers, the server's settings and files", engine.EffectUnknown, []string{
+		"ALTER ROLE r PASSWORD 'x'", "ALTER ROLE r NOLOGIN", "ALTER USER u WITH PASSWORD 'x'", "ALTER ROLE r SET work_mem = '1MB'",
+		"ALTER ROLE r RENAME TO q", "ALTER GROUP g ADD USER u", "CREATE ROLE r LOGIN PASSWORD 'x'", "CREATE USER u",
+		"CREATE SUBSCRIPTION s CONNECTION 'host=elsewhere' PUBLICATION p", "ALTER SUBSCRIPTION s ENABLE",
+		"CREATE SERVER s FOREIGN DATA WRAPPER w", "CREATE USER MAPPING FOR r SERVER s", "CREATE FOREIGN TABLE f (a int) SERVER s",
+		"IMPORT FOREIGN SCHEMA s FROM SERVER v INTO l", "CREATE PUBLICATION p FOR ALL TABLES", "CREATE TABLESPACE x LOCATION '/tmp'",
+		"CREATE EXTENSION dblink", "ALTER SYSTEM SET work_mem = '1MB'", "ALTER DATABASE d SET standard_conforming_strings = off",
+		"ALTER DATABASE d ALLOW_CONNECTIONS false", "ALTER DATABASE d CONNECTION LIMIT 0", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO r",
+		"GRANT r TO u", "GRANT r TO u WITH ADMIN OPTION", "REVOKE r FROM u", "GRANT SET ON PARAMETER work_mem TO r",
+		"GRANT ALTER SYSTEM ON PARAMETER work_mem TO r", "CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION f()",
+		"REASSIGN OWNED BY r TO q",
+	}},
+	{"statements that run other statements, files or locks", engine.EffectUnknown, []string{
+		"DO $$ BEGIN DELETE FROM t; END $$", "CALL p()", "EXECUTE p", "PREPARE p AS SELECT 1", "COPY t FROM '/tmp/x'",
+		"COPY (SELECT 1) TO '/tmp/x'", "LOCK TABLE t", "NOTIFY c", "DECLARE c CURSOR FOR SELECT 1", "FETCH c", "CLOSE c",
+		"CHECKPOINT", "LOAD 'x'", "SECURITY LABEL ON TABLE t IS 'x'", "COMMIT PREPARED 'x'", "ROLLBACK PREPARED 'x'",
+		"PREPARE TRANSACTION 'x'", "DISCARD ALL", "DISCARD TEMP", "START x",
+	}},
+	{"words this file does not know where they decide", engine.EffectUnknown, []string{
+		"CREATE WIDGET w", "COMMENT ON WIDGET w IS 'x'", "COMMENT ON TABLE t", "GRANT SELECT ON 'x' TO r", "REFRESH x",
+		"ALTER WIDGET w", "SHOW", "SET", "(SELECT 1)",
+	}},
+	{"removal at large", engine.EffectDestructive, []string{
+		"DROP TABLE t", "TRUNCATE t", "UPDATE t SET a = 1", "DELETE FROM t", "DELETE FROM t RETURNING 1 AS where",
+		"REFRESH MATERIALIZED VIEW m WITH NO DATA",
+	}},
+}
+
+func TestRecognisedForms(t *testing.T) {
+	for _, f := range recognised {
+		if f.class == engine.EffectUnknown || f.class == engine.EffectDestructive {
+			t.Fatalf("%s: a recognised form must not ask", f.form)
+		}
+		for _, text := range f.examples {
+			if got := effectOf(t, text); got != f.class {
+				t.Errorf("%s: %q is %s, want %s", f.form, text, effectNames[got], effectNames[f.class])
+			}
+		}
+	}
+}
+
+func TestFormsThatAsk(t *testing.T) {
+	for _, f := range asking {
+		if f.class != engine.EffectUnknown && f.class != engine.EffectDestructive {
+			t.Fatalf("%s: a form that asks must be unknown or destructive", f.form)
+		}
+		for _, text := range f.examples {
+			if got := effectOf(t, text); got != f.class {
+				t.Errorf("%s: %q is %s, want %s", f.form, text, effectNames[got], effectNames[f.class])
+			}
+		}
+	}
+}
+
+// effectOf splits a text that holds one statement, under the default reading.
+func effectOf(t *testing.T, text string) engine.Effect {
+	t.Helper()
+	st := split(text, reading{})
+	if len(st) != 1 {
+		return engine.EffectUnknown
+	}
+	return st[0].Effect
+}

@@ -60,7 +60,7 @@ func TestTheReviewersInputsAsk(t *testing.T) {
 		"XA START 'x'":    engine.EffectTransaction,
 		"XA END 'x'":      engine.EffectTransaction,
 		"CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP DO DELETE FROM t": engine.EffectUnknown,
-		"PREPARE s FROM 'DROP TABLE t'":                                    engine.EffectSession,
+		"PREPARE s FROM 'DROP TABLE t'":                                    engine.EffectUnknown,
 		// Functions that act, and what runs only for what it does.
 		"SELECT NEXTVAL(s)":                   engine.EffectWrite,
 		"SELECT SETVAL(s, 1)":                 engine.EffectWrite,
@@ -78,8 +78,8 @@ func TestTheReviewersInputsAsk(t *testing.T) {
 		"SELECT GET_LOCK('a', 1), NEXTVAL(s)": engine.EffectWrite,
 		"DO SLEEP(1)":                         engine.EffectUnknown,
 		"INSERT INTO t VALUES (NEXTVAL(s))":   engine.EffectWrite,
-		// SET STATEMENT reads the statement after FOR.
-		"SET STATEMENT a=1 FOR SET STATEMENT b=2 FOR DELETE FROM t": engine.EffectDestructive,
+		// SET STATEMENT reads the statement after FOR, and asks when it changes data.
+		"SET STATEMENT a=1 FOR SET STATEMENT b=2 FOR DELETE FROM t": engine.EffectUnknown,
 		"SET STATEMENT a=(SELECT 1 FOR UPDATE) FOR SELECT 1":        engine.EffectRead,
 		"SET STATEMENT a=1": engine.EffectUnknown,
 	}
@@ -212,7 +212,10 @@ func TestSplitCostsItsLength(t *testing.T) {
 	nested := strings.Repeat("SET STATEMENT a=1 FOR ", size/22) + "SELECT 1"
 	block := "BEGIN NOT ATOMIC " + strings.Repeat("SELECT 1; ", size/10) + "END"
 	ifs := "BEGIN NOT ATOMIC " + strings.Repeat("IF (1) THEN SELECT IF(1, 2, 3); END IF; ", size/40) + "END"
-	for name, script := range map[string]string{"nested SET STATEMENT": nested, "a block of many statements": block, "IF in a block": ifs} {
+	// The second review's M2: markers before a block of many semicolons.
+	markers := strings.Repeat("/*!*/", 75000) + "BEGIN NOT ATOMIC " + strings.Repeat(";", 600000) + " END"
+	for name, script := range map[string]string{"nested SET STATEMENT": nested, "a block of many statements": block,
+		"IF in a block": ifs, "markers before a block": markers} {
 		start := time.Now()
 		st := split(script, plainMode)
 		took := time.Since(start)

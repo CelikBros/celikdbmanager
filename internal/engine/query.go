@@ -109,13 +109,18 @@ type Console interface {
 	// Run executes one statement. The outcome must be closed before the next
 	// Run.
 	//
-	// Before it sends anything, Run reads the statement's text again under
-	// the connection's settings as they stand at that moment (a statement
-	// before it in the same script may have changed how text is read) and
-	// refuses, with CodeStatement and nothing run, a text that does not read
-	// as one statement spanning the whole Text, or whose class is no longer
-	// the Effect stated. A Statement whose Effect is not the class of its
-	// Text is refused the same way, wherever it came from.
+	// Before it sends the statement, Run reads its text again under the
+	// connection's settings as the server reports them after a round trip
+	// made by Run itself (a statement before it in the same script, or a
+	// change of the server's configuration, may have changed how text is
+	// read) and refuses, with CodeStatement and nothing run, a text that does
+	// not read as one statement spanning the whole Text, or whose class is no
+	// longer the Effect stated. A Statement whose Effect is not the class of
+	// its Text is refused the same way, wherever it came from. What the
+	// driver cannot see is a change made on the server between that round
+	// trip and the moment the server reads the statement; each driver holds
+	// the settings that change the reading where such a change does not
+	// reach them, and says in its code what is left.
 	Run(ctx context.Context, stmt Statement, limits Limits) (Outcome, error)
 
 	// InTransaction reports whether the person has a transaction open. The
@@ -142,7 +147,12 @@ type Statement struct {
 
 // Effect classes a statement by what it does. A driver that cannot tell answers
 // EffectUnknown, and the core then asks as it does for a destructive one: the
-// check may only err towards asking.
+// check may only err towards asking. A class that does not ask (read, write,
+// structure, transaction, session) is given only to a form of statement the
+// driver recognises as that class from the engine's reference; every other
+// form is EffectUnknown. A statement that runs a query or another statement of
+// its own now (a table made from a query, EXPLAIN that runs, a statement
+// wrapped in another) is EffectUnknown when that part changes data.
 type Effect int
 
 const (
@@ -157,7 +167,12 @@ const (
 	// condition the person wrote: an INSERT, an UPDATE or DELETE with a WHERE
 	// clause of its own, and a MERGE, whose rows are chosen by its ON
 	// condition. The condition is not judged: one that matches every row is
-	// still the person's condition.
+	// still the person's condition. An INSERT that updates the rows whose
+	// keys clash (an upsert), and a REPLACE, which removes them, are writes
+	// too, also when the rows given are every row of the table: the rows
+	// changed are chosen by the keys of the rows the person gives, which is
+	// a choice the person wrote. A MERGE that acts on the rows its condition
+	// does not match (NOT MATCHED BY SOURCE) is destructive.
 	EffectWrite
 	// EffectStructure creates or changes objects without removing data.
 	EffectStructure
@@ -166,12 +181,21 @@ const (
 	EffectDestructive
 	// EffectTransaction opens, commits or rolls back a transaction.
 	EffectTransaction
-	// EffectSession changes only this connection's own settings.
+	// EffectSession changes this connection's own settings and state: its
+	// settings, its variables, its prepared statements, its locks. A lock
+	// the session takes (an advisory lock, a named lock) blocks other
+	// sessions that want the same lock until it is released or the
+	// connection ends.
 	EffectSession
 )
 
 // Outcome is what one statement produced. Most statements produce one result; a
-// call to a stored routine may produce several.
+// call to a stored routine may produce several. The engine's notices and
+// warnings that arrive after a result was handed out (while its rows are read,
+// or before the statement's error) come as a result of their own, after it and
+// before io.EOF or the error: Rows nil, Affected -1, only Messages. A driver
+// keeps at most the first 100 messages of a statement, together at most 64 KiB,
+// and says in one last message how many it left out.
 type Outcome interface {
 	// Next returns the statement's next result, or io.EOF after the last.
 	Next(ctx context.Context) (Result, error)
@@ -185,7 +209,8 @@ type Result struct {
 	// Affected is the number of rows changed, or -1 when the engine does
 	// not say.
 	Affected int64
-	// Messages are the engine's own notices and warnings for this result.
+	// Messages are the engine's own notices and warnings for this result,
+	// each with its detail and hint where the engine gives them.
 	Messages []string
 }
 

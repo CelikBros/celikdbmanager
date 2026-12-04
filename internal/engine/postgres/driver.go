@@ -186,6 +186,8 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	// quietly becomes an unprotected one.
 	cfg.Fallbacks = nil
 	cfg.ConnectTimeout = 10 * time.Second
+	// Nothing is taken from the process's environment: the map is replaced
+	// whole. A console adds client_encoding (Console).
 	cfg.RuntimeParams = map[string]string{"application_name": application}
 	cfg.ValidateConnect = nil
 	cfg.AfterConnect = nil

@@ -333,8 +333,15 @@ func (r *tableRows) Next(context.Context) bool {
 		if r.renders[i] == renderBinary {
 			v.Binary = true
 		} else if texts[i].Valid {
-			v.Text = cut(texts[i].String, r.maxCell)
-			v.Truncated = int64(len(v.Text)) < v.Size
+			// LEFT cuts by characters of the connection's character set;
+			// a value whose bytes are not UTF-8 goes as binary.
+			text, ok := utf8Text(texts[i].String, int64(len(texts[i].String)) < v.Size)
+			if ok {
+				v.Text = cut(text, r.maxCell)
+				v.Truncated = int64(len(v.Text)) < v.Size
+			} else {
+				v.Binary = true
+			}
 		}
 		r.current[i] = v
 	}
@@ -362,6 +369,27 @@ func cut(text string, limit int) string {
 		limit--
 	}
 	return text[:limit]
+}
+
+// utf8Text returns a value's bytes as text, and false when they are not UTF-8.
+// Such a value is delivered as binary with its size: the caller sees that it
+// is not text as it stands, instead of text changed on the way (the contract's
+// Value; decided on 4 December 2026). cut says that the server cut the value
+// to a number of characters: in a database whose characters are single bytes
+// (PostgreSQL's SQL_ASCII) the cut may split a UTF-8 sequence at the end, and
+// that incomplete last character is dropped before the bytes are looked at.
+func utf8Text(s string, cut bool) (string, bool) {
+	if cut {
+		for i := len(s) - 1; i >= 0 && i >= len(s)-utf8.UTFMax; i-- {
+			if utf8.RuneStart(s[i]) {
+				if !utf8.FullRuneInString(s[i:]) {
+					s = s[:i]
+				}
+				break
+			}
+		}
+	}
+	return s, utf8.ValidString(s)
 }
 
 // withLimit gives the work its time limit.

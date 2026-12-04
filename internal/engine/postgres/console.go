@@ -30,7 +30,7 @@ type console struct {
 	run sync.Mutex
 
 	mu      sync.Mutex
-	notices []string
+	notices messages
 	closed  bool
 	// known is how the connection reads a text and whether a transaction is
 	// open, as last seen. The connection's own record of the server's
@@ -53,10 +53,25 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if err != nil {
 		return nil, err
 	}
+	// A console sends and reads UTF-8. A setting sent at start-up outranks a
+	// default of the database, of the role and of the configuration file,
+	// and is the value RESET returns to ("Setting Parameters", "RESET"; the
+	// order of sources in src/backend/utils/misc/guc.c, PGC_S_CLIENT above
+	// PGC_S_DATABASE_USER), so neither those defaults nor a reload make a
+	// console read the person's text in another encoding (checked on the
+	// lab's 17.12, TestTheClientEncodingIsAlwaysUTF8, and on a private
+	// cluster, TestAReloadDoesNotChangeTheReading). From a SQL_ASCII database
+	// the server then refuses to send a value that is not UTF-8 ("invalid byte
+	// sequence", 22021) instead of sending its bytes. The session's own
+	// connections (Read) keep the database's default, which for SQL_ASCII
+	// sends the bytes unconverted: there a value cut by the server may end
+	// inside a character, and a value that is not UTF-8 comes as binary
+	// (utf8Text).
+	cfg.RuntimeParams["client_encoding"] = "UTF8"
 	c := &console{s: s}
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
 		c.mu.Lock()
-		c.notices = append(c.notices, n.Severity+": "+n.Message)
+		c.notices.add(noticeText(n))
 		c.mu.Unlock()
 	}
 	conn, err := pgconn.ConnectConfig(ctx, &cfg.Config)
@@ -64,15 +79,34 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 		return nil, s.wrap(ctx, err)
 	}
 	c.conn = conn
+	fail := func(err error) (engine.Console, error) {
+		_ = conn.Close(context.Background())
+		return nil, s.wrap(ctx, err)
+	}
 	if len(scope) == 2 {
 		// The schema becomes the place unqualified names are looked up in:
 		// "Schemas", section "The Schema Search Path".
 		res := conn.ExecParams(ctx, `SELECT set_config('search_path', $1, false)`,
 			[][]byte{[]byte(quote(scope[1]))}, nil, nil, nil).Read()
 		if res.Err != nil {
-			_ = conn.Close(context.Background())
-			return nil, s.wrap(ctx, res.Err)
+			return fail(res.Err)
 		}
+	}
+	// standard_conforming_strings is held at its present value as a setting
+	// of this session. A value set in the session outranks the configuration
+	// file ("Setting Parameters": a value set with SET or set_config holds
+	// for the session; the configuration file is read again on a reload),
+	// so an administrator who changes the setting in the file and reloads
+	// does not change how this console's text is read (checked on a
+	// private cluster in the lab, TestAReloadDoesNotChangeTheReading).
+	// RESET, RESET ALL and DISCARD ALL give the setting back to the file's
+	// value; the server reports the new value, Run reads the next statement
+	// by it, and from then on a reload reaches the session again, within the
+	// window Run describes.
+	res := conn.ExecParams(ctx, `SELECT set_config('standard_conforming_strings', current_setting('standard_conforming_strings'), false)`,
+		nil, nil, nil, nil).Read()
+	if res.Err != nil {
+		return fail(res.Err)
 	}
 	c.note()
 
@@ -127,12 +161,74 @@ func (c *console) InTransaction() bool {
 	return c.known.tx != 'I'
 }
 
+// takeNotices returns the notices that arrived since the last were taken.
 func (c *console) takeNotices() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	n := c.notices
-	c.notices = nil
-	return n
+	return c.notices.take()
+}
+
+// lastNotices returns the notices that arrived since the last were taken, with
+// one last message that says how many of the statement's were left out, and
+// starts the count again for the next statement.
+func (c *console) lastNotices() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := c.notices.take()
+	if c.notices.left > 0 {
+		out = append(out, fmt.Sprintf("%d more messages of the engine were left out", c.notices.left))
+	}
+	c.notices = messages{}
+	return out
+}
+
+// noticeText writes a notice with its detail and hint, each on a line of its
+// own, as the engine's own client shows them ("Message Fields": S, M, D, H).
+func noticeText(n *pgconn.Notice) string {
+	text := n.Severity + ": " + n.Message
+	if n.Detail != "" {
+		text += "\nDETAIL: " + n.Detail
+	}
+	if n.Hint != "" {
+		text += "\nHINT: " + n.Hint
+	}
+	return text
+}
+
+// Bounds on the engine's messages kept for one statement: a statement may raise
+// a notice for every row it touches.
+const (
+	maxMessages     = 100
+	maxMessageBytes = 64 << 10
+)
+
+// messages are the engine's messages for one statement: the first maxMessages,
+// together at most maxMessageBytes long, a message that would pass that length
+// cut to what is left, and a count of those left out. The bounds hold for the
+// whole statement, also when its messages are taken in parts.
+type messages struct {
+	kept  []string
+	count int
+	bytes int
+	left  int
+}
+
+func (m *messages) add(text string) {
+	if m.count >= maxMessages || m.bytes >= maxMessageBytes {
+		m.left++
+		return
+	}
+	text = cut(text, maxMessageBytes-m.bytes)
+	m.kept = append(m.kept, text)
+	m.count++
+	m.bytes += len(text)
+}
+
+// take returns the messages kept since the last were taken.
+func (m *messages) take() []string {
+	out := m.kept
+	m.kept = nil
+	return out
 }
 
 func rejected(format string, args ...any) error {
@@ -157,13 +253,15 @@ func check(stmt engine.Statement, r reading) error {
 	if len(sts) != 1 || sts[0].Offset != 0 || sts[0].Text != stmt.Text {
 		return rejected("nothing was run: under the connection's present settings the text does not read as " +
 			"exactly one statement. If a setting that changes how SQL text is read (standard_conforming_strings, " +
-			"client_encoding) was changed after the script was checked, run the rest of the script again")
+			"client_encoding) was changed after the script was checked, by a statement or by a reload of the " +
+			"server's configuration, run the rest of the script again")
 	}
 	st := sts[0]
 	if st.Effect != stmt.Effect {
 		return rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
 			"not as %s as it was checked. A setting that changes how SQL text is read (standard_conforming_strings, "+
-			"client_encoding) was changed after the script was checked; run the rest of the script again",
+			"client_encoding) was changed after the script was checked, by a statement or by a reload of the "+
+			"server's configuration; run the rest of the script again",
 			effectNames[st.Effect], effectNames[stmt.Effect])
 	}
 	if strings.IndexByte(stmt.Text, 0) >= 0 {
@@ -196,30 +294,62 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 		c.run.Unlock()
 		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
 	}
-	k := c.note()
-	if err := check(stmt, k.reading); err != nil {
+	parent := ctx
+	ctx, cancel := withLimit(ctx, limits)
+	fail := func(err error) (engine.Outcome, error) {
+		cancel()
+		c.note()
 		c.run.Unlock()
 		return nil, err
 	}
-	idle := k.tx == 'I'
-	parent := ctx
-	ctx, cancel := withLimit(ctx, limits)
 
-	// The engine's own time limit stands behind the tool's, a little later,
-	// for the case that the tool cannot ask the server to stop. It is set
-	// only outside a transaction: inside one the setting would be undone by
-	// a rollback and refused after an error.
+	// First a round trip to the server, and only then the settings are noted
+	// and the text read again. A backend applies a reload of the
+	// configuration file only when the next message arrives, before it reads
+	// that message ("Server Signaling Functions", pg_reload_conf; the main
+	// loop of src/backend/tcop/postgres.c), and reports a changed
+	// standard_conforming_strings or client_encoding before its next
+	// ReadyForQuery ("Asynchronous Operations", ParameterStatus). Without the
+	// round trip, the driver's record of the settings could predate a reload
+	// that the statement itself would be read under (the second review's H2
+	// changed every row that way, on a private cluster in the lab).
+	//
+	// The round trip is the engine's own time limit outside a transaction
+	// (it stands behind the tool's, a little later, for the case that the
+	// tool cannot ask the server to stop; inside a transaction the setting
+	// would be undone by a rollback and refused after an error), and
+	// otherwise a query that holds only a comment, as the library's Ping
+	// sends it: the server answers it with EmptyQueryResponse without
+	// looking at the transaction, so it is taken in a failed transaction too
+	// and changes nothing there (TestTheRoundTripChangesNoTransaction).
+	//
+	// What remains is the time between the round trip's answer and the
+	// moment the server reads the statement: a reload signalled then is
+	// applied before the statement is read, and the check has not seen it.
+	// It is accepted because the two settings that change the reading are
+	// held above the configuration file: client_encoding is sent at
+	// start-up (fill) and standard_conforming_strings is set for the session
+	// when the console opens (Console), so a reload changes neither, unless
+	// the person has given one back to the file with RESET, RESET ALL or
+	// DISCARD ALL and an administrator changes it in the file and reloads in
+	// that same moment.
+	idle := c.conn.TxStatus() == 'I'
+	var err error
 	if idle && limits.Timeout > 0 {
 		ms := (limits.Timeout + 2*time.Second).Milliseconds()
-		if _, err := c.conn.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", ms)).ReadAll(); err != nil {
-			err = c.s.wrap(ctx, err)
-			cancel()
-			c.note()
-			c.run.Unlock()
-			return nil, err
-		}
+		_, err = c.conn.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", ms)).ReadAll()
+	} else {
+		err = c.conn.Ping(ctx)
 	}
-	c.takeNotices()
+	if err != nil {
+		return fail(c.s.wrap(ctx, err))
+	}
+	k := c.note()
+	if err := check(stmt, k.reading); err != nil {
+		return fail(err)
+	}
+	idle = k.tx == 'I'
+	c.lastNotices()
 
 	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now()}
 	// Only a statement that reads, outside a transaction, is stopped at the
@@ -275,6 +405,12 @@ type outcome struct {
 	stopAtLimit bool
 	stopped     bool // the driver itself stopped the statement at the row limit
 	done        bool
+	// late are the notices that arrived after the statement's result was
+	// handed out (while its rows were read, or before its error), and err
+	// the statement's error: both are handed out by Next after the result,
+	// the notices first.
+	late []string
+	err  error
 }
 
 // fail maps the end of a statement to the contract's error.
@@ -306,6 +442,18 @@ func (o *outcome) fail(err error) error {
 
 func (o *outcome) Next(context.Context) (engine.Result, error) {
 	if o.done {
+		// Notices that came after the result was handed out come as a result
+		// of their own, which carries nothing else; then the statement's
+		// error, if it ended with one.
+		if len(o.late) > 0 {
+			late := o.late
+			o.late = nil
+			return engine.Result{Affected: -1, Messages: late}, nil
+		}
+		if err := o.err; err != nil {
+			o.err = nil
+			return engine.Result{}, err
+		}
 		return engine.Result{}, io.EOF
 	}
 	if o.rows != nil {
@@ -316,11 +464,8 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 	}
 	// A statement sent with the extended protocol has exactly one result.
 	if o.served {
-		err := o.finish()
-		if err != nil {
-			return engine.Result{}, err
-		}
-		return engine.Result{}, io.EOF
+		o.err = o.finish()
+		return o.Next(context.Background())
 	}
 	o.served = true
 	reader := o.reader
@@ -328,9 +473,12 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 	if len(fields) == 0 {
 		tag, err := reader.Close()
 		if err != nil {
-			return engine.Result{}, o.fail(err)
+			// The notices raised before the error come first.
+			o.err = o.finish()
+			return o.Next(context.Background())
 		}
-		return engine.Result{Affected: affected(tag), Messages: o.c.takeNotices()}, nil
+		// The statement has ended: every notice of it is in.
+		return engine.Result{Affected: affected(tag), Messages: o.c.lastNotices()}, nil
 	}
 
 	types := pgtype.NewMap()
@@ -386,6 +534,7 @@ func (o *outcome) finish() error {
 	err = o.fail(err)
 	o.cancel()
 	o.c.note()
+	o.late = o.c.lastNotices()
 	o.c.run.Unlock()
 	return err
 }
@@ -427,15 +576,7 @@ func (r *consoleRows) Next(context.Context) bool {
 		return false
 	}
 	if r.count == r.maxRows {
-		r.more = true
-		if r.o.stopAtLimit {
-			// Ask the server to stop: "Canceling Requests in Progress".
-			r.o.stopped = true
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = r.o.c.conn.CancelRequest(ctx)
-			cancel()
-		}
-		r.end()
+		r.cut()
 		return false
 	}
 	r.count++
@@ -454,11 +595,35 @@ func (r *consoleRows) Next(context.Context) bool {
 			}
 			r.current[i] = engine.Value{Binary: true, Size: size}
 		default:
-			text := cut(string(b), r.maxCell)
+			// With client_encoding UTF8 the server sends UTF-8, except from
+			// a SQL_ASCII database, which sends its bytes unconverted
+			// ("Character Set Support", SQL_ASCII).
+			full, ok := utf8Text(string(b), false)
+			if !ok {
+				r.current[i] = engine.Value{Binary: true, Size: int64(len(b))}
+				continue
+			}
+			text := cut(full, r.maxCell)
 			r.current[i] = engine.Value{Text: text, Size: int64(len(b)), Truncated: len(text) < len(b)}
 		}
 	}
 	return true
+}
+
+// cut ends the result where the caller stops taking rows while more are there:
+// at the row limit, or when the rows are closed before it. A statement that may
+// be stopped (a read, outside a transaction) is asked to stop ("Canceling
+// Requests in Progress"), so the rows it has not sent never travel; any other
+// is read to its end, because stopping it would undo what it did.
+func (r *consoleRows) cut() {
+	r.more = true
+	if r.o.stopAtLimit && !r.o.stopped {
+		r.o.stopped = true
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = r.o.c.conn.CancelRequest(ctx)
+		cancel()
+	}
+	r.end()
 }
 
 // end reads the result to its end.
@@ -480,9 +645,9 @@ func (r *consoleRows) end() {
 }
 
 func (r *consoleRows) Close() error {
-	if !r.closed && !r.more {
-		// Rows the caller did not read still have to leave the wire.
-		r.more = r.reader.NextRow()
+	if !r.closed && !r.more && r.err == nil && r.reader.NextRow() {
+		// The caller stops before the end: as at the row limit.
+		r.cut()
 	}
 	r.end()
 	return r.err

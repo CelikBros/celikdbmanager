@@ -100,7 +100,7 @@ func (c *console) Split(script string) ([]engine.Statement, error) {
 	c.mu.Lock()
 	m := c.mode
 	c.mu.Unlock()
-	return split(script, m), nil
+	return splitScript(script, m)
 }
 
 func (c *console) InTransaction() bool {
@@ -146,20 +146,25 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 	if err != nil {
 		return -1, nil, err
 	}
-	var messages []string
+	var kept messages
 	if warnings > 0 {
-		err = c.p.each(ctx, "SHOW WARNINGS", nil, func(rows *sql.Rows) error {
+		// At most maxMessages are asked for. The server itself keeps at most
+		// max_error_count of them (64 by default), while @@warning_count
+		// counts them all ("SHOW WARNINGS", "max_error_count"); those the
+		// server or the bound left out are counted in one last message.
+		err = c.p.each(ctx, fmt.Sprintf("SHOW WARNINGS LIMIT %d", maxMessages), nil, func(rows *sql.Rows) error {
 			var level, message string
 			var code int64
 			if err := rows.Scan(&level, &code, &message); err != nil {
 				return err
 			}
-			messages = append(messages, fmt.Sprintf("%s %d: %s", level, code, message))
+			kept.add(fmt.Sprintf("%s %d: %s", level, code, message))
 			return nil
 		})
 		if err != nil {
 			return -1, nil, err
 		}
+		kept.left += int(warnings) - kept.seen
 		// A statement that reads no table and raises no warning leaves the
 		// list of the statement before it in place (checked on the lab's
 		// 11.8). A query over a derived table empties it, so that the next
@@ -176,7 +181,45 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 		c.inTx = c.account(effect, text, flag == 0)
 	}
 	c.mu.Unlock()
-	return affected, messages, nil
+	return affected, kept.take(), nil
+}
+
+// Bounds on the engine's messages kept for one statement: a statement may raise
+// a warning for every row it touches.
+const (
+	maxMessages     = 100
+	maxMessageBytes = 64 << 10
+)
+
+// messages are the engine's messages for one statement: the first maxMessages,
+// together at most maxMessageBytes long, a message that would pass that length
+// cut to what is left, and a count of those left out.
+type messages struct {
+	kept  []string
+	bytes int
+	seen  int
+	left  int
+}
+
+func (m *messages) add(text string) {
+	m.seen++
+	if len(m.kept) >= maxMessages || m.bytes >= maxMessageBytes {
+		m.left++
+		return
+	}
+	text = cut(text, maxMessageBytes-m.bytes)
+	m.kept = append(m.kept, text)
+	m.bytes += len(text)
+}
+
+// take returns the messages kept, with one last message that says how many
+// were left out.
+func (m *messages) take() []string {
+	out := m.kept
+	if m.left > 0 {
+		out = append(out, fmt.Sprintf("%d more messages of the engine were left out", m.left))
+	}
+	return out
 }
 
 // account is MySQL's transaction state as the console can know it without the
@@ -585,6 +628,13 @@ func (r *consoleRows) Next(context.Context) bool {
 		case r.binary[i]:
 			r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
 		default:
+			// A value arrives in the connection's character_set_results; a
+			// person may set it to binary or latin1, and a value whose bytes
+			// are not UTF-8 goes as binary.
+			if _, ok := utf8Text(full, false); !ok {
+				r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
+				continue
+			}
 			text := cut(full, r.maxCell)
 			r.current[i] = engine.Value{Text: text, Size: int64(len(full)), Truncated: len(text) < len(full)}
 		}

@@ -1,0 +1,886 @@
+package mariadb
+
+import (
+	"strings"
+	"unicode/utf8"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
+
+// This file says what a statement does, from its words.
+//
+// The rule, since the second independent review of 4 December 2026: a class
+// that does not ask (read, write, structure, transaction, session) is given
+// only to a form of statement written down here, from the engine's reference
+// "SQL Statements" (MariaDB 11.8; MySQL's "SQL Statements" where a form is
+// MySQL's), each form under the name of its page. Every other form, and every
+// word this file does not know at a place where it decides, is EffectUnknown,
+// which asks like a destructive statement. Twice a list of the dangerous forms
+// under one first word (CREATE, INSERT) let a form through that nobody had
+// listed; a list of the harmless forms can only fail by asking too often.
+//
+// A statement of a class that does not ask, which runs a statement or a query
+// of its own (CREATE TABLE ... SELECT, EXPLAIN, SET STATEMENT ... FOR, INSERT
+// ... SELECT, a query), is unknown when that part holds a word that opens a
+// statement which changes data (changesData). PREPARE is unknown: the
+// statement it prepares is a string or a variable this file does not read. A
+// definition whose body runs later (a procedure, a function, a trigger, a
+// package, a view) is structure whatever its body says; an event's body may
+// run at once, and an event asks.
+//
+// The two tables of TestRecognisedForms and TestFormsThatAsk (classify_test.go)
+// are the specification of this file.
+
+// classifyText classes a statement read from its text and tokens.
+func classifyText(text string, tokens []token, m mode) engine.Effect {
+	if !utf8.ValidString(text) || strings.IndexByte(text, 0) >= 0 {
+		// The tool sends UTF-8; bytes that are not are read by rules of
+		// the character set this file does not follow.
+		return engine.EffectUnknown
+	}
+	return classify(tokens, m)
+}
+
+// classify says what one statement does, from its words.
+func classify(all []token, m mode) engine.Effect {
+	if m.opaque {
+		return engine.EffectUnknown
+	}
+	tokens := make([]token, 0, len(all))
+	open := false
+	for _, t := range all {
+		if t.versioned || t.open {
+			return engine.EffectUnknown
+		}
+		if t.kind == tokMarker {
+			// An opener inside an open executed comment, which the server
+			// does not count (see sql.go), asks.
+			if t.opener && open {
+				return engine.EffectUnknown
+			}
+			open = t.opener
+			continue
+		}
+		tokens = append(tokens, t)
+	}
+	if open {
+		// The text ends inside an executed comment.
+		return engine.EffectUnknown
+	}
+	semicolons := false
+	for _, t := range tokens {
+		semicolons = semicolons || isOther(t, ";")
+	}
+	if len(tokens) == 0 || tokens[0].kind != tokWord {
+		return engine.EffectUnknown
+	}
+	if tokens[0].word != "CREATE" && semicolons {
+		// More than one statement in one text: a compound statement that
+		// runs at once, or a script cut where the server would not cut it.
+		return engine.EffectUnknown
+	}
+	// SET STATEMENT ... FOR runs the statement after FOR, read as part of
+	// the same text under the connection's own sql_mode (checked on the
+	// lab's MariaDB 11.8). Its class is that statement's, and unknown when
+	// that statement changes data.
+	inner := view(tokens)
+	wrapped := false
+	for len(inner) > 1 && inner.word(0) == "SET" && inner.word(1) == "STATEMENT" {
+		at := inner.top(2, "FOR")
+		if at < 0 || at+1 >= len(inner) {
+			return engine.EffectUnknown
+		}
+		inner = inner[at+1:]
+		wrapped = true
+	}
+	if inner.word(0) == "" || (wrapped && changesData(inner)) {
+		return engine.EffectUnknown
+	}
+	return calls(tokens, words(inner, semicolons, m))
+}
+
+// view is a statement's tokens, with the small questions the classes ask.
+type view []token
+
+// word returns the word at i, or "" where there is none.
+func (v view) word(i int) string {
+	if i >= 0 && i < len(v) && v[i].kind == tokWord {
+		return v[i].word
+	}
+	return ""
+}
+
+// other reports whether the token at i is the character c.
+func (v view) other(i int, c string) bool { return i >= 0 && i < len(v) && isOther(v[i], c) }
+
+// name reports whether the token at i may be a name: a word or a quoted name.
+func (v view) name(i int) bool {
+	return i >= 0 && i < len(v) && (v[i].kind == tokWord || v[i].kind == tokQuoted)
+}
+
+// has reports whether the statement holds one of the words anywhere.
+func (v view) has(words ...string) bool {
+	for _, t := range v {
+		if t.kind != tokWord {
+			continue
+		}
+		for _, w := range words {
+			if t.word == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// top returns the position of the first word w at or after from, outside the
+// parentheses opened from there on, or -1.
+func (v view) top(from int, w string) int {
+	depth := 0
+	for i := max(from, 0); i < len(v); i++ {
+		switch {
+		case isOther(v[i], "("):
+			depth++
+		case isOther(v[i], ")"):
+			if depth > 0 {
+				depth--
+			}
+		case depth == 0 && isWord(v[i], w):
+			return i
+		}
+	}
+	return -1
+}
+
+// segments cuts the tokens from position from on at the commas outside
+// parentheses: the list of actions of an ALTER statement.
+func (v view) segments(from int) []view {
+	var out []view
+	depth, start := 0, from
+	for i := from; i < len(v); i++ {
+		switch {
+		case isOther(v[i], "("):
+			depth++
+		case isOther(v[i], ")"):
+			if depth > 0 {
+				depth--
+			}
+		case depth == 0 && isOther(v[i], ","):
+			out = append(out, v[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, v[start:])
+}
+
+// object passes over [IF EXISTS] name[.name] from position i and returns the
+// position after it, or -1.
+func (v view) object(i int) int {
+	if v.word(i) == "IF" && v.word(i+1) == "EXISTS" {
+		i += 2
+	}
+	if !v.name(i) {
+		return -1
+	}
+	i++
+	if v.other(i, ".") && v.name(i+1) {
+		i += 2
+	}
+	return i
+}
+
+// account passes over an account name from position i (user, 'user'@'host',
+// `user`@host, CURRENT_USER [()], CURRENT_ROLE: "Account Names") and returns
+// the position after it, or -1. The host is one token, or names joined by
+// points with nothing between them (MY_LEX_HOSTNAME in sql_lex.cc).
+func (v view) account(i int) int {
+	if w := v.word(i); w == "CURRENT_USER" || w == "CURRENT_ROLE" {
+		if v.other(i+1, "(") && v.other(i+2, ")") {
+			return i + 3
+		}
+		return i + 1
+	}
+	if i >= len(v) || (v[i].kind != tokWord && v[i].kind != tokString && v[i].kind != tokQuoted) {
+		return -1
+	}
+	i++
+	if !v.other(i, "@") {
+		return i
+	}
+	if v[i].start != v[i-1].end || i+1 >= len(v) || v[i+1].start != v[i].end {
+		return -1
+	}
+	switch v[i+1].kind {
+	case tokWord, tokString, tokQuoted, tokOther:
+	default:
+		return -1
+	}
+	if v[i+1].kind == tokOther && v[i+1].word != "0" {
+		return -1
+	}
+	i += 2
+	for v.other(i, ".") && i+1 < len(v) && v[i].start == v[i-1].end && v[i+1].start == v[i].end &&
+		(v[i+1].kind == tokWord || (v[i+1].kind == tokOther && v[i+1].word == "0")) {
+		i += 2
+	}
+	return i
+}
+
+// head reads what may stand between CREATE or ALTER and the kind of object
+// ("CREATE TABLE", "CREATE VIEW", "CREATE PROCEDURE", "CREATE EVENT", "ALTER
+// TABLE", "ALTER VIEW"): OR REPLACE, TEMPORARY, ONLINE, OFFLINE, IGNORE,
+// UNIQUE, FULLTEXT, SPATIAL, AGGREGATE, ALGORITHM = ..., DEFINER = account,
+// SQL SECURITY .... It returns the position of the kind, or -1 where a clause
+// does not read as one of these. The second review's L1 hid an EVENT behind a
+// DEFINER named function: the account is read as an account here.
+type headOf struct {
+	kind            int
+	replace, ignore bool
+}
+
+func head(v view) headOf {
+	h := headOf{kind: -1}
+	i := 1
+	if v.word(1) == "OR" && v.word(2) == "REPLACE" {
+		h.replace = true
+		i = 3
+	}
+	for {
+		switch v.word(i) {
+		case "TEMPORARY", "ONLINE", "OFFLINE", "UNIQUE", "FULLTEXT", "SPATIAL", "AGGREGATE":
+			i++
+		case "IGNORE":
+			h.ignore = true
+			i++
+		case "ALGORITHM":
+			if !v.other(i+1, "=") || v.word(i+2) == "" {
+				return h
+			}
+			i += 3
+		case "DEFINER":
+			if !v.other(i+1, "=") {
+				return h
+			}
+			if i = v.account(i + 2); i < 0 {
+				return h
+			}
+		case "SQL":
+			if v.word(i+1) != "SECURITY" || v.word(i+2) == "" {
+				return h
+			}
+			i += 3
+		case "":
+			return h
+		default:
+			h.kind = i
+			return h
+		}
+	}
+}
+
+// changing are the words that open a statement which changes data or runs
+// another statement.
+var changing = map[string]bool{
+	"INSERT": true, "UPDATE": true, "DELETE": true, "REPLACE": true, "TRUNCATE": true, "DROP": true,
+	"CALL": true, "EXECUTE": true, "DO": true, "LOAD": true,
+}
+
+// changesData reports whether the tokens hold a word that opens a statement
+// which changes data. Not counted: a word after a point or "@", which is a
+// name (t.delete, @update); INSERT( and REPLACE(, the string functions
+// ("INSERT Function", "REPLACE Function"); UPDATE in FOR UPDATE, ON DUPLICATE
+// KEY UPDATE and ON UPDATE (a column's or a foreign key's clause); DELETE in ON
+// DELETE. A word used as a name otherwise is counted, and the statement asks.
+func changesData(v view) bool {
+	for i, t := range v {
+		if t.kind != tokWord || !changing[t.word] || v.other(i-1, ".") || v.other(i-1, "@") {
+			continue
+		}
+		switch t.word {
+		case "INSERT", "REPLACE":
+			if v.other(i+1, "(") {
+				continue
+			}
+		case "UPDATE":
+			if p := v.word(i - 1); p == "FOR" || p == "KEY" || p == "ON" {
+				continue
+			}
+		case "DELETE":
+			if v.word(i-1) == "ON" {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// words classes a statement by its words.
+func words(v view, semicolons bool, m mode) engine.Effect {
+	switch v.word(0) {
+	case "SELECT", "VALUES", "TABLE", "WITH":
+		// "SELECT", "VALUES", "TABLE" (MySQL), "WITH" (MySQL's WITH ...
+		// DELETE and UPDATE included).
+		if changesData(v) {
+			return engine.EffectUnknown
+		}
+		return into(v)
+	case "SHOW":
+		return show(v)
+	case "HELP", "HANDLER":
+		// "HELP"; "HANDLER": OPEN, READ, CLOSE.
+		return engine.EffectRead
+	case "CHECK":
+		// "CHECK TABLE", "CHECK VIEW".
+		if w := v.word(1); w == "TABLE" || w == "VIEW" {
+			return engine.EffectRead
+		}
+	case "CHECKSUM":
+		// "CHECKSUM TABLE".
+		if v.word(1) == "TABLE" {
+			return engine.EffectRead
+		}
+	case "EXPLAIN", "DESCRIBE", "DESC":
+		// "EXPLAIN", "DESCRIBE": a table's columns, or the plan of a
+		// statement that is not run. EXPLAIN ANALYZE (MySQL) runs it.
+		if v.has("ANALYZE") || changesData(v[1:]) {
+			return engine.EffectUnknown
+		}
+		return engine.EffectRead
+	case "ANALYZE", "OPTIMIZE":
+		// "ANALYZE TABLE", "OPTIMIZE TABLE". MariaDB's ANALYZE statement
+		// runs the statement it analyses.
+		w := v.word(1)
+		if w == "NO_WRITE_TO_BINLOG" || w == "LOCAL" {
+			w = v.word(2)
+		}
+		if w == "TABLE" {
+			return engine.EffectStructure
+		}
+	case "INSERT", "REPLACE":
+		// "INSERT", "INSERT ... SELECT", "INSERT ... ON DUPLICATE KEY
+		// UPDATE", "REPLACE": rows the person gives, and the rows whose keys
+		// they match, a write by the contract (EffectWrite).
+		if changesData(v[1:]) {
+			return engine.EffectUnknown
+		}
+		return engine.EffectWrite
+	case "UPDATE", "DELETE":
+		if changesData(v[1:]) {
+			return engine.EffectUnknown
+		}
+		if condition(v) {
+			return engine.EffectWrite
+		}
+		return engine.EffectDestructive
+	case "TRUNCATE", "DROP":
+		return engine.EffectDestructive
+	case "ALTER":
+		return alter(v)
+	case "CREATE":
+		return create(v, semicolons)
+	case "RENAME":
+		// "RENAME TABLE". RENAME USER changes an account's name.
+		if v.word(1) == "TABLE" || v.word(1) == "TABLES" {
+			return engine.EffectStructure
+		}
+	case "GRANT", "REVOKE":
+		return grant(v, m)
+	case "BEGIN":
+		// "START TRANSACTION": BEGIN [WORK]. BEGIN NOT ATOMIC opens a
+		// compound statement that runs at once ("BEGIN END").
+		if len(v) == 1 || (len(v) == 2 && v.word(1) == "WORK") {
+			return engine.EffectTransaction
+		}
+	case "START":
+		if v.word(1) == "TRANSACTION" {
+			return engine.EffectTransaction
+		}
+	case "COMMIT", "ROLLBACK", "SAVEPOINT":
+		// "COMMIT", "ROLLBACK" (TO SAVEPOINT), "SAVEPOINT".
+		return engine.EffectTransaction
+	case "RELEASE":
+		if v.word(1) == "SAVEPOINT" {
+			return engine.EffectTransaction
+		}
+	case "XA":
+		// "XA Transactions": XA COMMIT and XA ROLLBACK end a prepared
+		// transaction, possibly another session's; XA RECOVER lists them.
+		switch v.word(1) {
+		case "START", "BEGIN", "END":
+			return engine.EffectTransaction
+		}
+	case "SET":
+		return set(v)
+	case "USE":
+		return engine.EffectSession
+	case "DEALLOCATE":
+		if v.word(1) == "PREPARE" {
+			return engine.EffectSession
+		}
+	case "UNLOCK":
+		if w := v.word(1); w == "TABLES" || w == "TABLE" {
+			return engine.EffectSession
+		}
+	}
+	// PREPARE, EXECUTE, DO (which runs its expressions only for what they
+	// do), CALL, LOAD, LOCK, KILL, FLUSH, RESET, PURGE, INSTALL, UNINSTALL,
+	// REPAIR, BACKUP, BINLOG, CACHE INDEX, CHANGE MASTER, START and STOP of
+	// replication, SHUTDOWN, SIGNAL, and everything else.
+	return engine.EffectUnknown
+}
+
+// into classes a query by its INTO, at any depth: INTO @variable sets the
+// session's variables; INTO OUTFILE and INTO DUMPFILE write a file of the
+// server; any other INTO asks. The second review's M3: MySQL takes SELECT 1
+// UNION (SELECT 2 INTO OUTFILE '/tmp/x'), where INTO stands inside
+// parentheses (not run: the lab has no MySQL; MariaDB refuses it).
+func into(v view) engine.Effect {
+	e := engine.EffectRead
+	for i := range v {
+		if v.word(i) != "INTO" {
+			continue
+		}
+		if !v.other(i+1, "@") {
+			return engine.EffectUnknown
+		}
+		e = engine.EffectSession
+	}
+	return e
+}
+
+// showForms are the words that may follow SHOW (after FULL, GLOBAL, SESSION,
+// LOCAL, ALL or EXTENDED): every form of "SHOW" in MariaDB 11.8 and MySQL 8.4.
+// Each only reports.
+var showForms = map[string]bool{
+	"ANALYZE": true, "AUTHORS": true, "BINARY": true, "BINLOG": true, "CHARACTER": true, "CHARSET": true,
+	"CLIENT_STATISTICS": true, "COLLATION": true, "COLUMNS": true, "CONTRIBUTORS": true, "COUNT": true,
+	"CREATE": true, "DATABASES": true, "ENGINE": true, "ENGINES": true, "ERRORS": true, "EVENTS": true,
+	"EXPLAIN": true, "FIELDS": true, "FUNCTION": true, "GRANTS": true, "INDEX": true, "INDEXES": true,
+	"INDEX_STATISTICS": true, "INNODB": true, "KEYS": true, "LOCALES": true, "MASTER": true, "OPEN": true,
+	"PACKAGE": true, "PLUGINS": true, "PRIVILEGES": true, "PROCEDURE": true, "PROCESSLIST": true,
+	"PROFILE": true, "PROFILES": true, "QUERY_RESPONSE_TIME": true, "RELAYLOG": true, "REPLICA": true,
+	"REPLICAS": true, "SCHEMAS": true, "SLAVE": true, "SLAVES": true, "STATUS": true, "STORAGE": true,
+	"TABLE": true, "TABLES": true, "TABLE_STATISTICS": true, "TRIGGERS": true, "USER_STATISTICS": true,
+	"VARIABLES": true, "WARNINGS": true, "WSREP_MEMBERSHIP": true, "WSREP_STATUS": true,
+}
+
+func show(v view) engine.Effect {
+	i := 1
+	for {
+		switch v.word(i) {
+		case "FULL", "GLOBAL", "SESSION", "LOCAL", "ALL", "EXTENDED":
+			i++
+			continue
+		}
+		break
+	}
+	if showForms[v.word(i)] {
+		return engine.EffectRead
+	}
+	return engine.EffectUnknown
+}
+
+// set classes "SET": a setting of the session, a user variable, NAMES,
+// CHARACTER SET, TRANSACTION, ROLE. GLOBAL, PERSIST and PERSIST_ONLY (MySQL)
+// outlive the connection; PASSWORD and DEFAULT ROLE change an account;
+// RESOURCE GROUP (MySQL) may move another thread.
+func set(v view) engine.Effect {
+	if v.has("GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "RESOURCE") {
+		return engine.EffectUnknown
+	}
+	switch v.word(1) {
+	case "DEFAULT", "STATEMENT", "":
+		if !v.other(1, "@") {
+			return engine.EffectUnknown
+		}
+	}
+	return engine.EffectSession
+}
+
+// condition reports whether an UPDATE or DELETE has a WHERE clause of its own:
+// the word WHERE outside parentheses, not as a name and not as the last word.
+// WHERE is a reserved word and stands as a name only after a point (t.where)
+// or as a user variable after "@" (@where, @@where); "AS where" and "@ where"
+// are refused by the server (checked on the lab's MariaDB 11.8).
+func condition(tokens []token) bool {
+	depth := 0
+	for i, t := range tokens {
+		if t.kind == tokOther {
+			if t.word == "(" {
+				depth++
+			} else if t.word == ")" && depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth > 0 || !isWord(t, "WHERE") || i == 0 || i == len(tokens)-1 {
+			continue
+		}
+		if prev := tokens[i-1]; isOther(prev, ".") || isOther(prev, "@") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// tableEngines are the storage engines a table may be made with or moved to
+// without asking: they keep the table's rows on this server ("Storage Engines").
+// CONNECT, FEDERATED, FederatedX, SPIDER and S3 reach other servers or files;
+// any engine not named here asks.
+var tableEngines = map[string]bool{
+	"INNODB": true, "ARIA": true, "MYISAM": true, "MEMORY": true, "HEAP": true, "ARCHIVE": true,
+	"BLACKHOLE": true, "CSV": true,
+}
+
+// reaching are the table options that reach other servers or files, or tie a
+// table to others ("CREATE TABLE", table options): CONNECTION (FEDERATED,
+// CONNECT, SPIDER), DATA DIRECTORY and INDEX DIRECTORY, UNION and
+// INSERT_METHOD (MERGE tables), PASSWORD, TABLESPACE (MySQL), and IMPORT
+// TABLESPACE.
+var reaching = []string{"CONNECTION", "DIRECTORY", "UNION", "INSERT_METHOD", "PASSWORD", "TABLESPACE", "IMPORT"}
+
+// engines reports whether every ENGINE = name of the statement names an engine
+// of tableEngines.
+func engines(v view) bool {
+	for i := range v {
+		if v.word(i) != "ENGINE" {
+			continue
+		}
+		j := i + 1
+		if v.other(j, "=") {
+			j++
+		}
+		w := v.word(j)
+		if j < len(v) && v[j].kind == tokQuoted {
+			w = strings.ToUpper(strings.Trim(v[j].word, "`\""))
+		}
+		if !tableEngines[w] {
+			return false
+		}
+	}
+	return true
+}
+
+func create(v view, semicolons bool) engine.Effect {
+	h := head(v)
+	if h.kind < 0 {
+		return engine.EffectUnknown
+	}
+	kind := v.word(h.kind)
+	routine := kind == "PROCEDURE" || kind == "FUNCTION" || kind == "TRIGGER" || kind == "PACKAGE"
+	if semicolons && !routine {
+		return engine.EffectUnknown
+	}
+	switch kind {
+	case "TABLE":
+		// "CREATE TABLE". OR REPLACE drops the table that is there, with its
+		// rows.
+		rest := v[h.kind+1:]
+		if rest.has(reaching...) || !engines(rest) {
+			return engine.EffectUnknown
+		}
+		if h.replace {
+			return engine.EffectDestructive
+		}
+		// CREATE TABLE ... [AS] SELECT runs its query now.
+		for i := range rest {
+			if w := rest.word(i); w == "SELECT" || w == "WITH" || w == "VALUES" || w == "TABLE" {
+				if changesData(rest[i:]) {
+					return engine.EffectUnknown
+				}
+				break
+			}
+		}
+		return engine.EffectStructure
+	case "INDEX", "DATABASE", "SCHEMA", "SEQUENCE":
+		// "CREATE INDEX", "CREATE DATABASE", "CREATE SEQUENCE". OR REPLACE
+		// drops what is there first: a database with its tables.
+		if h.replace {
+			return engine.EffectDestructive
+		}
+		return engine.EffectStructure
+	case "VIEW", "PROCEDURE", "TRIGGER", "PACKAGE":
+		// "CREATE VIEW", "CREATE PROCEDURE", "CREATE TRIGGER", "CREATE
+		// PACKAGE" (and PACKAGE BODY): definitions that run later.
+		return engine.EffectStructure
+	case "FUNCTION":
+		// "CREATE FUNCTION". A function with SONAME loads a library into
+		// the server ("CREATE FUNCTION UDF").
+		if v.has("SONAME") {
+			return engine.EffectUnknown
+		}
+		return engine.EffectStructure
+	}
+	// EVENT (its body may run at once: "CREATE EVENT"), USER, ROLE, SERVER,
+	// TABLESPACE, LOGFILE GROUP, SPATIAL REFERENCE SYSTEM, RESOURCE GROUP, and
+	// everything else.
+	return engine.EffectUnknown
+}
+
+func alter(v view) engine.Effect {
+	h := head(v)
+	if h.kind < 0 {
+		return engine.EffectUnknown
+	}
+	switch v.word(h.kind) {
+	case "TABLE":
+		// "ALTER TABLE". ALTER IGNORE TABLE deletes the rows that break a
+		// new unique key (checked on the lab's MariaDB 11.8).
+		if h.ignore {
+			return engine.EffectDestructive
+		}
+		return alterTable(v, h.kind+1)
+	case "DATABASE", "SCHEMA":
+		// "ALTER DATABASE": the default character set, collation and
+		// comment. UPGRADE DATA DIRECTORY NAME renames the database's
+		// directory.
+		i := h.kind + 1
+		if !databaseOptions[v.word(i)] {
+			i++
+		}
+		if i < len(v) && databaseOptions[v.word(i)] && !v.has("UPGRADE") {
+			return engine.EffectStructure
+		}
+	case "VIEW", "FUNCTION", "PROCEDURE", "SEQUENCE":
+		// "ALTER VIEW" (a new definition), "ALTER FUNCTION", "ALTER
+		// PROCEDURE" (characteristics), "ALTER SEQUENCE".
+		return engine.EffectStructure
+	}
+	// EVENT (the second review's H3: its body may run at once), USER, SERVER,
+	// TABLESPACE, LOGFILE GROUP, INSTANCE and RESOURCE GROUP (MySQL), and
+	// everything else.
+	return engine.EffectUnknown
+}
+
+var databaseOptions = map[string]bool{"DEFAULT": true, "CHARACTER": true, "CHARSET": true, "COLLATE": true, "COMMENT": true}
+
+// alterTable classes ALTER TABLE by its actions ("ALTER TABLE", MariaDB 11.8,
+// every action and table option of its synopsis). Besides dropping, a changed
+// column (CHANGE, MODIFY) can cut values, another storage engine (BLACKHOLE)
+// can lose every row, a converted character set can lose characters, and the
+// partition operations that merge, swap, reorganise or remove partitions move
+// rows out of the table (checked on the lab's MariaDB 11.8 for BLACKHOLE and
+// CONVERT); these are destructive wherever they stand. Options that reach other
+// servers or files, and REPAIR, ask.
+func alterTable(v view, i int) engine.Effect {
+	at := v.object(i)
+	if at < 0 || at >= len(v) {
+		return engine.EffectUnknown
+	}
+	if v.word(at) == "WAIT" {
+		at += 2
+	} else if v.word(at) == "NOWAIT" {
+		at++
+	}
+	if at >= len(v) || v[at:].has(reaching...) || v[at:].has("REPAIR") {
+		return engine.EffectUnknown
+	}
+	if v[at:].has("DROP", "TRUNCATE", "DISCARD", "MODIFY", "CHANGE", "EXCHANGE", "COALESCE",
+		"REORGANIZE", "CONVERT", "ENGINE", "REMOVE") {
+		return engine.EffectDestructive
+	}
+	for _, a := range v.segments(at) {
+		if tableAction(a) != engine.EffectStructure {
+			return engine.EffectUnknown
+		}
+	}
+	return engine.EffectStructure
+}
+
+// tableActions are the first words of the ALTER TABLE actions and table options
+// that keep every row and value: ADD (a column, an index, a key, a constraint,
+// a partition, a period, system versioning), RENAME, ORDER BY, [DEFAULT]
+// CHARACTER SET and COLLATE (the table's default only), DISABLE and ENABLE
+// KEYS, FORCE, ALGORITHM, LOCK, PARTITION BY, ANALYZE, CHECK, OPTIMIZE and
+// REBUILD PARTITION, WITH SYSTEM VERSIONING, and the table options that tune
+// storage.
+var tableActions = map[string]bool{
+	"ADD": true, "RENAME": true, "ORDER": true, "DEFAULT": true, "CHARACTER": true, "CHARSET": true,
+	"COLLATE": true, "DISABLE": true, "ENABLE": true, "FORCE": true, "ALGORITHM": true, "LOCK": true,
+	"PARTITION": true, "ANALYZE": true, "CHECK": true, "OPTIMIZE": true, "REBUILD": true, "WITH": true,
+	"AUTO_INCREMENT": true, "AVG_ROW_LENGTH": true, "CHECKSUM": true, "COMMENT": true,
+	"DELAY_KEY_WRITE": true, "ENCRYPTED": true, "ENCRYPTION_KEY_ID": true, "KEY_BLOCK_SIZE": true,
+	"MAX_ROWS": true, "MIN_ROWS": true, "PACK_KEYS": true, "PAGE_CHECKSUM": true, "PAGE_COMPRESSED": true,
+	"PAGE_COMPRESSION_LEVEL": true, "ROW_FORMAT": true, "STATS_AUTO_RECALC": true, "STATS_PERSISTENT": true,
+	"STATS_SAMPLE_PAGES": true, "TRANSACTIONAL": true,
+}
+
+func tableAction(a view) engine.Effect {
+	w := a.word(0)
+	if tableActions[w] {
+		return engine.EffectStructure
+	}
+	if w != "ALTER" {
+		return engine.EffectUnknown
+	}
+	// ALTER [COLUMN] [IF EXISTS] c SET DEFAULT, SET VISIBLE / INVISIBLE
+	// (MySQL); ALTER {INDEX | KEY} k [NOT] IGNORED, VISIBLE, INVISIBLE.
+	switch a.word(1) {
+	case "INDEX", "KEY":
+		switch a.word(3) {
+		case "IGNORED", "NOT", "VISIBLE", "INVISIBLE":
+			return engine.EffectStructure
+		}
+		return engine.EffectUnknown
+	}
+	j := 1
+	if a.word(j) == "COLUMN" {
+		j++
+	}
+	if a.word(j) == "IF" && a.word(j+1) == "EXISTS" {
+		j += 2
+	}
+	if a.name(j) && a.word(j+1) == "SET" {
+		switch a.word(j + 2) {
+		case "DEFAULT", "VISIBLE", "INVISIBLE":
+			return engine.EffectStructure
+		}
+	}
+	return engine.EffectUnknown
+}
+
+// grant classes "GRANT" and "REVOKE". Rights on objects (... ON object TO or
+// FROM account) are structure. Asked about: no ON (a role given or taken, or
+// REVOKE ALL PRIVILEGES, GRANT OPTION), ON *.* (rights over the whole server),
+// PROXY, and anything that sets an account's password, authentication, TLS or
+// limits (IDENTIFIED, REQUIRE, MAX_..., PASSWORD, ACCOUNT). Without the mode
+// NO_AUTO_CREATE_USER, MariaDB's GRANT makes a missing account with no
+// password, and every GRANT asks (MySQL 8.0 has no such mode and makes no
+// account; there every GRANT asks as well, which asks more than needed: not
+// run, the lab has no MySQL).
+func grant(v view, m mode) engine.Effect {
+	if v.has("IDENTIFIED", "REQUIRE", "MAX_QUERIES_PER_HOUR", "MAX_UPDATES_PER_HOUR",
+		"MAX_CONNECTIONS_PER_HOUR", "MAX_USER_CONNECTIONS", "MAX_STATEMENT_TIME", "PASSWORD", "ACCOUNT", "PROXY") {
+		return engine.EffectUnknown
+	}
+	if v.word(0) == "GRANT" && !m.noAutoCreate {
+		return engine.EffectUnknown
+	}
+	on := v.top(1, "ON")
+	if on < 0 {
+		return engine.EffectUnknown
+	}
+	i := on + 1
+	switch v.word(i) {
+	case "TABLE", "FUNCTION", "PROCEDURE":
+		i++
+	case "PACKAGE":
+		i++
+		if v.word(i) == "BODY" {
+			i++
+		}
+	}
+	if v.other(i, "*") && v.other(i+1, ".") && v.other(i+2, "*") {
+		return engine.EffectUnknown
+	}
+	if v.other(i, "*") || v.name(i) {
+		return engine.EffectStructure
+	}
+	return engine.EffectUnknown
+}
+
+// acting lists built-in functions that act when they are called: taking a
+// sequence's next value or setting it ("Sequence Functions", MariaDB), taking
+// and releasing named locks and setting the value LAST_INSERT_ID() returns
+// ("Miscellaneous Functions", MariaDB; "Locking Functions" and "Information
+// Functions", MySQL). A statement that calls one is not a read. Functions of
+// plugins and components that run statements on other servers or change the
+// server's state are unknown: SPIDER_DIRECT_SQL and its relatives (Spider,
+// MariaDB), and with the prefixes in actingPrefixes MySQL's group replication,
+// asynchronous connection failover, audit log, keyring, version tokens,
+// firewall, masking dictionaries and locking service (not run: the lab has no
+// MySQL and none of these plugins). Checked on the lab's MariaDB 11.8 on
+// 4 December 2026: its function plugins (INET6, UUID and SYS_GUID functions)
+// only compute, and mysql.func holds no function. MariaDB's other built-in
+// functions read (LOAD_FILE reads a file of the server with the person's own
+// FILE right: a read), wait (SLEEP, MASTER_POS_WAIT, MASTER_GTID_WAIT) or
+// compute (BENCHMARK runs its expression, whose own calls are looked at). A
+// stored function the person wrote may act too, and nothing in the text tells.
+var acting = map[string]engine.Effect{
+	"NEXTVAL":              engine.EffectWrite,
+	"SETVAL":               engine.EffectWrite,
+	"GET_LOCK":             engine.EffectSession,
+	"RELEASE_LOCK":         engine.EffectSession,
+	"RELEASE_ALL_LOCKS":    engine.EffectSession,
+	"LAST_INSERT_ID":       engine.EffectSession,
+	"SPIDER_DIRECT_SQL":    engine.EffectUnknown,
+	"SPIDER_BG_DIRECT_SQL": engine.EffectUnknown,
+	"SPIDER_COPY_TABLES":   engine.EffectUnknown,
+	"LOAD_REWRITE_RULES":   engine.EffectUnknown,
+}
+
+var actingPrefixes = []string{
+	"SPIDER_", "GROUP_REPLICATION_", "ASYNCHRONOUS_CONNECTION_FAILOVER_", "AUDIT_LOG_", "KEYRING_",
+	"VERSION_TOKENS_", "MYSQL_FIREWALL_", "FIREWALL_", "SET_FIREWALL_", "MASKING_DICTIONAR", "GEN_DICTIONARY_",
+	"SERVICE_GET_", "SERVICE_RELEASE_",
+}
+
+// actingCall returns what calling the named function does, if it acts.
+func actingCall(name string) (engine.Effect, bool) {
+	if e, ok := acting[name]; ok {
+		return e, true
+	}
+	for _, p := range actingPrefixes {
+		if strings.HasPrefix(name, p) {
+			return engine.EffectUnknown, true
+		}
+	}
+	return 0, false
+}
+
+// callName returns the name of a function called by token i: a name, plain or
+// quoted, followed by "(" (the server takes `get_lock`( and GET_LOCK ( as the
+// built-in function; checked on the lab's MariaDB 11.8).
+func callName(tokens []token, i int) string {
+	if i+1 >= len(tokens) || !isOther(tokens[i+1], "(") {
+		return ""
+	}
+	t := tokens[i]
+	switch {
+	case t.kind == tokWord:
+		return t.word
+	case t.kind == tokQuoted && len(t.word) >= 2:
+		q := t.word[len(t.word)-1:]
+		return strings.ToUpper(strings.ReplaceAll(t.word[1:len(t.word)-1], q+q, q))
+	}
+	return ""
+}
+
+// calls lowers a statement's class by what it calls: an acting function, NEXT
+// VALUE FOR a sequence (a write), or an assignment to a user variable with :=
+// ("Assignment Operators", a session change). Unknown and destructive
+// statements are asked about already.
+func calls(tokens []token, e engine.Effect) engine.Effect {
+	if e == engine.EffectUnknown || e == engine.EffectDestructive {
+		return e
+	}
+	lower := func(act engine.Effect) {
+		switch {
+		case act == engine.EffectUnknown:
+			e = act
+		case e == engine.EffectRead:
+			e = act
+		case e == engine.EffectSession && act == engine.EffectWrite:
+			e = act
+		}
+	}
+	for i, t := range tokens {
+		name := callName(tokens, i)
+		if act, ok := actingCall(name); ok && name != "" {
+			// LAST_INSERT_ID() only reads; with an argument it sets.
+			if name == "LAST_INSERT_ID" && i+2 < len(tokens) && isOther(tokens[i+2], ")") {
+				continue
+			}
+			lower(act)
+		}
+		if isWord(t, "NEXT") && i+2 < len(tokens) && isWord(tokens[i+1], "VALUE") && isWord(tokens[i+2], "FOR") {
+			lower(engine.EffectWrite)
+		}
+		if isOther(t, ":") && i+1 < len(tokens) && isOther(tokens[i+1], "=") {
+			lower(engine.EffectSession)
+		}
+	}
+	return e
+}
