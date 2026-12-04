@@ -69,7 +69,7 @@ program's start-up (`internal/app`, through `internal/drivers`), where they are 
 - `feature.go`: the shared features, a driver's `Declaration`, a session's `Set`.
 - `object.go`: `Path`, `Ref`, `Object`, `Relation`, `Column`, `TypeClass`, `Value`.
 - `query.go`: `ReadRequest`, `Rows`, `Count`, `Console`, `Statement`, `Effect`, `Outcome`,
-  `Activity`, `Limits`.
+  `Activity`, `Limits`, `Place`.
 - `form.go`: `Field` (an input the driver asks the core to draw), `Secret`.
 - `errors.go`: `Error` with a stable `Code`.
 - `texts.go`: a driver's own product texts, in every language.
@@ -149,6 +149,29 @@ denied, statement rejected, time limit, stopped, connection lost, and so on), th
 own message and its own error code. The screens choose their guidance by the code: what
 happened, who acts, what to do next. "Connection lost" is its own code because the result of
 the interrupted work is unknown, which is different from failed.
+
+Where an engine points into a statement, the error's position is a byte offset into the
+statement's text as UTF-8, on every engine. PostgreSQL counts characters; its driver
+converts.
+
+### Where a statement would run
+
+`Console.Place` asks the server, at that moment, where a statement run on the console would
+run and as whom: the place in the terms of the tree (MariaDB / MySQL: the default database,
+or none; PostgreSQL: the database and the current schema), the order in which an
+unqualified name is looked up where the engine has one (PostgreSQL's effective search
+path, with the schemas the server adds by itself), and the user whose rights are checked
+now (MariaDB: the account, and the role when one is set). It changes nothing the person
+can see in the session; each driver says in its code what the question costs.
+
+It answers "not now" (`not_now`) rather than touch the connection or the person's
+transaction: while a statement of the console runs or its outcome is open; on PostgreSQL
+also in a failed transaction, in a `REPEATABLE READ` or `SERIALIZABLE` transaction (the
+question would fix the transaction's view of the data before the person's own first
+statement), and while the search path names `pg_temp` before the session has a temporary
+schema (asking would make one). Known and left: inside a PostgreSQL transaction the
+question runs in that transaction, so if it is cut off in the moment the server runs it,
+the transaction is marked failed, as after any failed statement. Not run: MySQL.
 
 ## Planned parts of the contract
 
@@ -277,13 +300,27 @@ engines) is *planned*.
   rows are gone) and `SELECT …, 1.5INTO OUTFILE …` wrote a file as a read. Its fix round is
   in and is described in the next item and the items on encodings, `Stop` and the server's
   own tables below. The fifth independent review found one more critical defect of the same
-  kind, which is **not closed yet**: MariaDB reads `\N` outside a string as NULL and the
-  letters after it as a new word, and the check does not, so `SELECT \NINTO OUTFILE …` writes
-  a file as a read. It also found that rights given with a wildcard database name, on the
-  catalogue or inside `CREATE SCHEMA`, a sequence made with a data directory, a function
-  that loads a library, and changes of the server's own tables by renaming or through a
-  view do not ask; and that a database's default for how numbers are written changes what
-  the PostgreSQL grid shows. The fifth fix round is under way.
+  kind: MariaDB reads `\N` outside a string as NULL and the letters after it as a new word,
+  and the check did not, so `SELECT \NINTO OUTFILE …` wrote a file as a read. It also found
+  that rights given with a wildcard database name, on the catalogue or inside `CREATE
+  SCHEMA`, a sequence made with a data directory, a function that loads a library, and
+  changes of the server's own tables by renaming or through a view did not ask; and that a
+  database's default for how numbers are written changed what the PostgreSQL grid showed.
+  Its fix round is in and is described in the items on bytes, rights, the server's own
+  objects, definitions and encodings below.
+- Every byte outside strings, quoted names and comments is either on a written list of what
+  the driver reads exactly as the server does, or makes the statement unknown (`punctuation`
+  and the list above it in each driver's `sql.go`, taken from the server's own lexer). Not
+  on the lists, so asked about wherever they stand: the backslash, `{` and `}`, control
+  bytes, a `$` that is not part of a name or a dollar quote, and on MariaDB / MySQL also
+  `?`, `[` and `]`. A test asks the real server how it reads every byte, and every pair of
+  punctuation bytes, before a word and between two words (some 5,000 probes an engine) and
+  holds the driver to it. Known and left: PostgreSQL reads `?` and `#` as operators, as the
+  driver does.
+- Every top-level statement kind of the two grammars (PostgreSQL 17: 213 kinds; MariaDB
+  11.8: 133) is written down with an example in `kinds_test.go` of its driver, and a test
+  fails when a kind is in neither of the driver's two tables of forms. More than a third of
+  the kinds are unknown on purpose.
 - Where two tokens touch with nothing between them (a number, a string, a quoted name or a
   variable directly followed by a letter, a digit or a quote; a word directly followed by a
   quote, except the prefixes each engine documents), the server's lexer and the driver's
@@ -291,30 +328,48 @@ engines) is *planned*.
   (`touch` in each driver's `sql.go`, which lists the pairs). A test asks the real server how
   it reads some 450 touching pairs and holds the driver to it. So `a='x'AND b=1`,
   `date'2024-01-01'` and a name that starts with a digit now ask.
-- A change of data in the server's own tables asks (MariaDB / MySQL: `mysql`,
-  `performance_schema`, `sys`, named or as the current database; PostgreSQL: `pg_catalog`,
-  `information_schema` and unqualified names that start with `pg_`). `COMMIT` and `ROLLBACK`
-  with `RELEASE` ask, and so does `SET` of a few variables that change what later statements
-  do (MariaDB: the default storage engines, `sql_log_bin`, `completion_type`; PostgreSQL:
-  `session_replication_role`, `zero_damaged_pages`, `allow_system_table_mods`,
-  `ignore_checksum_failure`, `ignore_system_indexes`, also through `set_config`).
+- A statement that writes, changes structure or destroys and names an object of the server's
+  own anywhere in its text, a query inside it included, asks (MariaDB / MySQL: `mysql`,
+  `performance_schema`, `sys`, `information_schema`, named or as the current database;
+  PostgreSQL: `pg_catalog`, `information_schema`, `pg_toast` and unqualified names that
+  start with `pg_`, except calls of functions). So renaming a catalogue table, or making a
+  view or a table from one, asks; reading one does not. Known and left: an update through a
+  view made earlier names only the view.
+- Every `GRANT` and every `REVOKE` asks, on both engines: rights are changed rarely and each
+  change matters.
+- Definitions that reach outside the database or run code now ask. PostgreSQL: `CREATE
+  FUNCTION` and `CREATE PROCEDURE` unless the language is named and is `sql` or `plpgsql`
+  (or the body is written in SQL itself), `CREATE SCHEMA` with any element after the name,
+  a base `TYPE`, `ALTER TYPE … SET (…)`, `CREATE CAST … WITH FUNCTION`, `CREATE DATABASE`
+  with any option, operator classes and families, text search parsers and templates.
+  MariaDB: `CREATE` and `ALTER SEQUENCE` with the table options that reach outside the data
+  directory or name another engine.
+- `COMMIT` and `ROLLBACK` with `RELEASE` ask, and so does `SET` of a few variables that
+  change what later statements do (MariaDB: the default storage engines, `sql_log_bin`,
+  `completion_type`; PostgreSQL: `session_replication_role`, `zero_damaged_pages`,
+  `allow_system_table_mods`, `ignore_checksum_failure`, `ignore_system_indexes`, also
+  through `set_config`).
 - Encodings: every PostgreSQL connection asks for `client_encoding` UTF8 at sign-in and is
   refused if the server answers another, so a database's or a role's default cannot change
-  what the grid shows. In a console, while the session's `client_encoding` (PostgreSQL) or
+  what the grid shows. The settings that decide how PostgreSQL writes a value as text are
+  sent the same way (`extra_float_digits` 1, `bytea_output` hex, `DateStyle` ISO,
+  `IntervalStyle` postgres); the time zone, the money locale and the search path are left
+  as the person or the database set them. Every MariaDB / MySQL connection is asked, before
+  it is used, whether it reads and sends text in `utf8mb4`, and is closed with a plain error
+  when the server's `init_connect` or its handshake option made it otherwise. In a console,
+  while the session's `client_encoding` (PostgreSQL) or
   `character_set_results` (MariaDB / MySQL; anything but `utf8mb4`) is not UTF-8, values are
   shown as bytes with a message saying why. Bytes that are not UTF-8 are shown as binary and
   never as a shortened text. Known and left: rows sent after such a change made inside the
   same statement are shown as text, with a message after them; column names and error texts
-  are not marked; MariaDB's grid trusts the character set agreed at sign-in, and a server
-  whose `init_connect` changes it is not noticed.
+  are not marked; the order of day and month in which PostgreSQL reads an ambiguous date
+  typed by the person comes from the server's configuration file.
 - MariaDB / MySQL: the statement check reads a text only under the client character sets
   `utf8mb4`, `utf8mb3` and `utf8`. Under any other one, `latin1` and `ascii` included, every
   statement is unknown and asks (`withCharset` in `internal/engine/mariadb/sql.go`).
 - MariaDB: `SET STATEMENT … FOR` keeps the class of the statement after `FOR` only when it
   sets variables of a short list, which bound time and memory or tune the plan
   (`statementVariables` in `classify.go`); any other variable, `sql_mode` among them, asks.
-  `GRANT` and `REVOKE` on the server's own databases (`mysql`, `performance_schema`, `sys`)
-  ask.
 - PostgreSQL: `EXPLAIN` without `ANALYZE` is recognised only as `EXPLAIN [VERBOSE]` or with
   an option list of plain, documented options (`VERBOSE`, `COSTS`, `SETTINGS`,
   `GENERIC_PLAN`, `BUFFERS`, `SUMMARY`, `MEMORY`, `FORMAT`) and plain values; any other
@@ -476,9 +531,10 @@ review of that round is owed.
 - Ending a sign-in (sign-out, the idle end, a new sign-in) stops its values and wipes its
   key at once; its open work is closed in the background, so a close that hangs keeps no
   later sign-in and no idle sweep waiting (a sign-out itself waits for the close, at most 15
-  seconds). **Not closed yet**: a table read, a listing or a connection test under way when
-  the sign-in ends is not stopped; it runs to its own time limit and its answer is still
-  delivered.
+  seconds). A table read, a listing, a connection test or any other call to an engine under
+  way when its sign-in ends or its connection is closed is stopped, and its answer is an
+  error, not rows. A console script cut the same way still answers with what had run and
+  says it was stopped, so that the person sees what ran.
 - A saved connection carries a version: an edit made from an older version is refused, so two
   windows cannot overwrite each other's change unseen.
 - Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
