@@ -276,7 +276,14 @@ engines) is *planned*.
   changed a table's engine as a structure change (with an engine that keeps no rows the
   rows are gone) and `SELECT …, 1.5INTO OUTFILE …` wrote a file as a read. Its fix round is
   in and is described in the next item and the items on encodings, `Stop` and the server's
-  own tables below. A fifth independent review is owed.
+  own tables below. The fifth independent review found one more critical defect of the same
+  kind, which is **not closed yet**: MariaDB reads `\N` outside a string as NULL and the
+  letters after it as a new word, and the check does not, so `SELECT \NINTO OUTFILE …` writes
+  a file as a read. It also found that rights given with a wildcard database name, on the
+  catalogue or inside `CREATE SCHEMA`, a sequence made with a data directory, a function
+  that loads a library, and changes of the server's own tables by renaming or through a
+  view do not ask; and that a database's default for how numbers are written changes what
+  the PostgreSQL grid shows. The fifth fix round is under way.
 - Where two tokens touch with nothing between them (a number, a string, a quoted name or a
   variable directly followed by a letter, a digit or a quote; a word directly followed by a
   quote, except the prefixes each engine documents), the server's lexer and the driver's
