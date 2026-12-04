@@ -15,9 +15,11 @@ import (
 )
 
 // The real program, after a real setup: a request whose sign-in cookie stands
-// among twenty foreign ones, and one whose head is filled to the program's
-// limit (64 KiB) with foreign sign-in cookies, are both signed in. A head over
-// the limit is refused by the server before the program sees it.
+// among twenty foreign ones, one with as many foreign cookies as a browser
+// keeps for a host (180, each of 4096 bytes of name and value), and one whose
+// head is filled with such cookies to the program's limit (1 MiB) are all
+// signed in. A head over the limit is refused by the server before the program
+// sees it.
 func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
 	a, err := New(Config{Listen: "127.0.0.1:0", Data: filepath.Join(t.TempDir(), "data"), KDF: &cheapKDF})
 	if err != nil {
@@ -79,13 +81,26 @@ func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
 		t.Fatalf("the valid cookie among twenty foreign ones: %d, signed in %v", status, in)
 	}
 
+	// Cookies as large as a browser keeps them: 4096 bytes of name and value.
+	big := func(i int) string {
+		return fmt.Sprintf("%s=%0*d", standalone.SessionCookie, 4096-len(standalone.SessionCookie), i)
+	}
+	var browser []string
+	for i := range 179 {
+		browser = append(browser, big(i))
+	}
+	browser = append(browser, valid)
+	if status, in := state(browser); status != http.StatusOK || !in {
+		t.Fatalf("the valid cookie last of %d as large as a browser keeps: %d, signed in %v", len(browser), status, in)
+	}
+
 	// The head as sent: the request line and Go's client's own headers take
-	// less than 512 bytes; the cookies fill the rest up to 64 KiB.
+	// less than 512 bytes; the cookies fill the rest up to the limit.
 	var full []string
 	size := 512 + len("Cookie: \r\n") + len(valid)
-	for i := 0; size+len(foreign(i))+2 <= maxHeaderBytes; i++ {
-		full = append(full, foreign(i))
-		size += len(foreign(i)) + 2
+	for i := 0; size+len(big(i))+2 <= maxHeaderBytes; i++ {
+		full = append(full, big(i))
+		size += len(big(i)) + 2
 	}
 	full = append(full, valid)
 	if status, in := state(full); status != http.StatusOK || !in {
@@ -93,7 +108,7 @@ func TestForeignCookiesUpToTheHeadLimitDoNotKeepThePersonOut(t *testing.T) {
 	}
 	t.Logf("a head of about %d bytes with %d sign-in cookies was signed in", size, len(full))
 
-	over := append(full, full[:300]...)
+	over := append(full, full[:3]...)
 	if status, _ := state(over); status != http.StatusRequestHeaderFieldsTooLarge {
 		t.Fatalf("a head over the limit: %d", status)
 	}

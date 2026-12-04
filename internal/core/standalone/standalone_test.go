@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -338,9 +339,21 @@ func setUp(a *Auth, password string) (Credentials, *Session, error) {
 	return a.SetUp(a.SetupCode(), password)
 }
 
-type closer struct{ closed int }
+// closer counts its closes. An ended session's work is closed in the
+// background, so a test waits for it (see closedOnce).
+type closer struct{ closed atomic.Int32 }
 
-func (c *closer) Close() error { c.closed++; return nil }
+func (c *closer) Close() error { c.closed.Add(1); return nil }
+
+// closedOnce waits, at most 5 seconds, until c was closed, and reports whether
+// it was closed exactly once.
+func (c *closer) closedOnce() bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for c.closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	return c.closed.Load() == 1
+}
 
 func TestSetupNeedsTheCodeMadeAtStart(t *testing.T) {
 	s, _ := newStore(t)
@@ -668,7 +681,7 @@ func TestANewSignInEndsTheOldOne(t *testing.T) {
 	if a.Lookup(first.Cookie, first.PageKey) != nil || a.Lookup(second.Cookie, second.PageKey) != s2 {
 		t.Fatal("the old token still works, or the new does not")
 	}
-	if c.closed != 1 || !s1.Ended() {
+	if !s1.Ended() || !c.closedOnce() {
 		t.Fatal("the old session's work was not closed")
 	}
 	if _, _, err := s1.Resolve("x"); !errors.Is(err, ErrKeyDropped) {
@@ -699,7 +712,7 @@ func TestAnIdleSessionEnds(t *testing.T) {
 	// Looking up is not activity.
 	clock.Add(time.Minute)
 	a.Sweep()
-	if lookup() != nil || !s.Ended() || c.closed != 1 {
+	if lookup() != nil || !s.Ended() || !c.closedOnce() {
 		t.Fatal("the session outlived its limit")
 	}
 	if _, _, err := s.Resolve("x"); !errors.Is(err, ErrKeyDropped) {
@@ -708,7 +721,7 @@ func TestAnIdleSessionEnds(t *testing.T) {
 	// Something attached after the end is closed at once.
 	late := &closer{}
 	s.Attach(late)
-	if late.closed != 1 {
+	if !late.closedOnce() {
 		t.Fatal("work attached to an ended session was kept")
 	}
 }

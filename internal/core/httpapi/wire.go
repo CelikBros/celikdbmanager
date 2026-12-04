@@ -128,11 +128,50 @@ type errorBody struct {
 	Error apiError `json:"error"`
 }
 
-// confirmationBody is the answer to a script that needs confirmation.
+// confirmationBody is the answer to a script that needs confirmation. Target
+// is what the statements would run on: the console's own (see
+// work.ConfirmationRequired), never looked up again.
 type confirmationBody struct {
-	Error        apiError        `json:"error"`
-	Statements   []statementJSON `json:"statements"`
-	Confirmation string          `json:"confirmation"`
+	Error           apiError           `json:"error"`
+	Statements      []confirmStatement `json:"statements"`
+	StatementsTotal int                `json:"statements_total"`
+	Target          targetJSON         `json:"target"`
+	Confirmation    string             `json:"confirmation"`
+}
+
+// confirmStatement is one statement a confirmation asks about, with its place
+// in the script, counted from 1.
+type confirmStatement struct {
+	statementJSON
+	Index int `json:"index"`
+}
+
+// targetJSON is what a console runs on: the saved connection as its open work
+// was opened with it, and the place the console was opened in.
+type targetJSON struct {
+	Connection *connectionJSON `json:"connection"`
+	Path       []string        `json:"path"`
+}
+
+func toConfirmationBody(c *work.ConfirmationRequired) confirmationBody {
+	statements := make([]confirmStatement, len(c.Statements))
+	for i, st := range c.Statements {
+		statements[i] = confirmStatement{statementJSON: statementOf(st)}
+		if i < len(c.Indexes) {
+			statements[i].Index = c.Indexes[i]
+		}
+	}
+	path := []string(c.Path)
+	if path == nil {
+		path = []string{}
+	}
+	return confirmationBody{
+		Error:           coreError(codeConfirmationRequired, "the script holds a statement that removes data or that could not be classed; confirm it to run it"),
+		Statements:      statements,
+		StatementsTotal: c.Total,
+		Target:          targetJSON{Connection: connectionOf(c.About), Path: path},
+		Confirmation:    c.Token,
+	}
 }
 
 func coreError(code, message string) apiError {
@@ -211,11 +250,7 @@ func fail(w http.ResponseWriter, err error) {
 		e.Field = secret.field
 		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
-		writeJSON(w, http.StatusConflict, confirmationBody{
-			Error:        coreError(codeConfirmationRequired, "the script holds a statement that removes data or that could not be classed; confirm it to run it"),
-			Statements:   statementsJSON(confirm.Statements),
-			Confirmation: confirm.Token,
-		})
+		writeJSON(w, http.StatusConflict, toConfirmationBody(confirm))
 	case errors.As(err, &ee):
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
 	case errors.As(err, &field):
@@ -559,6 +594,31 @@ func toConnectionJSON(c standalone.Connection) connectionJSON {
 		set = []string{}
 	}
 	return connectionJSON{ID: c.ID, Name: c.Name, Version: c.Version, Driver: c.Driver, Values: values, SecretsSet: set}
+}
+
+// connectionOf returns the saved connection a workspace keeps with an open
+// work (see newWorkspace), or nil if about is not one.
+func connectionOf(about any) *connectionJSON {
+	c, ok := about.(connectionJSON)
+	if !ok {
+		return nil
+	}
+	return &c
+}
+
+// aboutCost is what the connection a workspace keeps with an open work counts
+// against a run's budget: its length as the API writes it (writeJSON escapes
+// as json.Marshal does).
+func aboutCost(about any) int {
+	c := connectionOf(about)
+	if c == nil {
+		return len("null")
+	}
+	data, err := json.Marshal(c)
+	if err != nil {
+		return 0
+	}
+	return len(data)
 }
 
 // connectionBody is what POST and PUT /connections take. Secrets arrive as

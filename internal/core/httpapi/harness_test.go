@@ -23,10 +23,12 @@ const (
 	host          = "127.0.0.1:" + port
 )
 
-// lockedBuffer is a log the server and the test share.
+// lockedBuffer is a log the server and the test share. When settle is set,
+// reading it first waits for the lines the log has queued to be written.
 type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	settle func()
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
@@ -36,6 +38,9 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *lockedBuffer) String() string {
+	if b.settle != nil {
+		b.settle()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
@@ -93,9 +98,11 @@ func newEnvAt(t *testing.T, dir string, web fstest.MapFS) *env {
 		o.Web = web
 	}
 	e.srv = New(o)
+	e.log.settle = e.srv.log.settle
 	t.Cleanup(func() {
 		auth.EndAll()
 		e.checkNoSecretLeaked()
+		e.srv.Close()
 	})
 	return e
 }

@@ -96,7 +96,5 @@ func TestASignInBehindAFailedOneEndsWithTheIdleSignIn(t *testing.T) {
 	e.openRace(id)
 	e.clock.Add(15 * time.Minute)
 	e.srv.Sweep()
-	if n := e.drv.OpenSessions(); n != 0 {
-		t.Fatalf("after the idle end %d engine sessions are still open", n)
-	}
+	e.waitAllClosed("after the idle end")
 }

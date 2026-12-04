@@ -32,10 +32,27 @@ func needRoot(t *testing.T) {
 	}
 }
 
-// child runs this test program again, running only the named test, with the
-// environment given and the process attributes given.
+// self is the running test program's own absolute path, however it was
+// started: os.Args[0] may be relative ("./app.test"), and a child started in
+// another directory would not find it.
+func self(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
+// child runs a test program (exe, made absolute) again, running only the named
+// test, with the environment given and the process attributes given, in the
+// directory "/".
 func child(t *testing.T, exe, test string, env []string, attr *syscall.SysProcAttr) string {
 	t.Helper()
+	exe, err := filepath.Abs(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(exe, "-test.run=^"+test+"$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), env...)
 	cmd.SysProcAttr = attr
@@ -53,7 +70,7 @@ func child(t *testing.T, exe, test string, env []string, attr *syscall.SysProcAt
 // only.
 func TestInANetworkWithoutIPv6TheProgramRunsOnIPv4Alone(t *testing.T) {
 	needRoot(t)
-	out := child(t, os.Args[0], "TestInsideANetworkWithoutIPv6", []string{"CDM_NO_IPV6=1"},
+	out := child(t, self(t), "TestInsideANetworkWithoutIPv6", []string{"CDM_NO_IPV6=1"},
 		&syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET})
 	t.Log(strings.TrimSpace(out))
 }
@@ -201,7 +218,7 @@ func TestTheDataDirectoryRulesHoldForAnUnprivilegedUser(t *testing.T) {
 	}
 	// The test program, where nobody may run it.
 	exe := filepath.Join(fixture, "app.test")
-	src, err := os.ReadFile(os.Args[0])
+	src, err := os.ReadFile(self(t))
 	if err != nil {
 		t.Fatal(err)
 	}

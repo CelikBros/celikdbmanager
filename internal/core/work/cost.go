@@ -35,7 +35,14 @@ const (
 	statementOverhead = 160
 	// runOverhead: the rest of a run's answer, its one statement error
 	// included (whose engine message is bounded by EngineMessageBytes).
+	// (A statement's entry in a confirmation answer,
+	// {"text":"","offset":-9223372036854775808,"effect":"destructive","index":500},
+	// is shorter than statementOverhead, so the same count bounds it.)
 	runOverhead = 1024 + EngineMessageBytes
+	// targetOverhead: what a confirmation answer writes around the
+	// console's target, its connection and path aside:
+	// "target":{"connection":,"path":[]},"statements_total":500,
+	targetOverhead = 96
 	// objectOverhead: {"name":"","kind":"","container":false,"comment":""},
 	objectOverhead = 64
 	// activityOverhead: {"id":"","user":"","container":"","statement":"",
@@ -136,6 +143,15 @@ func ObjectCost(o engine.Object) int {
 // ActivityCost is what one entry of the activity list counts.
 func ActivityCost(a engine.Activity) int {
 	return activityOverhead + escapedLen(a.ID) + escapedLen(a.User) + escapedLen(a.Container) + escapedLen(a.Statement)
+}
+
+// pathCost is what a path counts, written as a list of texts.
+func pathCost(p engine.Path) int {
+	n := 0
+	for _, part := range p {
+		n += TextCost(part)
+	}
+	return n
 }
 
 // statementCost is what one statement's entry in a run's answer counts, its

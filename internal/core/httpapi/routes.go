@@ -407,6 +407,9 @@ type openJSON struct {
 	Server   serverJSON    `json:"server"`
 	Features []featureJSON `json:"features"`
 	Levels   []levelJSON   `json:"levels"`
+	// Connection is the saved connection as the open work was opened with
+	// it (see newWorkspace).
+	Connection *connectionJSON `json:"connection"`
 }
 
 func (s *Server) open(c *call) {
@@ -417,14 +420,16 @@ func (s *Server) open(c *call) {
 	}
 	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
 	defer cancel()
-	session, d, ok := s.engineSession(c, ctx)
-	if !ok {
+	session, d, about, err := c.ws.Opened(ctx, c.r.PathValue("id"))
+	if err != nil {
+		engineFail(c.w, err)
 		return
 	}
 	writeJSON(c.w, http.StatusOK, openJSON{
-		Server:   toServerJSON(session.Server()),
-		Features: setJSON(session.Features()),
-		Levels:   levelsJSON(d),
+		Server:     toServerJSON(session.Server()),
+		Features:   setJSON(session.Features()),
+		Levels:     levelsJSON(d),
+		Connection: connectionOf(about),
 	})
 }
 

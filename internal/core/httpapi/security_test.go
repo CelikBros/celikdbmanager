@@ -216,9 +216,9 @@ func TestTheSweepEndsAnIdleSignInWithoutARequest(t *testing.T) {
 	e.console(id)
 	e.clock.Add(15 * time.Minute)
 	e.srv.Sweep()
-	if e.drv.OpenSessions() != 0 || e.drv.OpenConsoles() != 0 {
-		t.Fatalf("after the sweep: %d engine sessions, %d consoles open", e.drv.OpenSessions(), e.drv.OpenConsoles())
-	}
+	// The sweep does not wait for the work to close (a driver whose Close
+	// does not return must not hold it up); it is closed in the background.
+	e.waitAllClosed("after the sweep")
 	if e.auth.Current() != nil {
 		t.Fatal("the sign-in outlived the sweep")
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -49,6 +50,15 @@ type Console struct {
 	connID string
 	ec     engine.Console
 	w      *Workspace
+	// about is what the Source gave with the target of the open work the
+	// console was opened on, and path the place it was opened in. Both are
+	// fixed for the console's life: a console belongs to one open work, and
+	// an edit of the connection closes that work and its consoles.
+	about any
+	path  engine.Path
+	// fixedCost is what about and path count against a run's budget: the
+	// confirmation answer repeats them (see Options.AboutCost).
+	fixedCost int
 
 	mu sync.Mutex
 	// running is set while a script runs; cancel ends it and done is closed
@@ -64,13 +74,26 @@ type Console struct {
 	// inTx is what the console said after its last run. It is kept so that
 	// the status can be answered while a script runs, without asking the
 	// engine console from a second goroutine.
-	inTx      bool
-	closed    bool
-	closeOnce sync.Once
+	inTx   bool
+	closed bool
+	// closeAfterRun is set when the console was shut while a script ran:
+	// the run closes the engine console once it has returned (see shut).
+	closeAfterRun bool
+	closeOnce     sync.Once
+	// engineClosed is closed once the engine console has been closed.
+	engineClosed chan struct{}
 }
 
 // ID returns the console's identifier.
 func (k *Console) ID() string { return k.id }
+
+// About returns what the Source gave with the target of the open work the
+// console was opened on (see Source): what the console runs on, as it was
+// opened, never looked up again.
+func (k *Console) About() any { return k.about }
+
+// Path returns the place the console was opened in, as it holds it.
+func (k *Console) Path() engine.Path { return slices.Clone(k.path) }
 
 func (k *Console) idle(now time.Time, limit time.Duration) bool {
 	k.mu.Lock()
@@ -97,27 +120,40 @@ func (k *Console) Stop() {
 	}
 }
 
-// shut stops what runs, waits for it to end and closes the engine console. The
-// console has already been taken out of the workspace.
-func (k *Console) shut() {
+// shut stops what runs and closes the engine console, and returns a channel
+// that is closed once the engine console is closed. The console has already
+// been taken out of the workspace. shut never waits: the caller decides how
+// long to wait for the channel (see waitClosed).
+//
+// The engine console is never closed while a statement runs on it, and
+// nothing is asked of it once it is closed: the contract (engine.Console)
+// promises nothing of a console closed under a running statement, and the run
+// asks the console whether a transaction is open when it ends. So when a script
+// runs, its context is ended here, which a driver honours by stopping the
+// statement, and the run itself closes the engine console once it has returned
+// (see end). A driver that does not stop its statement keeps its console open
+// until the statement returns; nobody waits for that longer than closeWait.
+// When nothing runs, the console is closed at once, in the background, so that
+// a driver whose Close does not return holds up nobody.
+func (k *Console) shut() <-chan struct{} {
 	k.mu.Lock()
 	k.closed = true
-	running, done := k.running, k.done
-	if running {
+	if k.running {
 		k.cancel()
+		k.closeAfterRun = true
+		k.mu.Unlock()
+		return k.engineClosed
 	}
 	k.mu.Unlock()
-	if running {
-		select {
-		case <-done:
-		case <-time.After(closeWait):
-		}
-	}
-	k.closeEngine()
+	go k.closeEngine()
+	return k.engineClosed
 }
 
 func (k *Console) closeEngine() {
-	k.closeOnce.Do(func() { _ = k.ec.Close() })
+	k.closeOnce.Do(func() {
+		_ = k.ec.Close()
+		close(k.engineClosed)
+	})
 }
 
 // begin marks the console as running, or answers why it cannot run.
@@ -145,16 +181,33 @@ func (k *Console) end(ran bool) {
 		k.last = k.w.now()
 	}
 	close(k.done)
+	closeNow := k.closeAfterRun
 	k.mu.Unlock()
+	if closeNow {
+		// Shut while the script ran: the engine console is closed now
+		// that nothing more will be asked of it.
+		go k.closeEngine()
+	}
 }
 
 // ConfirmationRequired is the answer to a script with a statement that is
 // destructive, or that the driver could not class, when the request carries no
 // valid confirmation for it. Token confirms exactly this script on this
 // console, for its next run.
+//
+// What it is confirmed for is said with it: About and Path are the console's
+// own (see Console.About), the target of the open work the console belongs to
+// and the place it was opened in, so that a confirmation window shows what the
+// statements would run on, never what a page remembers of it.
 type ConfirmationRequired struct {
 	Statements []engine.Statement
-	Token      string
+	// Indexes holds, for each of Statements, its place in the script,
+	// counted from 1; Total is how many statements the script holds.
+	Indexes []int
+	Total   int
+	Token   string
+	About   any
+	Path    engine.Path
 }
 
 func (*ConfirmationRequired) Error() string { return "the script needs confirmation" }
@@ -264,7 +317,7 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 	// not: the answer repeats the text of each one that runs, and the
 	// confirmation answer the texts of those it asks about, which are among
 	// them. So neither answer can pass the budget through its statements.
-	budget := RunBudget - runOverhead
+	budget := RunBudget - runOverhead - k.fixedCost
 	for _, st := range statements {
 		budget -= statementCost(st)
 	}
@@ -276,13 +329,16 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 	runs := k.runs
 	k.mu.Unlock()
 	var needs []engine.Statement
-	for _, st := range statements {
+	var indexes []int
+	for i, st := range statements {
 		if asks(st.Effect) {
 			needs = append(needs, st)
+			indexes = append(indexes, i+1)
 		}
 	}
 	if len(needs) > 0 && !k.confirmed(script, confirmation, runs) {
-		return nil, &ConfirmationRequired{Statements: needs, Token: k.token(script, runs)}
+		return nil, &ConfirmationRequired{Statements: needs, Indexes: indexes, Total: len(statements),
+			Token: k.token(script, runs), About: k.about, Path: k.Path()}
 	}
 
 	k.mu.Lock()

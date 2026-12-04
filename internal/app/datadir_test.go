@@ -43,6 +43,26 @@ func TestARootIsRefused(t *testing.T) {
 	}
 }
 
+// The second root check, made once the path is resolved: a link that resolves
+// to the root of a drive (a junction to it, on Windows) or of the file system
+// (a symbolic link to /, on Unix) passes the first check, made on the path as
+// given, and is refused by the second as the root it is. Nothing is made there.
+func TestALinkToARootIsRefused(t *testing.T) {
+	root := filepath.VolumeName(t.TempDir()) + string(filepath.Separator)
+	link := filepath.Join(t.TempDir(), "L")
+	makeDirLink(t, link, root)
+	if isRoot(link) {
+		t.Fatal("the link is a root itself; the test proves nothing")
+	}
+	_, err := startOn(t, link)
+	if err == nil || !strings.Contains(err.Error(), "the root of a drive or file system") || !strings.Contains(err.Error(), root+",") {
+		t.Fatalf("a link to the root %s: %v", root, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, lockFile)); err == nil {
+		t.Fatalf("a lock file was made in %s", root)
+	}
+}
+
 // The reviewer started the program on a project tree, and every file below it
 // lost other accounts' access. A directory that holds anything but the
 // program's own files is refused before anything in it is changed.
@@ -128,6 +148,7 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 func stopNow(t *testing.T, a *App) {
 	t.Helper()
 	closeAll(a.listeners)
+	a.api.Close()
 	_ = a.lock.Close()
 }
 

@@ -136,12 +136,12 @@ func workspace(t *testing.T) (*Workspace, coretest.Driver, *coretest.Clock) {
 	t.Helper()
 	reg, d := registry(t)
 	clock := coretest.NewClock()
-	src := func(id string) (engine.Target, engine.Secrets, error) {
+	src := func(id string) (engine.Target, engine.Secrets, any, error) {
 		if id != "c1" && id != "c2" && id != "c3" && id != "c4" {
-			return engine.Target{}, nil, ErrUnknownConnection
+			return engine.Target{}, nil, nil, ErrUnknownConnection
 		}
 		return engine.Target{Driver: coretest.ID, Values: map[string]string{"user": id}},
-			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, nil
+			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, "about " + id, nil
 	}
 	w := New(Options{Registry: reg, Source: src, Now: clock.Now})
 	t.Cleanup(func() { _ = w.Close() })

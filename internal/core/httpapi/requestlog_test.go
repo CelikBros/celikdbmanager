@@ -19,8 +19,8 @@ import (
 const maxLogLine = 20 + 1 + maxLoggedMethod + len(cutMark) + 1 + maxLoggedPath + len(cutMark) + 1 + 3 + 1 + 10 + 2 + 1
 
 // maxLogPerSecond is the most bytes the log can take in one second: its
-// lines and the line that counts what was left out.
-const maxLogPerSecond = maxLinesPerSecond*maxLogLine + 100
+// lines and the line that counts what was left out (at most 113 bytes).
+const maxLogPerSecond = maxLinesPerSecond*maxLogLine + 128
 
 func TestALogFieldIsOnePrintableBoundedWord(t *testing.T) {
 	for in, want := range map[string]string{
@@ -69,6 +69,8 @@ func TestTheRequestLogWritesAtMostTwentyLinesASecond(t *testing.T) {
 	var buf lockedBuffer
 	clock := &fakeClock{now: time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)}
 	l := newRequestLog(&buf, clock.Now)
+	buf.settle = l.settle
+	t.Cleanup(l.close)
 	for range 1000 {
 		l.request("GET", "/x", 200, time.Millisecond)
 		clock.Add(time.Microsecond)
@@ -81,7 +83,7 @@ func TestTheRequestLogWritesAtMostTwentyLinesASecond(t *testing.T) {
 	l.request("GET", "/y", 200, time.Millisecond)
 	lines = strings.Split(strings.TrimSpace(buf.String()), "\n")
 	if len(lines) != maxLinesPerSecond+2 ||
-		lines[maxLinesPerSecond] != "2026-12-04T10:00:00Z 980 requests not logged (more than 20 in one second)" ||
+		lines[maxLinesPerSecond] != "2026-12-04T10:00:00Z 980 requests not logged since then (more than 20 a second, or the output was behind)" ||
 		!strings.Contains(lines[maxLinesPerSecond+1], " GET /y 200 ") {
 		t.Fatalf("after the second: %q", lines[maxLinesPerSecond:])
 	}
@@ -95,6 +97,7 @@ func TestTheRequestLogWritesAtMostTwentyLinesASecond(t *testing.T) {
 func TestTheCountOfWhatWasLeftOutComesWithoutAnotherRequest(t *testing.T) {
 	var buf lockedBuffer
 	l := newRequestLog(&buf, time.Now)
+	t.Cleanup(l.close)
 	for range maxLinesPerSecond + 5 {
 		l.request("GET", "/x", 200, 0)
 	}

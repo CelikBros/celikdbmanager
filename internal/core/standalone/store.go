@@ -485,6 +485,15 @@ func (s *Store) Delete(id string) error {
 // Open returns a connection's target and its opened secrets, for signing in to
 // the database.
 func (s *Store) Open(key *DataKey, id string) (engine.Target, engine.Secrets, error) {
+	_, target, secrets, err := s.OpenConnection(key, id)
+	return target, secrets, err
+}
+
+// OpenConnection is Open, and also returns the connection as it was read for
+// the target (Connection: no secret, only which secrets are set), from the same
+// reading of the store, so that the two always describe one and the same
+// version of it.
+func (s *Store) OpenConnection(key *DataKey, id string) (Connection, engine.Target, engine.Secrets, error) {
 	secrets := make(engine.Secrets)
 	var c storedConn
 	err := key.use(func(k []byte) error {
@@ -508,9 +517,9 @@ func (s *Store) Open(key *DataKey, id string) (engine.Target, engine.Secrets, er
 		return nil
 	})
 	if err != nil {
-		return engine.Target{}, nil, err
+		return Connection{}, engine.Target{}, nil, err
 	}
-	return engine.Target{Driver: c.Driver, Values: copyValues(c.Values)}, secrets, nil
+	return c.public(), engine.Target{Driver: c.Driver, Values: copyValues(c.Values)}, secrets, nil
 }
 
 func copyValues(in map[string]string) map[string]string {

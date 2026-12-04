@@ -82,6 +82,77 @@ type State struct {
 	// heldConsoles counts the opens waiting on it.
 	consoleGate  chan struct{}
 	heldConsoles int
+	// closeGate, when set, holds every Close of a session or a console
+	// (see HoldCloses); heldCloses counts the closes waiting on it.
+	closeGate  chan struct{}
+	heldCloses int
+	// deaf, when set, holds every "deaf" statement, whatever its context
+	// says, until it is closed (see HoldDeaf).
+	deaf chan struct{}
+	// afterClose counts the calls made on a console after it was closed.
+	afterClose int
+}
+
+// HoldCloses makes every Close of a session or a console wait until release
+// is called: a driver whose Close does not return.
+func (s *State) HoldCloses() (release func()) {
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.closeGate = gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.closeGate == gate {
+				s.closeGate = nil
+			}
+			s.mu.Unlock()
+			close(gate)
+		})
+	}
+}
+
+// HeldCloses counts the closes waiting for HoldCloses to be released.
+func (s *State) HeldCloses() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.heldCloses
+}
+
+// waitClose holds a Close while HoldCloses is in force.
+func (s *State) waitClose() {
+	s.mu.Lock()
+	gate := s.closeGate
+	if gate != nil {
+		s.heldCloses++
+	}
+	s.mu.Unlock()
+	if gate != nil {
+		<-gate
+		s.mu.Lock()
+		s.heldCloses--
+		s.mu.Unlock()
+	}
+}
+
+// HoldDeaf makes every "deaf" statement run, deaf to its context, until
+// release is called: a driver that does not stop a statement when asked.
+func (s *State) HoldDeaf() (release func()) {
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.deaf = gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(gate) }) }
+}
+
+// CallsAfterClose counts the calls made on a console after it was closed
+// (Split, Run, InTransaction, Close again); the contract allows none.
+func (s *State) CallsAfterClose() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.afterClose
 }
 
 // HeldConsoles counts the console opens waiting for HoldConsoles to be
@@ -465,11 +536,17 @@ func (s *Session) Stop(_ context.Context, id string) error {
 }
 
 func (s *Session) Close() error {
+	s.driver.waitClose()
 	s.mu.Lock()
 	s.closed = true
 	s.mu.Unlock()
+	// The session's own connections go with it; this is the driver's own
+	// doing, not a call the core makes on a closed console.
 	for _, c := range s.Consoles() {
-		_ = c.Close()
+		c.mu.Lock()
+		c.closed = true
+		c.inTx = false
+		c.mu.Unlock()
 	}
 	return nil
 }
@@ -515,7 +592,7 @@ func effect(text string) engine.Effect {
 	}
 	hasWhere := strings.Contains(strings.ToLower(text), " where ")
 	switch words[0] {
-	case "select", "sleep", "fail", "pause", "explode", "wide", "many":
+	case "select", "sleep", "fail", "pause", "explode", "wide", "many", "deaf":
 		return engine.EffectRead
 	case "insert":
 		return engine.EffectWrite
@@ -536,7 +613,21 @@ func effect(text string) engine.Effect {
 	return engine.EffectUnknown
 }
 
+// noteAfterClose counts a call on the console after it was closed.
+func (c *Console) noteAfterClose() {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		d := c.session.driver
+		d.mu.Lock()
+		d.afterClose++
+		d.mu.Unlock()
+	}
+}
+
 func (c *Console) Split(script string) ([]engine.Statement, error) {
+	c.noteAfterClose()
 	var out []engine.Statement
 	offset := 0
 	for _, part := range strings.Split(script, ";") {
@@ -551,6 +642,7 @@ func (c *Console) Split(script string) ([]engine.Statement, error) {
 }
 
 func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Limits) (engine.Outcome, error) {
+	c.noteAfterClose()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -574,6 +666,13 @@ func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Li
 			return nil, &engine.Error{Code: engine.CodeTimeLimit, Message: "statement timeout", Position: -1}
 		}
 		return nil, &engine.Error{Code: engine.CodeStopped, Message: "canceling statement due to user request", Position: -1}
+	case "deaf":
+		c.session.driver.mu.Lock()
+		gate := c.session.driver.deaf
+		c.session.driver.mu.Unlock()
+		if gate != nil {
+			<-gate
+		}
 	case "fail":
 		return nil, &engine.Error{Code: engine.CodeStatement, Message: "syntax error at or near \"fail\"", State: "42601", Position: st.Offset + 1}
 	case "explode":
@@ -627,12 +726,15 @@ func argument(text string, i int) string {
 }
 
 func (c *Console) InTransaction() bool {
+	c.noteAfterClose()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.inTx
 }
 
 func (c *Console) Close() error {
+	c.noteAfterClose()
+	c.session.driver.waitClose()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true

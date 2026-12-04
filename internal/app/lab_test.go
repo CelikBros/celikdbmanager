@@ -273,9 +273,9 @@ func TestTheProgramAgainstTheLabEngines(t *testing.T) {
 		}
 	}
 	// A request line holds the time, method, path, status and duration; the
-	// one other kind of line counts the requests of a busy second that were
-	// left out.
-	counted := regexp.MustCompile(`^\S+ \d+ requests not logged \(more than 20 in one second\)$`)
+	// one other kind of line counts the requests that were left out (more
+	// than the bound in a second, or the log's output behind).
+	counted := regexp.MustCompile(`^\S+ \d+ requests not logged since then \(more than 20 a second, or the output was behind\)$`)
 	for _, line := range strings.Split(strings.TrimSpace(log.String()), "\n") {
 		if len(strings.Fields(line)) != 5 && !counted.MatchString(line) {
 			t.Fatalf("a log line with more than method, path, status and duration: %q", line)

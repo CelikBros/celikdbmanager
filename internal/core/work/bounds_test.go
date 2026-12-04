@@ -18,13 +18,13 @@ import (
 func manyWorkspace(t *testing.T) (*Workspace, coretest.Driver) {
 	t.Helper()
 	reg, d := registry(t)
-	src := func(id string) (engine.Target, engine.Secrets, error) {
+	src := func(id string) (engine.Target, engine.Secrets, any, error) {
 		var n int
 		if _, err := fmt.Sscanf(id, "c%d", &n); err != nil || n < 0 || n >= 40 {
-			return engine.Target{}, nil, ErrUnknownConnection
+			return engine.Target{}, nil, nil, ErrUnknownConnection
 		}
 		return engine.Target{Driver: coretest.ID, Values: map[string]string{"user": id}},
-			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, nil
+			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, "about " + id, nil
 	}
 	w := New(Options{Registry: reg, Source: src})
 	t.Cleanup(func() { _ = w.Close() })

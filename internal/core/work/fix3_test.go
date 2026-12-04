@@ -45,9 +45,9 @@ func TestADriverThatPanicsDoesNotKeepAConsolesPlace(t *testing.T) {
 	if err := reg.Register(d); err != nil {
 		t.Fatal(err)
 	}
-	src := func(id string) (engine.Target, engine.Secrets, error) {
+	src := func(id string) (engine.Target, engine.Secrets, any, error) {
 		return engine.Target{Driver: coretest.ID, Values: map[string]string{"user": id}},
-			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, nil
+			engine.Secrets{"password": engine.NewSecret(coretest.Password)}, "about " + id, nil
 	}
 	w := New(Options{Registry: reg, Source: src})
 	t.Cleanup(func() { _ = w.Close() })

@@ -44,8 +44,15 @@ const (
 // of the machine could use up the program's memory.
 //
 // What remains: while another account holds all 128 connections, the person's
-// browser cannot connect either; that ends when the flood ends (an idle
-// connection is given up after the server's idle and header timeouts).
+// browser cannot connect either; that ends when the flood ends. Each way of
+// holding a connection is bounded in time: a head that does not arrive by the
+// server's header timeout (10 seconds), a body by the API's body timeout (10
+// seconds), a pause between requests by the idle timeout (30 seconds), and an
+// answer the client does not read by the API's bound on each write (10 seconds,
+// httpapi's writeWait), after which the connection is closed; a request at work
+// is bounded by its own limits (a statement's time limit). A connection that
+// keeps sending requests and reading their answers is a client being served,
+// and holds its place as long as it does.
 const MaxConnections = 128
 
 // listenPlan is what the -listen address asks for.

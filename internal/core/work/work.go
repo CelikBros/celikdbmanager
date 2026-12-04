@@ -12,6 +12,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -65,19 +67,54 @@ const (
 	MaxTests = 2
 )
 
-// Source gives the target and secrets of a connection by its identifier. It
-// returns ErrUnknownConnection for one it does not have.
-type Source func(id string) (engine.Target, engine.Secrets, error)
+// Source gives what opening a connection needs, by its identifier: its target
+// and secrets, and about, which the workspace keeps with the open work and
+// hands back unchanged (see Opened and Console.About). The program gives the
+// saved connection's settings as about, read in the same step as the target, so
+// that what is shown of an open connection is what it was opened with, never
+// what the store holds later. It returns ErrUnknownConnection for one it does
+// not have.
+type Source func(id string) (target engine.Target, secrets engine.Secrets, about any, err error)
 
 // ConsoleIdle is how long a console may go without running anything before it
 // is closed. Closing it rolls back a transaction the person left open, so that
 // a forgotten window does not hold locks on the server.
 const ConsoleIdle = 10 * time.Minute
 
-// closeWait bounds how long closing a console waits for its running statement
-// to give up after being told to stop. Every driver method honours its context,
-// so this is only a guard against a driver that does not.
-const closeWait = 10 * time.Second
+// closeWait bounds how long whoever closes something waits for it to be
+// closed: a console whose statement was told to stop, an engine session, a
+// whole workspace. Every driver method honours its context and Close returns,
+// so this is only a guard against a driver that does not; what has not closed
+// by then is left to close in the background (see waitClosed). Tests shorten
+// it.
+var closeWait = 10 * time.Second
+
+// closeInBackground closes c in the background and returns a channel that is
+// closed once it is.
+func closeInBackground(c io.Closer) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = c.Close()
+	}()
+	return done
+}
+
+// waitClosed waits until every channel is closed, at most closeWait in all,
+// and reports whether they all were. What has not closed by then goes on
+// closing in the background.
+func waitClosed(closing ...<-chan struct{}) bool {
+	limit := time.NewTimer(closeWait)
+	defer limit.Stop()
+	for _, ch := range closing {
+		select {
+		case <-ch:
+		case <-limit.C:
+			return false
+		}
+	}
+	return true
+}
 
 // Options configure a workspace.
 type Options struct {
@@ -87,6 +124,11 @@ type Options struct {
 	Now func() time.Time
 	// ConsoleIdle overrides the console idle limit; ConsoleIdle when zero.
 	ConsoleIdle time.Duration
+	// AboutCost, when set, says what an about (see Source) counts against
+	// a run's budget, as the caller's answer writes it: a confirmation
+	// answer repeats the console's about and path, and must stay within
+	// RunBudget with the statements it lists.
+	AboutCost func(about any) int
 	// TokenKey signs confirmation tokens. It must be random and live no
 	// longer than the process; a random key is made when it is nil.
 	TokenKey []byte
@@ -99,6 +141,7 @@ type Workspace struct {
 	now         func() time.Time
 	consoleIdle time.Duration
 	tokenKey    []byte
+	aboutCost   func(about any) int
 
 	mu     sync.Mutex
 	closed bool
@@ -118,8 +161,11 @@ type conn struct {
 	opening sync.Mutex
 
 	// Guarded by Workspace.mu.
-	driver   engine.Driver
-	session  engine.Session
+	driver  engine.Driver
+	session engine.Session
+	// about is what the Source gave with the target the session was opened
+	// with.
+	about    any
 	consoles map[string]*Console
 	gone     bool
 	// pending counts the consoles being opened on this connection.
@@ -134,6 +180,7 @@ func New(o Options) *Workspace {
 		now:         o.Now,
 		consoleIdle: o.ConsoleIdle,
 		tokenKey:    o.TokenKey,
+		aboutCost:   o.AboutCost,
 		conns:       make(map[string]*conn),
 	}
 	if w.now == nil {
@@ -146,6 +193,16 @@ func New(o Options) *Workspace {
 		w.tokenKey = NewTokenKey()
 	}
 	return w
+}
+
+// targetCost is what a console's about and path count against each of its
+// runs' budgets (see Console.fixedCost).
+func (w *Workspace) targetCost(about any, path engine.Path) int {
+	n := targetOverhead + pathCost(path)
+	if w.aboutCost != nil {
+		n += w.aboutCost(about)
+	}
+	return n
 }
 
 // NewTokenKey returns a random key for confirmation tokens.
@@ -177,11 +234,18 @@ func randomID() string {
 // sign-in failed, or the connection was closed, edited or deleted meanwhile)
 // starts again and makes its own attempt.
 func (w *Workspace) Session(ctx context.Context, id string) (engine.Session, engine.Driver, error) {
+	s, d, _, err := w.Opened(ctx, id)
+	return s, d, err
+}
+
+// Opened is Session, and also answers what the Source gave with the target the
+// session was opened with (see Source), from the same open work.
+func (w *Workspace) Opened(ctx context.Context, id string) (engine.Session, engine.Driver, any, error) {
 	for {
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
-			return nil, nil, ErrEnded
+			return nil, nil, nil, ErrEnded
 		}
 		c := w.conns[id]
 		if c == nil {
@@ -189,23 +253,23 @@ func (w *Workspace) Session(ctx context.Context, id string) (engine.Session, eng
 			// whose sign-in failed is removed (see sessionOf).
 			if len(w.conns) >= MaxConnections {
 				w.mu.Unlock()
-				return nil, nil, ErrTooManyConnections
+				return nil, nil, nil, ErrTooManyConnections
 			}
 			c = &conn{id: id, consoles: make(map[string]*Console)}
 			w.conns[id] = c
 		}
 		w.mu.Unlock()
 
-		s, d, again, err := w.sessionOf(ctx, c)
+		s, d, about, again, err := w.sessionOf(ctx, c)
 		if !again {
-			return s, d, err
+			return s, d, about, err
 		}
 	}
 }
 
 // sessionOf returns the session of one entry, signing in when it has none. It
 // answers again when the entry is no longer the connection's entry.
-func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d engine.Driver, again bool, err error) {
+func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d engine.Driver, about any, again bool, err error) {
 	c.opening.Lock()
 	defer c.opening.Unlock()
 
@@ -213,18 +277,18 @@ func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d
 	switch {
 	case w.closed:
 		w.mu.Unlock()
-		return nil, nil, false, ErrEnded
+		return nil, nil, nil, false, ErrEnded
 	case w.conns[c.id] != c:
 		w.mu.Unlock()
-		return nil, nil, true, nil
+		return nil, nil, nil, true, nil
 	case c.session != nil:
-		s, d := c.session, c.driver
+		s, d, about := c.session, c.driver, c.about
 		w.mu.Unlock()
-		return s, d, false, nil
+		return s, d, about, false, nil
 	}
 	w.mu.Unlock()
 
-	s, d, err = w.open(ctx, c.id)
+	s, d, about, err = w.open(ctx, c.id)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err != nil {
@@ -233,7 +297,7 @@ func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d
 		if w.conns[c.id] == c && c.session == nil {
 			delete(w.conns, c.id)
 		}
-		return nil, nil, false, err
+		return nil, nil, nil, false, err
 	}
 	if w.closed || c.gone || w.conns[c.id] != c {
 		// The work was ended, or the connection closed, edited or deleted,
@@ -241,28 +305,28 @@ func (w *Workspace) sessionOf(ctx context.Context, c *conn) (s engine.Session, d
 		// once, never stored where nothing would close it.
 		_ = s.Close()
 		if w.closed {
-			return nil, nil, false, ErrEnded
+			return nil, nil, nil, false, ErrEnded
 		}
-		return nil, nil, false, ErrUnknownConnection
+		return nil, nil, nil, false, ErrUnknownConnection
 	}
-	c.session, c.driver = s, d
-	return s, d, false, nil
+	c.session, c.driver, c.about = s, d, about
+	return s, d, about, false, nil
 }
 
-func (w *Workspace) open(ctx context.Context, id string) (engine.Session, engine.Driver, error) {
-	target, secrets, err := w.source(id)
+func (w *Workspace) open(ctx context.Context, id string) (engine.Session, engine.Driver, any, error) {
+	target, secrets, about, err := w.source(id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	d, ok := w.reg.Driver(target.Driver)
 	if !ok {
-		return nil, nil, ErrUnknownDriver
+		return nil, nil, nil, ErrUnknownDriver
 	}
 	s, err := d.Open(ctx, target, secrets)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return s, d, nil
+	return s, d, about, nil
 }
 
 // Test signs in to a database with what a connection form holds, and signs out
@@ -314,12 +378,14 @@ func (w *Workspace) CloseConnection(id string) {
 	}
 	w.mu.Unlock()
 	if c != nil {
-		w.shut(c)
+		waitClosed(w.shut(c))
 	}
 }
 
 // Close ends the workspace: every console and engine session is closed, and
-// every later call answers ErrEnded. It implements io.Closer.
+// every later call answers ErrEnded. It waits for the closing at most
+// closeWait; what is not closed by then is closed in the background (see
+// Console.shut). It implements io.Closer.
 func (w *Workspace) Close() error {
 	w.mu.Lock()
 	if w.closed {
@@ -335,20 +401,17 @@ func (w *Workspace) Close() error {
 	}
 	w.mu.Unlock()
 
-	var wg sync.WaitGroup
+	closing := make([]<-chan struct{}, 0, len(conns))
 	for _, c := range conns {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			w.shut(c)
-		}()
+		closing = append(closing, w.shut(c))
 	}
-	wg.Wait()
+	waitClosed(closing...)
 	return nil
 }
 
-// shut closes what is open on a connection that is already marked gone.
-func (w *Workspace) shut(c *conn) {
+// shut closes what is open on a connection that is already marked gone, in the
+// background, and returns a channel that is closed once all of it is.
+func (w *Workspace) shut(c *conn) <-chan struct{} {
 	w.mu.Lock()
 	consoles := make([]*Console, 0, len(c.consoles))
 	for cid, k := range c.consoles {
@@ -359,21 +422,24 @@ func (w *Workspace) shut(c *conn) {
 	c.session = nil
 	w.mu.Unlock()
 
-	// Consoles first, each after its running statement has stopped, so that
-	// no console is closed underneath a statement and the session is not
-	// closed underneath a console.
-	var wg sync.WaitGroup
+	// Consoles first, each after its running statement has returned (see
+	// Console.shut), and the session once every console is closed, so that
+	// it is not closed underneath a console.
+	closing := make([]<-chan struct{}, 0, len(consoles))
 	for _, k := range consoles {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			k.shut()
-		}()
+		closing = append(closing, k.shut())
 	}
-	wg.Wait()
-	if session != nil {
-		_ = session.Close()
-	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, ch := range closing {
+			<-ch
+		}
+		if session != nil {
+			_ = session.Close()
+		}
+	}()
+	return done
 }
 
 // NewConsole opens a console on a connection, inside the given container, and
@@ -437,18 +503,22 @@ func (w *Workspace) NewConsole(ctx context.Context, connID string, scope engine.
 	if w.closed || c.gone || w.conns[connID] != c || c.session != s {
 		closed := w.closed
 		w.mu.Unlock()
-		_ = ec.Close()
+		waitClosed(closeInBackground(ec))
 		if closed {
 			return "", ErrEnded
 		}
 		return "", ErrUnknownConnection
 	}
 	k := &Console{
-		id:     randomID(),
-		connID: connID,
-		ec:     ec,
-		w:      w,
-		last:   w.now(),
+		id:           randomID(),
+		connID:       connID,
+		ec:           ec,
+		w:            w,
+		about:        c.about,
+		path:         slices.Clone(scope),
+		fixedCost:    w.targetCost(c.about, scope),
+		last:         w.now(),
+		engineClosed: make(chan struct{}),
 	}
 	c.consoles[k.id] = k
 	w.mu.Unlock()
@@ -493,7 +563,7 @@ func (w *Workspace) Console(connID, consoleID string) (*Console, error) {
 	if k.idle(w.now(), w.consoleIdle) {
 		delete(c.consoles, consoleID)
 		w.mu.Unlock()
-		k.shut()
+		waitClosed(k.shut())
 		return nil, ErrUnknownConsole
 	}
 	w.mu.Unlock()
@@ -513,7 +583,7 @@ func (w *Workspace) CloseConsole(connID, consoleID string) error {
 	if k == nil {
 		return ErrUnknownConsole
 	}
-	k.shut()
+	waitClosed(k.shut())
 	return nil
 }
 
@@ -533,7 +603,11 @@ func (w *Workspace) Sweep() {
 		}
 	}
 	w.mu.Unlock()
+	// Waited for, at most closeWait, so that the idle consoles are gone
+	// before NewConsole opens another (see there).
+	closing := make([]<-chan struct{}, 0, len(idle))
 	for _, k := range idle {
-		k.shut()
+		closing = append(closing, k.shut())
 	}
+	waitClosed(closing...)
 }

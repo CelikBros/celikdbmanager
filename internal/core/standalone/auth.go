@@ -388,7 +388,9 @@ func (a *Auth) Lookup(cookie, pageKey string) *Session {
 	if a.now().Sub(s.last) >= a.idle {
 		a.current = nil
 		a.mu.Unlock()
-		a.end(s)
+		// A request found it idle: the request waits for its work to
+		// close, at most endWait, holding nothing meanwhile.
+		a.endAndWait(s)
 		return nil
 	}
 	a.mu.Unlock()
@@ -421,7 +423,8 @@ func (a *Auth) Remaining(s *Session) time.Duration {
 }
 
 // Current returns the signed-in session, or nil, ending it first if it has
-// been idle past the limit.
+// been idle past the limit. It does not wait for the ended session's work to
+// close (the sweep calls it, see Sweep).
 func (a *Auth) Current() *Session {
 	a.mu.Lock()
 	s := a.current
@@ -440,43 +443,74 @@ func (a *Auth) Current() *Session {
 // and its key dropped even when no request comes.
 func (a *Auth) Sweep() { a.Current() }
 
-// SignOut ends the session.
+// SignOut ends the session, and waits for its work to close, at most endWait.
 func (a *Auth) SignOut(s *Session) {
 	a.mu.Lock()
 	if a.current == s {
 		a.current = nil
 	}
 	a.mu.Unlock()
-	a.end(s)
+	a.endAndWait(s)
 }
 
-// EndAll ends the signed-in session, if any. The program calls it when it
-// stops.
+// endWait bounds how long a caller that may wait (sign-out, a request that
+// finds the session idle, the program's stop) waits for an ended session's
+// work to close. The work package bounds each close by its own closeWait, so
+// this is a second bound.
+const endWait = 15 * time.Second
+
+// EndAll ends the signed-in session, if any, and waits for its work to close,
+// at most endWait. The program calls it when it stops.
 func (a *Auth) EndAll() {
 	a.mu.Lock()
 	s := a.current
 	a.current = nil
 	a.mu.Unlock()
 	if s != nil {
-		a.end(s)
+		a.endAndWait(s)
 	}
 }
 
-// end closes what is attached to the session and drops its data key.
-func (a *Auth) end(s *Session) {
+// endAndWait ends the session and waits for its work to close, at most
+// endWait. It is for callers that hold nothing others wait for.
+func (a *Auth) endAndWait(s *Session) {
+	limit := time.NewTimer(endWait)
+	defer limit.Stop()
+	select {
+	case <-a.end(s):
+	case <-limit.C:
+	}
+}
+
+// end ends the session: at once for the person (it is no longer current, so
+// its values let nothing in, and its data key is wiped), and its attached
+// work (engine sessions and consoles) is closed in the background. It returns
+// a channel that is closed once that work is closed.
+//
+// The closing never runs in the caller's path: a new sign-in calls end while it
+// holds the attempt lock, and the sweep calls it for an idle session, and a
+// driver whose Close does not return must keep neither waiting (the work
+// package bounds its own waits, see work.Workspace.Close).
+func (a *Auth) end(s *Session) <-chan struct{} {
+	done := make(chan struct{})
 	a.mu.Lock()
 	if s.ended {
 		a.mu.Unlock()
-		return
+		close(done)
+		return done
 	}
 	s.ended = true
 	attached := s.attached
 	s.attached = nil
 	a.mu.Unlock()
-	if attached != nil {
-		_ = attached.Close()
-	}
 	s.key.Drop()
+	go func() {
+		defer close(done)
+		if attached != nil {
+			_ = attached.Close()
+		}
+	}()
+	return done
 }
 
 // Attach ties something to the session that must end with it: the engine
@@ -514,6 +548,12 @@ func (s *Session) Ended() bool {
 // work package's Source in stand-alone mode.
 func (s *Session) Resolve(id string) (engine.Target, engine.Secrets, error) {
 	return s.auth.store.Open(s.key, id)
+}
+
+// ResolveConnection is Resolve, and also returns the connection as it was read
+// for the target (see Store.OpenConnection).
+func (s *Session) ResolveConnection(id string) (Connection, engine.Target, engine.Secrets, error) {
+	return s.auth.store.OpenConnection(s.key, id)
 }
 
 // Create saves a connection, sealing its secrets with the session's key.

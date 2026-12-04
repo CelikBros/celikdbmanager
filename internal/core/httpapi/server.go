@@ -31,18 +31,36 @@ const maxBody = 1 << 20
 // than a password and a setup code.
 const smallBody = 4 << 10
 
-// The requests that may be under way at once without a sign-in. Each holds at
-// most smallBody bytes of body, so all of them together hold at most
-// (maxAttempts+maxAnonymous)*smallBody.
+// The requests without a sign-in that may be at work at once.
+//
+// A slot is taken once the request's body is in, and held while the handler
+// runs, never while bytes are awaited from the client: a client that sends its
+// headers and then a body slowly, or never, holds a connection and nothing
+// else, so a few idle connections cannot keep a person from signing in (the
+// fifth review's finding). What bounds such a client is the time for reading a
+// body (bodyTimeout) and the program's bound on connections (app's
+// MaxConnections, 128): at most 128 public bodies of at most smallBody, 512 KiB
+// in all, are being read at once, whatever the gates below say.
 const (
-	// maxAttempts bounds the setup and sign-in requests under way, those
-	// waiting for their turn at the key derivation included. One more is
-	// answered at once with too_many_attempts.
+	// maxAttempts bounds the setup and sign-in requests at work, those
+	// waiting for their turn at the attempt lock included; one more is
+	// answered at once with too_many_attempts. What it still bounds: the
+	// queue at the attempt lock, behind which only one key derivation (64
+	// MiB) runs at a time. Without it, a person's sign-in would wait behind
+	// every attempt queued before it, each a full derivation; with it, a
+	// person waits behind at most three, or is told at once to try again in
+	// a second. Holding a slot now takes sending a whole password to be
+	// checked, which the attempt limit (standalone.Auth.SignIn) slows to one
+	// every few seconds after a few wrong ones.
+	// TestTheAttemptsGateAdmitsFourAndRefusesTheFifth pins the size.
 	maxAttempts = 4
-	// maxAnonymous bounds the other requests that carry a body and no valid
-	// sign-in (the state and sign-out, which need none). One more is
-	// answered at once with too_many_requests. A request to any other route
-	// without a sign-in is refused before its body is read at all.
+	// maxAnonymous bounds the other requests at work that carry a body and no
+	// valid sign-in (the state and sign-out, which need none); one more is
+	// answered at once with too_many_requests. What it still bounds: how
+	// many of those cheap handlers run at once, a bound under the connection
+	// bound that costs nothing; the bodies they read are bounded as said
+	// above. A request to any other route without a sign-in is refused
+	// before its body is read at all.
 	maxAnonymous = 8
 )
 
@@ -82,6 +100,8 @@ type Options struct {
 	ConsoleIdle time.Duration
 	// BodyTimeout overrides bodyTimeout (tests).
 	BodyTimeout time.Duration
+	// WriteWait overrides writeWait (tests).
+	WriteWait time.Duration
 }
 
 // Server answers the API and serves the screens.
@@ -93,6 +113,7 @@ type Server struct {
 	now         func() time.Time
 	consoleIdle time.Duration
 	bodyTimeout time.Duration
+	writeWait   time.Duration
 	// tokenKey signs confirmation tokens. It is made at start and lives
 	// only in this process.
 	tokenKey []byte
@@ -120,6 +141,7 @@ func New(o Options) *Server {
 		now:         o.Now,
 		consoleIdle: o.ConsoleIdle,
 		bodyTimeout: o.BodyTimeout,
+		writeWait:   o.WriteWait,
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
 		log:         newRequestLog(o.RequestLog, time.Now),
@@ -135,6 +157,9 @@ func New(o Options) *Server {
 	}
 	if s.bodyTimeout == 0 {
 		s.bodyTimeout = bodyTimeout
+	}
+	if s.writeWait == 0 {
+		s.writeWait = writeWait
 	}
 	s.web = webHandler(o.Web)
 	s.routes()
@@ -241,22 +266,33 @@ func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Works
 // program's own, and any that a page on another port of the same host name set
 // (cookies do not keep ports apart, RFC 6265bis, section 8.5), with another
 // path or before the program's own was set. Every one of them is looked at,
-// never one chosen by its position, and there is no cap on how many: a cap
-// would let another port keep the person out by setting that many. The request
-// is signed in when one of them names the live sign-in and the page key header
-// names the same sign-in (both compared in constant time, see
-// standalone.Auth.LookupAny). A cookie that names no sign-in is passed over,
-// not refused. The request's head, at most 64 KiB, is the only bound: about
-// 1,100 cookies. Each costs one base64 decoding and one SHA-256 of 32 bytes,
-// with no key derivation and nothing allocated beyond Go's own cookie parsing,
-// so a head full of them is cheap (TestAHeadFullOfForeignCookiesIsCheap
-// measures it).
+// never one chosen by its position, and the program sets no cap of its own on
+// how many: a cap would let another port keep the person out by setting that
+// many. The request is signed in when one of them names the live sign-in and
+// the page key header names the same sign-in (both compared in constant time,
+// see standalone.Auth.LookupAny). A cookie that names no sign-in is passed
+// over, not refused.
 //
-// What remains: a page on another port of the same host name can still
-// overwrite the program's cookie itself (same name, path and host), which
-// signs the person out and no more, and it receives the cookie's value, which
-// is of no use without the page key, kept by the browser for this program's
-// own origin only.
+// The bounds are the program's head limit (1 MiB, app's maxHeaderBytes, set
+// above the most cookie bytes a browser sends to one host, so that foreign
+// cookies cannot get every request refused with 431) and Go's own: Go's server
+// parses at most 3,000 cookies of a request and gives none at all for a request
+// with more (net/http, cookie.go, defaultCookieMaxNum, as of Go 1.27.1). A
+// browser keeps at most 180 cookies for a host (180 more partitioned in
+// Chromium), so no browser meets Go's bound. Each cookie looked at costs one
+// base64 decoding and one SHA-256 of 32 bytes, with no key derivation and
+// nothing allocated beyond Go's own cookie parsing, so 3,000 of them are cheap
+// (TestAHeadFullOfForeignCookiesIsCheap measures it, well under a millisecond).
+//
+// What remains: a page on another port of the same host name, while it is
+// open in the person's browser, can overwrite or delete the program's cookie
+// (same name, path and host), or crowd it out of the browser's store (a
+// browser that holds its most for the host drops cookies to make room, and
+// Safari leaves cookies out of a Cookie header past a size of its own), and do
+// it again each time the person signs in. That signs the person out, as often
+// as the page likes, and lets nobody in. The page also receives the cookie's
+// value, which is of no use without the page key, kept by the browser for this
+// program's own origin only.
 func (s *Server) session(r *http.Request) *standalone.Session {
 	cookies := r.CookiesNamed(standalone.SessionCookie)
 	if len(cookies) == 0 {
@@ -275,6 +311,12 @@ func (s *Server) session(r *http.Request) *standalone.Session {
 	}, keys[0])
 }
 
+// Close stops what the server runs beside its requests: the request log's
+// writer, after the lines still queued are written (see requestLog.close). The
+// program calls it once the HTTP server has shut down; a request answered
+// after it is not logged.
+func (s *Server) Close() { s.log.close() }
+
 // Sweep ends a sign-in that has been idle past its limit and closes consoles
 // idle past theirs. The program calls it now and then.
 func (s *Server) Sweep() {
@@ -286,24 +328,72 @@ func (s *Server) Sweep() {
 	}
 }
 
-// recorder notes the status written, for the log.
+// writeWait bounds each write of an answer: the time the client has to take
+// what one write sends. A client that takes none of it in that time (one that
+// sends requests and never reads the answers, so that the system's buffers
+// fill) has its connection closed, and its place among the program's
+// connections is free again.
+//
+// The value: each write passes on at most writePiece (64 KiB) of the answer,
+// so the bound asks the client to take 64 KiB in ten seconds, 6.4 KiB a
+// second, however long the whole answer. The program answers on the loopback
+// addresses only, where a browser that reads takes 64 KiB in well under a
+// millisecond, so a connection closed by the bound was not reading; and it is
+// short against the connection bound's purpose: 128 such clients hold the
+// program's connections for ten seconds after their last answer stopped
+// moving, not for ever.
+const writeWait = 10 * time.Second
+
+// recorder notes the status written, for the log, and gives every write of the
+// answer its deadline (see writeWait). The deadline is set when the write is
+// made, never for the whole request: a console run may take minutes before its
+// answer is written, and a server-wide write timeout would cut it.
 type recorder struct {
 	http.ResponseWriter
 	status int
+	// rc reaches the connection; wait is writeWait (tests shorten it).
+	rc   *http.ResponseController
+	wait time.Duration
+}
+
+// deadline gives the next write its time. A connection that does not support
+// deadlines (a test's recorder) is written without one.
+func (rec *recorder) deadline() {
+	if rec.rc != nil {
+		_ = rec.rc.SetWriteDeadline(time.Now().Add(rec.wait))
+	}
 }
 
 func (rec *recorder) WriteHeader(status int) {
 	if rec.status == 0 {
 		rec.status = status
 	}
+	rec.deadline()
 	rec.ResponseWriter.WriteHeader(status)
 }
+
+// writePiece is the most of an answer one write passes on: a long answer
+// written at once (a console run's, in one piece of many megabytes) is passed
+// on in pieces, each with its own deadline, so that the bound is on the
+// client's progress, writePiece bytes in writeWait, never on how long the
+// whole answer takes.
+const writePiece = 64 << 10
 
 func (rec *recorder) Write(b []byte) (int, error) {
 	if rec.status == 0 {
 		rec.status = http.StatusOK
 	}
-	return rec.ResponseWriter.Write(b)
+	var written int
+	for {
+		piece := b[:min(len(b), writePiece)]
+		rec.deadline()
+		n, err := rec.ResponseWriter.Write(piece)
+		written += n
+		b = b[n:]
+		if err != nil || len(b) == 0 {
+			return written, err
+		}
+	}
 }
 
 // Unwrap lets http.ResponseController reach the connection.
@@ -370,13 +460,26 @@ func dropBody(w http.ResponseWriter, rc *http.ResponseController, hasBody, bound
 // would turn into the request's end.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	rec := &recorder{ResponseWriter: w}
+	rec := &recorder{ResponseWriter: w, wait: s.writeWait}
 	rc := http.NewResponseController(rec)
+	rec.rc = rc
+	// The server's own write before the answer, the interim answer to
+	// "Expect: 100-continue" made when the body is first read, gets its
+	// time too. Go's server, as of Go 1.27.1, clears the write deadline
+	// after each request (net/http, conn.serve), so without this that
+	// write would have none, and a client that sends such requests and
+	// never reads would hold the connection for ever
+	// (TestClientsThatNeverReadDoNotHoldTheConnectionsForEver, its
+	// interim-answer case).
+	rec.deadline()
 	// Go's server gives a request without a body http.NoBody; a length of
 	// 0 says the same of a request made in a test.
 	hasBody := r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0
 	bounded := hasBody && rc.SetReadDeadline(start.Add(s.bodyTimeout)) == nil
 	defer func() {
+		// The server writes what is left of the answer once this
+		// returns: that last write gets its time too.
+		rec.deadline()
 		status := rec.status
 		if status == 0 {
 			status = http.StatusOK
@@ -424,29 +527,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mux.ServeHTTP(rec, r)
 		return
 	}
-	switch {
-	case rt.access != public:
+	if rt.access != public {
+		// A route that needs a sign-in reads a body of up to maxBody: it is
+		// refused before a byte of it is read when the request has none.
 		if _, _, err := s.signedInCall(r); err != nil {
 			refuse(err)
 			return
-		}
-	case rt.attempt:
-		select {
-		case s.attempts <- struct{}{}:
-			defer func() { <-s.attempts }()
-		default:
-			refuse(errAttemptsUnderWay)
-			return
-		}
-	case hasBody:
-		if sess := s.session(r); sess == nil {
-			select {
-			case s.anonymous <- struct{}{}:
-				defer func() { <-s.anonymous }()
-			default:
-				refuse(errTooManyRequests)
-				return
-			}
 		}
 	}
 	if hasBody {
@@ -463,6 +549,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeError(rec, http.StatusBadRequest, coreError(codeInvalidRequest, "the request body could not be read"))
 			}
 			return
+		}
+	}
+	// The slots of the public routes are taken only now, with the body in:
+	// a slot is held while the work it protects is done, never while bytes
+	// are awaited from the client (see maxAttempts). The body is all read,
+	// so a refusal here keeps the connection.
+	switch {
+	case rt.attempt:
+		select {
+		case s.attempts <- struct{}{}:
+			defer func() { <-s.attempts }()
+		default:
+			fail(rec, errAttemptsUnderWay)
+			return
+		}
+	case rt.access == public && hasBody:
+		if sess := s.session(r); sess == nil {
+			select {
+			case s.anonymous <- struct{}{}:
+				defer func() { <-s.anonymous }()
+			default:
+				fail(rec, errTooManyRequests)
+				return
+			}
 		}
 	}
 	s.mux.ServeHTTP(rec, r)
@@ -595,13 +705,28 @@ func (s *Server) clearCookie(c *call) {
 }
 
 // newWorkspace gives a new sign-in its own workspace, which ends with it.
+//
+// What the workspace keeps with each open work, beside its session, is the
+// saved connection as it was read for the sign-in (a connectionJSON: no
+// secret, only which secrets are set), from the same reading of the store as
+// the target. The open answer and every confirmation answer show that, not a
+// new reading of the store: what they show is what the work was opened with.
+// What binds a console to it: an edit of the connection closes the
+// connection's open work and its consoles (see updateConnection), a console
+// is reached only through its random identifier, never made again, and a
+// confirmation token is signed for that console alone (see work.Console). So
+// a console made before an edit can run nothing after it, and a confirmation
+// given for it is worth nothing on a console made after.
 func (s *Server) newWorkspace(sess *standalone.Session) {
-	source := func(id string) (engine.Target, engine.Secrets, error) {
-		target, secrets, err := sess.Resolve(id)
+	source := func(id string) (engine.Target, engine.Secrets, any, error) {
+		conn, target, secrets, err := sess.ResolveConnection(id)
 		if errors.Is(err, standalone.ErrUnknown) {
 			err = work.ErrUnknownConnection
 		}
-		return target, secrets, err
+		if err != nil {
+			return engine.Target{}, nil, nil, err
+		}
+		return target, secrets, toConnectionJSON(conn), nil
 	}
 	ws := work.New(work.Options{
 		Registry:    s.reg,
@@ -609,6 +734,7 @@ func (s *Server) newWorkspace(sess *standalone.Session) {
 		Now:         s.now,
 		ConsoleIdle: s.consoleIdle,
 		TokenKey:    s.tokenKey,
+		AboutCost:   aboutCost,
 	})
 	sess.Attach(ws)
 }

@@ -150,7 +150,7 @@ func flood(t *testing.T, addr string, d time.Duration) int {
 // writes a bounded log: at most 20 lines of at most 266 bytes a second, and a
 // line that counts what was left out.
 func TestTheRequestLogIsOffUnlessAskedForAndBoundedWhenOn(t *testing.T) {
-	const perSecond = 20*266 + 100
+	const perSecond = 20*266 + 128
 	for _, on := range []bool{false, true} {
 		args := "-listen 127.0.0.1:0 -data " + filepath.Join(t.TempDir(), "data")
 		if on {

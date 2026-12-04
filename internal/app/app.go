@@ -34,10 +34,46 @@ var (
 	// idleTimeout bounds how long a kept-alive connection waits for its
 	// next request.
 	idleTimeout = 30 * time.Second
+	// writeWait, when not zero, replaces the API's own bound on each write
+	// of an answer (httpapi's writeWait); only tests set it.
+	writeWait time.Duration
 )
 
-// maxHeaderBytes bounds a request's head.
-const maxHeaderBytes = 64 << 10
+// maxHeaderBytes bounds a request's head (Go's server allows 4096 bytes more).
+//
+// It must be larger than the most cookie bytes a browser sends to one host: a
+// page on another port of 127.0.0.1 sets cookies the browser sends here too
+// (cookies do not keep ports apart), and a head over the bound is refused with
+// 431 before the program sees it, which would keep the person out for as long
+// as those cookies live. What browsers keep for one host:
+//
+//   - Chromium (Chrome, Edge): 180 cookies a key, the key being the host for
+//     an IP address (net/cookies/cookie_monster.cc, kDomainMaxCookies = 180,
+//     and cookie_monster.h on the key), each of at most 4096 bytes of name
+//     and value (net/cookies/parsed_cookie.h, kMaxCookieNamePlusValueSize).
+//     Partitioned cookies add at most 10240 bytes a partition
+//     (kPerPartitionDomainMaxCookieBytes).
+//   - Firefox: 180 cookies a host (netwerk/cookie/CookieCommons.h,
+//     kMaxCookiesPerHost, the pref network.cookie.maxPerHost), each of at
+//     most 4096 bytes of name and value (netwerk/cookie/CookieValidation.cpp,
+//     kMaxBytesPerCookie).
+//   - Safari (WebKit on Apple systems, cookies kept by the system's network
+//     library): no published count a host; WebKit says it bounds the size of
+//     the Cookie header it sends instead (WebKit bug 19148, comment 6; the
+//     WebKit blog's "Intelligent Tracking Prevention 2.1"), without a figure.
+//
+// So Chromium and Firefox send at most 180 × (4096 + "=" + "; ") = 737,820
+// bytes of cookies, about 750 KB with Chromium's partitioned ones and the other
+// headers. 1 MiB leaves about 290 KB beyond that. For Safari no figure is
+// published, so this bound cannot be proved against it; what Safari does when
+// its own bound is reached is to leave cookies out of the header, which may
+// leave out the program's own and so sign the person out, as overwriting the
+// cookie from another port already can (see httpapi's Server.session).
+//
+// What it costs: each of MaxConnections connections may make the server hold
+// a head of this size while it arrives and while its request runs
+// (TestTheMostConnectionsHoldBoundedMemory measures it).
+const maxHeaderBytes = 1 << 20
 
 // sweepEvery is how often idle sign-ins and consoles are looked for.
 const sweepEvery = 15 * time.Second
@@ -221,6 +257,7 @@ func New(cfg Config) (a *App, err error) {
 		Hosts:      hostsFor(raw),
 		RequestLog: cfg.RequestLog,
 		Web:        webui.FS(),
+		WriteWait:  writeWait,
 	})
 	return &App{
 		listeners: listeners,
@@ -232,7 +269,10 @@ func New(cfg Config) (a *App, err error) {
 			Handler:           api,
 			ReadHeaderTimeout: headerTimeout,
 			// No write timeout: a console run may take minutes and is
-			// bounded by its own limits instead. No server-wide read
+			// bounded by its own limits instead; the API gives each
+			// write of an answer its own deadline when it is made
+			// (httpapi's writeWait), so a client that never reads
+			// cannot hold a connection for ever. No server-wide read
 			// timeout either: the API bounds the time for reading a
 			// request's body itself and takes the deadline away once
 			// the body is in, because a deadline left on the
@@ -341,6 +381,7 @@ func (a *App) Serve(ctx context.Context) error {
 	// waiting on them can finish before the server shuts down.
 	a.auth.EndAll()
 	_ = a.server.Shutdown(shutdown)
+	a.api.Close()
 	_ = a.lock.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
