@@ -244,9 +244,11 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 		t.Errorf("under utf8mb4: %+v, want %+v", got, want)
 	}
 	// With character_set_results latin1 the column stays a text column and
-	// its value arrives as the latin1 bytes FF 41.
+	// its value arrives as the latin1 bytes FF 41. Every value of the result
+	// comes as binary then, also one whose bytes are valid UTF-8 (the fourth
+	// review's M4).
 	result(t, c, "SET character_set_results = latin1")
-	want = []engine.Value{{Binary: true, Size: 2}, {Binary: true, Size: 2}, {Text: "plain", Size: 5}, {Binary: true, Size: 5}}
+	want = []engine.Value{{Binary: true, Size: 2}, {Binary: true, Size: 2}, {Binary: true, Size: 5}, {Binary: true, Size: 5}}
 	if got := values("SELECT l, v FROM b ORDER BY id"); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("with character_set_results latin1: %+v, want %+v", got, want)
 	}

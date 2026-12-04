@@ -176,6 +176,28 @@ var recognised = []form{
 		"SELECT xslt_process('<a/>', '<xsl:stylesheet/>')", "SELECT bt_index_check('i')", "SELECT * FROM pgstattuple('t')",
 		"SELECT gen_random_bytes(4)", "SELECT uuid_generate_v4()", "SELECT similarity('a', 'b')",
 	}},
+	// The fourth review's C1 (sql.go, touching): the ordinary forms of
+	// numbers, strings and parameters keep their class.
+	{"numbers, prefixed strings and parameters that touch nothing", engine.EffectRead, []string{
+		"SELECT 1.5, 2", "SELECT (1.5)", "SELECT 1.5;", "SELECT * FROM t LIMIT 10 OFFSET 5",
+		"SELECT 0x1F, 0X1f, 0o17, 0b101, 0x_1F, 1_000, 1e-5, 1E+5, 1.5e3, .5, 1., 10",
+		"SELECT x'1F', X'1f', B'101', E'a\\'', e'b', N'a', U&'d\\0061t', U&'d!0061t' UESCAPE '!'",
+		"SELECT 'a''b', \"a\"\"b\" FROM t", "SELECT 'a'::text, 1::int, '{1}'::int[]", "SELECT 'a'\n'b'", "SELECT $$x$$, $q$y$q$",
+		"SELECT a FROM t WHERE b = $1 AND c = $2", "SELECT a FROM t WHERE b = 1.5 AND c = 'x' ORDER BY 1", "SELECT 2-1, 2 - -1",
+	}},
+	{"numbers that touch nothing, and relations named like the catalogues' outside them: writes", engine.EffectWrite, []string{
+		"UPDATE t SET a = 1.5 WHERE id = 1", "UPDATE t SET a=1.5 WHERE id=1", "INSERT INTO t VALUES (1.5e3)",
+		"INSERT INTO pg_temp.t VALUES (1)", "INSERT INTO s.pg_x VALUES (1)", "INSERT INTO t SELECT pg_backend_pid()",
+		"DELETE FROM t WHERE a = .5",
+	}},
+	{"settings that are not on the list of laterSettings", engine.EffectSession, []string{
+		"SET LOCAL statement_timeout = 0", "SELECT set_config('search_path', 's', true)", "SELECT set_config('my.flag', '1', false)",
+		"RESET statement_timeout",
+	}},
+	{"ALTER TEXT SEARCH CONFIGURATION that adds or changes a mapping", engine.EffectStructure, []string{
+		"ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR word WITH simple",
+		"ALTER TEXT SEARCH CONFIGURATION c ALTER MAPPING FOR word WITH english_stem",
+	}},
 }
 
 // asking are the forms that open the confirmation window, with their class.
@@ -317,6 +339,43 @@ var asking = []form{
 		"DROP TABLE t", "TRUNCATE t", "UPDATE t SET a = 1", "DELETE FROM t", "DELETE FROM t RETURNING 1 AS where",
 		"DELETE FROM t RETURNING 1 AS where, 2",
 		"REFRESH MATERIALIZED VIEW m WITH NO DATA",
+	}},
+	// The fourth review's C1 (sql.go, touching).
+	{"C1 (fourth review): a word behind a number, which servers before 15 read as a word", engine.EffectUnknown, []string{
+		"SELECT 1.5INTO t", "SELECT 7, 1.5INTO t", "SELECT .5INTO t", "SELECT 1e0INTO t", "SELECT 1.0INTO t",
+		"UPDATE t SET a=1.5WHERE id=1", "DELETE FROM t WHERE a=1e0OR true", "SELECT 1.5abc, .5def, 1e5jkl", "SELECT 1abc",
+		"SELECT 0x1Fmno", "SELECT 0x", "SELECT 0o8", "SELECT 0b2", "SELECT 1__0", "SELECT 1_", "SELECT 1'x'", "SELECT 1\"x\"",
+		"SELECT 1$$x$$", "SELECT 1..2", "SELECT 1.5.6", "SELECT 1e+zq", "SELECT 1.ezq", "SELECT 1e", "SELECT t.1e1x FROM t",
+		"SELECT 1é", "SELECT $1abc", "SELECT $1.5", "SELECT $1'x'",
+	}},
+	{"C1 (fourth review): strings, quoted names and words touching", engine.EffectUnknown, []string{
+		"SELECT 'a'zq", "SELECT 'a'INTO t", "SELECT 'a'1", "SELECT \"a\"zq FROM t", "SELECT 'a'\"b\"", "SELECT $$a$$b",
+		"SELECT $$a$$$$b$$", "SELECT E'a'zq", "SELECT x'1F'zq", "SELECT B'01''1'", "SELECT date'2024-01-01'", "SELECT abc\"def\"",
+		"SELECT U&'a'zq", "SELECT n\"a\"", "SELECT 1 FROM t WHERE a='x'AND b=1",
+	}},
+	{"L6 (fourth review): a change of rows in the catalogues", engine.EffectUnknown, []string{
+		"INSERT INTO pg_catalog.pg_authid VALUES (1)", "UPDATE pg_authid SET rolsuper = true WHERE rolname = 'u'",
+		"DELETE FROM pg_largeobject WHERE loid = 1", "UPDATE information_schema.sql_features SET comments = 'x' WHERE true",
+		"INSERT INTO \"pg_class\" VALUES (1)", "MERGE INTO pg_catalog.pg_class c USING t ON true WHEN MATCHED THEN DO NOTHING",
+		"DELETE FROM PG_CATALOG.x WHERE a = 1", "INSERT INTO U&\"\\0070g_authid\" VALUES (1)", "INSERT INTO t SELECT * FROM pg_authid",
+		"MERGE INTO t USING pg_class c ON t.id = c.oid WHEN MATCHED THEN DELETE",
+	}},
+	{"L7 (fourth review): settings that change what later statements do", engine.EffectUnknown, []string{
+		"SET session_replication_role = replica", "SET session_replication_role TO replica",
+		"SET SESSION session_replication_role = replica", "SET LOCAL session_replication_role = replica",
+		"RESET session_replication_role", "SET zero_damaged_pages = on", "SET allow_system_table_mods = on",
+		"SET ignore_checksum_failure = on", "SET ignore_system_indexes = on", "SET \"session_replication_role\" = replica",
+		"set Session_Replication_Role = replica",
+		"SELECT set_config('session_replication_role', 'replica', false)", "SELECT set_config('Session_Replication_Role', 'replica', true)",
+		"SELECT set_config('session_' || 'replication_role', 'replica', false)", "SELECT set_config(name, 'x', false) FROM t",
+		"SELECT set_config(E'zero_damaged_pages', 'on', false)", "SELECT set_config('session_replication'\n'_role', 'replica', false)",
+		"SELECT pg_catalog.set_config('allow_system_table_mods', 'on', false)",
+		"SELECT \"set_config\"('ignore_system_indexes', 'on', false)", "SELECT set_config('ignore_checksum_failure'::text, 'on', false)",
+		"SELECT set_config(",
+	}},
+	{"L8 (fourth review): ALTER TEXT SEARCH CONFIGURATION that removes a mapping", engine.EffectDestructive, []string{
+		"ALTER TEXT SEARCH CONFIGURATION c DROP MAPPING FOR word",
+		"ALTER TEXT SEARCH CONFIGURATION c DROP MAPPING IF EXISTS FOR word, asciiword",
 	}},
 }
 

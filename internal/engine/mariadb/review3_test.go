@@ -26,7 +26,7 @@ import (
 // review of 4 December 2026 found, and what was built after it.
 
 // server is a private MariaDB server of the lab, started for one test: its
-// own data directory under /tmp/cdmtest_fix3_*, a socket in it and no
+// own data directory under /tmp/<prefix>*, a socket in it and no
 // network, the BLACKHOLE engine loaded, files allowed in one directory of it,
 // packets of up to 1 GiB, and an account of its own with every right. It is
 // stopped and removed when the test ends.
@@ -36,6 +36,13 @@ type server struct {
 }
 
 func privateServer(t *testing.T) server {
+	t.Helper()
+	return privateServerNamed(t, "cdmtest_fix3_")
+}
+
+// privateServerNamed starts a private server whose directory and account are
+// named with prefix.
+func privateServerNamed(t *testing.T, prefix string) server {
 	t.Helper()
 	lab(t)
 	if _, err := os.Stat("/usr/sbin/mariadbd"); err != nil || os.Geteuid() != 0 {
@@ -50,7 +57,7 @@ func privateServer(t *testing.T) server {
 	}
 	uid, _ := strconv.Atoi(my.Uid)
 	gid, _ := strconv.Atoi(my.Gid)
-	dir, err := os.MkdirTemp("/tmp", "cdmtest_fix3_")
+	dir, err := os.MkdirTemp("/tmp", prefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,10 +103,11 @@ func privateServer(t *testing.T) server {
 	secret := make([]byte, 24)
 	_, _ = rand.Read(secret)
 	pw := hex.EncodeToString(secret)
-	sv.root(t, "CREATE USER cdmtest_fix3_admin@localhost IDENTIFIED BY '"+pw+"'",
-		"GRANT ALL PRIVILEGES ON *.* TO cdmtest_fix3_admin@localhost WITH GRANT OPTION")
+	admin := prefix + "admin"
+	sv.root(t, "CREATE USER "+admin+"@localhost IDENTIFIED BY '"+pw+"'",
+		"GRANT ALL PRIVILEGES ON *.* TO "+admin+"@localhost WITH GRANT OPTION")
 	s, err := New().Open(context.Background(), engine.Target{Driver: ID, Values: map[string]string{
-		fieldVia: viaSocket, fieldSocket: sv.socket, fieldUser: "cdmtest_fix3_admin",
+		fieldVia: viaSocket, fieldSocket: sv.socket, fieldUser: admin,
 	}}, password(pw))
 	if err != nil {
 		t.Fatal(err)

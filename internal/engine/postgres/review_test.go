@@ -143,8 +143,8 @@ func TestTheClientEncodingIsAlwaysUTF8(t *testing.T) {
 		t.Error("the console's reading is foreign")
 	}
 
-	// The control: the session's own connections, which do not send the
-	// value, start in the database's default.
+	// The control: the same configuration without the start-up value and
+	// without the check starts in the database's default.
 	env := lab(t)
 	st, err := readTarget(network(env, env["USER"], tlsEncrypt), password(env["PASSWORD"]))
 	if err != nil {
@@ -154,6 +154,8 @@ func TestTheClientEncodingIsAlwaysUTF8(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	delete(cfg.RuntimeParams, "client_encoding")
+	cfg.ValidateConnect = nil
 	conn, err := pgconn.ConnectConfig(ctx, &cfg.Config)
 	if err != nil {
 		t.Fatal(err)
@@ -371,9 +373,15 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 	if st.Effect != engine.EffectUnknown {
 		t.Errorf("under SQL_ASCII a query is %d", st.Effect)
 	}
-	want = []engine.Value{{Binary: true, Size: 9}, {Text: "plain", Size: 5}, {Text: "été", Size: 5}}
+	// While the session's client_encoding is not UTF8 every value comes as
+	// binary, with a message that says why (the fourth review's M4).
+	want = []engine.Value{{Binary: true, Size: 9}, {Binary: true, Size: 5}, {Binary: true, Size: 5}}
 	if got, err := values(st); err != nil || fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("the console under SQL_ASCII: %+v %v, want %+v", got, err, want)
+	}
+	if got, err := results(t, c, "SELECT v FROM b ORDER BY id", conformance.Limits); err != nil || len(got) != 1 ||
+		strings.Join(got[0].messages, "|") != "the session's client_encoding is SQL_ASCII; values are shown as bytes until it is UTF8 again" {
+		t.Errorf("the message under SQL_ASCII: %+v %v", got, err)
 	}
 	if _, _, _, err := outcomeOf(c, split1(t, c, "RESET client_encoding")); err != nil {
 		t.Fatal(err)
@@ -382,8 +390,9 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 		t.Errorf("after RESET: %s", got[0])
 	}
 
-	// The session's own connections keep the database's encoding.
-
+	// A read takes the bytes as they are stored (convert_to to SQL_ASCII):
+	// the value that is not UTF-8 comes as binary with its size.
+	want = []engine.Value{{Binary: true, Size: 9}, {Text: "plain", Size: 5}, {Text: "été", Size: 5}}
 	read := func(maxCell int) []engine.Value {
 		t.Helper()
 		limits := conformance.Limits
@@ -408,8 +417,9 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 	if got := read(4096); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("a read: %+v, want %+v", got, want)
 	}
-	// left() counts bytes here: one keeps half of "é", which is dropped.
-	want = []engine.Value{{Text: "o", Size: 9, Truncated: true}, {Text: "p", Size: 5, Truncated: true}, {Text: "", Size: 5, Truncated: true}}
+	// left() counts bytes here: one keeps half of "é", and a cut never turns
+	// a value into an empty text (the fourth review's M3): it is binary.
+	want = []engine.Value{{Text: "o", Size: 9, Truncated: true}, {Text: "p", Size: 5, Truncated: true}, {Binary: true, Size: 5}}
 	if got := read(1); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("a read cut to one byte: %+v, want %+v", got, want)
 	}

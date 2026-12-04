@@ -43,6 +43,9 @@ type console struct {
 	closed  bool
 	broken  bool
 	current *outcome
+	// results is the connection's character_set_results as last seen
+	// (unconverted).
+	results sql.NullString
 }
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
@@ -124,17 +127,17 @@ func (c *console) InTransaction() bool {
 // survives it: a SELECT that reads no table does not clear it (checked on the
 // lab's 11.8).
 func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
-	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@in_transaction"
+	query := "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@in_transaction, @@character_set_results"
 	if !c.s.mariadb {
-		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@autocommit"
+		query = "SELECT ROW_COUNT(), @@warning_count, @@sql_mode, @@character_set_client, DATABASE(), @@autocommit, @@character_set_results"
 	}
 	var (
 		affected, warnings, flag int64
 		sqlMode, charset         string
-		database                 sql.NullString
+		database, results        sql.NullString
 	)
 	read := func() error {
-		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag)
+		_, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag, &results)
 		return err
 	}
 	err := read()
@@ -174,6 +177,7 @@ func (c *console) refresh(ctx context.Context, effect engine.Effect, text string
 	}
 	c.mu.Lock()
 	c.mode = modeOf(sqlMode).withCharset(charset).inDatabase(database.String)
+	c.results = results
 	if c.s.mariadb {
 		c.inTx = flag != 0
 	} else {
@@ -242,27 +246,75 @@ func (c *console) account(effect engine.Effect, text string, autocommitOff bool)
 
 // reading asks the server how the connection reads a text now: its sql_mode,
 // its character set and its default database ("Server System Variables":
-// sql_mode, character_set_client; "DATABASE"), and the engine's own time limit
-// as the connection has it now (max_statement_time, MariaDB, in seconds;
-// max_execution_time, MySQL, in milliseconds). It is one round trip before
-// every statement.
+// sql_mode, character_set_client; "DATABASE"), the engine's own time limit as
+// the connection has it now (max_statement_time, MariaDB, in seconds;
+// max_execution_time, MySQL, in milliseconds), and the character set the
+// values will be sent in (character_set_results, unconverted). It is one round
+// trip before every statement.
 func (c *console) reading(ctx context.Context) (mode, string, error) {
-	query := "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_statement_time"
+	query := "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_statement_time, @@character_set_results"
 	if !c.s.mariadb {
-		query = "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_execution_time"
+		query = "SELECT @@sql_mode, @@character_set_client, DATABASE(), @@SESSION.max_execution_time, @@character_set_results"
 	}
 	var (
 		sqlMode, charset, limit string
-		database                sql.NullString
+		database, results       sql.NullString
 	)
-	if _, err := c.p.one(ctx, query, nil, &sqlMode, &charset, &database, &limit); err != nil {
+	if _, err := c.p.one(ctx, query, nil, &sqlMode, &charset, &database, &limit, &results); err != nil {
 		return mode{}, "", c.s.wrap(ctx, err)
 	}
 	m := modeOf(sqlMode).withCharset(charset).inDatabase(database.String)
 	c.mu.Lock()
 	c.mode = m
+	c.results = results
 	c.mu.Unlock()
 	return m, limit, nil
+}
+
+// unconverted says whether values sent under a character_set_results may be
+// anything but utf8mb4, the encoding every text of the tool rests on. The
+// server converts every value it sends into character_set_results ("Server
+// System Variables", character_set_results; "Setting Character Sets and
+// Collations", both manuals), which the person may change with SET NAMES,
+// SET CHARACTER SET or SET character_set_results although the connection
+// starts in utf8mb4 (open). The bytes of another set can read as valid UTF-8
+// and still be another text (the fourth review's M4: under latin1, 'Ã©' arrives
+// as the bytes of "é").
+//
+// NULL and binary mean that the server converts nothing: every value is sent
+// in the character set of its own column or expression ("character_set_results":
+// "If set to NULL, no conversion is performed"; with binary the result's
+// metadata names the binary set, 63). The library does not say which set a
+// result column has, so under NULL a column of latin1 and a column of utf8mb4
+// cannot be told apart, and no value is shown as text; under binary the
+// library reports the columns as binary already. utf8mb3 (also spelled utf8)
+// counts as another set: the server sends a character it cannot hold, any
+// outside the Basic Multilingual Plane, as "?", which is a changed text and
+// not the stored one.
+func unconverted(results sql.NullString) bool {
+	return !results.Valid || !strings.EqualFold(results.String, "utf8mb4")
+}
+
+// resultsNote says why a result's values come as bytes.
+func resultsNote(results sql.NullString) string {
+	name := "NULL"
+	if results.Valid {
+		name = results.String
+	}
+	return bound(fmt.Sprintf("the session's character_set_results is %s; values are shown as bytes until it is utf8mb4 again", name))
+}
+
+// lateResultsNote says that character_set_results changed while the statement
+// ran (a stored routine may set it): the rows already shown were read as
+// utf8mb4 and may have been sent in the new set. The settings are read only
+// between statements, so it is said after the rows.
+func lateResultsNote(results sql.NullString) string {
+	name := "NULL"
+	if results.Valid {
+		name = results.String
+	}
+	return bound(fmt.Sprintf("the session's character_set_results became %s while the statement ran; values of the statement "+
+		"that were shown as text may have been sent in that set and be wrong. Values are shown as bytes until it is utf8mb4 again", name))
 }
 
 // serverLimit returns the statement that sets the engine's own time limit to
@@ -371,6 +423,9 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	}
 
 	o := &outcome{c: c, ctx: ctx, cancel: cancel, limits: limits, stmt: stmt, affected: -1}
+	c.mu.Lock()
+	o.results = c.results
+	c.mu.Unlock()
 	// Only a statement that reads, outside a transaction, is stopped at the
 	// row limit, with KILL QUERY. Anything else is read to its end and the
 	// rows past the limit are thrown away: stopping it would undo what it did,
@@ -460,6 +515,10 @@ type outcome struct {
 	err         error
 	affected    int64
 	messages    []string
+	// results is the connection's character_set_results before the
+	// statement was sent (unconverted).
+	results sql.NullString
+	hadRows bool // the statement returned rows
 }
 
 // finish ends the statement: reads what is left of it, classes its error while
@@ -512,7 +571,11 @@ func (o *outcome) finish(err error) error {
 		}
 	}
 	o.c.current = nil
+	now := o.c.results
 	o.c.mu.Unlock()
+	if rerr == nil && o.hadRows && !unconverted(o.results) && unconverted(now) {
+		messages = append(messages, lateResultsNote(now))
+	}
 	o.affected, o.messages = affected, messages
 	o.err = err
 	o.c.run.Unlock()
@@ -583,8 +646,14 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 	if maxCell <= 0 {
 		maxCell = 1 << 20
 	}
-	o.current = &consoleRows{o: o, columns: columns, binary: binary, maxRows: maxRows, maxCell: maxCell}
-	return engine.Result{Rows: o.current, Affected: -1}, nil
+	foreign := unconverted(o.results)
+	o.hadRows = true
+	o.current = &consoleRows{o: o, columns: columns, binary: binary, foreign: foreign, maxRows: maxRows, maxCell: maxCell}
+	var msgs []string
+	if foreign && first {
+		msgs = []string{resultsNote(o.results)}
+	}
+	return engine.Result{Rows: o.current, Affected: -1, Messages: msgs}, nil
 }
 
 // resultClass picks the cell for a result column from the type the protocol
@@ -611,6 +680,7 @@ type consoleRows struct {
 	o       *outcome
 	columns []engine.Column
 	binary  []bool
+	foreign bool // the values may be in another set than utf8mb4 (unconverted)
 	maxRows int
 	maxCell int
 	count   int
@@ -660,10 +730,18 @@ func (r *consoleRows) Next(context.Context) bool {
 			r.current[i] = engine.Value{Null: true}
 		case r.binary[i]:
 			r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
+		case r.foreign:
+			// A number the library parsed is the server's own digits, in
+			// any set; everything else came in character_set_results.
+			if _, isBytes := v.([]byte); isBytes {
+				r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
+				continue
+			}
+			r.current[i] = engine.Value{Text: full, Size: int64(len(full))}
 		default:
-			// A value arrives in the connection's character_set_results; a
-			// person may set it to binary or latin1, and a value whose bytes
-			// are not UTF-8 goes as binary.
+			// A value arrives in the connection's character_set_results,
+			// utf8mb4 here; a value whose bytes are not UTF-8 goes as binary
+			// all the same.
 			if _, ok := utf8Text(full, false); !ok {
 				r.current[i] = engine.Value{Binary: true, Size: int64(len(full))}
 				continue

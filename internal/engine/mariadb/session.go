@@ -638,10 +638,22 @@ func choices(columnType string) []string {
 // "<connection>-<query id>". The query id is the server's own number for each
 // statement, counted up for the whole server (QUERY_ID of "Information Schema
 // PROCESSLIST Table"), and KILL QUERY ID ends the statement with that number
-// and no other ("KILL", MariaDB). A statement that has ended is not found:
-// KILL QUERY ID refuses its number with ER_NO_SUCH_QUERY ("Unknown query id",
-// checked on the lab's 11.8), which Stop gives as not found, and nothing else
-// is touched. Inside a stored routine every statement the routine runs has a
+// and no other ("KILL", MariaDB). KILL QUERY ID looks at the query id alone and
+// finds a connection that has gone idle after the statement, whose last query
+// id stays in place, and a connection part of the ID that is not the
+// statement's own does not matter to it (the fourth review's L5). So Stop first
+// looks the statement up in the process list: the connection and the query id
+// both, on a connection that is not idle (COMMAND not Sleep or Daemon). What
+// is not there is not found, and nothing is sent. Between that look and the
+// KILL the statement may end: the server then finds no statement with the
+// number and refuses it with ER_NO_SUCH_QUERY ("Unknown query id"), which Stop
+// gives as not found as well, or finds the connection idle with its last query
+// id, where a KILL QUERY has no effect on the connection's next statement
+// (guard.end; checked on the lab's 11.8). The query id is counted from 1 again
+// when the server restarts, so an ID kept over a restart may name another
+// statement of a connection with the same number; the process list's look
+// narrows that to a statement of that connection with that same count.
+// Inside a stored routine every statement the routine runs has a
 // query id of its own (checked on the lab's 11.8): the ID listed for a CALL
 // names the routine's statement running at the time of the list, and once
 // that one has ended the ID is not found; a new list names the next one.
@@ -762,7 +774,15 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	// need the CONNECTION ADMIN or SUPER right ("KILL", both manuals).
 	var err error
 	if s.mariadb {
-		_, err = s.control.ExecContext(ctx, "KILL QUERY ID "+strconv.FormatUint(stmt, 10))
+		var running bool
+		err = s.control.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM information_schema.PROCESSLIST
+			WHERE ID = ? AND QUERY_ID = ? AND COMMAND NOT IN ('Sleep', 'Daemon')`, conn, stmt).Scan(&running)
+		if err == nil && !running {
+			return notFound("there is no running statement %s", id)
+		}
+		if err == nil {
+			_, err = s.control.ExecContext(ctx, "KILL QUERY ID "+strconv.FormatUint(stmt, 10))
+		}
 	} else {
 		var running bool
 		err = s.control.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM information_schema.PROCESSLIST

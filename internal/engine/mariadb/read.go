@@ -374,17 +374,22 @@ func cut(text string, limit int) string {
 }
 
 // utf8Text returns a value's bytes as text, and false when they are not UTF-8.
-// Such a value is delivered as binary with its size: the caller sees that it
-// is not text as it stands, instead of text changed on the way (the contract's
-// Value; decided on 4 December 2026). cut says that the server cut the value
-// to a number of characters: in a database whose characters are single bytes
-// (PostgreSQL's SQL_ASCII) the cut may split a UTF-8 sequence at the end, and
-// that incomplete last character is dropped before the bytes are looked at.
+// Such a value is delivered as binary with its size, and never as cut: the
+// caller sees that it is not text as it stands, instead of text changed on the
+// way (the contract's Value; decided on 4 December 2026). cut says that the
+// server cut the value to a number of characters: should that cut split a
+// UTF-8 sequence at the end, the incomplete last character is dropped before
+// the bytes are looked at. A cut never turns a value into an empty text: where
+// nothing would be left, the value is not text as it stands (the fourth
+// review's M3, on the other engine).
 func utf8Text(s string, cut bool) (string, bool) {
 	if cut {
 		for i := len(s) - 1; i >= 0 && i >= len(s)-utf8.UTFMax; i-- {
 			if utf8.RuneStart(s[i]) {
 				if !utf8.FullRuneInString(s[i:]) {
+					if i == 0 {
+						return "", false
+					}
 					s = s[:i]
 				}
 				break

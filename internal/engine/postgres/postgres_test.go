@@ -101,6 +101,12 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			return []string{"DROP TABLE IF EXISTS long_texts", "CREATE TABLE long_texts (c text DEFAULT '" + x + "')",
 				"COMMENT ON TABLE long_texts IS '" + x + "'", "COMMENT ON COLUMN long_texts.c IS '" + x + "'"}
 		},
+		// "<pid>-<backend start>-<statement start>" (activityID).
+		Forge: func(running, other string) string {
+			_, rest, _ := strings.Cut(running, "-")
+			pid, _, _ := strings.Cut(other, "-")
+			return pid + "-" + rest
+		},
 	}
 }
 
@@ -267,7 +273,8 @@ func TestNothingIsTakenFromTheEnvironment(t *testing.T) {
 	}
 	if cfg.Host != "db.example" || cfg.Port != 5433 || cfg.User != "me" || cfg.Database != "mine" ||
 		cfg.Password != "" || cfg.TLSConfig != nil || len(cfg.Fallbacks) != 0 ||
-		len(cfg.RuntimeParams) != 1 || cfg.RuntimeParams["application_name"] != "app" {
+		len(cfg.RuntimeParams) != 2 || cfg.RuntimeParams["application_name"] != "app" ||
+		cfg.RuntimeParams["client_encoding"] != "UTF8" {
 		t.Errorf("the configuration took something from the environment: host %q port %d user %q database %q password set %v tls %v fallbacks %d params %v",
 			cfg.Host, cfg.Port, cfg.User, cfg.Database, cfg.Password != "", cfg.TLSConfig != nil, len(cfg.Fallbacks), cfg.RuntimeParams)
 	}
@@ -405,15 +412,22 @@ func TestTheServerRunsOneStatementPerText(t *testing.T) {
 // changed by a statement of the same script, makes Run refuse the statements
 // after it, and the table stands. Split afterwards reads by the new setting.
 func TestRunReadsTheStatementAgain(t *testing.T) {
-	_, c := throwaway(t, "cdmtest_fix_pg_again")
+	s, c := throwaway(t, "cdmtest_fix_pg_again")
 	must(t, c, "CREATE TABLE t (id int PRIMARY KEY, a int, n text)")
 	reset := func() {
 		must(t, c, "TRUNCATE t")
 		must(t, c, "INSERT INTO t VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')")
 	}
+	// The table is looked at from a console of its own: while c is in SJIS
+	// its values come as bytes (encodingNote).
+	look, err := s.Console(context.Background(), engine.Path{"cdmtest_fix_pg_again"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer look.Close()
 	unchanged := func(when string) {
 		t.Helper()
-		if got := strings.Join(must(t, c, "SELECT a::text || n FROM t ORDER BY id"), ","); got != "1a,2b,3c" {
+		if got := strings.Join(must(t, look, "SELECT a::text || n FROM t ORDER BY id"), ","); got != "1a,2b,3c" {
 			t.Errorf("%s the table holds %s", when, got)
 		}
 	}

@@ -136,6 +136,30 @@ var recognised = []form{
 	{"acting functions: named locks and the session's last id", engine.EffectSession, []string{
 		"SELECT GET_LOCK('a', 1)", "SELECT RELEASE_LOCK('a')", "SELECT RELEASE_ALL_LOCKS()", "SELECT LAST_INSERT_ID(5)",
 	}},
+	// The fourth review's C1 (sql.go, touching): the ordinary forms of
+	// numbers, literals with a prefix and names after "@" keep their class.
+	{"numbers and prefixed literals that touch nothing", engine.EffectRead, []string{
+		"SELECT 1.5, 2", "SELECT (1.5)", "SELECT 1.5;", "SELECT * FROM t LIMIT 10", "SELECT * FROM t LIMIT 10,20",
+		"SELECT 0x1F, 0b101, 1e-5, 1E+5, 1.5e3, .5, 1., 10", "SELECT x'1F', X'1f', b'101', B'0', N'a', n'a', _utf8mb4'a', _binary'b'",
+		"SELECT 'a''b', \"a\"\"b\", `a``b` FROM t", "SELECT @a.b, @1e5zq, @véq, @@session.autocommit, @@autocommit",
+		"SELECT t.1e1 FROM t", "SELECT a FROM t WHERE b = 1.5 AND c = 'x' ORDER BY 1", "SELECT 2--1", "SELECT 1-1",
+	}},
+	{"numbers that touch nothing: writes and structure", engine.EffectWrite, []string{
+		"UPDATE t SET a = 1.5 WHERE id = 1", "UPDATE t SET a=1.5 WHERE id=1", "INSERT INTO t SET a = 1.5e3",
+		"DELETE FROM t WHERE a = .5",
+	}},
+	{"numbers, hosts and column names that touch nothing: structure", engine.EffectStructure, []string{
+		"ALTER TABLE t AUTO_INCREMENT = 1e1", "ALTER TABLE t AUTO_INCREMENT=10, MAX_ROWS=1000",
+		"GRANT SELECT ON d.t TO u@127.0.0.1", "GRANT SELECT ON d.t TO 'u'@'10.0.0.1'",
+		"CREATE TABLE files (id int, file_name varchar(100), uri text, module int, table_type int)",
+		"ALTER TABLE t ADD COLUMN file_name int",
+	}},
+	{"COMMIT and ROLLBACK that keep the connection", engine.EffectTransaction, []string{
+		"COMMIT NO RELEASE", "ROLLBACK AND NO CHAIN NO RELEASE", "COMMIT WORK AND CHAIN NO RELEASE",
+	}},
+	{"SET of variables not on the list of laterVariables", engine.EffectSession, []string{
+		"SET @v = 1e5", "SET SESSION sort_buffer_size = 262144, @a = 1", "SET @storage = 1",
+	}},
 }
 
 // asking are the forms that ask: destructive ones and unknown ones.
@@ -262,6 +286,59 @@ var asking = []form{
 		"CREATE TABLE t (a int); DROP TABLE x", "CREATE TABLE begin (a int); DROP TABLE x",
 	}},
 	{"anything else", engine.EffectUnknown, []string{"", "1", "WHAT IS THIS", "DELIMITER2 x", "XA", "RENAME", "CHECK", "ANALYZE"}},
+	// The fourth review's C1 and H2: a word behind a number (sql.go, touching).
+	{"C1 (fourth review): a table option's number touching ENGINE, every option that takes a number", engine.EffectUnknown, []string{
+		"ALTER TABLE v AUTO_INCREMENT=1e1ENGINE=BLACKHOLE", "ALTER TABLE v AUTO_INCREMENT=1e1ENGINE=MyISAM",
+		"ALTER TABLE v AVG_ROW_LENGTH=1e1ENGINE=BLACKHOLE", "ALTER TABLE v CHECKSUM=1.0ENGINE=BLACKHOLE",
+		"ALTER TABLE v DELAY_KEY_WRITE=1e0ENGINE=BLACKHOLE", "ALTER TABLE v KEY_BLOCK_SIZE=1e3ENGINE=BLACKHOLE",
+		"ALTER TABLE v MAX_ROWS=1.5ENGINE=BLACKHOLE", "ALTER TABLE v MIN_ROWS=.5ENGINE=BLACKHOLE",
+		"ALTER TABLE v PACK_KEYS=1e0ENGINE=BLACKHOLE", "ALTER TABLE v PAGE_CHECKSUM=1.0ENGINE=BLACKHOLE",
+		"ALTER TABLE v STATS_AUTO_RECALC=1e0ENGINE=BLACKHOLE", "ALTER TABLE v STATS_PERSISTENT=1.ENGINE=BLACKHOLE",
+		"ALTER TABLE v STATS_SAMPLE_PAGES=1e1ENGINE=BLACKHOLE", "ALTER TABLE v TRANSACTIONAL=1e0ENGINE=BLACKHOLE",
+		"ALTER TABLE t AUTO_INCREMENT=1.5UNION=(t1)", "ALTER TABLE t MAX_ROWS=1.5REMOVE PARTITIONING",
+		"CREATE TABLE t (a int) MAX_ROWS=1e1ENGINE=BLACKHOLE",
+	}},
+	{"C1 and H2 (fourth review): INTO, WHERE and names behind a number", engine.EffectUnknown, []string{
+		"SELECT 'x', 1.5INTO OUTFILE '/tmp/x'", "SELECT .5INTO @v", "SELECT 7, 1e0INTO @v", "SELECT 1.0INTO @p, @q",
+		"SELECT 7, 1.5INTO @p, @q", "UPDATE t SET a=1.5WHERE id=1", "DELETE FROM t WHERE a=1e0OR 1",
+		"SELECT 1.5abc, .5def, 1e5jkl", "SELECT 1abc", "SELECT 0x1Fmno", "SELECT 0X1F", "SELECT 0b2", "SELECT 1'x'",
+		"SELECT 1\"x\"", "SELECT 1`x`", "SELECT 1.5.6", "SELECT 1..2", "SELECT 1e+5zq", "SELECT 1.e5x", "SELECT 1e",
+		"SELECT 1e+x", "SELECT 1.5e", "SELECT t.1e1x FROM t", "SELECT 1@a", "SELECT 1.5é", "SELECT 1_000", "SELECT 1$",
+	}},
+	{"C1 (fourth review): strings, quoted names and words touching", engine.EffectUnknown, []string{
+		"SELECT 'a'INTO @v", "SELECT 'a'zq", "SELECT 'a'1", "SELECT `a`b FROM t", "SELECT 'a'\"b\"", "SELECT \"a\"'b'",
+		"SELECT 1 FROM t WHERE a='x'AND b=1", "SELECT abc'def'", "SELECT DATE'2024-01-01'", "SELECT X'1G'",
+		"SELECT X'41''zq'", "SELECT x'1F'zq", "SELECT n\"a\"", "SELECT N`a`", "SELECT @a'x'", "SELECT @'q'INTO OUTFILE '/tmp/x'",
+		"SELECT a`b` FROM t",
+	}},
+	{"the number touches nothing, ENGINE asks for its own reason", engine.EffectDestructive, []string{
+		"ALTER TABLE v AUTO_INCREMENT=1e1 ENGINE=MyISAM", "ALTER TABLE v MAX_ROWS=1.5 ENGINE=BLACKHOLE",
+	}},
+	{"L6 (fourth review): a change of rows in the server's own databases", engine.EffectUnknown, []string{
+		"INSERT INTO mysql.global_priv VALUES ('%', 'x', '{}')", "DELETE FROM mysql.global_priv WHERE User = 'x'",
+		"UPDATE performance_schema.setup_consumers SET ENABLED = 'NO' WHERE NAME = 'x'",
+		"REPLACE INTO `mysql`.`proxies_priv` VALUES (1)", "INSERT INTO t SELECT * FROM mysql.user",
+		"DELETE t FROM t JOIN sys.x ON 1 WHERE t.a = 1", "UPDATE `MySQL`.user SET x = 1 WHERE y = 1",
+		"INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = (SELECT 1 FROM performance_schema.threads)",
+	}},
+	{"L7 (fourth review): statements that end the connection or change what later statements do", engine.EffectUnknown, []string{
+		"COMMIT RELEASE", "COMMIT WORK RELEASE", "COMMIT AND NO CHAIN RELEASE", "ROLLBACK RELEASE", "ROLLBACK WORK AND NO CHAIN RELEASE",
+		"SET default_storage_engine = BLACKHOLE", "SET SESSION default_tmp_storage_engine = MEMORY",
+		"SET LOCAL enforce_storage_engine = BLACKHOLE", "SET @@sql_log_bin = 0", "SET @@session.sql_log_bin = 0",
+		"SET autocommit = 1, sql_log_bin = 0", "SET `default_storage_engine` = BLACKHOLE", "SET storage_engine = BLACKHOLE",
+		"SET completion_type = RELEASE", "SET @@SESSION.completion_type = 2", "set Default_Storage_Engine = 'BLACKHOLE'",
+	}},
+	{"the CONNECT engine, and its options that reach files, servers, tables and libraries", engine.EffectUnknown, []string{
+		"CREATE TABLE t (a int) ENGINE=CONNECT", "CREATE TABLE t (a int) ENGINE=CONNECT TABLE_TYPE=DOS",
+		"CREATE TABLE t (a int) TABLE_TYPE=CSV FILE_NAME='/etc/passwd'", "CREATE TABLE t (a int) FILE_NAME '/etc/passwd'",
+		"ALTER TABLE t COMMENT = 'x' FILE_NAME = '/etc/passwd'", "CREATE TABLE t (a int) ENGINE=CONNECT TABLE_TYPE=OEM MODULE='x.so' SUBTYPE='y'",
+		"CREATE TABLE t (a int) HTTP='http://h/x' TABLE_TYPE=JSON", "CREATE TABLE t (a int) SRCDEF='DELETE FROM u'",
+		"CREATE TABLE t (a int) TABNAME='u' DBNAME='mysql'", "ALTER TABLE t OPTION_LIST='Execsrc=1'",
+	}},
+	{"REPAIR PARTITION, alone or after an action that keeps rows", engine.EffectUnknown, []string{
+		"ALTER TABLE t REPAIR PARTITION p", "ALTER TABLE t COMMENT = 'x' REPAIR PARTITION p1",
+		"ALTER TABLE t ALGORITHM = INPLACE REPAIR PARTITION p1",
+	}},
 }
 
 func effectOf(text string, m mode) engine.Effect {
@@ -403,6 +480,27 @@ func TestGrantInTheServersOwnDatabase(t *testing.T) {
 	m := grantMode.inDatabase("d")
 	if got := effectOf("GRANT SELECT ON * TO u", m); got != engine.EffectStructure {
 		t.Errorf("in d a grant on * is %d", got)
+	}
+}
+
+// TestWritesInTheServersOwnDatabase, the fourth review's L6: a statement that
+// changes rows while the connection's default database is one of the server's
+// own reaches its tables without naming the database, and asks.
+func TestWritesInTheServersOwnDatabase(t *testing.T) {
+	writes := []string{"INSERT INTO global_priv VALUES (1)", "REPLACE INTO user VALUES (1)",
+		"UPDATE setup_consumers SET ENABLED = 'NO' WHERE NAME = 'x'", "DELETE FROM global_priv WHERE User = 'x'",
+		"DELETE g FROM global_priv g JOIN x ON 1 WHERE g.a = 1"}
+	for _, db := range []string{"mysql", "MYSQL", "performance_schema", "sys"} {
+		for _, text := range writes {
+			if got := effectOf(text, grantMode.inDatabase(db)); got != engine.EffectUnknown {
+				t.Errorf("in %s %q is %d", db, text, got)
+			}
+		}
+	}
+	for _, text := range writes {
+		if got := effectOf(text, grantMode.inDatabase("d")); got != engine.EffectWrite {
+			t.Errorf("in d %q is %d", text, got)
+		}
 	}
 }
 

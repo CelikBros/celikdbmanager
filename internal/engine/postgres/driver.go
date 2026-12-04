@@ -189,9 +189,24 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	cfg.Fallbacks = nil
 	cfg.ConnectTimeout = 10 * time.Second
 	// Nothing is taken from the process's environment: the map is replaced
-	// whole. A console adds client_encoding (Console).
-	cfg.RuntimeParams = map[string]string{"application_name": application}
-	cfg.ValidateConnect = nil
+	// whole.
+	//
+	// Every connection the driver opens (a session's pool, which reads the
+	// grid, lists the tree and stops statements; a console; the test of a
+	// connection, which is a sign-in) asks for UTF-8 at start-up. A setting
+	// sent at start-up outranks a default of the database and of the role
+	// (ALTER DATABASE ... SET, ALTER ROLE ... SET, which their owners may
+	// set) and of the configuration file, and is the value RESET returns to
+	// ("Setting Parameters", "RESET"; src/backend/utils/misc/guc.c,
+	// PGC_S_CLIENT above PGC_S_DATABASE_USER). The fourth review's M3: the
+	// pool asked for nothing, and under a database's client_encoding LATIN1
+	// the grid showed 'Ã©' as "é" and 'é' as an empty text, both marked cut.
+	// The server's own report of the encoding is checked once the
+	// connection stands (checkEncoding).
+	cfg.RuntimeParams = map[string]string{"application_name": application, "client_encoding": "UTF8"}
+	cfg.ValidateConnect = func(_ context.Context, conn *pgconn.PgConn) error {
+		return checkEncoding(conn.ParameterStatus("client_encoding"))
+	}
 	cfg.AfterConnect = nil
 	cfg.KerberosSrvName = ""
 	cfg.KerberosSpn = ""
@@ -208,6 +223,19 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 		f.SetMaxBodyLen(maxMessage)
 		return f
 	}
+}
+
+// checkEncoding refuses a connection on which the server reports a
+// client_encoding other than UTF8 after start-up ("Message Flow", "Start-up":
+// the server reports client_encoding with ParameterStatus before it is ready).
+// Every text this driver reads and every class it gives rests on UTF-8.
+func checkEncoding(reported string) error {
+	if reported == "UTF8" {
+		return nil
+	}
+	return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: bound(fmt.Sprintf(
+		"the server sends text in the encoding %q although UTF8 was asked for at sign-in; this tool reads only UTF8, and the connection was closed",
+		reported))}
 }
 
 func (st settings) connConfig(database, application string) (*pgx.ConnConfig, error) {

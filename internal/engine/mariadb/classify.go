@@ -49,7 +49,7 @@ func classify(all []token, m mode) engine.Effect {
 	tokens := make([]token, 0, len(all))
 	open := false
 	for _, t := range all {
-		if t.versioned || t.open {
+		if t.versioned || t.open || t.touch {
 			return engine.EffectUnknown
 		}
 		if t.kind == tokMarker {
@@ -421,12 +421,12 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 		// "INSERT", "INSERT ... SELECT", "INSERT ... ON DUPLICATE KEY
 		// UPDATE", "REPLACE": rows the person gives, and the rows whose keys
 		// they match, a write by the contract (EffectWrite).
-		if changesData(v[1:]) {
+		if changesData(v[1:]) || systemTables(v, m) {
 			return engine.EffectUnknown
 		}
 		return engine.EffectWrite
 	case "UPDATE", "DELETE":
-		if changesData(v[1:]) {
+		if changesData(v[1:]) || systemTables(v, m) {
 			return engine.EffectUnknown
 		}
 		if condition(v) {
@@ -462,7 +462,16 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 			return engine.EffectTransaction
 		}
 	case "COMMIT", "ROLLBACK", "SAVEPOINT":
-		// "COMMIT", "ROLLBACK" (TO SAVEPOINT), "SAVEPOINT".
+		// "COMMIT", "ROLLBACK" (TO SAVEPOINT), "SAVEPOINT". COMMIT and
+		// ROLLBACK with RELEASE end the connection after the transaction
+		// ("COMMIT", "ROLLBACK", MariaDB; "START TRANSACTION, COMMIT, and
+		// ROLLBACK Statements", MySQL): the console's connection, and every
+		// setting and lock it holds, is gone. NO RELEASE keeps it.
+		for i := range v {
+			if v.word(i) == "RELEASE" && v.word(i-1) != "NO" {
+				return engine.EffectUnknown
+			}
+		}
 		return engine.EffectTransaction
 	case "RELEASE":
 		if v.word(1) == "SAVEPOINT" {
@@ -591,12 +600,47 @@ func show(v view) engine.Effect {
 	return engine.EffectUnknown
 }
 
+// laterVariables are the session's variables whose change makes later
+// statements do what their text does not say, or ends the connection, from
+// "Server System Variables" and "Replication and Binary Logging System
+// Variables" (MariaDB 11.8): default_storage_engine (with its old name
+// storage_engine) and default_tmp_storage_engine choose the engine of a table
+// made without ENGINE, BLACKHOLE among them, which keeps no row;
+// enforce_storage_engine replaces the engine a statement names; sql_log_bin
+// keeps the session's changes out of the binary log, so that replicas and a
+// restore from the log never see them; completion_type set to RELEASE (2)
+// makes every later COMMIT and ROLLBACK end the connection, as COMMIT RELEASE
+// does. A SET that names one, in any spelling (SET x, SET SESSION x, SET LOCAL
+// x, SET @@x, SET @@session.x, `x`, or one of several assignments), asks.
+var laterVariables = []string{
+	"DEFAULT_STORAGE_ENGINE", "STORAGE_ENGINE", "DEFAULT_TMP_STORAGE_ENGINE", "ENFORCE_STORAGE_ENGINE",
+	"SQL_LOG_BIN", "COMPLETION_TYPE",
+}
+
+// names reports whether the statement holds one of the names, as a word or
+// quoted, in any case.
+func (v view) names(names ...string) bool {
+	for _, t := range v {
+		if t.kind != tokWord && t.kind != tokQuoted {
+			continue
+		}
+		name := strings.ToUpper(unquoted(t))
+		for _, w := range names {
+			if name == w {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // set classes "SET": a setting of the session, a user variable, NAMES,
 // CHARACTER SET, TRANSACTION, ROLE. GLOBAL, PERSIST and PERSIST_ONLY (MySQL)
 // outlive the connection; PASSWORD and DEFAULT ROLE change an account;
-// RESOURCE GROUP (MySQL) may move another thread.
+// RESOURCE GROUP (MySQL) may move another thread; laterVariables change what
+// later statements do.
 func set(v view) engine.Effect {
-	if v.has("GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "RESOURCE") {
+	if v.has("GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "RESOURCE") || v.names(laterVariables...) {
 		return engine.EffectUnknown
 	}
 	switch v.word(1) {
@@ -606,6 +650,29 @@ func set(v view) engine.Effect {
 		}
 	}
 	return engine.EffectSession
+}
+
+// systemTables reports whether a statement that changes rows (INSERT,
+// REPLACE, UPDATE, DELETE, and their forms over several tables) reaches a
+// table of the server's own databases (systemDatabase): one named with such a
+// database (mysql.global_priv, `performance_schema`.setup_consumers), or any
+// table while the connection's default database is one of them. Their rows are
+// the server's accounts and rights ("The mysql Database Tables") and its
+// switches (the setup tables of "Performance Schema", which hold for every
+// session). The fourth review's L6: INSERT INTO mysql.global_priv, DELETE FROM
+// mysql.global_priv WHERE ... and UPDATE performance_schema.setup_consumers ...
+// ran as writes. Such a statement asks, as GRANT and REVOKE on them do. A
+// statement that only reads one of them while it writes elsewhere asks too.
+func systemTables(v view, m mode) bool {
+	if m.systemDB {
+		return true
+	}
+	for i := range v {
+		if v.name(i) && v.other(i+1, ".") && systemDatabase(unquoted(v[i])) {
+			return true
+		}
+	}
+	return false
 }
 
 // condition reports whether an UPDATE or DELETE has a WHERE clause of its own:
@@ -651,6 +718,46 @@ var tableEngines = map[string]bool{
 // TABLESPACE.
 var reaching = []string{"CONNECTION", "DIRECTORY", "UNION", "INSERT_METHOD", "PASSWORD", "TABLESPACE", "IMPORT"}
 
+// connectOptions are the table options of the CONNECT engine that name files,
+// other servers, other tables, a query, or a library to load ("CONNECT Table
+// Types", "CONNECT Create Table Options", MariaDB): TABLE_TYPE (what the table
+// reads: a file, a directory listing, another server through MySQL, ODBC or
+// JDBC, a REST service, another table), FILE_NAME and XFILE_NAME (files of the
+// server), HTTP and URI (a web address), SRCDEF (a query run where the data
+// are), TABNAME, DBNAME and TABLE_LIST (other tables), OPTION_LIST (options of
+// the table type, a command to run among them), MODULE and SUBTYPE (a library
+// loaded into the server, the OEM type) and CATFUNC (a catalogue of another
+// source). They reach outside the table also on a table made without ENGINE
+// while the server's default engine is CONNECT. Unlike the options of
+// reaching, these words are common names of columns, so one counts only as a
+// table option: outside parentheses and followed by "=" or a string. Not run:
+// the lab's MariaDB has no CONNECT engine installed.
+var connectOptions = map[string]bool{
+	"TABLE_TYPE": true, "FILE_NAME": true, "XFILE_NAME": true, "HTTP": true, "URI": true, "SRCDEF": true,
+	"TABNAME": true, "DBNAME": true, "TABLE_LIST": true, "OPTION_LIST": true, "MODULE": true, "SUBTYPE": true,
+	"CATFUNC": true,
+}
+
+// connectOption reports whether the tokens hold a table option of
+// connectOptions.
+func connectOption(v view) bool {
+	depth := 0
+	for i, t := range v {
+		switch {
+		case isOther(t, "("):
+			depth++
+		case isOther(t, ")"):
+			if depth > 0 {
+				depth--
+			}
+		case depth == 0 && t.kind == tokWord && connectOptions[t.word] &&
+			(v.other(i+1, "=") || (i+1 < len(v) && v[i+1].kind == tokString)):
+			return true
+		}
+	}
+	return false
+}
+
 // engines reports whether every ENGINE = name of the statement names an engine
 // of tableEngines.
 func engines(v view) bool {
@@ -688,7 +795,7 @@ func create(v view, semicolons bool) engine.Effect {
 		// "CREATE TABLE". OR REPLACE drops the table that is there, with its
 		// rows.
 		rest := v[h.kind+1:]
-		if rest.has(reaching...) || !engines(rest) {
+		if rest.has(reaching...) || !engines(rest) || connectOption(rest) {
 			return engine.EffectUnknown
 		}
 		if h.replace {
@@ -784,7 +891,7 @@ func alterTable(v view, i int) engine.Effect {
 	} else if v.word(at) == "NOWAIT" {
 		at++
 	}
-	if at >= len(v) || v[at:].has(reaching...) || v[at:].has("REPAIR") {
+	if at >= len(v) || v[at:].has(reaching...) || v[at:].has("REPAIR") || connectOption(v[at:]) {
 		return engine.EffectUnknown
 	}
 	if v[at:].has("DROP", "TRUNCATE", "DISCARD", "MODIFY", "CHANGE", "EXCHANGE", "COALESCE",

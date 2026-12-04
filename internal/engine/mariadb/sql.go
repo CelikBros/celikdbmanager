@@ -231,7 +231,54 @@ type token struct {
 	// opener marks the opening marker of an executed comment; a tokMarker
 	// without it is the closing "*/".
 	opener bool
+	// touch marks a token that touches its neighbour where the server's
+	// lexer may cut the text otherwise than this file (touching, below): the
+	// statement is classed unknown.
+	touch bool
 }
+
+// Where two tokens touch, with nothing between them, the server's lexer and
+// this file's can disagree on where one ends and the next begins; a word the
+// server reads there, and this file does not, is a word the classes never see.
+// The fourth review of 4 December 2026 (its C1) found that MariaDB reads a
+// decimal or a float directly followed by letters as the number and then a
+// word (sql_lex.cc, MY_LEX_NUMBER_IDENT, MY_LEX_INT_OR_REAL, MY_LEX_REAL):
+// SELECT 1.5abc, .5def, 1e5jkl names three columns abc, def and jkl, and ALTER
+// TABLE t AUTO_INCREMENT=1e1ENGINE=BLACKHOLE emptied a table that this file
+// read as a change of structure, its ENGINE swallowed into the number. Every
+// pair of tokens that can touch is listed here, with what this file does
+// (checked on the lab's MariaDB 11.8, TestTouchingTokensAsTheServerReadsThem):
+//
+//   - A number and what follows it. A number is read here as the server reads
+//     it (numberEnd): digits, a fraction after one point, an exponent with an
+//     optional sign, 0x hexadecimal and 0b binary digits (lower-case x and b
+//     only). Digits directly followed by a letter, "_" or "$" are one name for
+//     the server (1abc, 0x1Fmno, 0X1F, 1e, 1e+x) and asked about here. A
+//     number directly followed by a letter, a digit, "_", "$", a byte from
+//     0x80 up, ".", "@" or a quote of any kind asks: 1.5INTO, .5def, 1e5jkl,
+//     1'x' (an alias), 1.5.6, 1..2. Inside the name that follows "@" or "@@"
+//     the server reads letters, digits, ".", "_", "$" and bytes from 0x80 up
+//     as one name (MY_LEX_HOSTNAME, MY_LEX_IDENT_OR_KEYWORD: @v.zq, @1e5zq,
+//     @véq, u@127.0.0.1), and a number there is a part of that name.
+//   - A word and a quote. A word directly followed by a quote asks, except the
+//     prefixes the server documents ("String Literals", "Hexadecimal
+//     Literals", "Bit-Value Literals", "Character Set Introducers"): N'...'
+//     and _charset'...' are read as a word and a string, as the server reads
+//     them (a string with escapes); X'...' and B'...' are read as one token of
+//     hexadecimal or binary digits only, as the server reads them
+//     (MY_LEX_IDENT_OR_HEX, MY_LEX_IDENT_OR_BIN), and any other character
+//     before the closing quote asks (the server refuses it).
+//   - A string or a quoted name and what follows it. A string or a quoted name
+//     directly followed by a letter, a digit, "_", "$", a byte from 0x80 up or
+//     another quote asks: 'a'INTO, 'a'"b", `a`b. A doubled quote inside one
+//     ('a''b') is part of it.
+//   - A word and a number cannot touch: digits are part of a word. A point and
+//     a number: after a name and a point the server reads digits as a name
+//     (t.1e1x is the name 1e1x, MY_LEX_IDENT_SEP); a point that starts a number
+//     (.5) is read here as a point and the number after it, whose end is
+//     checked as above.
+//   - "@" and "@@" and the name after them: as above; a quote after them
+//     (@'q', @`q`) starts a string or a quoted name, checked as above.
 
 // isWordStart takes every byte from 0x80 up as part of a name: so the server
 // reads a UTF-8 text under utf8mb4 and utf8mb3, the only character sets under
@@ -257,6 +304,93 @@ type lexer struct {
 	// delim is the client's delimiter while it is not ";": a word or a
 	// number ends where it begins.
 	delim string
+	// name is where the name the server reads after "@" or "@@" ends: a
+	// number before it is a part of that name.
+	name int
+}
+
+// isQuote reports whether a byte starts a string or a quoted name.
+func (l *lexer) isQuote(c byte) bool {
+	return c == '\'' || c == '"' || c == '`' || (l.m.brackets && c == '[')
+}
+
+// touches reports whether the byte at j would be read by the server as part
+// of, or as the start of, a word, a number, a string or a quoted name directly
+// after the token that ends at j: letters, digits, "_", "$", bytes from 0x80
+// up and quotes; after a number also "." and "@" (touching).
+func (l *lexer) touches(j int, number bool) bool {
+	if j >= len(l.s) || l.atDelim(j) {
+		return false
+	}
+	c := l.s[j]
+	return isWordPart(c) || l.isQuote(c) || (number && (c == '.' || c == '@'))
+}
+
+// numberEnd returns where the number that starts at i ends as the server reads
+// it (sql_lex.cc: MY_LEX_NUMBER_IDENT, MY_LEX_INT_OR_REAL, MY_LEX_REAL), and
+// false where the server reads the text from i as a name, or as no plain
+// number.
+func (l *lexer) numberEnd(i int) (int, bool) {
+	s, n := l.s, len(l.s)
+	digit := func(j int) bool { return j < n && s[j] >= '0' && s[j] <= '9' && !l.atDelim(j) }
+	part := func(j int) bool { return j < n && isWordPart(s[j]) && !l.atDelim(j) }
+	if s[i] == '0' && i+1 < n && (s[i+1] == 'x' || s[i+1] == 'b') && !l.atDelim(i+1) {
+		// 0x1F, 0b101: the prefix in lower case only; directly followed
+		// by any other character of a name, the whole is a name.
+		hex := s[i+1] == 'x'
+		j := i + 2
+		for j < n && !l.atDelim(j) && ((hex && isHexDigit(s[j])) || (!hex && (s[j] == '0' || s[j] == '1'))) {
+			j++
+		}
+		return j, !part(j)
+	}
+	j := i
+	for digit(j) {
+		j++
+	}
+	if part(j) {
+		// 1e5, 1E+5 and 1e-5 are numbers; 1abc, 1e and 1e+x are names.
+		if s[j] == 'e' || s[j] == 'E' {
+			k := j + 1
+			if k < n && (s[k] == '+' || s[k] == '-') {
+				k++
+			}
+			if digit(k) {
+				for digit(k) {
+					k++
+				}
+				return k, true
+			}
+		}
+		return j, false
+	}
+	if j < n && s[j] == '.' && !l.atDelim(j) && !(j+1 < n && s[j+1] == '.') {
+		// 1.5, 1., 1.5e3; 1..2 is the integer 1 and two points.
+		k := j + 1
+		for digit(k) {
+			k++
+		}
+		if k < n && (s[k] == 'e' || s[k] == 'E') && !l.atDelim(k) {
+			m := k + 1
+			if m < n && (s[m] == '+' || s[m] == '-') {
+				m++
+			}
+			if !digit(m) {
+				// MY_LEX_CHAR: an exponent without digits is no number.
+				return k, false
+			}
+			for digit(m) {
+				m++
+			}
+			return m, true
+		}
+		return k, true
+	}
+	return j, true
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 // lineEnd returns where a "#" or "--" comment that starts at j ends: at a line
@@ -340,6 +474,13 @@ func (l *lexer) next() (token, bool) {
 		}
 		return n, false
 	}
+	// quoted marks a string or a quoted name that touches what follows it.
+	quoted := func(t token) token {
+		if !t.open && l.touches(t.end, false) {
+			t.touch = true
+		}
+		return t
+	}
 	var t token
 	switch {
 	case c == '/' && l.execOpener():
@@ -359,37 +500,87 @@ func (l *lexer) next() (token, bool) {
 		t = token{kind: tokMarker, start: start, end: l.i + 2}
 	case c == '\'':
 		end, ok := str('\'', l.m.backslashes)
-		t = token{kind: tokString, start: start, end: end, open: !ok}
+		t = quoted(token{kind: tokString, start: start, end: end, open: !ok})
 	case c == '"' && l.m.ansiQuotes:
 		end, ok := str('"', false)
-		t = token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok}
+		t = quoted(token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok})
 	case c == '"':
 		end, ok := str('"', l.m.backslashes)
-		t = token{kind: tokString, start: start, end: end, open: !ok}
+		t = quoted(token{kind: tokString, start: start, end: end, open: !ok})
 	case c == '`':
 		end, ok := str('`', false)
-		t = token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok}
+		t = quoted(token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok})
 	case c == '[' && l.m.brackets:
 		// sql_lex.cc: under MSSQL, [ starts a name delimited by ].
 		end, ok := str(']', false)
-		t = token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok}
+		t = quoted(token{kind: tokQuoted, word: s[start:end], start: start, end: end, open: !ok})
 	case isWordStart(c):
 		j := l.i + 1
 		for j < n && isWordPart(s[j]) && !l.atDelim(j) {
 			j++
 		}
 		t = token{kind: tokWord, word: strings.ToUpper(s[l.i:j]), start: start, end: j}
+		if j < n && l.isQuote(s[j]) && !l.atDelim(j) {
+			t = l.prefixed(t)
+		}
 	case c >= '0' && c <= '9':
 		j := l.i + 1
 		for j < n && (isWordPart(s[j]) || s[j] == '.') && !l.atDelim(j) {
 			j++
 		}
 		t = token{kind: tokOther, word: "0", start: start, end: j}
+		if l.i >= l.name {
+			// Outside the name after "@": the number as the server reads
+			// it, and what touches it.
+			end, number := l.numberEnd(l.i)
+			if !number || l.touches(end, true) {
+				t.touch = true
+				end = max(end, j)
+			}
+			t.end = end
+		}
 	default:
 		t = token{kind: tokOther, word: string(c), start: start, end: l.i + 1}
+		if c == '@' && l.i+1 < n && !l.isQuote(s[l.i+1]) && s[l.i+1] != '@' {
+			// The server reads the name after "@" (a user variable, or
+			// the host of an account), or after "@@", as one name of
+			// letters, digits, ".", "_", "$" and bytes from 0x80 up.
+			j := l.i + 1
+			for j < n && (isWordPart(s[j]) || s[j] == '.') && !l.atDelim(j) {
+				j++
+			}
+			l.name = j
+		}
 	}
 	l.i = t.end
 	return t, true
+}
+
+// prefixed reads a word directly followed by a quote (touching): N'...' and
+// _charset'...' stay a word and a string; X'...' and B'...' become one token
+// when only hexadecimal or binary digits stand between the quotes, as the
+// server reads them; anything else touches.
+func (l *lexer) prefixed(t token) token {
+	s, n := l.s, len(l.s)
+	if s[t.end] != '\'' {
+		t.touch = true
+		return t
+	}
+	switch {
+	case t.word == "N", strings.HasPrefix(t.word, "_"):
+		return t
+	case t.word == "X", t.word == "B":
+		j := t.end + 1
+		for j < n && ((t.word == "X" && isHexDigit(s[j])) || (t.word == "B" && (s[j] == '0' || s[j] == '1'))) {
+			j++
+		}
+		if j < n && s[j] == '\'' {
+			end := j + 1
+			return token{kind: tokString, start: t.start, end: end, touch: l.touches(end, false)}
+		}
+	}
+	t.touch = true
+	return t
 }
 
 // atLineStart reports whether only spaces and tabs stand between the start of

@@ -115,6 +115,12 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 				"CREATE TABLE long_texts (c TEXT DEFAULT '%s' COMMENT '%s') COMMENT '%s'",
 				strings.Repeat("x", n), strings.Repeat("x", min(n, 1024)), strings.Repeat("x", min(n, 2048)))}
 		},
+		// "<connection>-<query id>" (activityID).
+		Forge: func(running, other string) string {
+			_, query, _ := strings.Cut(running, "-")
+			conn, _, _ := strings.Cut(other, "-")
+			return conn + "-" + query
+		},
 	}
 }
 

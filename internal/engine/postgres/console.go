@@ -53,21 +53,18 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if err != nil {
 		return nil, err
 	}
-	// A console sends and reads UTF-8. A setting sent at start-up outranks a
-	// default of the database, of the role and of the configuration file,
-	// and is the value RESET returns to ("Setting Parameters", "RESET"; the
-	// order of sources in src/backend/utils/misc/guc.c, PGC_S_CLIENT above
-	// PGC_S_DATABASE_USER), so neither those defaults nor a reload make a
-	// console read the person's text in another encoding (checked on the
-	// lab's 17.12, TestTheClientEncodingIsAlwaysUTF8, and on a private
-	// cluster, TestAReloadDoesNotChangeTheReading). From a SQL_ASCII database
-	// the server then refuses to send a value that is not UTF-8 ("invalid byte
-	// sequence", 22021) instead of sending its bytes. The session's own
-	// connections (Read) keep the database's default, which for SQL_ASCII
-	// sends the bytes unconverted: there a value cut by the server may end
-	// inside a character, and a value that is not UTF-8 comes as binary
-	// (utf8Text).
-	cfg.RuntimeParams["client_encoding"] = "UTF8"
+	// A console sends and reads UTF-8, as every connection of the driver
+	// does (fill): neither a default of the database or the role nor a
+	// reload makes a console read the person's text in another encoding
+	// (checked on the lab's 17.12, TestTheClientEncodingIsAlwaysUTF8, and on
+	// a private cluster, TestAReloadDoesNotChangeTheReading). From a
+	// SQL_ASCII database the server converts nothing but checks that what it
+	// sends is valid in the client's encoding ("Character Set Support",
+	// SQL_ASCII; pg_server_to_any in src/backend/utils/mb/mbutils.c): a value
+	// that is not UTF-8 ends the statement with "invalid byte sequence"
+	// (22021), and the grid reads such a value as bytes instead (Read). The
+	// person may still change client_encoding with SET; Next then delivers
+	// every value as binary, with a message that says why (encodingNote).
 	c := &console{s: s}
 	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) {
 		c.mu.Lock()
@@ -351,7 +348,8 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	idle = k.tx == 'I'
 	c.lastNotices()
 
-	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now()}
+	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now(),
+		encoding: c.conn.ParameterStatus("client_encoding")}
 	// Only a statement that reads, outside a transaction, is stopped at the
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
@@ -405,6 +403,10 @@ type outcome struct {
 	stopAtLimit bool
 	stopped     bool // the driver itself stopped the statement at the row limit
 	done        bool
+	// encoding is the client_encoding the server reported before the
+	// statement was sent (encodingNote).
+	encoding string
+	hadRows  bool // the statement's result carried rows
 	// late are the notices that arrived after the statement's result was
 	// handed out (while its rows were read, or before its error), and err
 	// the statement's error: both are handed out by Next after the result,
@@ -484,6 +486,7 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 	types := pgtype.NewMap()
 	columns := make([]engine.Column, len(fields))
 	binary := make([]bool, len(fields))
+	foreign := o.encoding != "UTF8"
 	for i, f := range fields {
 		name := fmt.Sprintf("oid %d", f.DataTypeOID)
 		if t, ok := types.TypeForOID(f.DataTypeOID); ok {
@@ -500,8 +503,39 @@ func (o *outcome) Next(context.Context) (engine.Result, error) {
 	if maxCell <= 0 {
 		maxCell = 1 << 20
 	}
-	o.rows = &consoleRows{o: o, reader: reader, columns: columns, binary: binary, maxRows: maxRows, maxCell: maxCell}
-	return engine.Result{Rows: o.rows, Affected: -1, Messages: o.c.takeNotices()}, nil
+	o.hadRows = true
+	o.rows = &consoleRows{o: o, reader: reader, columns: columns, binary: binary, foreign: foreign, maxRows: maxRows, maxCell: maxCell}
+	msgs := o.c.takeNotices()
+	if foreign {
+		msgs = append(msgs, encodingNote(o.encoding))
+	}
+	return engine.Result{Rows: o.rows, Affected: -1, Messages: msgs}, nil
+}
+
+// encodingNote says why a result's values come as bytes. The server converts
+// every text it sends into the session's client_encoding ("Character Set
+// Support", "Automatic Character Set Conversion Between Server and Client"),
+// which the person may change with SET, RESET or set_config although every
+// connection starts in UTF8 (fill). The bytes of another encoding can read as
+// valid UTF-8 and still be another text (the fourth review's M4: under LATIN1,
+// 'Ã©' arrives as the bytes of "é"), so while the server reported anything but
+// UTF8 before the statement, no value of it is shown as text.
+func encodingNote(encoding string) string {
+	return bound(fmt.Sprintf("the session's client_encoding is %s; values are shown as bytes until it is UTF8 again", encoding))
+}
+
+// lateEncodingNote says that the encoding changed while the statement ran. The
+// server reports a change of client_encoding with ParameterStatus only when the
+// statement has ended ("Message Flow", "Asynchronous Operations";
+// ReportChangedGUCOptions runs before ReadyForQuery in
+// src/backend/tcop/postgres.c), after its rows have been sent and shown: a
+// statement that changes the encoding itself (set_config in a query, a
+// function that sets it) may have sent rows in the new encoding that were
+// read as UTF-8.
+func lateEncodingNote(encoding string) string {
+	return bound(fmt.Sprintf("the session's client_encoding became %s while the statement ran; values of the statement "+
+		"that were shown as text may have been sent in that encoding and be wrong. Values are shown as bytes until it is UTF8 again",
+		encoding))
 }
 
 // affected reads the row count of a command tag. Tags of commands that count
@@ -535,6 +569,9 @@ func (o *outcome) finish() error {
 	o.cancel()
 	o.c.note()
 	o.late = o.c.lastNotices()
+	if now := o.c.conn.ParameterStatus("client_encoding"); o.hadRows && o.encoding == "UTF8" && now != "UTF8" {
+		o.late = append(o.late, lateEncodingNote(now))
+	}
 	o.c.run.Unlock()
 	return err
 }
@@ -553,6 +590,7 @@ type consoleRows struct {
 	reader  *pgconn.ResultReader
 	columns []engine.Column
 	binary  []bool
+	foreign bool // the values are not in UTF-8 (encodingNote)
 	maxRows int
 	maxCell int
 	count   int
@@ -594,10 +632,12 @@ func (r *consoleRows) Next(context.Context) bool {
 				size = int64(len(b)-2) / 2
 			}
 			r.current[i] = engine.Value{Binary: true, Size: size}
+		case r.foreign:
+			r.current[i] = engine.Value{Binary: true, Size: int64(len(b))}
 		default:
-			// With client_encoding UTF8 the server sends UTF-8, except from
-			// a SQL_ASCII database, which sends its bytes unconverted
-			// ("Character Set Support", SQL_ASCII).
+			// With client_encoding UTF8 the server sends valid UTF-8, also
+			// from a SQL_ASCII database (Console); the check stays, so that
+			// nothing that is not UTF-8 is ever shown as text.
 			full, ok := utf8Text(string(b), false)
 			if !ok {
 				r.current[i] = engine.Value{Binary: true, Size: int64(len(b))}

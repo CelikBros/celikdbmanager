@@ -1,6 +1,10 @@
 package postgres
 
-import "github.com/CelikBros/celikdbmanager/internal/engine"
+import (
+	"strings"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
+)
 
 // This file says what a statement does, from its words.
 //
@@ -205,15 +209,18 @@ func words(tokens []token) engine.Effect {
 		// "INSERT". An upsert (ON CONFLICT DO UPDATE) changes the rows
 		// whose keys match the rows the person gives: a write by the
 		// contract (EffectWrite).
-		if changesData(v[1:]) {
+		if changesData(v[1:]) || systemRelations(v) {
 			return engine.EffectUnknown
 		}
 		return engine.EffectWrite
 	case "MERGE":
+		if systemRelations(v) {
+			return engine.EffectUnknown
+		}
 		return merge(v)
 	case "UPDATE", "DELETE":
 		// "UPDATE", "DELETE". A WITH in front makes the first word WITH.
-		if changesData(v[1:]) {
+		if changesData(v[1:]) || systemRelations(v) {
 			return engine.EffectUnknown
 		}
 		if condition(tokens) {
@@ -266,8 +273,9 @@ func words(tokens []token) engine.Effect {
 		// AUTHORIZATION", "SET TRANSACTION", "RESET": each sets a value of
 		// this session or of its transaction. A setting of the server is
 		// ALTER SYSTEM, of a database or a role ALTER DATABASE and ALTER
-		// ROLE, all unknown below.
-		if v.name(1) {
+		// ROLE, all unknown below. A setting of laterSettings asks, in SET,
+		// SET SESSION, SET LOCAL and RESET alike.
+		if v.name(1) && !laterSetting(v) {
 			return engine.EffectSession
 		}
 	case "LISTEN", "UNLISTEN", "DEALLOCATE":
@@ -596,7 +604,14 @@ func alter(v view) engine.Effect {
 		}
 		return engine.EffectStructure
 	case "TEXT":
+		// "ALTER TEXT SEARCH CONFIGURATION", DICTIONARY, PARSER, TEMPLATE.
+		// ALTER TEXT SEARCH CONFIGURATION ... DROP MAPPING removes how a
+		// kind of token is indexed, as ALTER OPERATOR FAMILY ... DROP
+		// removes members (the fourth review's L8).
 		if v.word(2) == "SEARCH" {
+			if v.has("DROP") {
+				return engine.EffectDestructive
+			}
 			return engine.EffectStructure
 		}
 	}
@@ -792,6 +807,106 @@ func grant(v view) engine.Effect {
 		return engine.EffectStructure
 	}
 	return engine.EffectUnknown
+}
+
+// unquotedName returns a name token's name in lower case: a word as written, a
+// quoted name without its quotes, a doubled quote inside it written once. Case
+// is folded for quoted names too, which may only ask more.
+func unquotedName(t token) string {
+	if t.kind == tokQuoted && len(t.word) >= 2 {
+		return strings.ToLower(strings.ReplaceAll(t.word[1:len(t.word)-1], `""`, `"`))
+	}
+	return strings.ToLower(t.word)
+}
+
+// systemRelations reports whether a statement that changes rows (INSERT,
+// UPDATE, DELETE, MERGE) names a relation of the server's own catalogues: one
+// qualified with pg_catalog or information_schema, or one written without a
+// schema whose name starts with pg_, which the server looks up in pg_catalog
+// first ("The System Catalog Schema": pg_catalog is searched before the
+// schemas of search_path unless it is named in it). Their rows are the
+// database's definitions, roles and rights ("System Catalogs"). A U&"" name
+// may spell any name and counts too. The fourth review's L6 named the other
+// engine's; here a superuser's, or allow_system_table_mods', change of
+// pg_authid or pg_largeobject ran as a write. A name of the form pg_ that is
+// a function (followed by "(") or a schema (followed by ".") does not count;
+// a column so named does, which may only ask more.
+func systemRelations(v view) bool {
+	for i, t := range v {
+		if t.kind == tokQuoted && t.unicode {
+			return true
+		}
+		if !v.name(i) {
+			continue
+		}
+		name := unquotedName(t)
+		if v.other(i+1, ".") {
+			if name == "pg_catalog" || name == "information_schema" {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(name, "pg_") && !v.other(i-1, ".") && !v.other(i+1, "(") {
+			return true
+		}
+	}
+	return false
+}
+
+// laterSettings are the settings whose change makes later statements of the
+// session do what their text does not say ("Server Configuration": "Client
+// Connection Defaults" and "Developer Options", PostgreSQL 17):
+// session_replication_role set to replica fires no ordinary trigger and no
+// foreign key's check, so rows break the constraints the tables state;
+// zero_damaged_pages destroys the rows of a damaged page as it reads it;
+// allow_system_table_mods lets statements change the system catalogues;
+// ignore_checksum_failure and ignore_system_indexes read damaged pages and
+// ignore the catalogues' indexes. The fourth review's L7. A SET, SET SESSION,
+// SET LOCAL or RESET of one asks, as does set_config of one (setConfig).
+var laterSettings = map[string]bool{
+	"session_replication_role": true, "zero_damaged_pages": true, "allow_system_table_mods": true,
+	"ignore_checksum_failure": true, "ignore_system_indexes": true,
+}
+
+// laterSetting reports whether a SET or RESET names a setting of laterSettings.
+func laterSetting(v view) bool {
+	for i, t := range v {
+		if v.name(i) && laterSettings[unquotedName(t)] {
+			return true
+		}
+	}
+	return false
+}
+
+// setConfig classes a call of set_config(name, value, is_local) at token i
+// ("Configuration Settings Functions"): a change of the session, unless the
+// name is a setting of laterSettings, or is not a plain string of letters,
+// digits, "_" and "." that this file can read (an expression may compute any
+// name), which asks. A call without arguments sets nothing (the server refuses
+// it).
+func setConfig(tokens []token, i int) engine.Effect {
+	if i+2 < len(tokens) && isOther(tokens[i+2], ")") {
+		return engine.EffectSession
+	}
+	if i+3 >= len(tokens) {
+		return engine.EffectUnknown
+	}
+	arg := tokens[i+2]
+	if arg.kind != tokString || len(arg.word) < 2 || arg.word[0] != '\'' ||
+		!(isOther(tokens[i+3], ",") || isOther(tokens[i+3], ")")) {
+		return engine.EffectUnknown
+	}
+	name := arg.word[1 : len(arg.word)-1]
+	for j := 0; j < len(name); j++ {
+		c := name[j]
+		if !(c == '_' || c == '.' || isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			return engine.EffectUnknown
+		}
+	}
+	if laterSettings[strings.ToLower(name)] {
+		return engine.EffectUnknown
+	}
+	return engine.EffectSession
 }
 
 // condition reports whether an UPDATE or DELETE has a WHERE clause of its own:

@@ -72,6 +72,10 @@ type Harness struct {
 	// column comments of n letters x, or as long as the engine takes. The
 	// suite drops the table when it is done.
 	LongTexts func(n int) []string
+	// Forge returns an ID made of the statement part of running and the
+	// connection part of other, both IDs of statements running on two
+	// connections of the session: an ID that names no running statement.
+	Forge func(running, other string) string
 }
 
 // MaxText is the bound the contract states for the texts List, Describe and
@@ -1081,6 +1085,66 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("the next statement of the connection never ended")
+		}
+	})
+
+	t.Run("the ID of a statement that has ended stops nothing while its connection is idle", func(t *testing.T) {
+		// The fourth review's L5: the statement has ended and its connection
+		// waits for the next; the ID must not reach the connection.
+		c := open(t, s, scope)
+		first := h.Sleep(1)
+		done := make(chan error, 1)
+		go func() {
+			_, err := run(c, context.Background(), first, Limits)
+			done <- err
+		}()
+		old := listed(t, s, first, "")
+		if err := <-done; err != nil {
+			t.Fatalf("the statement: %v", err)
+		}
+		if err := s.Stop(context.Background(), old); engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("stopping a statement that has ended, its connection idle: %v, want code %q", err, engine.CodeNotFound)
+		}
+		if _, err := run(c, context.Background(), h.Sleep(1), Limits); err != nil {
+			t.Errorf("the connection's next statement ended with %v", err)
+		}
+	})
+
+	t.Run("an ID with another connection's part stops nothing", func(t *testing.T) {
+		// The fourth review's L5: the ID names one statement of one
+		// connection, and both parts must match.
+		if h.Forge == nil {
+			t.Skip("the harness gives no Forge")
+		}
+		c1, c2 := open(t, s, scope), open(t, s, scope)
+		text := h.Sleep(3)
+		done := make(chan error, 2)
+		for _, c := range []engine.Console{c1, c2} {
+			go func() {
+				_, err := run(c, context.Background(), text, Limits)
+				done <- err
+			}()
+			// One after the other, so that the two are listed apart.
+			time.Sleep(200 * time.Millisecond)
+		}
+		one := listed(t, s, text, "")
+		other := listed(t, s, text, one)
+		forged := h.Forge(one, other)
+		if forged == one || forged == other {
+			t.Fatalf("the forged ID %s is one of the listed", forged)
+		}
+		if err := s.Stop(context.Background(), forged); engine.CodeOf(err) != engine.CodeNotFound {
+			t.Errorf("stopping %s, made of %s and %s: %v, want code %q", forged, one, other, err, engine.CodeNotFound)
+		}
+		for range 2 {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("a statement ended with %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("a statement never ended")
+			}
 		}
 	})
 

@@ -110,15 +110,27 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	}
 	var args []any
 	// Each column is asked for as text, cut on the server, together with its
-	// full length: a long value never travels whole. A binary column sends
-	// its length only.
+	// full length and whether the cut took anything: a long value never
+	// travels whole. A binary column sends its length only.
+	//
+	// The text travels as the bytes of its UTF-8 form (convert_to, "Other
+	// Binary String Functions"), and in a SQL_ASCII database as the bytes it
+	// holds: the connection reads UTF8 (fill), and the server refuses to send
+	// a text of a SQL_ASCII database that is not UTF-8 ("invalid byte
+	// sequence", 22021; "Character Set Support": no conversion from SQL_ASCII
+	// is possible, and the result is checked), also when its own cut split a
+	// character. As bytes it arrives, and utf8Text decides whether it is text.
+	// convert_to to SQL_ASCII returns the bytes unchanged.
 	var selects []string
 	for _, c := range columns {
 		col := quote(c.Name)
 		if c.Class == engine.ClassBinary {
-			selects = append(selects, "NULL::text", "octet_length("+col+")::bigint")
+			selects = append(selects, "NULL::bytea", "octet_length("+col+")::bigint", "false")
 		} else {
-			selects = append(selects, fmt.Sprintf("left(%s::text, %d)", col, maxCell), "octet_length("+col+"::text)::bigint")
+			selects = append(selects,
+				fmt.Sprintf("convert_to(left(%s::text, %d), %s)", col, maxCell, readEncoding),
+				"octet_length("+col+"::text)::bigint",
+				fmt.Sprintf("coalesce(char_length(%s::text) > %d, false)", col, maxCell))
 		}
 	}
 	sql := "SELECT " + strings.Join(selects, ", ") + " FROM " + qualified(rel.Ref)
@@ -211,11 +223,12 @@ func (r *tableRows) Next(context.Context) bool {
 		return false
 	}
 	r.count++
-	targets := make([]any, 0, 2*len(r.columns))
-	texts := make([]*string, len(r.columns))
+	targets := make([]any, 0, 3*len(r.columns))
+	texts := make([][]byte, len(r.columns))
 	sizes := make([]*int64, len(r.columns))
+	cuts := make([]bool, len(r.columns))
 	for i := range r.columns {
-		targets = append(targets, &texts[i], &sizes[i])
+		targets = append(targets, &texts[i], &sizes[i], &cuts[i])
 	}
 	if err := r.rows.Scan(targets...); err != nil {
 		r.err = r.s.wrap(r.ctx, err)
@@ -231,12 +244,12 @@ func (r *tableRows) Next(context.Context) bool {
 		if c.Class == engine.ClassBinary {
 			v.Binary = true
 		} else if texts[i] != nil {
-			// left() cut the text to maxCell characters; whether it did is
-			// told by the full length in bytes.
-			text, ok := utf8Text(*texts[i], int64(len(*texts[i])) < v.Size)
+			// left() cut the text to maxCell characters where the server
+			// says so; the text is cut again here to maxCell bytes.
+			text, ok := utf8Text(string(texts[i]), cuts[i])
 			if ok {
 				v.Text = cut(text, r.maxCell)
-				v.Truncated = int64(len(v.Text)) < v.Size
+				v.Truncated = cuts[i] || len(v.Text) < len(text)
 			} else {
 				v.Binary = true
 			}
@@ -245,6 +258,10 @@ func (r *tableRows) Next(context.Context) bool {
 	}
 	return true
 }
+
+// readEncoding is the encoding a Read asks the text of a cell in: UTF8, and in
+// a SQL_ASCII database SQL_ASCII, which leaves the bytes as they are.
+const readEncoding = "CASE current_setting('server_encoding') WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END"
 
 func (r *tableRows) Close() error {
 	r.rows.Close()
@@ -264,17 +281,24 @@ func cut(text string, limit int) string {
 }
 
 // utf8Text returns a value's bytes as text, and false when they are not UTF-8.
-// Such a value is delivered as binary with its size: the caller sees that it
-// is not text as it stands, instead of text changed on the way (the contract's
-// Value; decided on 4 December 2026). cut says that the server cut the value
-// to a number of characters: in a database whose characters are single bytes
-// (PostgreSQL's SQL_ASCII) the cut may split a UTF-8 sequence at the end, and
-// that incomplete last character is dropped before the bytes are looked at.
+// Such a value is delivered as binary with its size, and never as cut: the
+// caller sees that it is not text as it stands, instead of text changed on the
+// way (the contract's Value; decided on 4 December 2026). cut says that the
+// server itself cut the value at the cell limit, to a number of characters: in
+// a database whose characters are single bytes (PostgreSQL's SQL_ASCII) that
+// cut may split a UTF-8 sequence at the end, and only then is that incomplete
+// last character dropped before the bytes are looked at. A cut never turns a
+// value into an empty text: where nothing would be left, the value is not
+// text as it stands (the fourth review's M3, where a value re-encoded on the
+// way came as an empty text marked cut).
 func utf8Text(s string, cut bool) (string, bool) {
 	if cut {
 		for i := len(s) - 1; i >= 0 && i >= len(s)-utf8.UTFMax; i-- {
 			if utf8.RuneStart(s[i]) {
 				if !utf8.FullRuneInString(s[i:]) {
+					if i == 0 {
+						return "", false
+					}
 					s = s[:i]
 				}
 				break

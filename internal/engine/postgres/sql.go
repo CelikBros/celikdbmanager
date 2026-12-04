@@ -48,7 +48,49 @@ type token struct {
 	open bool
 	// unicode marks a U&"..." name, whose text may hold escapes.
 	unicode bool
+	// touch marks a token that touches its neighbour where the server's
+	// lexer may cut the text otherwise than this file (touching, below): the
+	// statement is classed unknown.
+	touch bool
 }
+
+// Where two tokens touch, with nothing between them, the server's lexer and
+// this file's can disagree on where one ends and the next begins; a word the
+// server reads there, and this file does not, is a word the classes never see
+// (the fourth review of 4 December 2026, its C1, on the other engine: a number
+// directly followed by a word hid INTO, ENGINE and WHERE). Every pair of tokens
+// that can touch is listed here, with what this file does (scan.l of
+// PostgreSQL 17; checked on the lab's 17.12, TestTouchingTokensAsTheServerReadsThem):
+//
+//   - A number and what follows it. A number is read here as scan.l reads it
+//     (numberEnd): decinteger with single underscores between digits,
+//     hexinteger, octinteger and bininteger (0x, 0o, 0b in either case),
+//     numeric (one point, digits on either side) and real (an exponent with an
+//     optional sign). A number directly followed by a letter, a digit, "_",
+//     "$", a byte from 0x80 up, "." or a quote asks. PostgreSQL 15 and later
+//     refuse such a text ("trailing junk after numeric literal": 1.5INTO,
+//     1e5x, 0x1Fzq, 1__0, 1e+zq), but versions before 15 read 1.5INTO as a
+//     number and the word INTO (the release notes of 15, "Prevent numeric
+//     literals from having non-numeric trailing characters"), and 1$$x$$, 1'x'
+//     and 1..2 are a number and a second token on every version. A numbered
+//     parameter ($1) directly followed by the same asks for the same reason
+//     (param_junk).
+//   - A word and a quote. A word directly followed by a quote asks, except the
+//     prefixes the documentation names ("Lexical Structure"): E'...', B'...',
+//     X'...' and U&'...' (and U&"..."), read here as one token as scan.l reads
+//     them (xestart, xbstart, xhstart, xusstart, xuistart), and N'...', read
+//     here as the word N and a plain string, which is how the server reads it
+//     (xnstart: a plain string after the N). A word and a type name before a
+//     string (date'2024-01-01', a typed literal) is read by the server as here
+//     but asks all the same.
+//   - A string, a quoted name or a dollar-quoted string and what follows it.
+//     Directly followed by a letter, a digit, "_", "$", a byte from 0x80 up or
+//     a quote it asks: 'a'zq names a column zq, as it would here, and asks all
+//     the same. A doubled quote inside a string ('a''b') and the continuation
+//     of a string over a line break are part of it.
+//   - A word and a number cannot touch: digits are part of a word. A point and
+//     a number: .5 is one number for the server and a point and a number here;
+//     the number's end is checked as above, so .5INTO and t.1e1x ask.
 
 // reading is what the connection's settings change about reading a text.
 type reading struct {
@@ -74,6 +116,83 @@ func isWordPart(c byte) bool {
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// touches reports whether the byte at j would be read by the server as part
+// of, or as the start of, a word, a number, a string or a quoted name directly
+// after the token that ends at j (touching): letters, digits, "_", "$", bytes
+// from 0x80 up and quotes; after a number also ".".
+func touches(s string, j int, number bool) bool {
+	if j >= len(s) {
+		return false
+	}
+	c := s[j]
+	return isWordPart(c) || c == '\'' || c == '"' || (number && c == '.')
+}
+
+// numberEnd returns where the number that starts at i ends as scan.l of
+// PostgreSQL 17 reads it, and false where the server refuses the text from i
+// as no number (hexfail, octfail, binfail).
+func numberEnd(s string, i int) (int, bool) {
+	n := len(s)
+	// digits reads {digit}(_?{digit})* from j, whose byte is a digit of the
+	// base.
+	digits := func(j int, digit func(byte) bool) int {
+		for j++; j < n; j++ {
+			if digit(s[j]) {
+				continue
+			}
+			if s[j] == '_' && j+1 < n && digit(s[j+1]) {
+				continue
+			}
+			break
+		}
+		return j
+	}
+	if s[i] == '0' && i+1 < n {
+		var digit func(byte) bool
+		switch s[i+1] {
+		case 'x', 'X':
+			digit = func(c byte) bool { return isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+		case 'o', 'O':
+			digit = func(c byte) bool { return c >= '0' && c <= '7' }
+		case 'b', 'B':
+			digit = func(c byte) bool { return c == '0' || c == '1' }
+		}
+		if digit != nil {
+			// hexinteger, octinteger, bininteger: 0[xX](_?{hexdigit})+.
+			j := i + 2
+			if j < n && s[j] == '_' {
+				j++
+			}
+			if j >= n || !digit(s[j]) {
+				return j, false
+			}
+			return digits(j, digit), true
+		}
+	}
+	j := digits(i, isDigit)
+	if j < n && s[j] == '.' {
+		if j+1 < n && s[j+1] == '.' {
+			// numericfail: the integer, and two points after it.
+			return j, true
+		}
+		j++
+		if j < n && isDigit(s[j]) {
+			j = digits(j, isDigit)
+		}
+	}
+	if j < n && (s[j] == 'e' || s[j] == 'E') {
+		k := j + 1
+		if k < n && (s[k] == '+' || s[k] == '-') {
+			k++
+		}
+		if k < n && isDigit(s[k]) {
+			return digits(k, isDigit), true
+		}
+		// realfail: the server refuses it; the "e" touches the number.
+	}
+	return j, true
+}
 
 // isSpace is scan.l's "space": [ \t\n\r\f\v].
 func isSpace(c byte) bool {
@@ -172,6 +291,14 @@ func lex(script string, backslashes bool) []token {
 		tokens = append(tokens, t)
 		i = t.end
 	}
+	// quotedAdd adds a string, a quoted name or a dollar-quoted string, marked
+	// when it touches what follows it (touching).
+	quotedAdd := func(t token) {
+		if !t.open && touches(script, t.end, false) {
+			t.touch = true
+		}
+		add(t)
+	}
 
 	for i < n {
 		c := script[i]
@@ -197,18 +324,19 @@ func lex(script string, backslashes bool) []token {
 				}
 			}
 		case c == '\'':
+			// A plain string keeps its text with its quotes (setConfig).
 			end, ok := str(i, backslashes, true)
-			add(token{kind: tokString, start: i, end: end, open: !ok})
+			quotedAdd(token{kind: tokString, word: script[i:end], start: i, end: end, open: !ok})
 		case c == '"':
 			end, ok := quoted(i)
-			add(token{kind: tokQuoted, word: script[i:end], start: i, end: end, open: !ok})
+			quotedAdd(token{kind: tokQuoted, word: script[i:end], start: i, end: end, open: !ok})
 		case c == '$' && i+1 < n && isDigit(script[i+1]):
 			// A numbered parameter: scan.l's param.
 			j := i + 1
 			for j < n && isDigit(script[j]) {
 				j++
 			}
-			add(token{kind: tokParam, word: "$", start: i, end: j})
+			add(token{kind: tokParam, word: "$", start: i, end: j, touch: touches(script, j, true)})
 		case c == '$':
 			// A dollar-quoted string: $tag$ ... $tag$, the tag empty or
 			// shaped like a name without a dollar sign (scan.l: dolqdelim).
@@ -222,7 +350,7 @@ func lex(script string, backslashes bool) []token {
 				if k := strings.Index(script[j+1:], tag); k >= 0 {
 					end, ok = j+1+k+len(tag), true
 				}
-				add(token{kind: tokString, start: i, end: end, open: !ok})
+				quotedAdd(token{kind: tokString, start: i, end: end, open: !ok})
 			} else {
 				add(token{kind: tokOther, word: "$", start: i, end: i + 1})
 			}
@@ -239,11 +367,11 @@ func lex(script string, backslashes bool) []token {
 				switch word {
 				case "E":
 					end, ok := str(j, true, true)
-					add(token{kind: tokString, start: i, end: end, open: !ok})
+					quotedAdd(token{kind: tokString, start: i, end: end, open: !ok})
 					continue
 				case "B", "X":
 					end, ok := str(j, false, false)
-					add(token{kind: tokString, start: i, end: end, open: !ok})
+					quotedAdd(token{kind: tokString, start: i, end: end, open: !ok})
 					continue
 				}
 			}
@@ -253,25 +381,34 @@ func lex(script string, backslashes bool) []token {
 					// Escapes of a U&'' string are read after the string
 					// ends; inside it only a doubled quote counts.
 					end, ok := str(j+1, false, true)
-					add(token{kind: tokString, start: i, end: end, open: !ok})
+					quotedAdd(token{kind: tokString, start: i, end: end, open: !ok})
 					continue
 				case '"':
 					end, ok := quoted(j + 1)
-					add(token{kind: tokQuoted, start: i, end: end, open: !ok, unicode: true})
+					quotedAdd(token{kind: tokQuoted, start: i, end: end, open: !ok, unicode: true})
 					continue
 				}
 			}
-			add(token{kind: tokWord, word: word, start: i, end: j})
+			// A word directly followed by a quote asks, but N'...'
+			// (touching).
+			touch := j < n && (script[j] == '"' || (script[j] == '\'' && word != "N"))
+			add(token{kind: tokWord, word: word, start: i, end: j, touch: touch})
 		case isDigit(c):
-			// A number, with whatever letters, digits, underscores and
-			// points follow it: scan.l reads those as part of the number
-			// or refuses them as trailing junk. A dollar sign is not taken:
-			// after a number it starts a dollar quote.
+			// A number as scan.l reads it, and what touches it
+			// (touching). Where it touches, the token runs over the
+			// letters, digits, underscores and points after it, which
+			// scan.l reads as part of the number or refuses as trailing
+			// junk.
 			j := i + 1
 			for j < n && (isWordStart(script[j]) || isDigit(script[j]) || script[j] == '.') {
 				j++
 			}
-			add(token{kind: tokOther, word: "0", start: i, end: j})
+			end, ok := numberEnd(script, i)
+			touch := !ok || touches(script, end, true)
+			if touch {
+				end = max(end, j)
+			}
+			add(token{kind: tokOther, word: "0", start: i, end: end, touch: touch})
 		default:
 			add(token{kind: tokOther, word: string(c), start: i, end: i + 1})
 		}
@@ -401,7 +538,7 @@ func classify(text string, tokens []token, r reading) engine.Effect {
 		return engine.EffectUnknown
 	}
 	for _, t := range tokens {
-		if t.open {
+		if t.open || t.touch {
 			return engine.EffectUnknown
 		}
 	}
@@ -673,6 +810,9 @@ func calls(tokens []token, e engine.Effect) engine.Effect {
 		act, ok := actingCall(tokens[i])
 		if !ok {
 			continue
+		}
+		if !tokens[i].unicode && unquotedName(tokens[i]) == "set_config" {
+			act = setConfig(tokens, i)
 		}
 		switch {
 		case act == engine.EffectUnknown:
