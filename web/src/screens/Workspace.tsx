@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import { changedError, guardedClient, readFresh, type Fresh } from '../lib/guard.ts';
+import { needsPassword } from '../lib/explain.ts';
 import { changesStructure } from '../lib/run.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import type { Connection, Driver, Opened, Ref, RunAnswer } from '../lib/wire.ts';
@@ -218,6 +219,8 @@ export function Workspace({ client, connection, drivers, onLeave, onEdit, onIden
   const elsewhere = phase.kind === 'closed' || phase.kind === 'changed' || phase.kind === 'gone';
   const failedError = phase.kind === 'failed' ? phase.error : null;
   const damaged = failedError instanceof ApiError && failedError.code === 'record_damaged';
+  // Saved without a password: only an edit that gives one helps (lib/explain.ts).
+  const noPassword = needsPassword(failedError, identity.secrets_set.length > 0);
 
   const backButton = (
     <button type="button" className="btn" onClick={onLeave} data-testid="ws-back">
@@ -268,15 +271,16 @@ export function Workspace({ client, connection, drivers, onLeave, onEdit, onIden
           <ErrorGuide
             error={phase.error}
             testId="ws-open-failed"
+            passwordGiven={identity.secrets_set.length > 0}
             action={
               <>
-                {!damaged && (
+                {!damaged && !noPassword && (
                   <button type="button" className="btn btn-primary" onClick={() => void open(expected.current)} data-testid="ws-try-again">
                     {t('action.try_again')}
                   </button>
                 )}
-                {fixedByEdit(phase.error) && (
-                  <button type="button" className={damaged ? 'btn btn-primary' : 'btn'} onClick={onEdit} data-testid="ws-edit">
+                {(fixedByEdit(phase.error) || noPassword) && (
+                  <button type="button" className={damaged || noPassword ? 'btn btn-primary' : 'btn'} onClick={onEdit} data-testid="ws-edit">
                     {t('ws.edit_connection')}
                   </button>
                 )}

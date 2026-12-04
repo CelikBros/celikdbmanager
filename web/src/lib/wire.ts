@@ -214,6 +214,8 @@ export interface ErrorBody {
   /** The request field the error is about (invalid_request, secret_required). */
   field?: string;
   retry_after_seconds?: number;
+  /** With a value that is too long: the bound passed, in bytes, when the program says it. */
+  limit?: number;
 }
 
 export interface ResultSet {

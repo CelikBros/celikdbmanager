@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ApiError } from './api.ts';
-import { ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type ConsoleClient } from './consoleSession.ts';
+import { ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type Confirmation, type ConsoleClient } from './consoleSession.ts';
 import type { RunAnswer } from './wire.ts';
 
 // The confirmation flow of the SQL console, driven without a screen: what the
@@ -34,6 +34,8 @@ function fakeProgram() {
   let consoles = 0;
   /** Set: the place changes between the question and the confirmation, once. */
   let moveOnce = false;
+  /** Set: the next run is answered with this error, before anything runs. */
+  let refuseOnce: ApiError | null = null;
   const notFound = () => new ApiError(404, { code: 'not_found', message: 'no such console' });
   const consoleOf = (path: string) => /\/consoles\/([^/]+)/.exec(path)?.[1] ?? '';
   const client: ConsoleClient = {
@@ -44,6 +46,11 @@ function fakeProgram() {
       if (path.endsWith('/run')) {
         const k = consoleOf(path);
         if (closed.has(k)) throw notFound();
+        if (refuseOnce) {
+          const e = refuseOnce;
+          refuseOnce = null;
+          throw e;
+        }
         const script = b?.script ?? '';
         const given = b?.confirmation ? tokens.get(b.confirmation) : undefined;
         if (script.startsWith('BEGIN')) {
@@ -71,7 +78,7 @@ function fakeProgram() {
     del: (async () => undefined) as ConsoleClient['del'],
   };
   const runs = () => sent.filter((s) => s.path.endsWith('/run'));
-  return { client, sent, runs, close: (k: string) => closed.add(k), move: () => (moveOnce = true) };
+  return { client, sent, runs, close: (k: string) => closed.add(k), move: () => (moveOnce = true), refuse: (e: ApiError) => (refuseOnce = e) };
 }
 
 const TARGET = { id: 'c', name: 'main', version: 3, driver: 'stub', values: { host: 'db' }, secrets_set: ['password'] };
@@ -286,4 +293,71 @@ test('a confirmed run asked again (the place changed meanwhile) shows the new qu
   assert.equal(p.runs()[2]!.body?.confirmation, second.token, 'the new press confirms the new question');
   assert.equal(s.state.confirm, null);
   assert.ok(s.state.answer, 'and it ran');
+});
+
+const busy = () => new ApiError(429, { code: 'too_many_answers', message: 'the program is making as many large answers as it makes at once' });
+
+test('a run refused because the program makes eight large answers: nothing ran, the script stays, nothing is sent again by itself', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('SELECT 1');
+  p.refuse(busy());
+  s.run([]);
+  await settle();
+  assert.equal(s.state.note, 'refused');
+  assert.equal(s.state.error, null, 'not shown as a failure of the database');
+  assert.equal(s.state.running, false);
+  assert.equal(s.state.answer, null);
+  assert.equal(s.state.script, 'SELECT 1', 'the script stays in the text area');
+  await settle();
+  assert.equal(p.runs().length, 1, 'never sent again by itself');
+});
+
+test('a confirmed run refused for being busy says so; the next Run carries no token, so the program asks again', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  assert.ok(s.state.confirm);
+  p.refuse(busy());
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.note, 'refused_confirmed');
+  assert.equal(s.state.confirm, null, 'the window closed');
+  assert.equal(s.state.error, null);
+  assert.equal(p.runs().length, 2);
+  s.run([]);
+  await settle();
+  assert.deepEqual(p.runs()[2]!.body, { script: 'DELETE FROM t' }, 'the new Run carries no token');
+  const asked = s.state.confirm as Confirmation | null;
+  assert.ok(asked, 'the program asks again');
+  assert.equal(asked.again, false, 'a new question, not one asked again after a confirmation');
+  assert.equal(s.state.note, null, 'the note goes with the new run');
+});
+
+test('a run stopped before anything ran (the error "stopped" in place of an answer) says so, and is not a failure', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  p.refuse(new ApiError(422, { code: 'stopped', message: 'the script was stopped before it ran' }));
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.note, 'stopped_before');
+  assert.equal(s.state.error, null);
+  assert.equal(s.state.answer, null, 'no results are shown');
+  assert.equal(s.state.running, false);
+});
+
+test('an engine error with another code is still shown as an error', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('SELECT 1');
+  p.refuse(new ApiError(422, { code: 'permission_denied', message: 'no' }));
+  s.run([]);
+  await settle();
+  assert.equal(s.state.note, null);
+  assert.ok(s.state.error instanceof ApiError);
 });

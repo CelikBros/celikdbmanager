@@ -4,6 +4,7 @@
 // (internal/core/work/form.go, CheckConnection), so that a mistake is said at
 // the field before Save is pressed.
 
+import { ApiError } from './api.ts';
 import type { Connection, Field } from './wire.ts';
 
 export type Values = Record<string, string>;
@@ -31,7 +32,9 @@ export type FieldProblem =
   | 'form.problem.choice'
   | 'form.problem.name_long'
   | 'form.problem.retype'
-  | 'form.problem.damaged';
+  | 'form.problem.damaged'
+  | 'form.problem.too_long'
+  | 'form.problem.too_long_at_most';
 
 export const NAME_LENGTH = 200;
 
@@ -241,4 +244,63 @@ export function damagedSecrets(fields: Field[], secrets: Secrets): { secrets: Se
  */
 export function buildUpdateBody(body: ConnectionBody, stored: Pick<Connection, 'version'>): ConnectionBody & { version: number } {
   return { ...body, version: stored.version };
+}
+
+// What the program keeps of saved connections (internal/core/standalone,
+// store.go): at most MaxSaved connections, and at most MaxStoreBytes for all
+// of them together. A save past either is refused with 409 store_full; the
+// answer does not say which, so the page counts the saved connections.
+export const STORE_MAX_SAVED = 200;
+export const STORE_MAX_MIB = 16;
+
+/**
+ * What a refused save is about, as the form says it:
+ *   - field: a value (or the name, or a secret) too long to be stored, at
+ *     that field; limit is the bound in bytes when the program says it.
+ *   - record: the connection's values together are too long to be stored.
+ *   - store_full: no more connections can be saved.
+ * null for any other refusal, which is explained below the form as it is.
+ *
+ * The program answers a value too long with 400 invalid_request and the
+ * field's name (internal/core/httpapi/wire.go, TooLongError), and the
+ * connection too long as a whole with the same code and no field. The same
+ * code with a field also answers the form's own checks (a required field, a
+ * number, a choice, the name's 200 characters), which this form makes itself
+ * before it sends anything (check above), so what comes back with a field
+ * after them is a value too long. The page never reads the program's English
+ * message.
+ */
+export type SaveProblem =
+  | { kind: 'field'; field: string; limit: number | null }
+  | { kind: 'record'; limit: number | null }
+  | { kind: 'store_full' };
+
+export function saveProblem(err: unknown, fieldKeys: string[]): SaveProblem | null {
+  if (!(err instanceof ApiError)) return null;
+  if (err.status === 409 && err.code === 'store_full') return { kind: 'store_full' };
+  if (err.status !== 400 || err.code !== 'invalid_request') return null;
+  if (err.field === '') return { kind: 'record', limit: err.limit };
+  if (err.field === 'name' || fieldKeys.includes(err.field)) return { kind: 'field', field: err.field, limit: err.limit };
+  return null;
+}
+
+/**
+ * Which bound a full store passed: the count only refuses a new connection
+ * (store.go, Create), so an edit passed the size; a new connection passed the
+ * count when as many as the program keeps are saved now, else the size. null
+ * when the count is not known.
+ */
+export function storeFullCase(saved: number | null, isNew: boolean): 'count' | 'size' | null {
+  if (!isNew) return 'size';
+  if (saved === null) return null;
+  return saved >= STORE_MAX_SAVED ? 'count' : 'size';
+}
+
+/**
+ * Whether the form signs in with a secret: one typed, or a stored one that
+ * stays. A driver refuses a sign-in without a password before it connects
+ * (no_password_check), so the screen can say that a password is needed.
+ */
+export function anySecretGiven(secrets: Secrets): boolean {
+  return Object.values(secrets).some((s) => secretGiven(s));
 }

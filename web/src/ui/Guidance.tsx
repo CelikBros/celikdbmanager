@@ -73,11 +73,20 @@ export function useWho(): (who: Who) => string {
   return (who) => (who === 'you' ? t('who.you') : who === 'dbadmin' ? t('who.dbadmin') : t('who.nobody'));
 }
 
-/** A failure, explained by its code, with the program's or the engine's own words beside it. */
-export function ErrorGuide({ error, action, testId, children }: { error: unknown; action?: ReactNode; testId?: string; children?: ReactNode }) {
+/**
+ * A failure, explained by its code, with the program's or the engine's own
+ * words beside it. passwordGiven: see lib/explain.ts, ExplainContext.
+ */
+export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
+  error: unknown;
+  action?: ReactNode;
+  testId?: string;
+  children?: ReactNode;
+  passwordGiven?: boolean;
+}) {
   const { t } = useI18n();
   const whoText = useWho();
-  const e = explain(error);
+  const e = explain(error, { passwordGiven });
   return (
     <Guidance
       tone="failed"

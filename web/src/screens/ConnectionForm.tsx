@@ -1,8 +1,10 @@
 import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
+import { numberText } from '../i18n/i18n.ts';
 import { ApiError, connectionPath, type Client } from '../lib/api.ts';
 import {
+  anySecretGiven,
   buildBody,
   buildTestBody,
   buildUpdateBody,
@@ -13,7 +15,11 @@ import {
   initialValues,
   isShown,
   NAME_LENGTH,
+  saveProblem,
   secretsToRetype,
+  STORE_MAX_MIB,
+  STORE_MAX_SAVED,
+  storeFullCase,
   testNeedsRetype,
   type FieldProblem,
   type Secrets,
@@ -42,7 +48,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   /** Starts the form again from the stored connection as it is now. */
   onReload?: () => Promise<void>;
 }) {
-  const { t, dt } = useI18n();
+  const { t, dt, lang } = useI18n();
   const firstDriver = stored ? drivers.find((d) => d.id === stored.driver) : drivers[0];
   const [driverId, setDriverId] = useState(firstDriver?.id ?? '');
   const driver = drivers.find((d) => d.id === driverId);
@@ -69,6 +75,10 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   const tested = testedRaw !== null && testedRaw.at === edits ? testedRaw.result : null;
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
+  /** A save refused because no more can be stored: the store is full, or the connection's values together are too long. */
+  const [saveRefused, setSaveRefused] = useState<{ kind: 'store_full'; which: 'count' | 'size' | null } | { kind: 'record'; limit: number | null } | null>(null);
+  /** The bound in bytes a field's value passed, when the program said it. */
+  const [limits, setLimits] = useState<Record<string, number | null>>({});
   const [askDiscard, setAskDiscard] = useState(false);
   const [reloading, setReloading] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
@@ -147,6 +157,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
     }
     setSaving(true);
     setSaveError(null);
+    setSaveRefused(null);
     try {
       const body = buildBody(fields, driver.id, name, values, secrets, mustRetype);
       const saved = stored
@@ -162,6 +173,35 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
         setProblems(d.problems);
         setSaveError(null);
         focusFirstProblem(d.problems);
+        return;
+      }
+      // A value too long to be stored is said at its field, as the form's
+      // own checks are; a full store, or values too long together, beside
+      // Save. What was typed stays in the form (lib/form.ts, saveProblem).
+      const refused = saveProblem(err, fields.map((f) => f.key));
+      if (refused?.kind === 'field') {
+        const found: Record<string, FieldProblem> = { [refused.field]: refused.limit === null ? 'form.problem.too_long' : 'form.problem.too_long_at_most' };
+        setProblems(found);
+        setLimits({ [refused.field]: refused.limit });
+        focusFirstProblem(found);
+        return;
+      }
+      if (refused?.kind === 'record') {
+        setSaveRefused(refused);
+        return;
+      }
+      if (refused?.kind === 'store_full') {
+        // The answer does not say which bound was passed: for a new
+        // connection the saved ones are counted now to say it truthfully.
+        let count: number | null = null;
+        if (!stored) {
+          try {
+            count = (await client.get<Connection[]>('/api/v1/connections')).length;
+          } catch {
+            count = null;
+          }
+        }
+        setSaveRefused({ kind: 'store_full', which: storeFullCase(count, !stored) });
         return;
       }
       // The program names the field it refused, when it is about one: a
@@ -236,7 +276,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           <FieldNote id="conn-name-note" value={name} />
           {problems.name && (
             <p id="conn-name-problem" className="field-problem">
-              {t(problems.name, { max: NAME_LENGTH })}
+              {t(problems.name, { max: NAME_LENGTH, limit: numberText(limits.name ?? 0, lang) })}
             </p>
           )}
         </div>
@@ -249,6 +289,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
               value={values[f.key] ?? ''}
               secret={secrets[f.key]}
               problem={problems[f.key]}
+              limit={limits[f.key] ?? null}
               onValue={(v) => setValue(f.key, v)}
               onSecret={(s) => setSecret(f.key, s)}
               retypeNotice={mustRetype.includes(f.key)}
@@ -285,7 +326,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
             next={t('form.test_ok_next')}
           />
         )}
-        {tested?.ok === false && <ErrorGuide error={tested.error} testId="conn-test-failed" />}
+        {tested?.ok === false && <ErrorGuide error={tested.error} testId="conn-test-failed" passwordGiven={anySecretGiven(secrets)} />}
 
         {saveError !== null && (
           <ErrorGuide
@@ -313,6 +354,28 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
             }
           />
         )}
+        {saveRefused?.kind === 'store_full' && (
+          <Guidance
+            tone="failed"
+            testId="conn-store-full"
+            title={
+              saveRefused.which === 'count'
+                ? t('form.store_full.count', { max: numberText(STORE_MAX_SAVED, lang) })
+                : saveRefused.which === 'size'
+                  ? t('form.store_full.size', { max: numberText(STORE_MAX_MIB, lang) })
+                  : t('form.store_full.either', { count: numberText(STORE_MAX_SAVED, lang), size: numberText(STORE_MAX_MIB, lang) })
+            }
+            next={t('form.store_full.next')}
+          />
+        )}
+        {saveRefused?.kind === 'record' && (
+          <Guidance
+            tone="failed"
+            testId="conn-record-too-long"
+            title={saveRefused.limit === null ? t('form.record_too_long.title') : t('form.record_too_long.title_at_most', { limit: numberText(saveRefused.limit, lang) })}
+            next={t('form.record_too_long.next')}
+          />
+        )}
         <div className="actions actions-main">
           <button type="submit" className="btn btn-primary" disabled={saving} data-testid="conn-save">
             {saving ? t('form.saving') : t('action.save')}
@@ -337,8 +400,10 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   );
 }
 
-function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSecret, label, help, choiceLabel }: {
+function FieldInput({ field, value, secret, problem, limit, retypeNotice, onValue, onSecret, label, help, choiceLabel }: {
   field: Field;
+  /** The bound in bytes the value passed, when the program said it. */
+  limit: number | null;
   /** The stored secret will not be kept because another field changed. */
   retypeNotice: boolean;
   value: string;
@@ -350,7 +415,7 @@ function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSe
   help: string;
   choiceLabel: (key: string) => string;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const id = `f-${field.key}`;
   const helpId = `${id}-help`;
   const problemId = `${id}-problem`;
@@ -358,7 +423,7 @@ function FieldInput({ field, value, secret, problem, retypeNotice, onValue, onSe
   const optional = !field.required && field.kind !== 'toggle' ? <span className="muted"> {t('form.optional')}</span> : null;
   const problemLine = problem ? (
     <p id={problemId} className="field-problem">
-      {t(problem, { max: NAME_LENGTH })}
+      {t(problem, { max: NAME_LENGTH, limit: numberText(limit ?? 0, lang) })}
     </p>
   ) : null;
   const helpLine = help ? (

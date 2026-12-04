@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
 import { stillRuns, stopStatement, type StopOutcome } from '../lib/activity.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
+import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
 import type { ActivityEntry } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
@@ -16,7 +17,10 @@ import { Say, Shown } from '../ui/Shown.tsx';
 // follows the list by the statement's id (lib/activity.ts): when a refresh no
 // longer shows it, it closes and says that the statement has already ended
 // and nothing was stopped; Confirm reads the list once more and sends the
-// request only if the statement is still in it.
+// request only if the statement is still in it. A refresh the program refuses
+// because it makes as many large answers as it makes at once keeps the list
+// shown, and the next refresh asks again; after a few in a row, the line that
+// says how old the list is says so too (lib/busy.ts).
 
 const REFRESH_MS = 3_000;
 
@@ -32,6 +36,9 @@ export function Activity({ client, connId }: { client: Client; connId: string })
   const [more, setMore] = useState(false);
   const [readAt, setReadAt] = useState<number | null>(null);
   const [error, setError] = useState<unknown>(null);
+  /** The list's own refreshes refused in a row (lib/busy.ts). */
+  const [refusals, setRefusals] = useState(0);
+  const shown = useRef(false);
   const [stopping, setStopping] = useState<ActivityEntry | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   const [stopResult, setStopResult] = useState<StopOutcome | null>(null);
@@ -41,16 +48,23 @@ export function Activity({ client, connId }: { client: Client; connId: string })
   const returnTo = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
 
-  /** Reads the list; returns it, or why it could not be read. */
-  const load = useCallback(async (): Promise<{ list: ActivityEntry[] } | { error: unknown }> => {
+  /**
+   * Reads the list; returns it, or why it could not be read. own: the list's
+   * own refresh, which keeps what is shown when refused for being busy.
+   */
+  const load = useCallback(async (own = false): Promise<{ list: ActivityEntry[] } | { error: unknown }> => {
     try {
       const out = await client.get<ActivityList>(connectionPath(connId, '/activity'));
+      shown.current = true;
       setList(out.activity);
       setMore(out.more === true);
       setReadAt(Date.now());
       setError(null);
+      setRefusals(0);
       return { list: out.activity };
     } catch (err) {
+      setRefusals((n) => nextRefusals(n, err));
+      if (own && shown.current && tooManyAnswers(err)) return { error: err };
       // Not open: the workspace says so (lib/guard.ts); nothing is opened from here.
       setError(err);
       return { error: err };
@@ -60,7 +74,7 @@ export function Activity({ client, connId }: { client: Client; connId: string })
   useEffect(() => {
     void load();
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && !busyRef.current) void load();
+      if (document.visibilityState === 'visible' && !busyRef.current) void load(true);
       setNow(Date.now());
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -84,7 +98,7 @@ export function Activity({ client, connId }: { client: Client; connId: string })
     busyRef.current = true;
     try {
       // The request goes only for a statement seen in a refresh made now.
-      setStopResult(await stopStatement(target, { read: load, send: (body) => client.post(connectionPath(connId, '/activity/stop'), body) }));
+      setStopResult(await stopStatement(target, { read: () => load(), send: (body) => client.post(connectionPath(connId, '/activity/stop'), body) }));
     } finally {
       busyRef.current = false;
       returnTo.current = headRef.current;
@@ -119,6 +133,11 @@ export function Activity({ client, connId }: { client: Client; connId: string })
         <ErrorGuide error={error} testId="activity-failed">
           {list !== null && readAt !== null && <p className="small">{t('activity.stale', { time: new Date(readAt).toLocaleTimeString(locale) })}</p>}
         </ErrorGuide>
+      )}
+      {error === null && list !== null && readAt !== null && saysBusy(refusals) && (
+        <p className="small" role="status" data-testid="activity-busy">
+          {t('activity.busy', { time: new Date(readAt).toLocaleTimeString(locale) })}
+        </p>
       )}
       {list === null && error === null && <Busy>{t('activity.loading')}</Busy>}
       {list !== null && list.length === 0 && <p className="muted" data-testid="activity-empty">{t('activity.empty')}</p>}

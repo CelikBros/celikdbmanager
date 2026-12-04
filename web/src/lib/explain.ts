@@ -44,15 +44,23 @@ const TOOL: Record<string, Who> = {
   password_too_short: 'you',
   password_too_long: 'you',
   too_many_requests: 'nobody',
+  // Eight answers that may be large are being made already (429).
+  too_many_answers: 'you',
+  // No more connections can be saved: the count, or the store's size (409).
+  store_full: 'you',
   secret_required: 'you',
   record_damaged: 'you',
   edited_elsewhere: 'you',
   invalid_request: 'you',
   not_found: 'you',
   not_open: 'you',
-  // An engine's "not at this moment" (409): a statement of the console is
-  // running or its outcome is open, or the server will not answer in the
-  // console's present state. Nothing was changed.
+  // An engine's "not at this moment" (409): nothing was changed, and it may
+  // be answered later. The reasons are the driver's (engine.CodeNotNow,
+  // internal/engine/query.go, Place): among them a statement of the console
+  // running or its outcome open, a failed transaction, a session whose search
+  // order holds more names than the program reads, or a statement time limit
+  // shorter than the question's inside a transaction; the texts name none as
+  // the only one.
   not_now: 'you',
   // The page's own: a request stopped because the connection was changed elsewhere (lib/guard.ts).
   changed_elsewhere: 'you',
@@ -70,6 +78,11 @@ const TOOL: Record<string, Who> = {
 
 const ENGINE: Record<string, Who> = {
   sign_in_refused: 'you',
+  // The server let the sign-in through without checking the password, or no
+  // password was given (engine.CodeNoPasswordCheck, internal/engine/errors.go):
+  // the remedy is the server's rule and the account, so its administrator's.
+  // With no password at all, the person gives one (explain's passwordGiven).
+  no_password_check: 'dbadmin',
   unreachable: 'you',
   tls_failed: 'you',
   permission_denied: 'dbadmin',
@@ -94,6 +107,8 @@ export const ENGINE_CODES = Object.keys(ENGINE);
 
 /** Codes whose program message is a fixed sentence the screens already say better. */
 const QUIET = new Set([
+  'too_many_answers',
+  'store_full',
   'sign_in_required',
   'wrong_password',
   'wrong_setup_code',
@@ -112,7 +127,19 @@ export function isEngineError(err: ApiError): boolean {
   return err.status === 422 && !TOOL_422.has(err.code);
 }
 
-export function explain(err: unknown): Explained {
+/**
+ * What the screen knows besides the error. passwordGiven: whether the sign-in
+ * that failed had a password, typed or saved; when it had none, a
+ * no_password_check says only that a password is needed (the driver refuses
+ * a sign-in without one before any connection is made).
+ */
+export interface ExplainContext {
+  passwordGiven?: boolean;
+}
+
+export const NO_PASSWORD_CHECK = 'no_password_check';
+
+export function explain(err: unknown, context: ExplainContext = {}): Explained {
   if (!(err instanceof ApiError)) {
     return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '' };
   }
@@ -121,16 +148,39 @@ export function explain(err: unknown): Explained {
   const who = table[err.code];
   const family = engine ? 'engine' : 'tool';
   const code = who !== undefined ? err.code : 'unknown';
+  if (engine && err.code === NO_PASSWORD_CHECK && context.passwordGiven === false) {
+    return {
+      title: 'err.engine.no_password_check.none.title',
+      next: 'err.engine.no_password_check.none.next',
+      who: 'you',
+      words: '',
+      wordsFrom: 'program',
+      code: err.code,
+      state: err.state,
+    };
+  }
   return {
     title: `err.${family}.${code}.title` as TextKey,
     next: `err.${family}.${code}.next` as TextKey,
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
-    // result_too_large arrives among the engine's answers but is the program's own.
-    wordsFrom: engine && err.code !== 'result_too_large' ? 'database' : 'program',
+    // result_too_large arrives among the engine's answers but is the
+    // program's own; no_password_check is said in the driver's words, not
+    // the database's.
+    wordsFrom: engine && err.code !== 'result_too_large' && err.code !== NO_PASSWORD_CHECK ? 'database' : 'program',
     code: err.code,
     state: err.state,
   };
+}
+
+/**
+ * Whether a failed sign-in is the driver's refusal of a connection that has no
+ * password: then it is refused before anything is made (no_password_check),
+ * and an edit of the connection gives it one. With a password, the remedy is
+ * the server administrator's, and no edit helps.
+ */
+export function needsPassword(err: unknown, passwordGiven: boolean): boolean {
+  return !passwordGiven && err instanceof ApiError && isEngineError(err) && err.code === NO_PASSWORD_CHECK;
 }
 
 /** The error of one statement inside a run's answer, as an engine's error. */
@@ -144,5 +194,6 @@ export function allExplainKeys(): string[] {
   for (const [family, codes] of [['tool', [...TOOL_CODES, 'unknown']], ['engine', [...ENGINE_CODES, 'unknown']]] as const) {
     for (const code of codes) keys.push(`err.${family}.${code}.title`, `err.${family}.${code}.next`);
   }
+  keys.push('err.engine.no_password_check.none.title', 'err.engine.no_password_check.none.next');
   return keys;
 }

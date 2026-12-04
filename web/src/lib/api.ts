@@ -34,8 +34,10 @@ export class ApiError extends Error {
   readonly position: number;
   /** The request field the error is about, or ''. */
   readonly field: string;
-  /** Seconds to wait, with too_many_attempts. */
+  /** Seconds to wait, with too_many_attempts and too_many_answers. */
   readonly retryAfter: number | null;
+  /** The bound in bytes a value passed, when the program says it; null otherwise. */
+  readonly limit: number | null;
   /** With confirmation_required: the statements that need it. */
   readonly statements: Statement[];
   /** With confirmation_required: the token that confirms the script. */
@@ -59,6 +61,7 @@ export class ApiError extends Error {
     this.position = typeof body.position === 'number' ? body.position : -1;
     this.field = typeof body.field === 'string' ? body.field : '';
     this.retryAfter = typeof body.retry_after_seconds === 'number' ? body.retry_after_seconds : null;
+    this.limit = typeof body.limit === 'number' && Number.isSafeInteger(body.limit) && body.limit > 0 ? body.limit : null;
     this.statements = extra.statements ?? [];
     this.confirmation = extra.confirmation ?? '';
     this.statementsTotal = typeof extra.statementsTotal === 'number' ? extra.statementsTotal : null;

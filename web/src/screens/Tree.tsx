@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
+import { nextRefusals, saysBusy } from '../lib/busy.ts';
 import type { DbObject, Level, Ref } from '../lib/wire.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
@@ -17,7 +18,10 @@ import { Say, Shown } from '../ui/Shown.tsx';
 // The list refreshes by itself: every open container is listed again every
 // 30 seconds, and at once when it is opened again, while what is shown stays
 // in place (open containers stay open, the picked table stays picked). When
-// the table or view that is picked is no longer listed, the tree says so.
+// the table or view that is picked is no longer listed, the tree says so. A
+// refresh that fails keeps the list shown; when the program refused one a few
+// times in a row because it makes as many large answers as it makes at once,
+// the tree says so, once (lib/busy.ts).
 // Reading the list extends nothing (lib/api.ts).
 
 /** How often the open containers are listed again. */
@@ -60,6 +64,8 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
   // The newest request for each container: an older answer arriving after a
   // newer one is dropped.
   const asked = useRef(new Map<string, number>());
+  /** Each container's refreshes refused in a row for being busy (lib/busy.ts). */
+  const [refusals, setRefusals] = useState<Record<string, number>>({});
 
   const load = useCallback(
     async (path: string[], quiet = false) => {
@@ -71,8 +77,10 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
         const out = await client.post<{ objects: DbObject[]; more?: boolean }>(connectionPath(connId, '/list'), { path });
         if (asked.current.get(k) !== n) return;
         setNodes((all) => ({ ...all, [k]: { status: 'loaded', objects: out.objects, more: out.more === true } }));
+        setRefusals((all) => (all[k] ? { ...all, [k]: 0 } : all));
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        setRefusals((all) => ({ ...all, [k]: nextRefusals(all[k] ?? 0, error) }));
         // A refresh that fails keeps the list shown; one asked for shows why.
         setNodes((all) => (quiet && all[k]?.status === 'loaded' ? all : { ...all, [k]: { status: 'failed', error } }));
       }
@@ -216,6 +224,12 @@ export function Tree({ client, connId, levels, version, selectedRelation, select
         </p>
       )}
       {renderChildren([])}
+      {/* Said once for the whole tree, whichever open lists were refused. */}
+      {Object.values(refusals).some(saysBusy) && (
+        <p className="muted small tree-empty" role="status" data-testid="tree-busy">
+          {t('tree.busy')}
+        </p>
+      )}
     </nav>
   );
 }

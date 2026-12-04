@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
+import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
@@ -9,7 +10,12 @@ import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnectionForm } from './ConnectionForm.tsx';
 
-/** The list refreshes by itself this often; reading it extends nothing. */
+/**
+ * The list refreshes by itself this often; reading it extends nothing. A
+ * refresh the program refuses because it makes as many large answers as it
+ * makes at once keeps the list shown, and the next refresh asks again; after
+ * a few in a row the list says so (lib/busy.ts).
+ */
 const REFRESH_MS = 30_000;
 
 type Editing = { kind: 'new' } | { kind: 'edit'; connection: Connection; round?: number } | null;
@@ -22,9 +28,13 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
   editFirst?: Connection | null;
   onEditStarted?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [list, setList] = useState<Connection[] | null>(null);
   const [loadError, setLoadError] = useState<unknown>(null);
+  const [readAt, setReadAt] = useState<number | null>(null);
+  /** The list's own refreshes refused in a row (lib/busy.ts). */
+  const [refusals, setRefusals] = useState(0);
+  const shown = useRef(false);
   const [editing, setEditing] = useState<Editing>(editFirst ? { kind: 'edit', connection: editFirst } : null);
   const [note, setNote] = useState<{ key: 'conn.saved' | 'conn.deleted'; name: string } | null>(null);
 
@@ -38,19 +48,25 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
   /** After a delete, the row whose Open button takes the focus: the next one, or the last. */
   const focusRow = useRef<number | null>(null);
 
-  const load = useCallback(async () => {
+  /** Reads the list; own: the list's own refresh, which keeps what is shown when refused for being busy. */
+  const load = useCallback(async (own = false) => {
     try {
       const l = await client.get<Connection[]>('/api/v1/connections');
+      shown.current = true;
       setList(l);
+      setReadAt(Date.now());
       setLoadError(null);
+      setRefusals(0);
     } catch (err) {
+      setRefusals((n) => nextRefusals(n, err));
+      if (own && shown.current && tooManyAnswers(err)) return;
       setLoadError(err);
     }
   }, [client]);
 
   useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
+    const timer = setInterval(() => void load(true), REFRESH_MS);
     return () => clearInterval(timer);
   }, [load]);
 
@@ -142,6 +158,11 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
             </button>
           }
         />
+      )}
+      {loadError === null && list !== null && readAt !== null && saysBusy(refusals) && (
+        <p className="muted small" role="status" data-testid="conn-busy">
+          {t('conn.busy', { time: new Date(readAt).toLocaleTimeString(locale) })}
+        </p>
       )}
       {list === null && loadError === null && <Busy>{t('conn.loading')}</Busy>}
       {list !== null && list.length === 0 && (

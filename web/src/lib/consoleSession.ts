@@ -37,6 +37,7 @@
 // it.
 
 import { ApiError, connectionPath, consolePath, type Client } from './api.ts';
+import { tooManyAnswers } from './busy.ts';
 import { hasMarked } from './marks.ts';
 import { runScript } from './run.ts';
 import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.ts';
@@ -44,9 +45,18 @@ import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.
 /**
  * cancelled: the person cancelled the window. closed: the SQL window was closed
  * on the program's side and nothing of the script ran. closed_tx: the same,
- * and the transaction that was open in it was rolled back.
+ * and the transaction that was open in it was rolled back. refused: the
+ * program was already making as many large answers as it makes at once
+ * (lib/busy.ts) and refused the run before anything ran; refused_confirmed:
+ * the same, for a run the person had confirmed. Neither is sent again by
+ * itself: the script stays in the text area, and the next Run is a new run,
+ * sent without the confirmation, so the program asks again before what it
+ * asks about. stopped_before: the run was stopped while the program asked the
+ * server where the statements would run, before any of them ran
+ * (internal/core/work/console.go answers that alone with the error
+ * "stopped" in place of a run's answer).
  */
-export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | null;
+export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | 'refused' | 'refused_confirmed' | 'stopped_before' | null;
 
 /** The program refuses a request body larger than this (internal/core/httpapi/server.go, maxBody). */
 export const MAX_REQUEST_BYTES = 1 << 20;
@@ -231,6 +241,19 @@ export class ConsoleSession {
         this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: hadTx ? 'closed_tx' : 'closed' });
         return;
       }
+      if (tooManyAnswers(err)) {
+        // Refused before the run began: nothing ran, and nothing is sent
+        // again by itself.
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: token !== '' ? 'refused_confirmed' : 'refused' });
+        return;
+      }
+      if (err instanceof ApiError && err.status === 422 && err.code === 'stopped') {
+        // In place of a run's answer, "stopped" means the run was stopped
+        // before any statement ran; a statement stopped while it ran is
+        // said inside the answer instead.
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: 'stopped_before' });
+        return;
+      }
       this.fail(err);
     }
   }
@@ -267,7 +290,7 @@ export class ConsoleSession {
       this.set({ confirm: null, tooLarge: runRequestBytes(c.script, c.token) });
       return;
     }
-    this.set({ confirm: null, running: true, startedAt: this.now(), error: null });
+    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null });
     void this.go(c.script, scope, c.token);
   }
 

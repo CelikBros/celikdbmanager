@@ -205,6 +205,15 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
       {view.note === 'closed_tx' && (
         <Guidance tone="failed" testId="sql-closed-tx" title={t('sql.closed_tx.title')} why={t('sql.closed_tx.why')} next={t('sql.closed_tx.next')} />
       )}
+      {view.note === 'refused' && (
+        <Guidance tone="failed" testId="sql-refused" title={t('sql.refused.title')} why={t('sql.refused.why')} next={t('sql.refused.next')} />
+      )}
+      {view.note === 'refused_confirmed' && (
+        <Guidance tone="failed" testId="sql-refused" title={t('sql.refused_confirmed.title')} why={t('sql.refused.why')} next={t('sql.refused_confirmed.next')} />
+      )}
+      {view.note === 'stopped_before' && (
+        <Guidance tone="neutral" testId="sql-stopped-before" title={t('sql.stopped_before.title')} next={t('sql.stopped_before.next')} />
+      )}
       {view.error !== null && <ErrorGuide error={view.error} testId="sql-failed" />}
       {view.answer && <Results answer={view.answer} />}
 

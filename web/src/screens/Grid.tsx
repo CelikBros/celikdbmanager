@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
 import { nextSort, operatorsFor, pageRange, takesValue } from '../lib/cells.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
+import { tooManyAnswers } from '../lib/busy.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import { keyOf, Latest, shownFor, type Outcome } from '../lib/latest.ts';
 import { plainMarked } from '../lib/marks.ts';
@@ -100,14 +101,19 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
   const [count, setCount] = useState<{ key: string; state: CountState } | null>(null);
   const countKey = keyOf(filter);
 
+  /** own: the estimate the page asks for by itself; refused because the program is busy, it says nothing, and Count rows stays. */
   const countRows = useCallback(
-    async (asEstimate: boolean) => {
+    async (asEstimate: boolean, own = false) => {
       const key = keyOf(filter);
       setCount({ key, state: { status: 'busy' } });
       const body: Record<string, unknown> = { relation, estimate: asEstimate };
       if (filter) body.filter = [filter];
       const out = await counts.current.ask(key, () => client.post<CountAnswer>(connectionPath(connId, '/count'), body));
       if (out === null) return;
+      if (own && !out.ok && tooManyAnswers(out.error)) {
+        setCount(null);
+        return;
+      }
       setCount({ key, state: out.ok ? { status: 'done', answer: out.value, filtered: filter !== null } : { status: 'failed', error: out.error } });
     },
     [client, connId, relation, filter],
@@ -118,7 +124,7 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
   useEffect(() => {
     counts.current.drop();
     setCount(null);
-    if (estimate && filter === null) void countRows(true);
+    if (estimate && filter === null) void countRows(true, true);
   }, [estimate, filter, countRows]);
 
   const countNow: CountState = count && count.key === countKey ? count.state : { status: 'none' };
@@ -141,6 +147,10 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
     setFilter({ column: draftCol.name, op, value: takesValue(op) ? draftValue : '' });
     restart();
   };
+
+  // The table opened while the program was busy: its description and its
+  // first page are refused alike, and said once, with one Try again for both.
+  const bothBusy = tooManyAnswers(describeError) && tooManyAnswers(error);
 
   const range = pageRange(offset, page?.rows.length ?? 0);
   const pickedCell: Cell | undefined = picked && page ? page.rows[picked.row]?.[picked.col] : undefined;
@@ -179,7 +189,14 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
           error={describeError}
           testId="describe-failed"
           action={
-            <button type="button" className="btn" onClick={() => setDescribeRound((n) => n + 1)}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setDescribeRound((n) => n + 1);
+                if (bothBusy) void read();
+              }}
+            >
               {t('action.try_again')}
             </button>
           }
@@ -229,7 +246,7 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
         )}
       </form>
 
-      {error !== null && (
+      {error !== null && !bothBusy && (
         <ErrorGuide
           error={error}
           testId="grid-failed"
