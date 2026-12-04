@@ -380,7 +380,14 @@ keep the person out; connections were not bounded); its fix round is described b
 fourth independent review found one high defect (the request log was unbounded: a flood of
 requests wrote about 190 MB a second) and two medium ones (a cap on sign-in cookies let a
 page on another port keep the person out; on Windows the data directory was checked and used
-by its path); the fourth fix round is described below, and a review of that round is owed.
+by its path); the fourth fix round is described below. A fifth independent review found no
+critical or high defect; what it found limits availability (cookies left by a page on
+another port got every request refused; four idle connections kept anybody from signing in;
+a client that never read its answers held a connection for ever; with the request log on, an
+output that blocked stopped the program; a close that hangs could keep the next sign-in
+waiting). The third review of the screens found that the confirmation window could name
+another database than the one the SQL ran in. The fifth fix round is described below, and a
+review of that round is owed.
 
 - First run: the administrator password can be set only with a one-time setup code. The
   program writes the code to `setup-code.txt` in the data directory and prints it only where
@@ -392,20 +399,26 @@ by its path); the fourth fix round is described below, and a review of that roun
 - Request log: off unless the program is started with `-log-requests`, which is for finding
   a problem. It writes to standard error the method, path, status and duration of each
   request and nothing else of it; a path is cut at 200 bytes and a method at 16, at most 20
-  lines are written in a second, and one line counts the rest. The server's own messages are
-  written nowhere. Known and left: with the log on, a clock set back keeps the log to
-  counting requests until the clock catches up.
+  lines are written in a second, and one line counts the rest. A request never waits for the
+  log: lines go through a bounded queue to one writer, and a line that does not fit is
+  counted too. The server's own messages are written nowhere.
 - The program holds its port on both loopback addresses, 127.0.0.1 and ::1 (on 127.0.0.1
   alone only where the machine has no IPv6 loopback), and refuses to start when either is
   taken; the name `localhost` is accepted only when both are held, and the address it
   prints is always the literal one. With `-listen` and one literal address it holds exactly
   that one. At most 128 connections are open at a time; while another account holds them
-  all, the person's browser cannot connect.
-- Cookies are shared by every port of a host name. A page on another port can overwrite the
-  sign-in cookie, which signs the person out and no more, and receives its value, which is
-  of no use without the page key that the browser keeps for the program's own origin. Every
-  sign-in cookie a request carries is tried, with no cap; the request head, at most 64 KiB,
-  is the only bound, and each cookie costs one decoding and one hash.
+  all, the person's browser cannot connect. Every write of an answer has ten seconds, in
+  pieces of 64 KiB, so a client that does not read its answers loses its connection. Under
+  such a flood with full request heads the program's memory was measured at about 300 MB.
+- Cookies are shared by every port of a host name. A page on another port, while it is open
+  in the person's browser, can overwrite the sign-in cookie or crowd it out of the browser's
+  store, which signs the person out, as often as that page likes, and lets nobody in; it
+  receives the cookie's value, which is of no use without the page key that the browser
+  keeps for the program's own origin. Every sign-in cookie a request carries is tried, with
+  no cap of the program's own, and each costs one decoding and one hash. The request head
+  may be 1 MiB, above the most cookie bytes a browser sends to one host (180 cookies of 4096
+  bytes in Chromium and Firefox; Safari publishes no figure), so cookies left by another
+  port cannot get every request refused.
 - The data directory is closed to other accounts: mode 0700 on Unix; on Windows an access
   list of its own for the account the program runs as and SYSTEM, checked at every start. Its
   path is resolved once to the real directory (junctions and links followed) and only that
@@ -414,7 +427,10 @@ by its path); the fourth fix round is described below, and a review of that roun
   is left untouched. On Windows the default directory is the local application data folder,
   not the roaming one. One program at a time holds a data directory. On Unix a directory
   with an ancestor that another account can change is refused, and the directory is checked
-  and changed through one open handle, never by name again. On Windows the directory is
+  and its mode set through one open handle at start; after that the program reaches it by
+  path again (the lock file, the store, its own files), which is safe because the rule for
+  the directories above leaves no part of that path to another account. On Windows the
+  directory is
   opened once, without delete sharing; through that handle it is checked (the directory
   itself, not a reparse point, its final path equal to the resolved path, its owner) and
   closed to other accounts, and the handle is held until the program stops, so neither the
@@ -434,7 +450,17 @@ by its path); the fourth fix round is described below, and a review of that roun
   of one run and of one page of a table, counted with column names, messages and statement
   texts; listings and the list of running statements are cut at the same size and say so.
   Without a sign-in a request body is at most 4 KiB, a password at most 1024 bytes, and at
-  most 4 setup or sign-in requests are under way at once.
+  most 4 setup or sign-in requests are at work at once; a request takes its place among
+  them only once its body is in, so a connection that sends nothing holds no place.
+- What a confirmation is for: the answer that asks for a confirmation names the connection
+  and the place the console is bound to, as its work was opened (not as the store reads
+  now), each statement's number and the total. An edit or removal of a connection closes
+  its open work and its consoles, a console is reached only by its own random name, and a
+  confirmation is signed for one console, one run and one script, so a confirmation given
+  for one target runs on no other.
+- Ending a sign-in (sign-out, the idle end, a new sign-in) stops its values and wipes its
+  key at once; its open work is closed in the background, so a close that hangs keeps
+  nobody waiting.
 - A saved connection carries a version: an edit made from an older version is refused, so two
   windows cannot overwrite each other's change unseen.
 - Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
