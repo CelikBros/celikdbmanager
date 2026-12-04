@@ -493,6 +493,15 @@ review of that round is owed.
   all, the person's browser cannot connect. Every write of an answer has ten seconds, in
   pieces of 64 KiB, so a client that does not read its answers loses its connection. Under
   such a flood with full request heads the program's memory was measured at about 300 MB.
+- The seventh independent review of the core (4 December 2026) found no way to run a
+  statement without its confirmation, with another one's, or at another place than the
+  answer named. It found two limits that are **not closed yet**: nothing bounds the number
+  of saved connections or the length of a connection's values, so a signed-in client can
+  grow the store and the list answer without end (40 MB was made in five seconds); and
+  answers are bounded one by one but not together, so a hundred signed-in clients reading
+  wide pages slowly held 3.4 GB, each for as long as it kept taking a piece in every ten
+  seconds. A changing request without an `Origin` header is still accepted when it carries
+  no `Sec-Fetch-Site` either. The seventh fix round is under way.
 - Cookies are shared by every port of a host name. A page on another port, while it is open
   in the person's browser, can overwrite the sign-in cookie or crowd it out of the browser's
   store, which signs the person out, as often as that page likes, and lets nobody in; it
