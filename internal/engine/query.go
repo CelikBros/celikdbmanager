@@ -127,9 +127,52 @@ type Console interface {
 	// core shows it, and ends an idle console that holds one.
 	InTransaction() bool
 
+	// Place reports where a statement run on the console now would run, and
+	// as whom, as the server says at the moment it is asked. It reads the
+	// server and changes nothing the person can see in the session; each
+	// driver says in its code what the question costs. It honours ctx, and
+	// bounds itself by PlaceTimeout whatever ctx allows.
+	//
+	// While a statement of this console is running or its outcome is still
+	// open, Place does not touch the connection and returns an *Error with
+	// CodeNotNow. It returns the same code, with nothing changed, when the
+	// server will not answer in the session's present state (a failed
+	// transaction on an engine that refuses every query there), or when
+	// asking would change the person's transaction (a query that would fix
+	// the snapshot of a transaction that has none yet). The core then says
+	// that the place is not known. Other errors carry their usual codes.
+	Place(ctx context.Context) (Place, error)
+
 	// Close rolls back an open transaction and gives the connection up.
 	Close() error
 }
+
+// Place is where a statement run on a console would run, and as whom.
+type Place struct {
+	// Path is the place in the terms of the tree: the same levels, in the
+	// same order, as the Path a console is opened with, as far as the server
+	// has a current one. It may be shorter than the deepest level, or empty,
+	// when the server has none at a level; the driver says when.
+	Path Path
+
+	// Search holds, in the order the server looks, every place an
+	// unqualified name is looked up in, when the engine has such a list:
+	// names at the deepest level of the hierarchy, inside the levels above it
+	// as Path names them. When Path reaches that level, its last name is
+	// among them where it stands in that order: a place the server adds by
+	// itself may come before it. Empty when the engine has no such list. The
+	// driver says which places the server adds by itself and how they are
+	// written.
+	Search []string
+
+	// User is the user the server checks rights for now: what SET ROLE and
+	// the like change, not necessarily the user who signed in.
+	User string
+}
+
+// PlaceTimeout bounds Console.Place: the question is small, and a server that
+// does not answer it in this time is treated as not answering.
+const PlaceTimeout = 5 * time.Second
 
 // Statement is one statement of a script.
 type Statement struct {

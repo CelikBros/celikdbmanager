@@ -15,7 +15,10 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -312,15 +315,91 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	return s, nil
 }
 
-// newPool opens the library's pool for one purpose of a session.
+// newPool opens the library's pool for one purpose of a session. Every
+// connection of every pool (the session's, from which the grid, the tree and
+// the consoles take theirs, and the control pool) is checked before it is
+// used (checked).
 func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 	connector, err := mysql.NewConnector(st.config())
 	if err != nil {
 		return nil, invalid("the connection settings could not be prepared")
 	}
-	db := sql.OpenDB(connector)
+	db := sql.OpenDB(checked{connector})
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	return db, nil
+}
+
+// checked is a connector whose every new connection is checked to read and
+// send text in utf8mb4 before the pool hands it out, and closed otherwise.
+//
+// The library announces utf8mb4 in its first packet, and the server takes it
+// for character_set_client, character_set_connection and
+// character_set_results ("Setting Character Sets and Collations"). Two things
+// on the server's side change that after the sign-in: init_connect, a
+// statement the server runs at the start of every connection of a user without
+// the right to skip it ("init_connect"), which may SET any of the three; and
+// the option skip-character-set-client-handshake, under which the server
+// ignores what the client announced and uses its own defaults
+// ("mariadbd Options"). The fifth review's M5: either made a connection read
+// the person's text in another character set than the one this driver's
+// lexer follows (withCharset), or send results in it. Checked on the lab's
+// MariaDB 11.8 on a private server (TestEveryConnectionReadsUTF8MB4,
+// review5_test.go).
+type checked struct{ driver.Connector }
+
+func (c checked) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := charsets(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// charsets refuses a connection whose character_set_client,
+// character_set_connection or character_set_results is not utf8mb4 (a NULL
+// character_set_results, which sends every value unconverted, included).
+func charsets(ctx context.Context, conn driver.Conn) error {
+	q, ok := conn.(driver.QueryerContext)
+	if !ok {
+		return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: "the connection's character sets could not be checked"}
+	}
+	rows, err := q.QueryContext(ctx, "SELECT @@character_set_client, @@character_set_connection, @@character_set_results", nil)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	values := make([]driver.Value, 3)
+	if err := rows.Next(values); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = &engine.Error{Code: engine.CodeEngine, Position: -1, Message: "the connection's character sets could not be read"}
+		}
+		return err
+	}
+	names := make([]string, 3)
+	good := true
+	for i, v := range values {
+		switch v := v.(type) {
+		case []byte:
+			names[i] = string(v)
+		case string:
+			names[i] = v
+		default:
+			names[i] = "NULL"
+		}
+		good = good && names[i] == "utf8mb4"
+	}
+	if good {
+		return nil
+	}
+	return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: bound(fmt.Sprintf(
+		"after sign-in the server reads text in %s and %s and sends results in %s (character_set_client, "+
+			"character_set_connection, character_set_results), although utf8mb4 was asked for; the server's "+
+			"init_connect or its option skip-character-set-client-handshake changes them. This tool reads only "+
+			"utf8mb4, and the connection was closed", names[0], names[1], names[2]))}
 }

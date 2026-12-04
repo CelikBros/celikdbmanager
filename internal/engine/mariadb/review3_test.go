@@ -33,6 +33,10 @@ import (
 type server struct {
 	dir, socket, files string
 	session            engine.Session
+	// admin and pw sign in as the server's administrator; openErr is why
+	// the session could not be opened, on a server started with options.
+	admin, pw string
+	openErr   error
 }
 
 func privateServer(t *testing.T) server {
@@ -43,6 +47,13 @@ func privateServer(t *testing.T) server {
 // privateServerNamed starts a private server whose directory and account are
 // named with prefix.
 func privateServerNamed(t *testing.T, prefix string) server {
+	t.Helper()
+	return privateServerWith(t, prefix)
+}
+
+// privateServerWith starts a private server whose directory and account are
+// named with prefix, with more options for the server.
+func privateServerWith(t *testing.T, prefix string, options ...string) server {
 	t.Helper()
 	lab(t)
 	if _, err := os.Stat("/usr/sbin/mariadbd"); err != nil || os.Geteuid() != 0 {
@@ -79,10 +90,10 @@ func privateServerNamed(t *testing.T, prefix string) server {
 		"--auth-root-authentication-method=socket", "--skip-test-db").CombinedOutput(); err != nil {
 		t.Fatalf("mariadb-install-db: %v\n%s", err, out)
 	}
-	daemon := exec.Command("runuser", "-u", "mysql", "--", "/usr/sbin/mariadbd", "--no-defaults",
-		"--datadir="+data, "--socket="+sv.socket, "--skip-networking", "--pid-file="+filepath.Join(dir, "pid"),
-		"--plugin-load-add=ha_blackhole.so", "--secure-file-priv="+sv.files, "--max-allowed-packet=1G",
-		"--log-error="+filepath.Join(dir, "err"))
+	daemon := exec.Command("runuser", append([]string{"-u", "mysql", "--", "/usr/sbin/mariadbd", "--no-defaults",
+		"--datadir=" + data, "--socket=" + sv.socket, "--skip-networking", "--pid-file=" + filepath.Join(dir, "pid"),
+		"--plugin-load-add=ha_blackhole.so", "--secure-file-priv=" + sv.files, "--max-allowed-packet=1G",
+		"--log-error=" + filepath.Join(dir, "err")}, options...)...)
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -106,9 +117,14 @@ func privateServerNamed(t *testing.T, prefix string) server {
 	admin := prefix + "admin"
 	sv.root(t, "CREATE USER "+admin+"@localhost IDENTIFIED BY '"+pw+"'",
 		"GRANT ALL PRIVILEGES ON *.* TO "+admin+"@localhost WITH GRANT OPTION")
+	sv.admin, sv.pw = admin, pw
 	s, err := New().Open(context.Background(), engine.Target{Driver: ID, Values: map[string]string{
 		fieldVia: viaSocket, fieldSocket: sv.socket, fieldUser: admin,
 	}}, password(pw))
+	if err != nil && len(options) > 0 {
+		sv.openErr = err
+		return sv
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +198,14 @@ func TestUnderLatin1TheReviewsInputsAsk(t *testing.T) {
 		{"GRANT SELECT ON cdmtest_fix3_c1.t TO cdmtest_fix3_uĠIDENTIFIED BY 'pw'", engine.EffectStructure, "BLACKHOLE 0 1 file:true"},
 	}
 	for _, in := range inputs {
-		if got := effectOf(in.text, modeOf("IGNORE_BAD_TABLE_OPTIONS,NO_AUTO_CREATE_USER").withCharset("utf8mb4")); got != in.was {
-			t.Fatalf("%q under utf8mb4 is %d, want %d: the class the driver gave before", in.text, got, in.was)
+		// Since the fifth review's H1 every GRANT asks under utf8mb4 too; the
+		// class it was run with before stays the one refused below.
+		utf8 := in.was
+		if strings.HasPrefix(in.text, "GRANT") {
+			utf8 = engine.EffectUnknown
+		}
+		if got := effectOf(in.text, modeOf("IGNORE_BAD_TABLE_OPTIONS,NO_AUTO_CREATE_USER").withCharset("utf8mb4")); got != utf8 {
+			t.Fatalf("%q under utf8mb4 is %d, want %d", in.text, got, utf8)
 		}
 		st := splitOne(t, c, in.text)
 		if st.Effect != engine.EffectUnknown {

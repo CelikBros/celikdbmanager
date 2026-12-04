@@ -31,6 +31,11 @@ const (
 	CodeConnectionLost Code = "connection_lost"
 	// CodeNotSupported: the session does not offer this feature.
 	CodeNotSupported Code = "not_supported"
+	// CodeNotNow: the question cannot be answered at this moment, though it
+	// may be later and nothing was changed: a statement of the same console is
+	// running or its outcome is still open, or the server will not answer in
+	// the console's present state (Console.Place).
+	CodeNotNow Code = "not_now"
 	// CodeEngine: the engine reported an error that fits none of the above.
 	CodeEngine Code = "engine_error"
 )
@@ -43,8 +48,10 @@ type Error struct {
 	Message string
 	// State is the engine's own error code (an SQLSTATE or a number), if any.
 	State string
-	// Position is the byte offset in the statement the engine points at, or
-	// -1.
+	// Position is where in the statement the engine points: a 0-based offset
+	// in bytes into the statement's text as UTF-8 (Statement.Text, as it was
+	// run), never a count of characters, or -1 when the engine points nowhere
+	// in it. A driver whose engine counts otherwise converts.
 	Position int
 }
 

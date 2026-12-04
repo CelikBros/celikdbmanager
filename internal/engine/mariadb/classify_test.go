@@ -30,6 +30,8 @@ var recognised = []form{
 		"SELECT INSERT('abc', 1, 1, 'x'), REPLACE('a', 'a', 'b')", "SELECT LOAD_FILE('/etc/hostname')",
 		"VALUES (1), (2)", "WITH x AS (SELECT 1) SELECT * FROM x", "SELECT PREVIOUS VALUE FOR s", "SELECT LAST_INSERT_ID()",
 		"SELECT 1 /*! + 1 */", "/*! SELECT 1 */",
+		// M3 of the fifth review: reads of the server's own databases stay reads.
+		"SELECT * FROM mysql.user", "SELECT * FROM information_schema.tables", "SELECT * FROM sys.x JOIN performance_schema.threads",
 	}},
 	{"SELECT ... INTO @variable", engine.EffectSession, []string{"SELECT a INTO @x FROM t", "SELECT a FROM t INTO @x, @y"}},
 	{"SHOW, every form", engine.EffectRead, []string{
@@ -102,10 +104,6 @@ var recognised = []form{
 		"ALTER FUNCTION f SQL SECURITY INVOKER", "ALTER SEQUENCE s RESTART WITH 5",
 	}},
 	{"RENAME TABLE", engine.EffectStructure, []string{"RENAME TABLE t TO u", "RENAME TABLES t TO u, v TO w"}},
-	{"GRANT and REVOKE of rights on objects, under NO_AUTO_CREATE_USER", engine.EffectStructure, []string{
-		"GRANT SELECT ON d.t TO u@localhost", "GRANT SELECT, INSERT ON d.* TO 'u'@'%'", "GRANT EXECUTE ON PROCEDURE d.p TO u",
-		"REVOKE SELECT ON d.t FROM u@localhost", "GRANT ALL ON * TO u", "REVOKE ALL PRIVILEGES ON d.* FROM `u`@`localhost`",
-	}},
 	{"transactions", engine.EffectTransaction, []string{
 		"BEGIN", "BEGIN WORK", "START TRANSACTION", "START TRANSACTION READ ONLY", "COMMIT", "COMMIT WORK AND CHAIN",
 		"ROLLBACK", "ROLLBACK TO SAVEPOINT a", "SAVEPOINT a", "RELEASE SAVEPOINT a", "XA START 'x'", "XA END 'x'",
@@ -125,7 +123,7 @@ var recognised = []form{
 	}},
 	{"SET STATEMENT of the listed variables FOR a change of structure", engine.EffectStructure, []string{
 		"SET STATEMENT lock_wait_timeout = 1 FOR ALTER TABLE t ADD c int",
-		"SET STATEMENT max_statement_time = 10 FOR GRANT SELECT ON d.t TO u",
+		"SET STATEMENT max_statement_time = 10 FOR CREATE INDEX i ON t (a)",
 	}},
 	{"a query that takes a sequence's value", engine.EffectWrite, []string{
 		"SELECT NEXT VALUE FOR s", "SELECT GET_LOCK('a', 1), NEXTVAL(s)",
@@ -150,15 +148,27 @@ var recognised = []form{
 	}},
 	{"numbers, hosts and column names that touch nothing: structure", engine.EffectStructure, []string{
 		"ALTER TABLE t AUTO_INCREMENT = 1e1", "ALTER TABLE t AUTO_INCREMENT=10, MAX_ROWS=1000",
-		"GRANT SELECT ON d.t TO u@127.0.0.1", "GRANT SELECT ON d.t TO 'u'@'10.0.0.1'",
+		"CREATE DEFINER = u@h.example VIEW v AS SELECT 1", "CREATE SEQUENCE s ENGINE=InnoDB", "ALTER SEQUENCE s RESTART 1",
+		"CREATE DEFINER = u@127.0.0.1 VIEW v AS SELECT 1", "CREATE DEFINER = 'u'@'10.0.0.1' VIEW v AS SELECT 1",
 		"CREATE TABLE files (id int, file_name varchar(100), uri text, module int, table_type int)",
 		"ALTER TABLE t ADD COLUMN file_name int",
 	}},
 	{"COMMIT and ROLLBACK that keep the connection", engine.EffectTransaction, []string{
 		"COMMIT NO RELEASE", "ROLLBACK AND NO CHAIN NO RELEASE", "COMMIT WORK AND CHAIN NO RELEASE",
 	}},
+	{"C1 (fifth review): the bytes on the list keep their class", engine.EffectRead, []string{
+		"SELECT !a, a != b, a >= b, a >> 1, a <=> b, a <> b, a << 1, a && b, a || b, a % b, (a + b) ^ ~c, -a, a / b, a * b FROM t",
+		"SELECT 1 + .5", "SELECT a$b, `$a` FROM t", "SELECT 1 /*+ hint */", "SELECT 1 # c\n", "SELECT 1 -- c",
+		"SELECT\t1\n,\r2\f,\v3", "SELECT 'a\\'b', \"\\\"\", '[{?}]'", "SELECT 1 /* \\N ? { } */",
+	}},
 	{"SET of variables not on the list of laterVariables", engine.EffectSession, []string{
 		"SET @v = 1e5", "SET SESSION sort_buffer_size = 262144, @a = 1", "SET @storage = 1",
+	}},
+	{"the completeness audit (fifth review): CHECK VIEW", engine.EffectRead, []string{
+		"CHECK VIEW v",
+	}},
+	{"the completeness audit (fifth review): kinds that change structure only", engine.EffectStructure, []string{
+		"CREATE SPATIAL INDEX k ON t (g)",
 	}},
 }
 
@@ -245,6 +255,13 @@ var asking = []form{
 		"SET STATEMENT max_statement_time = 1, sql_mode = '' FOR SELECT 1", "SET STATEMENT max_statement_time = 1 sql_mode FOR SELECT 1",
 		"SET STATEMENT max_statement_time = 1 FOR", "SET STATEMENT max_statement_time = - x FOR SELECT 1",
 	}},
+	{"H1 (fifth review): every GRANT and REVOKE, rights on objects included", engine.EffectUnknown, []string{
+		"GRANT SELECT ON d.t TO u@localhost", "GRANT SELECT, INSERT ON d.* TO 'u'@'%'", "GRANT EXECUTE ON PROCEDURE d.p TO u",
+		"REVOKE SELECT ON d.t FROM u@localhost", "GRANT ALL ON * TO u", "REVOKE ALL PRIVILEGES ON d.* FROM `u`@`localhost`",
+		"GRANT ALL ON `%`.* TO u", "GRANT SELECT ON `mysq_`.* TO u", "GRANT SELECT ON `my%`.t TO u",
+		"SET STATEMENT max_statement_time = 10 FOR GRANT SELECT ON d.t TO u",
+		"GRANT SELECT ON d.t TO u@127.0.0.1", "GRANT SELECT ON d.t TO 'u'@'10.0.0.1'",
+	}},
 	{"GRANT and REVOKE on the server's own databases", engine.EffectUnknown, []string{
 		"GRANT SELECT ON mysql.user TO u", "GRANT ALL ON `mysql`.* TO u", "REVOKE SELECT ON MySQL.user FROM u",
 		"GRANT SELECT ON TABLE mysql.db TO u", "GRANT UPDATE ON performance_schema.setup_instruments TO u",
@@ -301,7 +318,7 @@ var asking = []form{
 	{"C1 and H2 (fourth review): INTO, WHERE and names behind a number", engine.EffectUnknown, []string{
 		"SELECT 'x', 1.5INTO OUTFILE '/tmp/x'", "SELECT .5INTO @v", "SELECT 7, 1e0INTO @v", "SELECT 1.0INTO @p, @q",
 		"SELECT 7, 1.5INTO @p, @q", "UPDATE t SET a=1.5WHERE id=1", "DELETE FROM t WHERE a=1e0OR 1",
-		"SELECT 1.5abc, .5def, 1e5jkl", "SELECT 1abc", "SELECT 0x1Fmno", "SELECT 0X1F", "SELECT 0b2", "SELECT 1'x'",
+		"SELECT 1.5abc, .5def, 1e5jkl", "SELECT 1abc", "SELECT 0x1Fmno", "SELECT 0X1F", "SELECT 0X10", "SELECT 0B1", "SELECT 0X", "SELECT 0b2", "SELECT 1'x'",
 		"SELECT 1\"x\"", "SELECT 1`x`", "SELECT 1.5.6", "SELECT 1..2", "SELECT 1e+5zq", "SELECT 1.e5x", "SELECT 1e",
 		"SELECT 1e+x", "SELECT 1.5e", "SELECT t.1e1x FROM t", "SELECT 1@a", "SELECT 1.5é", "SELECT 1_000", "SELECT 1$",
 	}},
@@ -335,9 +352,47 @@ var asking = []form{
 		"CREATE TABLE t (a int) HTTP='http://h/x' TABLE_TYPE=JSON", "CREATE TABLE t (a int) SRCDEF='DELETE FROM u'",
 		"CREATE TABLE t (a int) TABNAME='u' DBNAME='mysql'", "ALTER TABLE t OPTION_LIST='Execsrc=1'",
 	}},
+	{"H2 (fifth review): a sequence's table options that reach files, servers and engines", engine.EffectUnknown, []string{
+		"CREATE SEQUENCE s ENGINE=MyISAM DATA DIRECTORY='/tmp/x' INDEX DIRECTORY='/tmp/x'",
+		"CREATE SEQUENCE s ENGINE=CONNECT", "CREATE SEQUENCE s CONNECTION='mysql://h/d/t'", "CREATE SEQUENCE s ENGINE=FEDERATED",
+		"CREATE OR REPLACE SEQUENCE s DATA DIRECTORY = '/tmp/x'", "CREATE SEQUENCE s FILE_NAME = '/etc/passwd'",
+		"ALTER SEQUENCE s ENGINE=CONNECT", "ALTER SEQUENCE s DATA DIRECTORY='/tmp'", "ALTER SEQUENCE s CONNECTION='mysql://h/d/t'",
+		"ALTER SEQUENCE s ENGINE=SPIDER", "ALTER SEQUENCE s UNION = (a, b)",
+	}},
+	{"a sequence whose engine changes", engine.EffectDestructive, []string{"ALTER SEQUENCE s ENGINE=Aria"}},
+	{"M3 (fifth review): a change that names one of the server's own databases anywhere", engine.EffectUnknown, []string{
+		"RENAME TABLE mysql.global_priv TO x", "RENAME TABLE t TO mysql.t", "ALTER TABLE mysql.x RENAME TO y",
+		"CREATE VIEW v AS SELECT * FROM mysql.global_priv", "ALTER DATABASE mysql CHARACTER SET utf8mb4",
+		"CREATE TABLE t AS SELECT * FROM mysql.user", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW DELETE FROM mysql.user",
+		"CREATE PROCEDURE p() UPDATE `mysql`.user SET x = 1", "CREATE DATABASE IF NOT EXISTS sys", "CREATE INDEX k ON mysql.db (a)",
+		"ALTER TABLE information_schema.tables ADD c int", "CREATE TABLE performance_schema.t (a int)",
+		"ALTER DATABASE IF EXISTS sys COMMENT = 'x'", "CREATE SCHEMA performance_schema",
+	}},
+	{"M3 (fifth review): user, @ and host of an account touch", engine.EffectUnknown, []string{
+		"CREATE DEFINER = u @h VIEW v AS SELECT 1", "CREATE DEFINER = u@ h VIEW v AS SELECT 1",
+		"CREATE DEFINER = 'u' @'h' VIEW v AS SELECT 1", "CREATE DEFINER = u@h .x VIEW v AS SELECT 1",
+	}},
+	{"C1 (fifth review): a byte that is not on the list of what sql.go reads", engine.EffectUnknown, []string{
+		`SELECT 7, \NINTO @a, @b`, `SELECT \NINTO OUTFILE '/tmp/x'`, `SELECT \N`, `SELECT a FROM t WHERE b <=> \N`,
+		`UPDATE t SET a = \N WHERE id = 1`, `INSERT INTO t VALUES (\N)`, `SELECT \x`, "SELECT ?", "SELECT a FROM t WHERE b = ?",
+		"SELECT {fn NOW()}", "SELECT {d '2024-01-01'}", "SELECT [a] FROM t", "SELECT $a FROM t", "SELECT 1 FROM $t",
+		"SELECT 1\x01", "SELECT\x7f1", "SELECT 1\x1b", "SELECT 1\x00", "SELECT\x0e1",
+	}},
 	{"REPAIR PARTITION, alone or after an action that keeps rows", engine.EffectUnknown, []string{
 		"ALTER TABLE t REPAIR PARTITION p", "ALTER TABLE t COMMENT = 'x' REPAIR PARTITION p1",
 		"ALTER TABLE t ALGORITHM = INPLACE REPAIR PARTITION p1",
+	}},
+	{"the completeness audit (fifth review): kinds that run other statements, load code, reach files or are not read here", engine.EffectUnknown, []string{
+		"BACKUP LOCK t", "BACKUP UNLOCK", "CREATE VECTOR INDEX k ON t (v)", "CREATE PACKAGE k AS FUNCTION f() RETURNS int; END",
+		"CREATE PACKAGE BODY k AS FUNCTION f() RETURNS int AS BEGIN RETURN 1; END; END", "CREATE LOGFILE GROUP g ADD UNDOFILE 'x'",
+		"EXECUTE IMMEDIATE 'DROP TABLE t'", "GET DIAGNOSTICS @n = NUMBER", "INSTALL PLUGIN p SONAME 'x'",
+		"LOAD XML INFILE 'x' INTO TABLE t", "LOAD INDEX INTO CACHE t", "RESIGNAL", "CASE WHEN 1 THEN DELETE FROM t; END CASE",
+		"l: LOOP LEAVE l; END LOOP", "WHILE 0 DO DELETE FROM t; END WHILE", "REPEAT DELETE FROM t; UNTIL 1 END REPEAT",
+		"FOR i IN 1..2 DO DELETE FROM t; END FOR",
+	}},
+	{"the completeness audit (fifth review): DROP of every kind of object", engine.EffectDestructive, []string{
+		"DROP TEMPORARY TABLE t", "DROP INDEX k ON t", "DROP ROLE r", "DROP VIEW v", "DROP EVENT e", "DROP TRIGGER g", "DROP SERVER s",
+		"DROP SEQUENCE s", "DROP PROCEDURE p", "DROP FUNCTION f", "DROP PACKAGE k",
 	}},
 }
 
@@ -372,17 +427,16 @@ func TestFormsThatAsk(t *testing.T) {
 	}
 }
 
-// TestGrantAsksWithoutNoAutoCreateUser: without NO_AUTO_CREATE_USER, GRANT to an
-// account that does not exist creates it with no password (checked on the
-// lab's MariaDB 11.8), so every GRANT asks. REVOKE creates nothing.
-func TestGrantAsksWithoutNoAutoCreateUser(t *testing.T) {
-	for _, text := range []string{"GRANT SELECT ON d.t TO u@localhost", "GRANT SELECT ON d.* TO u"} {
-		if got := effectOf(text, plainMode); got != engine.EffectUnknown {
-			t.Errorf("%q without NO_AUTO_CREATE_USER is %d", text, got)
+// TestEveryGrantAsks: the fifth review's H1. Every GRANT and REVOKE asks, under
+// every sql_mode and in every default database.
+func TestEveryGrantAsks(t *testing.T) {
+	for _, m := range []mode{plainMode, grantMode, grantMode.inDatabase("d"), grantMode.inDatabase("mysql")} {
+		for _, text := range []string{"GRANT SELECT ON d.t TO u@localhost", "GRANT SELECT ON d.* TO u",
+			"REVOKE SELECT ON d.t FROM u", "GRANT SELECT ON * TO u", "REVOKE SELECT ON `user` FROM u"} {
+			if got := effectOf(text, m); got != engine.EffectUnknown {
+				t.Errorf("%q under %+v is %d", text, m, got)
+			}
 		}
-	}
-	if got := effectOf("REVOKE SELECT ON d.t FROM u", plainMode); got != engine.EffectStructure {
-		t.Errorf("REVOKE without NO_AUTO_CREATE_USER is %d", got)
 	}
 }
 
@@ -443,7 +497,7 @@ func TestUnderLatin1EverythingAsks(t *testing.T) {
 	for text, underUTF8 := range map[string]engine.Effect{
 		"ALTER TABLE t COMMENT='x' o=xĠENGINE=BLACKHOLE":  engine.EffectStructure,
 		"SELECT 1 xĠINTO OUTFILE '/tmp/x'":                engine.EffectRead,
-		"GRANT SELECT ON db.t TO userĠIDENTIFIED BY 'pw'": engine.EffectStructure,
+		"GRANT SELECT ON db.t TO userĠIDENTIFIED BY 'pw'": engine.EffectUnknown,
 		"SELECT 1":                                           engine.EffectRead,
 		"SET NAMES utf8mb4":                                  engine.EffectSession,
 		"UPDATE t SET a = 1 WHERE id = 1":                    engine.EffectWrite,
@@ -458,28 +512,6 @@ func TestUnderLatin1EverythingAsks(t *testing.T) {
 		if got := effectOf(text, utf8); got != underUTF8 {
 			t.Errorf("under utf8mb4 %q is %d, want %d", text, got, underUTF8)
 		}
-	}
-}
-
-// TestGrantInTheServersOwnDatabase: a GRANT or REVOKE on an object named without
-// its database reaches the connection's default database; where that is one of
-// the server's own, it asks.
-func TestGrantInTheServersOwnDatabase(t *testing.T) {
-	for _, db := range []string{"mysql", "MySQL", "performance_schema", "sys"} {
-		m := grantMode.inDatabase(db)
-		for _, text := range []string{"GRANT SELECT ON * TO u", "GRANT SELECT ON user TO u", "REVOKE SELECT ON `user` FROM u",
-			"GRANT EXECUTE ON PROCEDURE ps_setup_enable_instrument TO u"} {
-			if got := effectOf(text, m); got != engine.EffectUnknown {
-				t.Errorf("in %s %q is %d", db, text, got)
-			}
-		}
-		if got := effectOf("GRANT SELECT ON d.t TO u", m); got != engine.EffectStructure {
-			t.Errorf("in %s a grant on d.t is %d", db, got)
-		}
-	}
-	m := grantMode.inDatabase("d")
-	if got := effectOf("GRANT SELECT ON * TO u", m); got != engine.EffectStructure {
-		t.Errorf("in d a grant on * is %d", got)
 	}
 }
 

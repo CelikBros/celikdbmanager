@@ -49,7 +49,7 @@ func classify(all []token, m mode) engine.Effect {
 	tokens := make([]token, 0, len(all))
 	open := false
 	for _, t := range all {
-		if t.versioned || t.open || t.touch {
+		if t.versioned || t.open || t.touch || t.unread {
 			return engine.EffectUnknown
 		}
 		if t.kind == tokMarker {
@@ -98,7 +98,14 @@ func classify(all []token, m mode) engine.Effect {
 	if inner.word(0) == "" || (wrapped && changesData(inner)) {
 		return engine.EffectUnknown
 	}
-	return calls(tokens, words(inner, semicolons, m))
+	e := calls(tokens, words(inner, semicolons, m))
+	switch e {
+	case engine.EffectWrite, engine.EffectStructure, engine.EffectDestructive:
+		if systemObjects(view(tokens), m) {
+			return engine.EffectUnknown
+		}
+	}
+	return e
 }
 
 // statementVariables are the variables a SET STATEMENT ... FOR may set while
@@ -421,12 +428,12 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 		// "INSERT", "INSERT ... SELECT", "INSERT ... ON DUPLICATE KEY
 		// UPDATE", "REPLACE": rows the person gives, and the rows whose keys
 		// they match, a write by the contract (EffectWrite).
-		if changesData(v[1:]) || systemTables(v, m) {
+		if changesData(v[1:]) {
 			return engine.EffectUnknown
 		}
 		return engine.EffectWrite
 	case "UPDATE", "DELETE":
-		if changesData(v[1:]) || systemTables(v, m) {
+		if changesData(v[1:]) {
 			return engine.EffectUnknown
 		}
 		if condition(v) {
@@ -449,8 +456,6 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 		if v.word(1) == "TABLE" || v.word(1) == "TABLES" {
 			return engine.EffectStructure
 		}
-	case "GRANT", "REVOKE":
-		return grant(v, m)
 	case "BEGIN":
 		// "START TRANSACTION": BEGIN [WORK]. BEGIN NOT ATOMIC opens a
 		// compound statement that runs at once ("BEGIN END").
@@ -497,7 +502,11 @@ func words(v view, semicolons bool, m mode) engine.Effect {
 			return engine.EffectSession
 		}
 	}
-	// PREPARE, EXECUTE, DO (which runs its expressions only for what they
+	// GRANT and REVOKE (the fifth review's H1: GRANT ALL ON `%`.* and GRANT
+	// SELECT ON `mysq_`.* read as changes of structure, and the server reads
+	// "%" and "_" in a database's name in a grant as wildcards; rights are
+	// changed rarely and each change matters, so every one asks), PREPARE,
+	// EXECUTE, DO (which runs its expressions only for what they
 	// do), CALL, LOAD, LOCK, KILL, FLUSH, RESET, PURGE, INSTALL, UNINSTALL,
 	// REPAIR, BACKUP, BINLOG, CACHE INDEX, CHANGE MASTER, START and STOP of
 	// replication, SHUTDOWN, SIGNAL, and everything else.
@@ -652,23 +661,40 @@ func set(v view) engine.Effect {
 	return engine.EffectSession
 }
 
-// systemTables reports whether a statement that changes rows (INSERT,
-// REPLACE, UPDATE, DELETE, and their forms over several tables) reaches a
-// table of the server's own databases (systemDatabase): one named with such a
-// database (mysql.global_priv, `performance_schema`.setup_consumers), or any
-// table while the connection's default database is one of them. Their rows are
-// the server's accounts and rights ("The mysql Database Tables") and its
-// switches (the setup tables of "Performance Schema", which hold for every
-// session). The fourth review's L6: INSERT INTO mysql.global_priv, DELETE FROM
-// mysql.global_priv WHERE ... and UPDATE performance_schema.setup_consumers ...
-// ran as writes. Such a statement asks, as GRANT and REVOKE on them do. A
-// statement that only reads one of them while it writes elsewhere asks too.
-func systemTables(v view, m mode) bool {
+// systemObjects reports whether a statement names an object of the server's
+// own databases (systemDatabase) anywhere in its text, a query inside it
+// included: a table, view or routine named with such a database
+// (mysql.global_priv, `performance_schema`.setup_consumers), the database
+// itself after DATABASE or SCHEMA, or any object while the connection's
+// default database is one of them. Their rows are the server's accounts and
+// rights ("The mysql Database Tables") and its switches (the setup tables of
+// "Performance Schema", which hold for every session).
+//
+// classify makes every statement of class write, structure or destructive
+// that names one ask: the fourth review's L6 (INSERT INTO mysql.global_priv,
+// UPDATE performance_schema.setup_consumers ran as writes), and the fifth
+// review's M3 and L1 (RENAME TABLE mysql.global_priv TO ..., ALTER TABLE
+// mysql.x RENAME TO ..., and CREATE VIEW v AS SELECT * FROM mysql.global_priv,
+// through which a later UPDATE v changed the accounts, read as changes of
+// structure). Reads stay reads. The limit: an update through a view made
+// earlier names only the view, and nothing in its text tells.
+func systemObjects(v view, m mode) bool {
 	if m.systemDB {
 		return true
 	}
 	for i := range v {
-		if v.name(i) && v.other(i+1, ".") && systemDatabase(unquoted(v[i])) {
+		if !v.name(i) || !systemDatabase(unquoted(v[i])) {
+			continue
+		}
+		// DATABASE d, DATABASE IF EXISTS d, DATABASE IF NOT EXISTS d.
+		before := v.word(i - 1)
+		if before == "EXISTS" {
+			before = v.word(i - 3)
+			if before == "IF" {
+				before = v.word(i - 4)
+			}
+		}
+		if v.other(i+1, ".") || before == "DATABASE" || before == "SCHEMA" {
 			return true
 		}
 	}
@@ -780,6 +806,25 @@ func engines(v view) bool {
 	return true
 }
 
+// What reaches outside the database or runs code, kind by recognised kind (the
+// fifth review's completeness audit; kinds_test.go lists every kind of the
+// grammar, and the tables of classify_test.go hold each clause below):
+//   - CREATE TABLE, CREATE SEQUENCE, ALTER TABLE, ALTER SEQUENCE: the table
+//     options of reaching (CONNECTION, DATA and INDEX DIRECTORY, UNION,
+//     INSERT_METHOD, PASSWORD, TABLESPACE, IMPORT), an ENGINE not on
+//     tableEngines and the options of the CONNECT engine ask; a query after
+//     AS runs now and asks when it changes data; REPAIR PARTITION asks.
+//   - CREATE VIEW, PROCEDURE, FUNCTION, TRIGGER, PACKAGE: definitions that run
+//     later; FUNCTION ... SONAME loads a library and asks. DEFINER names an
+//     account the server lets only a holder of SET USER name.
+//   - CREATE INDEX, CREATE DATABASE, ALTER DATABASE, ALTER VIEW, ALTER
+//     FUNCTION, ALTER PROCEDURE, RENAME TABLE, ANALYZE, OPTIMIZE: none
+//     reaches outside; ALTER DATABASE ... UPGRADE DATA DIRECTORY NAME asks.
+//   - A change that names one of the server's own databases asks
+//     (systemObjects).
+//   - SELECT, INSERT, REPLACE, UPDATE, DELETE: INTO OUTFILE and DUMPFILE ask
+//     (into), calls of the acting list ask or take their class (calls), and
+//     data-changing queries inside them ask (changesData).
 func create(v view, semicolons bool) engine.Effect {
 	h := head(v)
 	if h.kind < 0 {
@@ -811,9 +856,22 @@ func create(v view, semicolons bool) engine.Effect {
 			}
 		}
 		return engine.EffectStructure
-	case "INDEX", "DATABASE", "SCHEMA", "SEQUENCE":
-		// "CREATE INDEX", "CREATE DATABASE", "CREATE SEQUENCE". OR REPLACE
-		// drops what is there first: a database with its tables.
+	case "SEQUENCE":
+		// "CREATE SEQUENCE" takes the table options of CREATE TABLE, and
+		// they are read as there (the fifth review's H2: ENGINE=MyISAM DATA
+		// DIRECTORY='/tmp/...' INDEX DIRECTORY='/tmp/...' wrote files
+		// outside the data directory). A sequence is a table of one row.
+		rest := v[h.kind+1:]
+		if rest.has(reaching...) || !engines(rest) || connectOption(rest) {
+			return engine.EffectUnknown
+		}
+		if h.replace {
+			return engine.EffectDestructive
+		}
+		return engine.EffectStructure
+	case "INDEX", "DATABASE", "SCHEMA":
+		// "CREATE INDEX", "CREATE DATABASE". OR REPLACE drops what is there
+		// first: a database with its tables.
 		if h.replace {
 			return engine.EffectDestructive
 		}
@@ -860,9 +918,20 @@ func alter(v view) engine.Effect {
 		if i < len(v) && databaseOptions[v.word(i)] && !v.has("UPGRADE") {
 			return engine.EffectStructure
 		}
-	case "VIEW", "FUNCTION", "PROCEDURE", "SEQUENCE":
+	case "VIEW", "FUNCTION", "PROCEDURE":
 		// "ALTER VIEW" (a new definition), "ALTER FUNCTION", "ALTER
-		// PROCEDURE" (characteristics), "ALTER SEQUENCE".
+		// PROCEDURE" (characteristics).
+		return engine.EffectStructure
+	case "SEQUENCE":
+		// "ALTER SEQUENCE": the table options are read as in ALTER TABLE
+		// (create, the fifth review's H2).
+		rest := v[h.kind+1:]
+		if rest.has(reaching...) || rest.has("REPAIR") || !engines(rest) || connectOption(rest) {
+			return engine.EffectUnknown
+		}
+		if rest.has("ENGINE") {
+			return engine.EffectDestructive
+		}
 		return engine.EffectStructure
 	}
 	// EVENT (the second review's H3: its body may run at once), USER, SERVER,
@@ -956,56 +1025,6 @@ func tableAction(a view) engine.Effect {
 		}
 	}
 	return engine.EffectUnknown
-}
-
-// grant classes "GRANT" and "REVOKE". Rights on objects (... ON object TO or
-// FROM account) are structure. Asked about: no ON (a role given or taken, or
-// REVOKE ALL PRIVILEGES, GRANT OPTION), ON *.* (rights over the whole server),
-// rights on the server's own databases (systemDatabase), PROXY, and anything that sets an account's password, authentication, TLS or
-// limits (IDENTIFIED, REQUIRE, MAX_..., PASSWORD, ACCOUNT). Without the mode
-// NO_AUTO_CREATE_USER, MariaDB's GRANT makes a missing account with no
-// password, and every GRANT asks (MySQL 8.0 has no such mode and makes no
-// account; there every GRANT asks as well, which asks more than needed: not
-// run, the lab has no MySQL).
-func grant(v view, m mode) engine.Effect {
-	if v.has("IDENTIFIED", "REQUIRE", "MAX_QUERIES_PER_HOUR", "MAX_UPDATES_PER_HOUR",
-		"MAX_CONNECTIONS_PER_HOUR", "MAX_USER_CONNECTIONS", "MAX_STATEMENT_TIME", "PASSWORD", "ACCOUNT", "PROXY") {
-		return engine.EffectUnknown
-	}
-	if v.word(0) == "GRANT" && !m.noAutoCreate {
-		return engine.EffectUnknown
-	}
-	on := v.top(1, "ON")
-	if on < 0 {
-		return engine.EffectUnknown
-	}
-	i := on + 1
-	switch v.word(i) {
-	case "TABLE", "FUNCTION", "PROCEDURE":
-		i++
-	case "PACKAGE":
-		i++
-		if v.word(i) == "BODY" {
-			i++
-		}
-	}
-	if v.other(i, "*") && v.other(i+1, ".") && v.other(i+2, "*") {
-		return engine.EffectUnknown
-	}
-	if !v.other(i, "*") && !v.name(i) {
-		return engine.EffectUnknown
-	}
-	// Rights on the server's own databases administer accounts and the
-	// server (systemDatabase): GRANT ... ON mysql.user, ON `mysql`.*. An
-	// object without a database is in the connection's default database.
-	if v.other(i+1, ".") {
-		if v.name(i) && systemDatabase(unquoted(v[i])) {
-			return engine.EffectUnknown
-		}
-	} else if m.systemDB {
-		return engine.EffectUnknown
-	}
-	return engine.EffectStructure
 }
 
 // unquoted returns a name token's name: a word as written, a quoted name

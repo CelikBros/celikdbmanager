@@ -121,6 +121,31 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			conn, _, _ := strings.Cut(other, "-")
 			return conn + "-" + query
 		},
+		Moves: moves,
+	}
+}
+
+// moves are the ways the lab user can change a console's place. USE is
+// refused in a stored routine (ER_SP_BADSTATEMENT; TestARoutineCannotMoveThePlace),
+// and a routine runs with its own database as the default and gives the
+// caller's back when it ends ("Stored Routines", MySQL: "an implicit USE
+// db_name is performed (and undone when the routine terminates)"), so a call
+// moves nothing. Roles are tried on a private server (TestAPlaceNamesTheRole): the
+// lab user may set none.
+func moves(scope engine.Path, start engine.Place) []conformance.Move {
+	schema := engine.Place{Path: engine.Path{"information_schema"}, User: start.User}
+	return []conformance.Move{
+		{Name: "USE", Statements: []string{"USE information_schema"}, Want: schema},
+		{Name: "USE inside a transaction", Statements: []string{"BEGIN", "USE information_schema"}, Want: schema},
+		// USE is no part of a transaction.
+		{Name: "a ROLLBACK leaves USE", Statements: []string{"BEGIN", "USE information_schema", "ROLLBACK"}, Want: schema},
+		{Name: "a dropped default database leaves none", Statements: []string{
+			"CREATE DATABASE IF NOT EXISTS cdmtest_conformance_gone", "USE cdmtest_conformance_gone",
+			"DROP DATABASE cdmtest_conformance_gone"}, Want: engine.Place{User: start.User}},
+		{Name: "a procedure gives the place back", Statements: []string{
+			"CREATE OR REPLACE PROCEDURE place_here() SELECT DATABASE()", "USE information_schema",
+			"CALL " + quote(scope[0]) + ".place_here()"}, Want: schema},
+		{Name: "SET ROLE NONE", Statements: []string{"SET ROLE NONE"}, Want: start},
 	}
 }
 

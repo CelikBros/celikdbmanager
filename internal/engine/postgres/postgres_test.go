@@ -107,6 +107,50 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			pid, _, _ := strings.Cut(other, "-")
 			return pid + "-" + rest
 		},
+		Moves: moves,
+	}
+}
+
+// moves are the ways the lab user can change a console's place. The lab user
+// is a member of no other role, so SET ROLE can only name itself here; other
+// roles and SET SESSION AUTHORIZATION are tried on a private cluster
+// (TestAPlaceNamesTheRole). Temporary tables are tried there too
+// (TestATemporarySchemaIsSearchedFirst): their schema's name is the server's.
+func moves(scope engine.Path, start engine.Place) []conformance.Move {
+	db, schema := scope[0], scope[1]
+	at := func(path engine.Path, search ...string) engine.Place {
+		return engine.Place{Path: path, Search: search, User: start.User}
+	}
+	public := at(engine.Path{db, "public"}, "pg_catalog", "public")
+	return []conformance.Move{
+		{Name: "SET search_path", Statements: []string{"SET search_path TO public, " + quote(schema)},
+			Want: at(engine.Path{db, "public"}, "pg_catalog", "public", schema)},
+		{Name: "a schema that does not exist and $user without a schema are skipped",
+			Statements: []string{`SET search_path TO cdm_no_such_schema, "$user", ` + quote(schema)},
+			Want:       at(engine.Path{db, schema}, "pg_catalog", schema)},
+		{Name: "an empty search path leaves the database and the catalog",
+			Statements: []string{"SELECT pg_catalog.set_config('search_path', '', false)"},
+			Want:       at(engine.Path{db}, "pg_catalog")},
+		{Name: "pg_catalog named is searched where it stands",
+			Statements: []string{"SET search_path TO " + quote(schema) + ", pg_catalog"},
+			Want:       at(engine.Path{db, schema}, schema, "pg_catalog")},
+		{Name: "SET LOCAL inside a transaction", Statements: []string{"BEGIN", "SET LOCAL search_path TO public"}, Want: public},
+		{Name: "SET inside a transaction", Statements: []string{"BEGIN", "SET search_path TO public"}, Want: public},
+		{Name: "a ROLLBACK undoes SET", Statements: []string{"BEGIN", "SET search_path TO public", "ROLLBACK"}, Want: start},
+		{Name: "a COMMIT keeps SET", Statements: []string{"BEGIN", "SET search_path TO public", "COMMIT"}, Want: public},
+		{Name: "a function moves it", Statements: []string{
+			"CREATE OR REPLACE FUNCTION place_move() RETURNS void LANGUAGE plpgsql AS " +
+				"$$ BEGIN PERFORM pg_catalog.set_config('search_path', 'public', false); END $$",
+			"SELECT place_move()"}, Want: public},
+		{Name: "a procedure moves it", Statements: []string{
+			"CREATE OR REPLACE PROCEDURE place_call() LANGUAGE plpgsql AS " +
+				"$$ BEGIN PERFORM pg_catalog.set_config('search_path', 'public', false); END $$",
+			"CALL place_call()"}, Want: public},
+		{Name: "a function's own SET gives the place back", Statements: []string{
+			"CREATE OR REPLACE FUNCTION place_keep() RETURNS integer LANGUAGE sql SET search_path = public AS $$ SELECT 1 $$",
+			"SELECT place_keep()"}, Want: start},
+		{Name: "SET ROLE to oneself", Statements: []string{"SET ROLE " + quote(start.User)}, Want: start},
+		{Name: "SET ROLE NONE", Statements: []string{"SET ROLE NONE"}, Want: start},
 	}
 }
 
@@ -273,7 +317,7 @@ func TestNothingIsTakenFromTheEnvironment(t *testing.T) {
 	}
 	if cfg.Host != "db.example" || cfg.Port != 5433 || cfg.User != "me" || cfg.Database != "mine" ||
 		cfg.Password != "" || cfg.TLSConfig != nil || len(cfg.Fallbacks) != 0 ||
-		len(cfg.RuntimeParams) != 2 || cfg.RuntimeParams["application_name"] != "app" ||
+		len(cfg.RuntimeParams) != 6 || cfg.RuntimeParams["application_name"] != "app" || cfg.RuntimeParams["extra_float_digits"] != "1" ||
 		cfg.RuntimeParams["client_encoding"] != "UTF8" {
 		t.Errorf("the configuration took something from the environment: host %q port %d user %q database %q password set %v tls %v fallbacks %d params %v",
 			cfg.Host, cfg.Port, cfg.User, cfg.Database, cfg.Password != "", cfg.TLSConfig != nil, len(cfg.Fallbacks), cfg.RuntimeParams)

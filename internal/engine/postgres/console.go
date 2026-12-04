@@ -349,7 +349,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	c.lastNotices()
 
 	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now(),
-		encoding: c.conn.ParameterStatus("client_encoding")}
+		encoding: c.conn.ParameterStatus("client_encoding"), text: stmt.Text}
 	// Only a statement that reads, outside a transaction, is stopped at the
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
@@ -378,15 +378,28 @@ func (c *console) Close() error {
 	c.s.mu.Unlock()
 
 	// A statement still running is asked to stop, so that closing does not
-	// wait for it. The server rolls an open transaction back when the
-	// connection ends.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if !c.run.TryLock() {
+	// wait for it. If its outcome is not closed within five seconds (an
+	// outcome left open and unread, the fifth review's L2), the connection is
+	// given up under it: its socket is closed, and the outcome's next read
+	// fails. The server rolls an open transaction back when the connection
+	// ends.
+	locked := c.run.TryLock()
+	if !locked {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = c.conn.CancelRequest(ctx)
-		c.run.Lock()
+		cancel()
+		for deadline := time.Now().Add(5 * time.Second); !locked && time.Now().Before(deadline); {
+			time.Sleep(20 * time.Millisecond)
+			locked = c.run.TryLock()
+		}
+		if !locked {
+			_ = c.conn.Conn().Close()
+			return nil
+		}
 	}
 	defer c.run.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	return c.conn.Close(ctx)
 }
 
@@ -413,6 +426,9 @@ type outcome struct {
 	// the notices first.
 	late []string
 	err  error
+	// text is the statement as it was sent: the server's position of an
+	// error counts its characters (inStatement).
+	text string
 }
 
 // fail maps the end of a statement to the contract's error.
@@ -422,6 +438,10 @@ func (o *outcome) fail(err error) error {
 	}
 	wrapped := o.c.s.wrap(o.ctx, err)
 	var e *engine.Error
+	var pgErr *pgconn.PgError
+	if errors.As(wrapped, &e) && errors.As(err, &pgErr) {
+		e.Position = inStatement(o.text, pgErr.Position)
+	}
 	if errors.As(wrapped, &e) && e.State == "57014" && o.parent.Err() == nil && o.ctx.Err() == nil {
 		// The server stopped the statement and no request of ours had
 		// ended. Either its own time limit fired, or somebody stopped the

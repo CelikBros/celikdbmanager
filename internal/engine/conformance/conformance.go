@@ -76,6 +76,21 @@ type Harness struct {
 	// connection part of other, both IDs of statements running on two
 	// connections of the session: an ID that names no running statement.
 	Forge func(running, other string) string
+	// Moves returns ways, in the engine's own SQL, to change where a
+	// console's statements run or as whom, each with the place the console
+	// must report afterwards. Each is tried on a console of its own opened at
+	// scope; start is what such a console reports before anything ran. The
+	// statements may make objects in the fixture's container.
+	Moves func(scope engine.Path, start engine.Place) []Move
+}
+
+// Move is one way to change a console's place.
+type Move struct {
+	Name string
+	// Statements are run in order; each must succeed.
+	Statements []string
+	// Want is the place the console reports after them.
+	Want engine.Place
 }
 
 // MaxText is the bound the contract states for the texts List, Describe and
@@ -121,6 +136,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Read", func(t *testing.T) { read(t, s, scope) })
 	t.Run("Count", func(t *testing.T) { count(t, s, scope) })
 	t.Run("Console", func(t *testing.T) { console(t, h, s, scope) })
+	t.Run("Place", func(t *testing.T) { place(t, h, s, scope) })
 	t.Run("Limits", func(t *testing.T) { limits(t, h, s, scope) })
 	t.Run("Activity", func(t *testing.T) { activity(t, h, s, scope) })
 	t.Run("Bounds", func(t *testing.T) { bounds(t, h, s, scope) })
@@ -876,6 +892,224 @@ func console(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		}
 		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
 			t.Errorf("the console is not usable after a cut result: %v", err)
+		}
+	})
+
+	t.Run("a change that returns rows runs to its end past the row limit", func(t *testing.T) {
+		// Only a read is stopped at the row limit: stopping a change would
+		// undo it, or leave part of it done.
+		limits := Limits
+		limits.MaxRows = 10
+		out, err := run(c, ctx, "INSERT INTO scratch (n) SELECT n + 1000 FROM series WHERE n <= 50 RETURNING n", limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := out.results[0]; len(r.rows) != 10 || !r.more {
+			t.Errorf("the returned rows: %d, more %v; want the first 10 and more", len(r.rows), r.more)
+		}
+		got, err := run(c, ctx, "SELECT count(*) FROM scratch WHERE n > 1000", Limits)
+		if err != nil || got.results[0].rows[0][0].Text != "50" {
+			t.Errorf("the change was stopped at the row limit: %+v %v, want all 50 rows inserted", got, err)
+		}
+		Exec(t, c, "DELETE FROM scratch WHERE n > 1000")
+	})
+
+	t.Run("an error's position is a byte offset into the statement", func(t *testing.T) {
+		// Characters of two, three and four bytes stand before the error. An
+		// engine that reports no position gives -1.
+		text := "SELECT 'çğ€😀' AS a, no_such_column_here FROM scratch"
+		_, err := run(c, ctx, text, Limits)
+		var e *engine.Error
+		if !errors.As(err, &e) {
+			t.Fatalf("an unknown column: %v", err)
+		}
+		if want := strings.Index(text, "no_such_column_here"); e.Position != -1 && e.Position != want {
+			t.Errorf("the error points at %d, want the byte offset %d of the unknown column (or -1)", e.Position, want)
+		}
+	})
+}
+
+// samePlace compares two places, an empty list and none being the same.
+func samePlace(a, b engine.Place) bool {
+	same := func(x, y []string) bool {
+		if len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if x[i] != y[i] {
+				return false
+			}
+		}
+		return true
+	}
+	return same(a.Path, b.Path) && same(a.Search, b.Search) && a.User == b.User
+}
+
+func place(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+	c := open(t, s, scope)
+	start, err := c.Place(ctx)
+	if err != nil {
+		t.Fatalf("the place of a new console: %v", err)
+	}
+
+	t.Run("a console reports the path it was opened at", func(t *testing.T) {
+		if !samePlace(engine.Place{Path: start.Path}, engine.Place{Path: scope}) {
+			t.Errorf("opened at %q, it reports %q", scope, start.Path)
+		}
+		if start.User == "" {
+			t.Error("it names no user")
+		}
+		if len(start.Search) > 0 {
+			last := scope[len(scope)-1]
+			found := false
+			for _, name := range start.Search {
+				found = found || name == last
+			}
+			if !found {
+				t.Errorf("its search list %q leaves out its own place %q", start.Search, last)
+			}
+		}
+		// A console opened higher up reports at least the levels it was
+		// opened at.
+		for k := 1; k < len(scope); k++ {
+			up := open(t, s, scope[:k])
+			p, err := up.Place(ctx)
+			if err != nil {
+				t.Errorf("opened at %q: %v", scope[:k], err)
+				continue
+			}
+			if len(p.Path) < k || !samePlace(engine.Place{Path: p.Path[:k]}, engine.Place{Path: scope[:k]}) {
+				t.Errorf("opened at %q, it reports %q", scope[:k], p.Path)
+			}
+			_ = up.Close()
+		}
+		// Asking changes nothing that the next question would see.
+		again, err := c.Place(ctx)
+		if err != nil || !samePlace(again, start) {
+			t.Errorf("asked again: %+v %v, want %+v", again, err, start)
+		}
+	})
+
+	t.Run("while a statement runs the place is not now", func(t *testing.T) {
+		statements, err := c.Split(h.Sleep(2))
+		if err != nil || len(statements) != 1 {
+			t.Fatalf("%+v %v", statements, err)
+		}
+		type ran struct {
+			out engine.Outcome
+			err error
+		}
+		done := make(chan ran, 1)
+		go func() {
+			out, err := c.Run(ctx, statements[0], Limits)
+			done <- ran{out, err}
+		}()
+		time.Sleep(500 * time.Millisecond)
+		asked := time.Now()
+		_, err = c.Place(ctx)
+		if engine.CodeOf(err) != engine.CodeNotNow {
+			t.Errorf("while a statement runs: %v, want code %q", err, engine.CodeNotNow)
+		}
+		if waited := time.Since(asked); waited > time.Second {
+			t.Errorf("the answer waited %v for the statement", waited)
+		}
+		r := <-done
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		// The outcome is open until it is closed, read or not.
+		if _, err := c.Place(ctx); engine.CodeOf(err) != engine.CodeNotNow {
+			t.Errorf("while the outcome is open: %v, want code %q", err, engine.CodeNotNow)
+		}
+		for {
+			res, err := r.out.Next(ctx)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Rows != nil {
+				for res.Rows.Next(ctx) {
+				}
+				_ = res.Rows.Close()
+			}
+		}
+		if err := r.out.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := c.Place(ctx); err != nil || !samePlace(p, start) {
+			t.Errorf("after the outcome is closed: %+v %v, want %+v", p, err, start)
+		}
+
+		statements, err = c.Split(h.Rows(5000))
+		if err != nil || len(statements) != 1 {
+			t.Fatalf("%+v %v", statements, err)
+		}
+		out, err := c.Run(ctx, statements[0], Limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Place(ctx); engine.CodeOf(err) != engine.CodeNotNow {
+			t.Errorf("while an outcome is open and unread: %v, want code %q", err, engine.CodeNotNow)
+		}
+		if err := out.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if p, err := c.Place(ctx); err != nil || !samePlace(p, start) {
+			t.Errorf("after the unread outcome is closed: %+v %v, want %+v", p, err, start)
+		}
+	})
+
+	t.Run("a place asked with a context that has ended is not told", func(t *testing.T) {
+		ended, cancel := context.WithCancel(ctx)
+		cancel()
+		if p, err := c.Place(ended); err == nil {
+			t.Errorf("with an ended context: %+v", p)
+		}
+		short, cancel := context.WithTimeout(ctx, time.Nanosecond)
+		defer cancel()
+		<-short.Done()
+		if p, err := c.Place(short); err == nil {
+			t.Errorf("with a context past its deadline: %+v", p)
+		}
+		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
+			t.Errorf("the console is not usable afterwards: %v", err)
+		}
+		if p, err := c.Place(ctx); err != nil || !samePlace(p, start) {
+			t.Errorf("asked afterwards: %+v %v, want %+v", p, err, start)
+		}
+	})
+
+	t.Run("a place follows what the person's statements change", func(t *testing.T) {
+		if h.Moves == nil {
+			t.Fatal("the harness gives no moves")
+		}
+		for _, m := range h.Moves(scope, start) {
+			t.Run(m.Name, func(t *testing.T) {
+				mc := open(t, s, scope)
+				for _, text := range m.Statements {
+					if _, err := run(mc, ctx, text, Limits); err != nil {
+						t.Fatalf("%s: %v", text, err)
+					}
+				}
+				p, err := mc.Place(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !samePlace(p, m.Want) {
+					t.Errorf("it reports %+v, want %+v", p, m.Want)
+				}
+			})
+		}
+	})
+
+	t.Run("a closed console tells no place", func(t *testing.T) {
+		gone := open(t, s, scope)
+		_ = gone.Close()
+		if _, err := gone.Place(ctx); engine.CodeOf(err) != engine.CodeConnectionLost {
+			t.Errorf("after Close: %v, want code %q", err, engine.CodeConnectionLost)
 		}
 	})
 }

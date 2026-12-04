@@ -66,9 +66,10 @@ func (s *session) wrap(ctx context.Context, err error) error {
 		out.Code = codeOfState(pgErr.Code)
 		out.Message = bound(pgErr.Message)
 		out.State = pgErr.Code
-		if pgErr.Position > 0 {
-			out.Position = int(pgErr.Position) - 1
-		}
+		// The position stays -1 here: the server's position counts the
+		// characters of the text it was sent, which only the console knows
+		// to be the person's statement (outcome.fail, inStatement). The
+		// grid's and the tree's errors point into the driver's own SQL.
 	} else {
 		out.Message = bound(s.scrub(err.Error()))
 	}
@@ -91,6 +92,35 @@ func (s *session) wrap(ctx context.Context, err error) error {
 		out.Code = engine.CodeConnectionLost
 	}
 	return out
+}
+
+// inStatement converts the position the server gives for an error, a 1-based
+// count of characters of the statement's text (the ErrorResponse field P,
+// "Error and Notice Message Fields": "the value is a decimal ASCII integer,
+// indicating an error cursor position as an index into the original query
+// string. The first character has index 1, and positions are measured in
+// characters not bytes"), into the contract's byte offset into the
+// statement's UTF-8 text (engine.Error.Position), or -1 where there is none or
+// it lies outside the text. The internal position (field p) points into
+// another text, the internal query of a function the statement called, and is
+// not reported as a position of the statement.
+func inStatement(text string, position int32) int {
+	if position <= 0 {
+		return -1
+	}
+	n := int32(1)
+	for offset := range text {
+		if n == position {
+			return offset
+		}
+		n++
+	}
+	if n == position {
+		// The server may point just past the last character (an
+		// unexpected end of the text).
+		return len(text)
+	}
+	return -1
 }
 
 // scrub removes the password from a text, in case a library ever put it there.

@@ -209,18 +209,15 @@ func words(tokens []token) engine.Effect {
 		// "INSERT". An upsert (ON CONFLICT DO UPDATE) changes the rows
 		// whose keys match the rows the person gives: a write by the
 		// contract (EffectWrite).
-		if changesData(v[1:]) || systemRelations(v) {
+		if changesData(v[1:]) {
 			return engine.EffectUnknown
 		}
 		return engine.EffectWrite
 	case "MERGE":
-		if systemRelations(v) {
-			return engine.EffectUnknown
-		}
 		return merge(v)
 	case "UPDATE", "DELETE":
 		// "UPDATE", "DELETE". A WITH in front makes the first word WITH.
-		if changesData(v[1:]) || systemRelations(v) {
+		if changesData(v[1:]) {
 			return engine.EffectUnknown
 		}
 		if condition(tokens) {
@@ -235,8 +232,6 @@ func words(tokens []token) engine.Effect {
 		return alter(v)
 	case "COMMENT":
 		return comment(v)
-	case "GRANT", "REVOKE":
-		return grant(v)
 	case "REFRESH":
 		// "REFRESH MATERIALIZED VIEW" runs the view's stored query again;
 		// WITH NO DATA empties the view.
@@ -302,6 +297,9 @@ func words(tokens []token) engine.Effect {
 			return engine.EffectSession
 		}
 	}
+	// GRANT and REVOKE (the fifth review's H3: GRANT SELECT ON pg_authid and
+	// GRANT EXECUTE ON FUNCTION pg_read_file read as changes of structure;
+	// rights are changed rarely and each change matters, so every one asks),
 	// PREPARE (and PREPARE TRANSACTION), EXECUTE, DO, CALL, COPY, LOCK,
 	// NOTIFY, CHECKPOINT, LOAD, IMPORT FOREIGN SCHEMA, REASSIGN OWNED,
 	// SECURITY LABEL, and everything else.
@@ -462,25 +460,57 @@ var createModifiers = map[string]bool{
 	"RECURSIVE": true, "CONSTRAINT": true, "DEFAULT": true, "TRUSTED": true, "PROCEDURAL": true,
 }
 
-// createdKinds are the objects whose CREATE is structure: "CREATE VIEW",
-// "CREATE INDEX", "CREATE SCHEMA" (its elements are tables, views, indexes,
-// sequences, triggers and grants, none made from a query), "CREATE SEQUENCE",
-// "CREATE TYPE", "CREATE DOMAIN", "CREATE FUNCTION", "CREATE PROCEDURE",
-// "CREATE TRIGGER", "CREATE RULE", "CREATE AGGREGATE", "CREATE COLLATION",
-// "CREATE STATISTICS", "CREATE POLICY", "CREATE DATABASE", "CREATE CAST",
-// "CREATE CONVERSION", "CREATE OPERATOR" (and its CLASS and FAMILY). TABLE,
-// MATERIALIZED VIEW and TEXT SEARCH are read in create. Not here, so unknown:
-// ROLE, USER, GROUP (accounts), SERVER, USER MAPPING, FOREIGN DATA WRAPPER,
-// FOREIGN TABLE, SUBSCRIPTION, PUBLICATION (other servers), TABLESPACE (the
-// server's files), EXTENSION (runs the extension's script now), EVENT
-// TRIGGER, ACCESS METHOD, LANGUAGE, TRANSFORM.
+// createdKinds are the objects whose CREATE is structure as a whole: "CREATE
+// VIEW", "CREATE INDEX", "CREATE SEQUENCE", "CREATE DOMAIN", "CREATE
+// TRIGGER", "CREATE RULE", "CREATE AGGREGATE", "CREATE COLLATION", "CREATE
+// STATISTICS", "CREATE POLICY", "CREATE CONVERSION", "CREATE OPERATOR". What
+// of them reaches outside the database or runs code: a trigger, a rule, a
+// policy, a domain's CHECK and a view run what they name later (a definition
+// that runs later); an aggregate, a conversion and an operator name functions
+// that exist already; a collation names a locale of the server's library;
+// none names a file, a library, another server or an account. TABLE,
+// MATERIALIZED VIEW, TEXT SEARCH, SCHEMA, FUNCTION, PROCEDURE, TYPE, CAST,
+// DATABASE and OPERATOR CLASS and FAMILY are read in create. Not here, so
+// unknown: ROLE, USER, GROUP (accounts), SERVER, USER MAPPING, FOREIGN DATA
+// WRAPPER, FOREIGN TABLE, SUBSCRIPTION, PUBLICATION (other servers),
+// TABLESPACE (the server's files), EXTENSION (runs the extension's script
+// now), EVENT TRIGGER, ACCESS METHOD, LANGUAGE, TRANSFORM, ASSERTION.
 var createdKinds = map[string]bool{
-	"VIEW": true, "INDEX": true, "SCHEMA": true, "SEQUENCE": true, "TYPE": true, "DOMAIN": true,
-	"FUNCTION": true, "PROCEDURE": true, "TRIGGER": true, "RULE": true, "AGGREGATE": true,
-	"COLLATION": true, "STATISTICS": true, "POLICY": true, "DATABASE": true, "CAST": true,
-	"CONVERSION": true, "OPERATOR": true,
+	"VIEW": true, "INDEX": true, "SEQUENCE": true, "DOMAIN": true, "TRIGGER": true, "RULE": true,
+	"AGGREGATE": true, "COLLATION": true, "STATISTICS": true, "POLICY": true, "CONVERSION": true,
+	"OPERATOR": true,
 }
 
+// What reaches outside the database or runs code, kind by recognised kind (the
+// fifth review's completeness audit; kinds_test.go lists every kind of the
+// grammar, and the tables of classify_test.go hold each clause below):
+//   - CREATE TABLE: a query after AS runs now (madeFrom: one that changes
+//     data asks); TABLESPACE, USING and PARTITION OF name a tablespace, an
+//     access method and a table that exist already; a foreign table is CREATE
+//     FOREIGN TABLE, which asks; LIKE and REFERENCES of a catalogue ask
+//     (systemObjects).
+//   - CREATE INDEX: its expressions and its WHERE call functions for every
+//     row now, functions that must be IMMUTABLE ("CREATE INDEX"), as a query
+//     calls them; a call of the acting list asks (calls).
+//   - CREATE VIEW, MATERIALIZED VIEW, RULE, TRIGGER, POLICY, DOMAIN: a
+//     definition that runs later; a materialized view's query runs now
+//     (madeFrom).
+//   - CREATE FUNCTION, PROCEDURE: LANGUAGE c, internal, any untrusted or
+//     unknown language, and the AS 'file', 'symbol' form ask
+//     (routineDefinition).
+//   - CREATE TYPE: a base type (C functions) asks; ALTER TYPE ... SET (...)
+//     asks (typeAction).
+//   - CREATE CAST: WITH FUNCTION asks.
+//   - CREATE DATABASE: every option asks.
+//   - CREATE SCHEMA: every element asks (schema).
+//   - CREATE TEXT SEARCH: PARSER and TEMPLATE ask.
+//   - ALTER TABLE: OPTIONS, SET UNLOGGED and ALL IN TABLESPACE ask (alter,
+//     relationAction).
+//   - COMMENT ON, REFRESH, REINDEX, CLUSTER, VACUUM, ANALYZE: none reaches
+//     outside; REFRESH runs a materialized view's query, which was classed
+//     when it was made.
+//   - SELECT, INSERT, UPDATE, DELETE, MERGE: calls of the acting list
+//     (calls), and data-changing queries inside them (changesData).
 func create(v view) engine.Effect {
 	i := 1
 	if v.word(1) == "OR" && v.word(2) == "REPLACE" {
@@ -505,12 +535,145 @@ func create(v view) engine.Effect {
 			return madeFrom(v[as+1:])
 		}
 	case kind == "TEXT" && v.word(i+1) == "SEARCH":
-		// "CREATE TEXT SEARCH CONFIGURATION", DICTIONARY, PARSER, TEMPLATE.
-		return engine.EffectStructure
+		// "CREATE TEXT SEARCH CONFIGURATION" and "CREATE TEXT SEARCH
+		// DICTIONARY": a configuration copies or names parsers and
+		// dictionaries that exist; a dictionary names a template that exists
+		// and files of the server's tsearch_data folder by a plain name
+		// ("Dictionaries": the name may hold no path). A PARSER and a
+		// TEMPLATE name functions written in C and need the superuser
+		// ("CREATE TEXT SEARCH PARSER", "CREATE TEXT SEARCH TEMPLATE"), as a
+		// base type does: they ask.
+		if w := v.word(i + 2); w == "CONFIGURATION" || w == "DICTIONARY" {
+			return engine.EffectStructure
+		}
+	case kind == "SCHEMA":
+		return schema(v, i+1)
+	case kind == "FUNCTION" || kind == "PROCEDURE":
+		return routineDefinition(v, i+1)
+	case kind == "TYPE":
+		// "CREATE TYPE": a composite, enum or range type (AS ...) and a shell
+		// type (the name alone) are structure. A base type, name ( INPUT =
+		// ..., OUTPUT = ... ), is made of functions written in C and needs
+		// the superuser: it asks.
+		at := v.relation(i + 1)
+		if at == len(v) || v.word(at) == "AS" {
+			return engine.EffectStructure
+		}
+	case kind == "CAST":
+		// "CREATE CAST": WITHOUT FUNCTION and WITH INOUT convert by the
+		// types' own forms; WITH FUNCTION runs a function for every value
+		// converted, implicitly where the cast is AS IMPLICIT, and asks.
+		withFunction := false
+		for j := range v {
+			withFunction = withFunction || (v.word(j) == "WITH" && v.word(j+1) == "FUNCTION")
+		}
+		if !withFunction {
+			return engine.EffectStructure
+		}
+	case kind == "DATABASE":
+		// "CREATE DATABASE" name: a copy of template1. Every option (a
+		// template to copy, a strategy, a locale, a tablespace, an owner, a
+		// connection limit, OID) asks.
+		if v.name(i+1) && i+2 == len(v) {
+			return engine.EffectStructure
+		}
+	case kind == "OPERATOR" && (v.word(i+1) == "CLASS" || v.word(i+1) == "FAMILY"):
+		// "CREATE OPERATOR CLASS", "CREATE OPERATOR FAMILY": the support
+		// functions of an index method, run by the server for every index
+		// that uses them. They ask.
+		return engine.EffectUnknown
 	case createdKinds[kind]:
 		return engine.EffectStructure
 	}
 	return engine.EffectUnknown
+}
+
+// schema classes "CREATE SCHEMA" from position i: [IF NOT EXISTS] name
+// [AUTHORIZATION role], or [IF NOT EXISTS] AUTHORIZATION role. A schema element
+// after them (CREATE TABLE, CREATE VIEW, CREATE INDEX, CREATE SEQUENCE, CREATE
+// TRIGGER, GRANT) asks: the fifth review's M1, CREATE SCHEMA s GRANT ALTER
+// SYSTEM ON PARAMETER work_mem TO x, read as a change of structure.
+func schema(v view, i int) engine.Effect {
+	if v.word(i) == "IF" && v.word(i+1) == "NOT" && v.word(i+2) == "EXISTS" {
+		i += 3
+	}
+	if v.word(i) != "AUTHORIZATION" {
+		if !v.name(i) {
+			return engine.EffectUnknown
+		}
+		i++
+	}
+	if v.word(i) == "AUTHORIZATION" {
+		if !v.name(i + 1) {
+			return engine.EffectUnknown
+		}
+		i += 2
+	}
+	if i != len(v) {
+		return engine.EffectUnknown
+	}
+	return engine.EffectStructure
+}
+
+// safeLanguages are the languages a function or procedure may be written in
+// without asking: SQL and PL/pgSQL, which run statements of the database and
+// nothing outside it ("Procedural Languages": both are trusted, and neither
+// reaches a file, a program or another server but through functions of the
+// server, which are classed where they are called). C and internal load or
+// name code of the server ("C-Language Functions", "Internal Functions"); the
+// untrusted languages (plpython3u, plperlu, pltclu, and those of other
+// packages) run code with the server's rights outside the database.
+var safeLanguages = map[string]bool{"sql": true, "plpgsql": true}
+
+// routineDefinition classes "CREATE FUNCTION" and "CREATE PROCEDURE" from
+// position i, after the kind (the fifth review's M2: CREATE FUNCTION ... AS
+// '$libdir/pgcrypto', 'sym' LANGUAGE c loaded a library of the server as a
+// change of structure). Structure when every LANGUAGE outside parentheses
+// names a language of safeLanguages (a word, a quoted name or a string, in any
+// case), no AS stands before two strings ('file', 'symbol': "CREATE
+// FUNCTION", obj_file and link_symbol), and either a language is named or the
+// body is written in SQL itself (BEGIN ATOMIC ... END, or RETURN expression),
+// which is LANGUAGE sql by the grammar. Any other form asks.
+func routineDefinition(v view, i int) engine.Effect {
+	named, sqlBody := false, false
+	depth := 0
+	for j := i; j < len(v); j++ {
+		switch {
+		case isOther(v[j], "("):
+			depth++
+		case isOther(v[j], ")"):
+			if depth > 0 {
+				depth--
+			}
+		case depth > 0:
+		case isWord(v[j], "LANGUAGE"):
+			if j+1 >= len(v) {
+				return engine.EffectUnknown
+			}
+			lang := v[j+1]
+			var name string
+			switch {
+			case lang.kind == tokWord, lang.kind == tokQuoted && !lang.unicode:
+				name = unquotedName(lang)
+			case lang.kind == tokString && len(lang.word) >= 2 && lang.word[0] == '\'':
+				name = strings.ToLower(lang.word[1 : len(lang.word)-1])
+			}
+			if !safeLanguages[name] {
+				return engine.EffectUnknown
+			}
+			named = true
+		case isWord(v[j], "AS"):
+			if j+2 < len(v) && v[j+1].kind == tokString && isOther(v[j+2], ",") {
+				return engine.EffectUnknown
+			}
+		case isWord(v[j], "BEGIN") && v.word(j+1) == "ATOMIC", isWord(v[j], "RETURN"):
+			sqlBody = true
+		}
+	}
+	if !named && !sqlBody {
+		return engine.EffectUnknown
+	}
+	return engine.EffectStructure
 }
 
 // madeFrom classes a table or materialized view made from a query: structure
@@ -597,8 +760,12 @@ func alter(v view) engine.Effect {
 	case "TRIGGER", "RULE", "POLICY", "STATISTICS", "COLLATION", "CONVERSION", "OPERATOR":
 		// "ALTER TRIGGER", "ALTER RULE", "ALTER POLICY", "ALTER
 		// STATISTICS", "ALTER COLLATION", "ALTER CONVERSION", "ALTER
-		// OPERATOR" (CLASS, FAMILY): names, owners, schemas and options of
-		// definitions; ALTER OPERATOR FAMILY ... DROP removes members.
+		// OPERATOR": names, owners, schemas and options of definitions.
+		// ALTER OPERATOR CLASS and FAMILY change the support functions of
+		// an index method, and ask as their CREATE does (create).
+		if v.word(1) == "OPERATOR" && (v.word(2) == "CLASS" || v.word(2) == "FAMILY") {
+			return engine.EffectUnknown
+		}
 		if v.has("DROP") {
 			return engine.EffectDestructive
 		}
@@ -731,14 +898,17 @@ func columnAction(a view) engine.Effect {
 }
 
 // typeAction classes one action of "ALTER TYPE": ADD ATTRIBUTE, ADD VALUE,
-// OWNER TO, RENAME, SET SCHEMA and SET (...) are structure; DROP ATTRIBUTE and
-// ALTER ATTRIBUTE ... TYPE change or remove the values of tables of that type.
+// OWNER TO, RENAME and SET SCHEMA are structure; DROP ATTRIBUTE and ALTER
+// ATTRIBUTE ... TYPE change or remove the values of tables of that type. SET
+// (...) changes a base type's functions (SEND, RECEIVE, TYPMOD_IN, ANALYZE,
+// SUBSCRIPT: "ALTER TYPE"), which CREATE TYPE of a base type asks about
+// (create), and asks too (the fifth review's completeness audit).
 func typeAction(a view) engine.Effect {
 	switch a.word(0) {
 	case "ADD", "OWNER", "RENAME":
 		return engine.EffectStructure
 	case "SET":
-		if a.word(1) == "SCHEMA" || a.other(1, "(") {
+		if a.word(1) == "SCHEMA" {
 			return engine.EffectStructure
 		}
 	case "DROP":
@@ -786,29 +956,6 @@ func comment(v view) engine.Effect {
 	return engine.EffectUnknown
 }
 
-// grant classes "GRANT" and "REVOKE". Rights on objects (... ON object TO or
-// FROM role) are structure. Without ON the statement gives or takes a role's
-// membership, every right of that role at once, and asks. ON PARAMETER gives
-// the right to set a parameter of the server (SET, ALTER SYSTEM), and asks.
-func grant(v view) engine.Effect {
-	on := v.top(1, "ON")
-	if on < 0 {
-		return engine.EffectUnknown
-	}
-	switch v.word(on + 1) {
-	case "PARAMETER":
-		return engine.EffectUnknown
-	case "TABLE", "SEQUENCE", "DATABASE", "DOMAIN", "FUNCTION", "PROCEDURE", "ROUTINE", "SCHEMA", "TYPE",
-		"ALL", "LANGUAGE", "LARGE", "FOREIGN", "TABLESPACE":
-		return engine.EffectStructure
-	}
-	if v.name(on + 1) {
-		// A table's name: the word TABLE may be left out.
-		return engine.EffectStructure
-	}
-	return engine.EffectUnknown
-}
-
 // unquotedName returns a name token's name in lower case: a word as written, a
 // quoted name without its quotes, a doubled quote inside it written once. Case
 // is folded for quoted names too, which may only ask more.
@@ -819,19 +966,41 @@ func unquotedName(t token) string {
 	return strings.ToLower(t.word)
 }
 
-// systemRelations reports whether a statement that changes rows (INSERT,
-// UPDATE, DELETE, MERGE) names a relation of the server's own catalogues: one
-// qualified with pg_catalog or information_schema, or one written without a
-// schema whose name starts with pg_, which the server looks up in pg_catalog
-// first ("The System Catalog Schema": pg_catalog is searched before the
-// schemas of search_path unless it is named in it). Their rows are the
-// database's definitions, roles and rights ("System Catalogs"). A U&"" name
-// may spell any name and counts too. The fourth review's L6 named the other
-// engine's; here a superuser's, or allow_system_table_mods', change of
-// pg_authid or pg_largeobject ran as a write. A name of the form pg_ that is
-// a function (followed by "(") or a schema (followed by ".") does not count;
-// a column so named does, which may only ask more.
-func systemRelations(v view) bool {
+// systemSchemas are the server's own schemas: pg_catalog (the system
+// catalogues: roles, rights, definitions), information_schema (views over
+// them) and pg_toast (the out-of-line values of every table) ("The System
+// Catalog Schema", "The Information Schema", "TOAST").
+var systemSchemas = map[string]bool{"pg_catalog": true, "information_schema": true, "pg_toast": true}
+
+// objectBefore are the words before a name followed by "(" that make it an
+// object and not a call: a routine named as an object (ALTER FUNCTION f(...),
+// COMMENT ON FUNCTION, DROP AGGREGATE), and a relation followed by a list of
+// columns (INSERT INTO t (a), CREATE INDEX ON t (a), REFERENCES t (a), CREATE
+// TABLE t (a int), CREATE VIEW v (a), UPDATE t SET (a) =, ONLY t (a)).
+var objectBefore = map[string]bool{
+	"FUNCTION": true, "PROCEDURE": true, "ROUTINE": true, "AGGREGATE": true,
+	"INTO": true, "ON": true, "REFERENCES": true, "TABLE": true, "VIEW": true, "UPDATE": true, "ONLY": true,
+}
+
+// systemObjects reports whether a statement names an object of the server's
+// own catalogues anywhere in its text, a query inside it included: one
+// qualified with a schema of systemSchemas, or one written without a schema
+// whose name starts with pg_, which the server looks up in pg_catalog first
+// ("The System Catalog Schema": pg_catalog is searched before the schemas of
+// search_path unless it is named in it). A U&"" name may spell any name and
+// counts too. A name of the form pg_ that is called (followed by "(", and not
+// after a word of objectBefore), qualified with pg_catalog or not, is a call
+// of a built-in function, which acting classes, and does not count; a schema so named
+// (pg_temp.t) does not count; a column or a type so named (pg_lsn) does, which
+// may only ask more.
+//
+// classify makes every statement of class write, structure or destructive
+// that names one ask (the fifth review's M3 and L1): RENAME and ALTER of a
+// catalogue, a view over pg_authid through which an UPDATE made a role
+// superuser, an INSERT ... SELECT that copies one. Reads stay reads. The
+// limit: an update through a view made earlier names only the view, and
+// nothing in its text tells.
+func systemObjects(v view) bool {
 	for i, t := range v {
 		if t.kind == tokQuoted && t.unicode {
 			return true
@@ -841,14 +1010,20 @@ func systemRelations(v view) bool {
 		}
 		name := unquotedName(t)
 		if v.other(i+1, ".") {
-			if name == "pg_catalog" || name == "information_schema" {
+			// pg_catalog.f( is a call, as f( is.
+			call := v.name(i+2) && v.other(i+3, "(") && !objectBefore[v.word(i-1)]
+			if systemSchemas[name] && !call {
 				return true
 			}
 			continue
 		}
-		if strings.HasPrefix(name, "pg_") && !v.other(i-1, ".") && !v.other(i+1, "(") {
-			return true
+		if !strings.HasPrefix(name, "pg_") || v.other(i-1, ".") {
+			continue
 		}
+		if v.other(i+1, "(") && !objectBefore[v.word(i-1)] {
+			continue
+		}
+		return true
 	}
 	return false
 }

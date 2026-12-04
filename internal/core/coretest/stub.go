@@ -921,3 +921,9 @@ func (c *Clock) Add(d time.Duration) {
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
 }
+
+// Place answers that the place cannot be told now: the stub's place is not
+// scripted yet.
+func (c *Console) Place(ctx context.Context) (engine.Place, error) {
+	return engine.Place{}, &engine.Error{Code: engine.CodeNotNow, Message: "the stub tells no place", Position: -1}
+}

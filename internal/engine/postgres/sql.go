@@ -52,6 +52,9 @@ type token struct {
 	// lexer may cut the text otherwise than this file (touching, below): the
 	// statement is classed unknown.
 	touch bool
+	// unread marks a byte that is not on the list of what this file reads
+	// (above isPunctuation): the statement is classed unknown.
+	unread bool
 }
 
 // Where two tokens touch, with nothing between them, the server's lexer and
@@ -91,6 +94,56 @@ type token struct {
 //   - A word and a number cannot touch: digits are part of a word. A point and
 //     a number: .5 is one number for the server and a point and a number here;
 //     the number's end is checked as above, so .5INTO and t.1e1x ask.
+
+// Every byte, outside strings, quoted names and comments, where a token
+// begins, is read here only if it is on the list below; any other byte makes
+// the statement unknown (the fifth review of 4 December 2026, its C1, found on
+// the other engine a byte its lexer read as one thing and this file as
+// another). The list follows scan.l of PostgreSQL 17, rule by rule:
+//
+//   - space, [ \t\n\r\f\v]: white space.
+//   - ident_start, [A-Za-z\200-\377_]: a word (isWordStart); E, B, X, N and U&
+//     before a quote start a string or a name with a prefix (xestart, xbstart,
+//     xhstart, xnstart, xusstart, xuistart), read as scan.l reads them.
+//   - digit: a number (numberEnd).
+//   - "'" (xqstart) and the double quote (xdstart): a string or a quoted name.
+//   - "$": a numbered parameter (param, $1), or a dollar-quoted string
+//     (dolqdelim, $$ or $tag$ with a tag that starts with ident_start). A "$"
+//     that is neither (dolqfailed, which scan.l hands to the grammar as the
+//     one byte "$", or $1a, param_junk) asks.
+//   - self, [,()\[\].;\:\+\-\*\/\%\^\<\>\=], and the other op_chars,
+//     [\~\!\@\#\^\&\|\`\?\+\-\*\/\%\<\>\=]: each read here as a token of one
+//     byte. "--" starts a comment and "/*" a nested comment wherever they
+//     stand, inside a run of operator characters too: the operator rule cuts
+//     its match before either ("operator", scan.l), and the comment rules come
+//     first where both match as far (whitespace, xcstart), as here.
+//
+// The operators of more than one byte, "::" (typecast), ".." (dot_dot), ":="
+// (colon_equals), "=>" (equals_greater), "<=", ">=", "<>", "!=", and every
+// free-form operator ({operator}, a run of op_chars: @>, ?|, #-, ~~*,
+// ||, &&), are made of the bytes of self and op_chars only: read byte by byte
+// here they neither hide a word nor make one, since none of their bytes can
+// be part of a word, a number, a string or a name. OPERATOR(schema.op) is a
+// word, parentheses, a name, a point and operator bytes, read token by token
+// as the server reads it.
+//
+// Not on the list, and asked about wherever they stand outside strings,
+// quoted names and comments: the backslash, "{", "}" ("other", which scan.l
+// hands to the grammar as one byte and the grammar refuses), the control bytes
+// 0x01 to 0x08, 0x0E to 0x1F and 0x7F (the same), and 0x00, which the
+// protocol cannot carry inside a query (classify refuses it besides). The
+// list is held to the server's own reading by TestEveryByteAsTheServerReadsIt
+// (review5_test.go): every byte, and every pair of bytes of ASCII
+// punctuation, directly before a word and between two words.
+
+// punctuation are the bytes of self and op_chars, each read here as a token
+// of one byte (the list above).
+const punctuation = ",()[].;:+-*/%^<>=~!@#&|`?"
+
+// isPunctuation reports whether a byte is on the list of punctuation.
+func isPunctuation(c byte) bool {
+	return c != 0 && strings.IndexByte(punctuation, c) >= 0
+}
 
 // reading is what the connection's settings change about reading a text.
 type reading struct {
@@ -352,7 +405,7 @@ func lex(script string, backslashes bool) []token {
 				}
 				quotedAdd(token{kind: tokString, start: i, end: end, open: !ok})
 			} else {
-				add(token{kind: tokOther, word: "$", start: i, end: i + 1})
+				add(token{kind: tokOther, word: "$", start: i, end: i + 1, unread: true})
 			}
 		case isWordStart(c):
 			j := i + 1
@@ -410,7 +463,7 @@ func lex(script string, backslashes bool) []token {
 			}
 			add(token{kind: tokOther, word: "0", start: i, end: end, touch: touch})
 		default:
-			add(token{kind: tokOther, word: string(c), start: i, end: i + 1})
+			add(token{kind: tokOther, word: string(c), start: i, end: i + 1, unread: !isPunctuation(c)})
 		}
 	}
 	return tokens
@@ -538,14 +591,21 @@ func classify(text string, tokens []token, r reading) engine.Effect {
 		return engine.EffectUnknown
 	}
 	for _, t := range tokens {
-		if t.open || t.touch {
+		if t.open || t.touch || t.unread {
 			return engine.EffectUnknown
 		}
 	}
 	if !semicolonsAllowed(tokens) {
 		return engine.EffectUnknown
 	}
-	return calls(tokens, words(tokens))
+	e := calls(tokens, words(tokens))
+	switch e {
+	case engine.EffectWrite, engine.EffectStructure, engine.EffectDestructive:
+		if systemObjects(tokens) {
+			return engine.EffectUnknown
+		}
+	}
+	return e
 }
 
 // semicolonsAllowed reports whether every semicolon of a statement stands
@@ -599,9 +659,13 @@ func semicolonsAllowed(tokens []token) bool {
 // query given as text: the second review's H1 removed a large object through
 // it, checked on the lab's 17.12); "Server-Side Functions" of "Large Objects";
 // "Statistics Functions" of "Monitoring Database Activity"; "NOTIFY"; "Random
-// Functions" (setseed); and the extensions dblink, adminpack,
-// pg_stat_statements, pg_cron and pg_background, the last two of which run a
-// statement given as text (later, or in another session).
+// Functions" (setseed); and the extensions dblink, pg_stat_statements,
+// pg_cron and pg_background, the last two of which run a statement given as
+// text (later, or in another session). PostgreSQL 17 no longer ships
+// adminpack (release notes of 17, "Remove adminpack contrib extension"); its
+// file functions (pg_file_write, pg_file_rename, pg_file_unlink, pg_file_sync)
+// stay on the list for a database that still carries them from an older
+// release.
 //
 // Checked on the lab's 17.12 on 4 December 2026 against every volatile
 // function of pg_catalog (pg_proc.provolatile = 'v', 184 names without the

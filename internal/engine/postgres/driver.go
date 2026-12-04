@@ -203,7 +203,42 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	// the grid showed 'Ã©' as "é" and 'é' as an empty text, both marked cut.
 	// The server's own report of the encoding is checked once the
 	// connection stands (checkEncoding).
-	cfg.RuntimeParams = map[string]string{"application_name": application, "client_encoding": "UTF8"}
+	//
+	// The settings that decide how the server writes a value as text are
+	// sent the same way, so that a database's or a role's defaults cannot
+	// make the grid or the console show a value otherwise than it is (the
+	// fifth review's M4: under ALTER DATABASE ... SET extra_float_digits =
+	// -15, 123456.789 was shown as 1e+05). From "Client Connection Defaults"
+	// of the documentation of PostgreSQL 17:
+	//   - extra_float_digits = 1: any value above zero writes float4 and
+	//     float8 in the shortest form that reads back to the exact value ("the
+	//     output is the shortest-precise format"); 1 is the server's own
+	//     default. Zero and below round.
+	//   - bytea_output = hex: the "escape" form writes bytes as octal escapes
+	//     and printable bytes as themselves, which reads otherwise.
+	//   - DateStyle = ISO: dates and times written as 2026-12-04 09:00:00.
+	//     Only the output format is named; the order of day and month that
+	//     the server reads ambiguous input with (DMY, MDY, YMD) then comes from
+	//     the server's configuration file, not from a database's or a role's
+	//     default (a value sent at start-up replaces those whole).
+	//   - IntervalStyle = postgres: intervals written as 1 year 2 mons 3 days
+	//     04:05:06, the server's own default, which every PostgreSQL reads
+	//     back; sql_standard and iso_8601 are less plain to a reader, and
+	//     postgres_verbose writes "@ 1 year" forms.
+	// Deliberately not pinned, because they are the person's own choice or
+	// change what a statement means rather than how a value is written:
+	// TimeZone (a timestamp with time zone is shown in the session's zone,
+	// which is what the person set or the database chose), lc_monetary and
+	// lc_numeric (money is written in the locale the database was made for),
+	// search_path (which objects an unqualified name reaches), and
+	// standard_conforming_strings (read on every connection and followed by
+	// the lexer, sql.go). The console starts from the same values; a SET of
+	// any of them in the console afterwards is the person's own act, and the
+	// console shows what the server then writes.
+	cfg.RuntimeParams = map[string]string{
+		"application_name": application, "client_encoding": "UTF8", "extra_float_digits": "1",
+		"bytea_output": "hex", "DateStyle": "ISO", "IntervalStyle": "postgres",
+	}
 	cfg.ValidateConnect = func(_ context.Context, conn *pgconn.PgConn) error {
 		return checkEncoding(conn.ParameterStatus("client_encoding"))
 	}

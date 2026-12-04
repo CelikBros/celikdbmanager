@@ -77,14 +77,9 @@ type mode struct {
 	// opaque: the engine reads another language, or the text in another
 	// character set, and every statement is classed unknown.
 	opaque bool
-	// noAutoCreate: NO_AUTO_CREATE_USER is set. Without it MariaDB's GRANT
-	// to an account that does not exist creates that account, with no
-	// password ("SQL_MODE"; checked on the lab's MariaDB 11.8 with an empty
-	// sql_mode: the account was made with an empty authentication string).
-	noAutoCreate bool
 	// systemDB: the connection's default database is one of the server's
-	// own (systemDatabase), so a GRANT or REVOKE on an unqualified object
-	// reaches it.
+	// own (systemDatabase), so an unqualified name reaches it
+	// (systemObjects).
 	systemDB bool
 }
 
@@ -94,12 +89,13 @@ type mode struct {
 // change for every session), and routines that change those switches (sys):
 // "The mysql Database Tables", "Performance Schema", "Sys Schema" (MariaDB);
 // "The mysql System Schema", "MySQL Performance Schema", "MySQL sys Schema"
-// (MySQL). Rights on them administer the server; a GRANT or REVOKE on them
-// asks. Names of databases compare with case here, which may only ask more
-// often (lower_case_table_names).
+// (MySQL), and information_schema, the views over the server's own
+// dictionary. A statement that changes anything and names them asks
+// (systemObjects). Names of databases compare without case here, which may
+// only ask more often (lower_case_table_names).
 func systemDatabase(name string) bool {
 	switch strings.ToLower(name) {
-	case "mysql", "performance_schema", "sys":
+	case "mysql", "performance_schema", "sys", "information_schema":
 		return true
 	}
 	return false
@@ -139,8 +135,6 @@ func modeOf(sqlMode string) mode {
 			m.backslashes = false
 		case "ANSI_QUOTES", "ANSI":
 			m.ansiQuotes = true
-		case "NO_AUTO_CREATE_USER":
-			m.noAutoCreate = true
 		case "MSSQL":
 			m.brackets = true
 			m.opaque = true
@@ -235,6 +229,9 @@ type token struct {
 	// lexer may cut the text otherwise than this file (touching, below): the
 	// statement is classed unknown.
 	touch bool
+	// unread marks a byte that is not on the list of what this file reads
+	// (above isPunctuation): the statement is classed unknown.
+	unread bool
 }
 
 // Where two tokens touch, with nothing between them, the server's lexer and
@@ -279,6 +276,73 @@ type token struct {
 //     checked as above.
 //   - "@" and "@@" and the name after them: as above; a quote after them
 //     (@'q', @`q`) starts a string or a quoted name, checked as above.
+
+// Every byte, outside strings, quoted names and comments, where a token
+// begins, is read here only if it is on the list below; any other byte makes
+// the statement unknown (the fifth review of 4 December 2026, its C1: MariaDB
+// reads \N as NULL, so SELECT 7, \NINTO @a, @b set two variables and SELECT
+// \NINTO OUTFILE wrote a file, while this file read a backslash and a word
+// NINTO). The list follows the server's lexer, sql_lex.cc of MariaDB 11.8:
+// init_state_maps gives each byte its first state, and lex_one_token says what
+// each state reads. Under utf8mb4 and utf8mb3, the only character sets under
+// which a statement is classed (withCharset):
+//
+//   - 0x09 to 0x0D and 0x20 (my_isspace, MY_LEX_SKIP): white space.
+//   - A to Z, a to z, "_" and every byte from 0x80 up (my_isalpha,
+//     is_multi_byte_ident, MY_LEX_IDENT): a name or a word (isWordStart); x,
+//     X, b, B, n and N may start a literal with a prefix (MY_LEX_IDENT_OR_HEX,
+//     MY_LEX_IDENT_OR_BIN, MY_LEX_IDENT_OR_NCHAR), and "_" an introducer
+//     (prefixed).
+//   - "$" (MY_LEX_IDENT): the start of a name for MariaDB 11.8, deprecated
+//     there by MySQL 8.0. A name that starts with "$" asks; inside a name "$"
+//     is part of it, as for the server.
+//   - 0 to 9 (MY_LEX_NUMBER_IDENT): a number, or a name that starts with
+//     digits (numberEnd).
+//   - "'" (MY_LEX_STRING), the double quote (MY_LEX_STRING_OR_DELIMITER) and
+//     "`" (MY_LEX_USER_VARIABLE_DELIMITER): a string or a quoted name.
+//   - "#" (MY_LEX_COMMENT): a comment to the end of the line, always.
+//   - The bytes of punctuation, each read here as a token of one byte, which
+//     the server reads as one byte or as the first of an operator made of
+//     punctuation only: "!", "=" and ">" (MY_LEX_CMP_OP: != >= >> =>), "<"
+//     (MY_LEX_LONG_CMP_OP: <= <> << <=>), "&" and "|" (MY_LEX_BOOL: && ||),
+//     ":" (MY_LEX_SET_VAR: :=), "%", "(", ")", "+", "^" and "~" (MY_LEX_CHAR,
+//     one byte), "," (MY_LEX_COMMA), ";" (MY_LEX_SEMICOLON), "."
+//     (MY_LEX_REAL_OR_POINT: a point, or a number such as .5, whose end is
+//     checked as a number's), "-" (MY_LEX_MINUS_OR_COMMENT: a minus, or "--"
+//     and a space or a control byte starting a comment, skip), "/"
+//     (MY_LEX_LONG_COMMENT: a slash, or "/*", "/*!" and "/*M!" opening a
+//     comment, skip and next), "*" (MY_LEX_END_LONG_COMMENT: a star, or the
+//     end of an executed comment), "@" (MY_LEX_USER_END: the name after it is
+//     read as the server reads it, next).
+//
+// The operators of more than one byte (!=, >=, <=, <>, <=>, <<, >>, &&, ||,
+// :=, =>, and "->" and "->>", which MySQL reads as operators) are made of
+// bytes of punctuation only: read byte by byte here they neither hide a word
+// nor make one, since each of their bytes ends a word and starts none. ".."
+// is two points for the server as here.
+//
+// Not on the list, and asked about wherever they stand outside strings,
+// quoted names and comments: the backslash (MY_LEX_ESCAPE: \N is NULL, the N
+// taken from the word after it), "?" (MY_LEX_PLACEHOLDER: a parameter of a
+// prepared statement), "[" and "]" (a quoted name under MSSQL, under which
+// every statement is unknown anyway), "{" and "}" (the ODBC escape, { word
+// expression }), the control bytes 0x01 to 0x08, 0x0E to 0x1F and 0x7F
+// (MY_LEX_CHAR), and 0x00 (MY_LEX_EOL; classifyText refuses it besides). The
+// list is held to the server's own reading by TestEveryByteAsTheServerReadsIt
+// (review5_test.go): every byte, and every pair of bytes of ASCII
+// punctuation, directly before a word and between two words.
+//
+// "/*+" opens a plain comment for MariaDB 11.8, which does not read optimizer
+// hints in that form, and here (checked on the lab's 11.8 by the same test).
+
+// punctuation are the bytes of punctuation read here as a token of one byte
+// (the list above).
+const punctuation = "!%&()*+,-./:;<=>@^|~"
+
+// isPunctuation reports whether a byte is on the list of punctuation.
+func isPunctuation(c byte) bool {
+	return c != 0 && strings.IndexByte(punctuation, c) >= 0
+}
 
 // isWordStart takes every byte from 0x80 up as part of a name: so the server
 // reads a UTF-8 text under utf8mb4 and utf8mb3, the only character sets under
@@ -519,7 +583,7 @@ func (l *lexer) next() (token, bool) {
 		for j < n && isWordPart(s[j]) && !l.atDelim(j) {
 			j++
 		}
-		t = token{kind: tokWord, word: strings.ToUpper(s[l.i:j]), start: start, end: j}
+		t = token{kind: tokWord, word: strings.ToUpper(s[l.i:j]), start: start, end: j, unread: c == '$'}
 		if j < n && l.isQuote(s[j]) && !l.atDelim(j) {
 			t = l.prefixed(t)
 		}
@@ -540,7 +604,7 @@ func (l *lexer) next() (token, bool) {
 			t.end = end
 		}
 	default:
-		t = token{kind: tokOther, word: string(c), start: start, end: l.i + 1}
+		t = token{kind: tokOther, word: string(c), start: start, end: l.i + 1, unread: !isPunctuation(c)}
 		if c == '@' && l.i+1 < n && !l.isQuote(s[l.i+1]) && s[l.i+1] != '@' {
 			// The server reads the name after "@" (a user variable, or
 			// the host of an account), or after "@@", as one name of
