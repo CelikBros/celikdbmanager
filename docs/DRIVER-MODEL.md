@@ -446,7 +446,10 @@ review of that round is owed.
   moment, after the deepest existing one has been checked (on Unix with the rule for the
   directories above applied before anything is made); a refused start removes what it made.
   Not handled: a file handle another account opened before the directory was closed stays
-  open. Known and left: on Windows, a directory that the running account itself, or an
+  open. On Windows the directories above the data directory are protected only while the
+  program runs: while it is stopped, an account that may change a directory above it can
+  move the data directory away and put it back later (an older store returns, or setup
+  opens again); it cannot read it, and a directory it makes in its place is refused. Known and left: on Windows, a directory that the running account itself, or an
   administrator, puts in the data directory's place before the handle is opened is the one
   used.
 - A stored secret is sealed together with its record (connection, field, driver and every
@@ -464,10 +467,18 @@ review of that round is owed.
   now), each statement's number and the total. An edit or removal of a connection closes
   its open work and its consoles, a console is reached only by its own random name, and a
   confirmation is signed for one console, one run and one script, so a confirmation given
-  for one target runs on no other.
+  for one connection runs on no other. **Not closed yet** (sixth review of the core): the
+  place named is the one the console was opened in, and a statement that moves the session
+  (`USE`, `SET search_path`, `SET ROLE`) is not asked about, so after it a confirmed
+  statement runs in another database or schema than the window names. The contract is
+  getting a way for a console to say where a statement would run now; until then the
+  window's place is where the console started.
 - Ending a sign-in (sign-out, the idle end, a new sign-in) stops its values and wipes its
-  key at once; its open work is closed in the background, so a close that hangs keeps
-  nobody waiting.
+  key at once; its open work is closed in the background, so a close that hangs keeps no
+  later sign-in and no idle sweep waiting (a sign-out itself waits for the close, at most 15
+  seconds). **Not closed yet**: a table read, a listing or a connection test under way when
+  the sign-in ends is not stopped; it runs to its own time limit and its answer is still
+  delivered.
 - A saved connection carries a version: an edit made from an older version is refused, so two
   windows cannot overwrite each other's change unseen.
 - Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
