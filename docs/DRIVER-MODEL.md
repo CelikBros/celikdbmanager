@@ -567,6 +567,21 @@ review of that round is owed.
   runs at once make lists and pages of rows answer "try again" until one of them ends.
 - Every changing request must carry an `Origin` header, and it must be the program's own
   address; a request without one is refused. A browser sends it with every such request.
+- The eighth independent review of the core (4 December 2026) found no critical or high
+  defect: no statement run without its confirmation or at another place than shown, no
+  secret out, nobody let in. **Not closed yet**, the eighth fix round is under way: the
+  memory figure above holds for runs, pages of rows and the saved connections, but not for
+  a list, a description or the activity list, which are cut to the answer's bound only
+  after the driver has handed over everything, and the contract does not bound how many
+  objects that is (eight listings of 4,096 objects with long comments held 797 MiB; a
+  database user who can create tables decides the number); a confirmation given for a run
+  that was then stopped while its place was asked confirmed the same script once more; a
+  store file written by hand with a million values in one record is within the file's
+  bound and costs far more memory than its size; a record of an older version with a
+  password over today's bound gets a message that names the wrong cause. Measured there:
+  while eight answers of 16 MiB are being written, 127.5 MiB is live, and the program's
+  memory as the system sees it stood between 265 and 353 MiB; made at the same instant,
+  710 to 836 MiB.
 - Cookies are shared by every port of a host name. A page on another port, while it is open
   in the person's browser, can overwrite the sign-in cookie or crowd it out of the browser's
   store, which signs the person out, as often as that page likes, and lets nobody in; it
