@@ -92,8 +92,9 @@ func (k *Console) ID() string { return k.id }
 // opened, never looked up again.
 func (k *Console) About() any { return k.about }
 
-// Path returns the place the console was opened in, as it holds it.
-func (k *Console) Path() engine.Path { return slices.Clone(k.path) }
+// OpenedPath returns the place the console was opened in, as it holds it. A
+// statement run on the console may have moved it since (see Where).
+func (k *Console) OpenedPath() engine.Path { return slices.Clone(k.path) }
 
 func (k *Console) idle(now time.Time, limit time.Duration) bool {
 	k.mu.Lock()
@@ -195,10 +196,12 @@ func (k *Console) end(ran bool) {
 // valid confirmation for it. Token confirms exactly this script on this
 // console, for its next run.
 //
-// What it is confirmed for is said with it: About and Path are the console's
-// own (see Console.About), the target of the open work the console belongs to
-// and the place it was opened in, so that a confirmation window shows what the
-// statements would run on, never what a page remembers of it.
+// What it is confirmed for is said with it: About and OpenedPath are the
+// console's own (see Console.About), the target of the open work the console
+// belongs to and the place it was opened in, and Where is where a statement
+// run on it now would run, as the server said when it was asked; so that a
+// confirmation window shows what the statements would run on, never what a
+// page remembers of it. Token signs Where as well (see Console.Run).
 type ConfirmationRequired struct {
 	// Statements are those that ask (see asks), and with them every
 	// statement before the last of those that changes the session or a
@@ -209,14 +212,89 @@ type ConfirmationRequired struct {
 	Statements []engine.Statement
 	// Indexes holds, for each of Statements, its place in the script,
 	// counted from 1; Total is how many statements the script holds.
-	Indexes []int
-	Total   int
-	Token   string
-	About   any
-	Path    engine.Path
+	Indexes    []int
+	Total      int
+	Token      string
+	About      any
+	OpenedPath engine.Path
+	Where      Where
 }
 
 func (*ConfirmationRequired) Error() string { return "the script needs confirmation" }
+
+// Why a confirmation's place is not known (see Where).
+const (
+	// PlaceNotNow: the console said it cannot answer at this moment
+	// (engine.CodeNotNow).
+	PlaceNotNow = "not_now"
+	// PlaceError: asking failed in another way. What the error said is not
+	// kept: it is not shown.
+	PlaceError = "error"
+)
+
+// Where is where a statement run on a console would run now, and as whom, as
+// its Place answered (see engine.Console.Place), or why that is not known.
+type Where struct {
+	// Known says the server answered; Place is its answer.
+	Known bool
+	Place engine.Place
+	// Unknown says why the place is not known when Known is false:
+	// PlaceNotNow or PlaceError.
+	Unknown string
+}
+
+// where asks the engine console where a statement would run now.
+func (k *Console) where(ctx context.Context) Where {
+	p, err := k.ec.Place(ctx)
+	switch {
+	case err == nil:
+		return Where{Known: true, Place: p}
+	case engine.CodeOf(err) == engine.CodeNotNow:
+		return Where{Unknown: PlaceNotNow}
+	default:
+		return Where{Unknown: PlaceError}
+	}
+}
+
+// sign writes w into a token's MAC, so that no two different places write the
+// same bytes: a kind byte, then each text and each list with its length in
+// front (a name may hold any character, so no separator would do).
+func (w Where) sign(h io.Writer) {
+	if !w.Known {
+		_, _ = h.Write([]byte{0})
+		signText(h, w.Unknown)
+		return
+	}
+	_, _ = h.Write([]byte{1})
+	signList(h, w.Place.Path)
+	signList(h, w.Place.Search)
+	signText(h, w.Place.User)
+}
+
+func signText(h io.Writer, s string) {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+	_, _ = h.Write(n[:])
+	_, _ = io.WriteString(h, s)
+}
+
+func signList(h io.Writer, list []string) {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(list)))
+	_, _ = h.Write(n[:])
+	for _, s := range list {
+		signText(h, s)
+	}
+}
+
+// cost is what the place counts in a confirmation answer, beside what
+// targetOverhead covers.
+func (w Where) cost() int {
+	if !w.Known {
+		return 0
+	}
+	return pathCost(w.Place.Path) + pathCost(w.Place.Search) + TextCost(w.Place.User)
+}
 
 // asks reports whether a statement must be confirmed. A statement the driver
 // could not class is asked about like a destructive one (see engine.Effect).
@@ -235,10 +313,11 @@ func changesSession(e engine.Effect) bool {
 
 // token signs the script for this console's next run. It is an HMAC-SHA256,
 // under a key that lives only as long as the process, over the connection and
-// console identifiers, the console's run count and the SHA-256 of the script.
-// It is good only for exactly that script, on this console, before anything
-// else runs on it.
-func (k *Console) token(script string, runs uint64) string {
+// console identifiers, the console's run count, the SHA-256 of the script and
+// the place the confirmation showed (see Where.sign). It is good only for
+// exactly that script, on this console, before anything else runs on it, while
+// the console's place is still the one shown.
+func (k *Console) token(script string, runs uint64, where Where) string {
 	sum := sha256.Sum256([]byte(script))
 	mac := hmac.New(sha256.New, k.w.tokenKey)
 	mac.Write([]byte("cdm-confirm\x00"))
@@ -250,10 +329,11 @@ func (k *Console) token(script string, runs uint64) string {
 	binary.BigEndian.PutUint64(n[:], runs)
 	mac.Write(n[:])
 	mac.Write(sum[:])
+	where.sign(mac)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (k *Console) confirmed(script, token string, runs uint64) bool {
+func (k *Console) confirmed(script, token string, runs uint64, where Where) bool {
 	if token == "" {
 		return false
 	}
@@ -261,7 +341,7 @@ func (k *Console) confirmed(script, token string, runs uint64) bool {
 	if err != nil {
 		return false
 	}
-	want, _ := base64.RawURLEncoding.DecodeString(k.token(script, runs))
+	want, _ := base64.RawURLEncoding.DecodeString(k.token(script, runs, where))
 	return hmac.Equal(got, want)
 }
 
@@ -301,9 +381,10 @@ type RunResult struct {
 // runs. The answer is bounded by RunBudget (see cost.go): the statement whose
 // results use it up ends with ErrResultTooLarge.
 //
-// When a statement needs confirmation (see asks) and confirmation is not a
-// valid token for this script, nothing runs and the error is a
-// *ConfirmationRequired carrying the statements and a token. One script runs at
+// When a statement needs confirmation (see asks), the console's place is asked
+// (and only then), and when confirmation is not a valid token for this script
+// at this place, nothing runs and the error is a *ConfirmationRequired
+// carrying the statements, the place and a token. One script runs at
 // a time: a second answers ErrBusy. The run ends when ctx ends or Stop is
 // called.
 func (k *Console) Run(ctx context.Context, script, confirmation string, limits engine.Limits) (*RunResult, error) {
@@ -348,19 +429,38 @@ func (k *Console) Run(ctx context.Context, script, confirmation string, limits e
 			last = i + 1
 		}
 	}
-	if last > 0 && !k.confirmed(script, confirmation, runs) {
-		var shown []engine.Statement
-		var indexes []int
-		for i, st := range statements[:last] {
-			if asks(st.Effect) || changesSession(st.Effect) {
-				shown = append(shown, st)
-				indexes = append(indexes, i+1)
+	if last > 0 {
+		// The place is read here, while the console is marked running
+		// (begin): no other run of this console can come between reading
+		// it, comparing it with what the confirmation signed, and running
+		// the script. A confirmed script runs only when the place is
+		// exactly the one shown, or unknown now for the same reason as
+		// then; otherwise it is asked about again, with the place as it is
+		// now. What can still move the place after this reading: a
+		// statement of this same script before the ones that ask (the
+		// confirmation lists those, see ConfirmationRequired.Statements),
+		// and what other sessions do on the server meanwhile (a database or
+		// schema dropped or made, a role taken away), which no reading made
+		// before the script runs can see.
+		where := k.where(runCtx)
+		if !k.confirmed(script, confirmation, runs, where) {
+			var shown []engine.Statement
+			var indexes []int
+			for i, st := range statements[:last] {
+				if asks(st.Effect) || changesSession(st.Effect) {
+					shown = append(shown, st)
+					indexes = append(indexes, i+1)
+				}
 			}
+			// Every statement's text was counted against the budget
+			// above, so the answer, which repeats some of them, stays
+			// within it; the place is counted now that it is known.
+			if where.cost() > budget {
+				return nil, ErrScriptTooLarge
+			}
+			return nil, &ConfirmationRequired{Statements: shown, Indexes: indexes, Total: len(statements),
+				Token: k.token(script, runs, where), About: k.about, OpenedPath: k.OpenedPath(), Where: where}
 		}
-		// Every statement's text was counted against the budget above, so
-		// the answer, which repeats some of them, stays within it.
-		return nil, &ConfirmationRequired{Statements: shown, Indexes: indexes, Total: len(statements),
-			Token: k.token(script, runs), About: k.about, Path: k.Path()}
 	}
 
 	k.mu.Lock()

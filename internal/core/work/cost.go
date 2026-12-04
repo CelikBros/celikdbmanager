@@ -40,9 +40,10 @@ const (
 	// is shorter than statementOverhead, so the same count bounds it.)
 	runOverhead = 1024 + EngineMessageBytes
 	// targetOverhead: what a confirmation answer writes around the
-	// console's target, its connection and path aside:
-	// "target":{"connection":,"path":[]},"statements_total":500,
-	targetOverhead = 96
+	// console's target, its connection, opened path and place aside:
+	// "target":{"connection":,"opened_path":[],"place":{"path":[],"search":[],"user":""},
+	// "place_unknown":"not_now"},"statements_total":500,
+	targetOverhead = 192
 	// objectOverhead: {"name":"","kind":"","container":false,"comment":""},
 	objectOverhead = 64
 	// activityOverhead: {"id":"","user":"","container":"","statement":"",

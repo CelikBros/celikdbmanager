@@ -22,8 +22,10 @@ type targetAnswer struct {
 	} `json:"statements"`
 	StatementsTotal int `json:"statements_total"`
 	Target          struct {
-		Connection *connectionJSON `json:"connection"`
-		Path       []string        `json:"path"`
+		Connection   *connectionJSON `json:"connection"`
+		OpenedPath   []string        `json:"opened_path"`
+		Place        *placeJSON      `json:"place"`
+		PlaceUnknown string          `json:"place_unknown"`
 	} `json:"target"`
 	Confirmation string `json:"confirmation"`
 }
@@ -93,8 +95,8 @@ func TestAConfirmationNamesTheTargetItRunsOn(t *testing.T) {
 		c.Name != "main" || !slices.Equal(c.SecretsSet, []string{"password"}) {
 		t.Fatalf("the target: %+v", asked.Target.Connection)
 	}
-	if !slices.Equal(asked.Target.Path, []string{"app"}) {
-		t.Fatalf("the target's path: %v", asked.Target.Path)
+	if !slices.Equal(asked.Target.OpenedPath, []string{"app"}) {
+		t.Fatalf("the target's opened path: %v", asked.Target.OpenedPath)
 	}
 	// What the connection counts against the run's budget is its length in
 	// this answer.
@@ -193,7 +195,7 @@ func TestATargetWithoutAPlaceHasAnEmptyPath(t *testing.T) {
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/consoles", map[string]any{}), http.StatusCreated, "", &out)
 	rec := e.do("POST", "/api/v1/connections/"+id+"/consoles/"+out.Console+"/run", map[string]string{"script": "drop table t"})
 	e.want(rec, http.StatusConflict, codeConfirmationRequired, nil)
-	if !strings.Contains(rec.Body.String(), `"path":[]`) {
+	if !strings.Contains(rec.Body.String(), `"opened_path":[]`) || !strings.Contains(rec.Body.String(), `"place":{"path":[],"search":[],"user":"app"}`) {
 		t.Fatalf("the answer: %s", rec.Body.String())
 	}
 }
@@ -211,7 +213,7 @@ func TestARunsBudgetLeavesRoomForItsTarget(t *testing.T) {
 		"values":  map[string]string{"via": "network", "host": strings.Repeat("h", 40000), "port": "5432", "user": "app"},
 		"secrets": map[string]string{"password": coretest.Password},
 	}), http.StatusCreated, "", &saved)
-	target := aboutCost(*e.open(saved.ID)) + 96 + len(`"app",`)
+	target := aboutCost(*e.open(saved.ID)) + 192 + len(`"app",`)
 	console := e.console(saved.ID)
 
 	const rows, size = 900, 4096

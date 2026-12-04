@@ -151,8 +151,17 @@ type runAnswer struct {
 }
 
 type confirmAnswer struct {
-	Error        apiErr `json:"error"`
-	Statements   []struct{ Text, Effect string }
+	Error      apiErr `json:"error"`
+	Statements []struct{ Text, Effect string }
+	Target     struct {
+		OpenedPath []string `json:"opened_path"`
+		Place      *struct {
+			Path   []string `json:"path"`
+			Search []string `json:"search"`
+			User   string   `json:"user"`
+		} `json:"place"`
+		PlaceUnknown string `json:"place_unknown"`
+	} `json:"target"`
 	Confirmation string `json:"confirmation"`
 }
 
@@ -219,6 +228,15 @@ type engineCase struct {
 	// sleepView makes the view "sleepy", whose every read sleeps 20 seconds
 	// on the server.
 	sleepView string
+	// places makes a table "gone" in two places of the scope's database
+	// server; away moves a console opened in the scope to the second, where
+	// awayPath is the place, and back moves it to the first again.
+	places         []string
+	away, back     string
+	awayPath       []string
+	placesCleanup  string
+	countAwayGone  string
+	countScopeGone string
 }
 
 func engines(env map[string]string) []engineCase {
@@ -232,6 +250,11 @@ func engines(env map[string]string) []engineCase {
 			sleep:     "SELECT pg_sleep(30)",
 			table:     "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL, note text)",
 			sleepView: "CREATE VIEW sleepy AS SELECT 1 AS slept FROM pg_sleep(20)",
+			places:    []string{"CREATE SCHEMA s2", "CREATE TABLE s2.gone (id integer)", "CREATE TABLE public.gone (id integer)"},
+			away:      "SET search_path TO s2", back: "SET search_path TO public",
+			awayPath:       []string{"cdmtest_app", "s2"},
+			countAwayGone:  "SELECT count(*) FROM s2.gone",
+			countScopeGone: "SELECT count(*) FROM public.gone",
 		},
 		{
 			name: "MariaDB", driver: "mariadb",
@@ -242,6 +265,13 @@ func engines(env map[string]string) []engineCase {
 			sleep:     "SELECT SLEEP(30)",
 			table:     "CREATE TABLE items (id integer PRIMARY KEY, name varchar(50) NOT NULL, note varchar(50) NULL)",
 			sleepView: "CREATE VIEW sleepy AS SELECT SLEEP(20) AS slept",
+			places: []string{"CREATE DATABASE cdmtest_other", "CREATE TABLE cdmtest_other.gone (id integer)",
+				"CREATE TABLE cdmtest_app.gone (id integer)"},
+			away: "USE cdmtest_other", back: "USE cdmtest_app",
+			awayPath:       []string{"cdmtest_other"},
+			placesCleanup:  "DROP DATABASE IF EXISTS cdmtest_other",
+			countAwayGone:  "SELECT count(*) FROM cdmtest_other.gone",
+			countScopeGone: "SELECT count(*) FROM cdmtest_app.gone",
 		},
 	}
 }
@@ -518,6 +548,7 @@ func engineFlow(t *testing.T, b *browser, env map[string]string, e engineCase) {
 	}
 	b.must("DELETE", check, nil, http.StatusNoContent, nil)
 
+	aConfirmationNamesWhereItRuns(t, b, e, saved.ID)
 	endingTheWorkStopsAReadUnderWay(t, b, env, e, saved.ID)
 	t.Logf("%s %s passed through the API", opened.Server.Product, opened.Server.Version)
 }
@@ -641,4 +672,42 @@ func endingTheWorkStopsAReadUnderWay(t *testing.T, b *browser, env map[string]st
 			t.Errorf("%s took %v", end.name, took)
 		}
 	}
+}
+
+// The sixth review's F1: a console opened in the scope moves (USE on MariaDB,
+// SET search_path on PostgreSQL) and is asked to drop a table. The
+// confirmation names the place it moved to, not the one it was opened in.
+// Moved again between the confirmation and the confirmed call, the call is
+// asked again, with the place it is in now, and both tables still exist.
+func aConfirmationNamesWhereItRuns(t *testing.T, b *browser, e engineCase, id string) {
+	console := b.console(id, e.scope)
+	if e.placesCleanup != "" {
+		b.run(console, e.placesCleanup)
+		defer b.run(b.console(id, nil), e.placesCleanup)
+	}
+	for _, st := range e.places {
+		b.run(console, st)
+	}
+	b.run(console, e.away)
+	var asked confirmAnswer
+	b.must("POST", console+"/run", map[string]string{"script": "DROP TABLE gone"}, http.StatusConflict, &asked)
+	if p := asked.Target.Place; p == nil || strings.Join(p.Path, "/") != strings.Join(e.awayPath, "/") {
+		t.Fatalf("the confirmation's place: %+v, unknown %q; want the path %v", p, asked.Target.PlaceUnknown, e.awayPath)
+	}
+	if strings.Join(asked.Target.OpenedPath, "/") != strings.Join(e.scope, "/") {
+		t.Fatalf("the opened path: %v", asked.Target.OpenedPath)
+	}
+	b.run(console, e.back)
+	var again confirmAnswer
+	b.must("POST", console+"/run", map[string]string{"script": "DROP TABLE gone", "confirmation": asked.Confirmation},
+		http.StatusConflict, &again)
+	if p := again.Target.Place; p == nil || strings.Join(p.Path, "/") != strings.Join(e.scope, "/") {
+		t.Fatalf("asked again with the place %+v, unknown %q; want the path %v", p, again.Target.PlaceUnknown, e.scope)
+	}
+	// Both tables are there: nothing was dropped.
+	b.run(console, e.countAwayGone)
+	b.run(console, e.countScopeGone)
+	t.Logf("the confirmation named %v (opened in %v, user %q); after the move back it named %v",
+		asked.Target.Place.Path, asked.Target.OpenedPath, asked.Target.Place.User, again.Target.Place.Path)
+	b.must("DELETE", console, nil, http.StatusNoContent, nil)
 }

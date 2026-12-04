@@ -21,7 +21,9 @@ import (
 // how each is made from the contract's types. Field names are part of the API.
 
 // Error codes of the tool itself. An engine's error passes its own
-// engine.Code through instead, with status 422.
+// engine.Code through instead, with status 422; engine.CodeNotNow ("not_now":
+// the engine cannot answer at this moment, and nothing was changed) with
+// status 409.
 const (
 	codeSetupRequired = "setup_required"
 	// codeWrongSetupCode: setup without the code made at start (403).
@@ -149,10 +151,48 @@ type confirmStatement struct {
 }
 
 // targetJSON is what a console runs on: the saved connection as its open work
-// was opened with it, and the place the console was opened in.
+// was opened with it, the place the console was opened in, and where a
+// statement would run now as the server said when the confirmation was asked
+// for (Place), or, when it did not say, why (PlaceUnknown: "not_now" or
+// "error"). Exactly one of Place and PlaceUnknown is present. The opened path
+// is never put in Place: a statement may have moved the console since.
 type targetJSON struct {
-	Connection *connectionJSON `json:"connection"`
-	Path       []string        `json:"path"`
+	Connection   *connectionJSON `json:"connection"`
+	OpenedPath   []string        `json:"opened_path"`
+	Place        *placeJSON      `json:"place,omitempty"`
+	PlaceUnknown string          `json:"place_unknown,omitempty"`
+}
+
+// placeJSON is an engine.Place: Path in the terms of the tree, Search the
+// places an unqualified name is looked up in, in order (empty when the engine
+// has no such list), User the user whose rights are checked.
+type placeJSON struct {
+	Path   []string `json:"path"`
+	Search []string `json:"search"`
+	User   string   `json:"user"`
+}
+
+// nonNil writes a missing list as an empty one.
+func nonNil(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
+}
+
+func toTargetJSON(c *work.ConfirmationRequired) targetJSON {
+	t := targetJSON{Connection: connectionOf(c.About), OpenedPath: nonNil(c.OpenedPath)}
+	if c.Where.Known {
+		p := c.Where.Place
+		t.Place = &placeJSON{Path: nonNil(p.Path), Search: nonNil(p.Search), User: p.User}
+	} else {
+		// Only the marker: what the error said is not passed on.
+		t.PlaceUnknown = work.PlaceError
+		if c.Where.Unknown == work.PlaceNotNow {
+			t.PlaceUnknown = work.PlaceNotNow
+		}
+	}
+	return t
 }
 
 func toConfirmationBody(c *work.ConfirmationRequired) confirmationBody {
@@ -163,15 +203,11 @@ func toConfirmationBody(c *work.ConfirmationRequired) confirmationBody {
 			statements[i].Index = c.Indexes[i]
 		}
 	}
-	path := []string(c.Path)
-	if path == nil {
-		path = []string{}
-	}
 	return confirmationBody{
 		Error:           coreError(codeConfirmationRequired, "the script holds a statement that removes data or that could not be classed; confirm it to run it"),
 		Statements:      statements,
 		StatementsTotal: c.Total,
-		Target:          targetJSON{Connection: connectionOf(c.About), Path: path},
+		Target:          toTargetJSON(c),
 		Confirmation:    c.Token,
 	}
 }
@@ -253,6 +289,11 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
 		writeJSON(w, http.StatusConflict, toConfirmationBody(confirm))
+	case errors.As(err, &ee) && ee.Code == engine.CodeNotNow:
+		// The engine cannot answer at this moment, though it may later and
+		// nothing was changed: a conflict with the present state, as busy
+		// is, under the engine's own code.
+		writeError(w, http.StatusConflict, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
 	case errors.As(err, &ee):
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
 	case errors.As(err, &field):

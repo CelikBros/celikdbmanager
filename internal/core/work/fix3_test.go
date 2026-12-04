@@ -85,17 +85,17 @@ func TestAConfirmationTokenCoversTheConnection(t *testing.T) {
 	one := &Console{id: "same", connID: "c1", w: w}
 	other := &Console{id: "same", connID: "c2", w: w}
 	script := "drop table t"
-	token := one.token(script, 0)
-	if !one.confirmed(script, token, 0) {
+	token := one.token(script, 0, Where{})
+	if !one.confirmed(script, token, 0, Where{}) {
 		t.Fatal("the token does not confirm its own script")
 	}
-	if other.confirmed(script, token, 0) || other.token(script, 0) == token {
+	if other.confirmed(script, token, 0, Where{}) || other.token(script, 0, Where{}) == token {
 		t.Fatal("a token made on one connection confirms the same script on another")
 	}
 	// Moving the boundary between the two identifiers changes the token too.
 	a := &Console{id: "2", connID: "c1", w: w}
 	b := &Console{id: "12", connID: "c", w: w}
-	if a.token(script, 0) == b.token(script, 0) {
+	if a.token(script, 0, Where{}) == b.token(script, 0, Where{}) {
 		t.Fatal("the connection and console identifiers are not kept apart in the token")
 	}
 }

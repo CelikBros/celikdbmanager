@@ -31,12 +31,12 @@ func TestAConfirmationSaysWhatItIsFor(t *testing.T) {
 	if !slices.Equal(asked.Indexes, []int{2, 4}) || asked.Total != 4 || len(asked.Statements) != 2 {
 		t.Fatalf("statements %v of %d", asked.Indexes, asked.Total)
 	}
-	if asked.About != "about c1" || !slices.Equal(asked.Path, engine.Path{"app", "public"}) {
-		t.Fatalf("about %v, path %v", asked.About, asked.Path)
+	if asked.About != "about c1" || !slices.Equal(asked.OpenedPath, engine.Path{"app", "public"}) {
+		t.Fatalf("about %v, path %v", asked.About, asked.OpenedPath)
 	}
-	asked.Path[0] = "changed"
-	if !slices.Equal(k.Path(), engine.Path{"app", "public"}) || k.About() != "about c1" {
-		t.Fatalf("the console's path is %v", k.Path())
+	asked.OpenedPath[0] = "changed"
+	if !slices.Equal(k.OpenedPath(), engine.Path{"app", "public"}) || k.About() != "about c1" {
+		t.Fatalf("the console's path is %v", k.OpenedPath())
 	}
 }
 

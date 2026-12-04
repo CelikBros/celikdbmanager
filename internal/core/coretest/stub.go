@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +99,68 @@ type State struct {
 	closedUnderCall int
 	// opens counts the calls of Open.
 	opens int
+	// placeMode decides what Console.Place answers (see SetPlace);
+	// placeCalls counts its calls.
+	placeMode  PlaceMode
+	placeCalls int
+	// placeGate, when set, holds every Place until it is closed (see
+	// HoldPlace); heldPlaces counts the calls waiting on it.
+	placeGate  chan struct{}
+	heldPlaces int
+}
+
+// HoldPlace makes every Console.Place wait until release is called.
+func (s *State) HoldPlace() (release func()) {
+	gate := make(chan struct{})
+	s.mu.Lock()
+	s.placeGate = gate
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			if s.placeGate == gate {
+				s.placeGate = nil
+			}
+			s.mu.Unlock()
+			close(gate)
+		})
+	}
+}
+
+// HeldPlaces counts the calls of Console.Place waiting for HoldPlace to be
+// released.
+func (s *State) HeldPlaces() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.heldPlaces
+}
+
+// PlaceMode is what the stub's Console.Place answers.
+type PlaceMode int
+
+const (
+	// PlaceKnown answers the console's place.
+	PlaceKnown PlaceMode = iota
+	// PlaceNotNow answers an error with engine.CodeNotNow.
+	PlaceNotNow
+	// PlaceFails answers an engine error whose message holds the stub's
+	// password, as a careless driver's might: no answer may repeat it.
+	PlaceFails
+)
+
+// SetPlace decides what Console.Place answers from now on.
+func (s *State) SetPlace(m PlaceMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.placeMode = m
+}
+
+// PlaceCalls counts the calls of Console.Place.
+func (s *State) PlaceCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.placeCalls
 }
 
 // Opens counts the calls of Open, the failed ones included.
@@ -561,7 +624,8 @@ func (s *Session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 		s.mu.Unlock()
 		return nil, &engine.Error{Code: engine.CodeConnectionLost, Position: -1}
 	}
-	c := &Console{session: s, id: fmt.Sprint(len(s.consoles) + 1)}
+	c := &Console{session: s, id: fmt.Sprint(len(s.consoles) + 1),
+		place: engine.Place{Path: slices.Clone(scope), User: s.user}}
 	s.mu.Unlock()
 
 	d := s.driver
@@ -643,7 +707,9 @@ func (s *Session) Close() error {
 // fails with an error that is not an *engine.Error; "wide R B" returns R rows
 // of one column, each cell B bytes long; "many R C M B" returns R results, each
 // with C columns and no rows and M messages of B bytes, made one at a time as
-// they are read.
+// they are read. "move path A B", "move search A B" and "move user U" move the
+// console's place (see Place): its path, its search list or its user; they
+// change the session.
 type Console struct {
 	session *Session
 	id      string
@@ -655,6 +721,50 @@ type Console struct {
 	sleeping  context.CancelFunc
 	sleepText string
 	since     time.Time
+	// place is where a statement would run now: at first the path the
+	// console was opened in and the session's user, with no search list.
+	place engine.Place
+}
+
+// Move moves the console's place without a statement of its own, as what
+// another session does on the server may (a schema dropped, a role taken
+// away).
+func (c *Console) Move(p engine.Place) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.place = p
+}
+
+// Place answers as SetPlace decides: the console's place, CodeNotNow, or an
+// engine error.
+func (c *Console) Place(ctx context.Context) (engine.Place, error) {
+	c.noteAfterClose()
+	d := c.session.driver
+	d.mu.Lock()
+	d.placeCalls++
+	mode, gate := d.placeMode, d.placeGate
+	if gate != nil {
+		d.heldPlaces++
+	}
+	d.mu.Unlock()
+	if gate != nil {
+		<-gate
+		d.mu.Lock()
+		d.heldPlaces--
+		d.mu.Unlock()
+	}
+	switch mode {
+	case PlaceNotNow:
+		return engine.Place{}, &engine.Error{Code: engine.CodeNotNow, Message: "not now", Position: -1}
+	case PlaceFails:
+		return engine.Place{}, &engine.Error{Code: engine.CodeEngine, Message: "could not ask with password " + Password, Position: -1}
+	}
+	if err := ctx.Err(); err != nil {
+		return engine.Place{}, stopped()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return engine.Place{Path: slices.Clone(c.place.Path), Search: slices.Clone(c.place.Search), User: c.place.User}, nil
 }
 
 // IsClosed reports whether the console was closed.
@@ -693,7 +803,7 @@ func effect(text string) engine.Effect {
 		return engine.EffectStructure
 	case "begin", "commit", "rollback":
 		return engine.EffectTransaction
-	case "set":
+	case "set", "move":
 		return engine.EffectSession
 	}
 	return engine.EffectUnknown
@@ -786,6 +896,18 @@ func (c *Console) Run(ctx context.Context, st engine.Statement, limits engine.Li
 		}
 		cols := []engine.Column{{Name: "w", Type: "text", Class: engine.ClassText}}
 		return &outcome{results: []engine.Result{{Rows: newRows(cols, rows, limits.MaxRows), Affected: -1}}}, nil
+	case "move":
+		words := strings.Fields(st.Text)
+		c.mu.Lock()
+		switch strings.ToLower(argument(st.Text, 1)) {
+		case "path":
+			c.place.Path = engine.Path(words[2:])
+		case "search":
+			c.place.Search = words[2:]
+		case "user":
+			c.place.User = strings.Join(words[2:], " ")
+		}
+		c.mu.Unlock()
 	case "begin":
 		c.mu.Lock()
 		c.inTx = true
@@ -920,10 +1042,4 @@ func (c *Clock) Add(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
-}
-
-// Place answers that the place cannot be told now: the stub's place is not
-// scripted yet.
-func (c *Console) Place(ctx context.Context) (engine.Place, error) {
-	return engine.Place{}, &engine.Error{Code: engine.CodeNotNow, Message: "the stub tells no place", Position: -1}
 }
