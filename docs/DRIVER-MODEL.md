@@ -525,13 +525,27 @@ review of that round is owed.
   such a flood with full request heads the program's memory was measured at about 300 MB.
 - The seventh independent review of the core (4 December 2026) found no way to run a
   statement without its confirmation, with another one's, or at another place than the
-  answer named. It found two limits that are **not closed yet**: nothing bounds the number
-  of saved connections or the length of a connection's values, so a signed-in client can
-  grow the store and the list answer without end (40 MB was made in five seconds); and
-  answers are bounded one by one but not together, so a hundred signed-in clients reading
-  wide pages slowly held 3.4 GB, each for as long as it kept taking a piece in every ten
-  seconds. A changing request without an `Origin` header is still accepted when it carries
-  no `Sec-Fetch-Site` either. The seventh fix round is under way.
+  answer named. It found two missing limits: nothing bounded the number of saved
+  connections or the length of a connection's values, so a signed-in client could grow the
+  store and the list answer without end (40 MB was made in five seconds); and answers were
+  bounded one by one but not together, so a hundred signed-in clients reading wide pages
+  slowly held 3.4 GB. A changing request without an `Origin` header was accepted when it
+  carried no `Sec-Fetch-Site` either. The seventh fix round closed them, as the next three
+  points say; a review of that round is owed.
+- The store of saved connections is bounded: at most 200 saved connections, 1024 bytes for
+  a name or a value, 4096 bytes for a password, 64 KiB for one record and 16 MiB for the
+  file. A value that is too long is refused with the name of its field, a full store is
+  said as such, and a store file over the bound is not read.
+- At most eight answers whose size the data decide are prepared at a time, for the whole
+  program: the saved connections, a list, a description, a page of rows, the activity list
+  and a console's run. A ninth is told to try again in a second. Stop is never refused. An
+  answer must be written within two minutes in all, beside the ten seconds for each piece.
+  So answers hold at most 8 × 16 MiB = 128 MiB while they are written, and at most
+  8 × 72 MiB = 576 MiB at the instant they are encoded (counted from the code, not
+  measured). Known and left: a console's run counts for as long as it runs, so eight long
+  runs at once make lists and pages of rows answer "try again" until one of them ends.
+- Every changing request must carry an `Origin` header, and it must be the program's own
+  address; a request without one is refused. A browser sends it with every such request.
 - Cookies are shared by every port of a host name. A page on another port, while it is open
   in the person's browser, can overwrite the sign-in cookie or crowd it out of the browser's
   store, which signs the person out, as often as that page likes, and lets nobody in; it
