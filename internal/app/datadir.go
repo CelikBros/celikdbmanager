@@ -36,16 +36,22 @@ import (
 //   - The directory is then closed to other accounts, its contents checked
 //     again (nothing may have come in meanwhile), and each of the program's
 //     own files is checked (a plain file of the running account with no other
-//     name) and brought under the directory's protection.
+//     name) and brought under the directory's protection (see secureDataDir).
+//   - On Unix, every directory above it must be closed to other accounts as
+//     well, and the checks and changes are made through one handle of the
+//     directory rather than by name (see datadir_unix.go).
+
+// setupCodeFile holds the one-time setup code until setup has succeeded.
+const setupCodeFile = "setup-code.txt"
 
 // lockFile is the file in the data directory that a running program holds.
 const lockFile = ".lock"
 
 // ownFile reports whether a name in the data directory is one of the program's
-// own files: the store, the lock file, or a temporary file the store writes
-// before it replaces itself (see standalone's Store.write).
+// own files: the store, the lock file, the setup code, or a temporary file the
+// store writes before it replaces itself (see standalone's Store.write).
 func ownFile(name string) bool {
-	return name == standalone.StoreFile || name == lockFile || leftover(name)
+	return name == standalone.StoreFile || name == lockFile || name == setupCodeFile || leftover(name)
 }
 
 // leftover reports whether a name is one of the store's temporary files, which
@@ -111,48 +117,39 @@ func openDataDir(given string) (dir string, err error) {
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return "", fmt.Errorf("the data directory %s is not a directory", dir)
 	}
-	if err := checkOwner(dir); err != nil {
-		return "", fmt.Errorf("the data directory %s is refused: %w; give a directory of your own, or one that does not exist yet", dir, err)
-	}
-	if err := checkContents(dir); err != nil {
+	if err := secureDataDir(dir); err != nil {
 		return "", err
-	}
-	if err := protectDataDir(dir); err != nil {
-		return "", fmt.Errorf("the data directory %s cannot be closed to other users: %w", dir, err)
-	}
-	// What came in before the directory was closed is looked at as well.
-	if err := checkContents(dir); err != nil {
-		return "", err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", err
-	}
-	for _, e := range entries {
-		path := filepath.Join(dir, e.Name())
-		if err := protectOwnFile(path); err != nil {
-			return "", fmt.Errorf("the file %s cannot be closed to other users: %w", path, err)
-		}
 	}
 	return dir, nil
 }
 
-// checkContents refuses a directory that holds anything but the program's own
-// files, and an own file that is not a plain file of the running account.
-func checkContents(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("the data directory %s cannot be read: %w", dir, err)
-	}
-	for _, e := range entries {
-		if !ownFile(e.Name()) {
+func errUnreadable(dir string, err error) error {
+	return fmt.Errorf("the data directory %s cannot be read: %w", dir, err)
+}
+
+func errOwner(dir string, err error) error {
+	return fmt.Errorf("the data directory %s is refused: %w; give a directory of your own, or one that does not exist yet", dir, err)
+}
+
+func errProtect(dir string, err error) error {
+	return fmt.Errorf("the data directory %s cannot be closed to other users: %w", dir, err)
+}
+
+func errProtectFile(path string, err error) error {
+	return fmt.Errorf("the file %s cannot be closed to other users: %w", path, err)
+}
+
+// checkEntries refuses a directory that holds anything but the program's own
+// files, and an own file that check refuses.
+func checkEntries(dir string, names []string, check func(name string) error) error {
+	for _, name := range names {
+		if !ownFile(name) {
 			return fmt.Errorf("the data directory %s holds files or directories that are not %s's own, so it is refused; "+
-				"the data directory must be empty, not exist yet, or hold only what this program keeps there (%s, %s and the store's temporary files)",
-				dir, product.Name, standalone.StoreFile, lockFile)
+				"the data directory must be empty, not exist yet, or hold only what this program keeps there (%s, %s, %s and the store's temporary files)",
+				dir, product.Name, standalone.StoreFile, lockFile, setupCodeFile)
 		}
-		path := filepath.Join(dir, e.Name())
-		if err := checkOwnFile(path); err != nil {
-			return fmt.Errorf("the file %s in the data directory is refused: %w", path, err)
+		if err := check(name); err != nil {
+			return fmt.Errorf("the file %s in the data directory is refused: %w", filepath.Join(dir, name), err)
 		}
 	}
 	return nil

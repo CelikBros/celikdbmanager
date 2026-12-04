@@ -49,16 +49,17 @@ var (
 	// ErrPasswordTooLong: the password is longer than MaxPasswordBytes.
 	ErrPasswordTooLong = errors.New("the password is longer than 1024 bytes")
 	// ErrWrongSetupCode: the setup request did not carry the setup code
-	// the program printed at start.
+	// the program made at start.
 	ErrWrongSetupCode = errors.New("the setup code is missing or wrong")
 )
 
 // The one-time setup code. Before setup anybody who reaches the port could set
 // the administrator password: every local account and program can. So the
-// program makes a code at start, prints it where it was started, and setup
+// program makes a code at start, gives it only to whoever can read its data
+// directory (see the app package: a file there, and the terminal), and setup
 // needs it. The code is 4 groups of 5 characters from an alphabet of 32 that
-// leaves out the look-alikes 0, 1, I and O: 100 random bits. It lives only in
-// the process's memory and is gone once setup has succeeded.
+// leaves out the look-alikes 0, 1, I and O: 100 random bits. Auth keeps it in
+// the process's memory, and drops it once setup has succeeded.
 const (
 	setupAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 	setupGroups   = 4
@@ -122,6 +123,9 @@ type Auth struct {
 	// setupCode is the code setup needs, without its dashes; nil once the
 	// store is set up. Guarded by attempt.
 	setupCode []byte
+	// setUpDone is called once setup has succeeded (see WhenSetUp). Guarded
+	// by attempt.
+	setUpDone func()
 
 	mu       sync.Mutex
 	current  *Session
@@ -177,6 +181,15 @@ func (a *Auth) NewSetupCode() string {
 	clear(raw)
 	a.setupCode = code
 	return formatSetupCode(code)
+}
+
+// WhenSetUp names a function that SetUp calls once the administrator password
+// has been set, before it returns. The program removes the file that holds the
+// setup code with it.
+func (a *Auth) WhenSetUp(f func()) {
+	a.attempt.Lock()
+	defer a.attempt.Unlock()
+	a.setUpDone = f
 }
 
 // SetupCode returns the setup code in effect, written in groups, or "" when
@@ -246,6 +259,9 @@ func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
 	}
 	clear(a.setupCode)
 	a.setupCode = nil
+	if a.setUpDone != nil {
+		a.setUpDone()
+	}
 	creds, s := a.begin(key)
 	return creds, s, nil
 }

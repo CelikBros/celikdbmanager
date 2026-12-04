@@ -123,7 +123,7 @@ type passwordBody struct {
 	Password string `json:"password"`
 }
 
-// setupBody is what setup takes: the one-time setup code the program printed
+// setupBody is what setup takes: the one-time setup code the program made
 // at start, and the administrator password.
 type setupBody struct {
 	SetupCode string `json:"setup_code"`

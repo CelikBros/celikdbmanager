@@ -127,7 +127,7 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 // stopNow stops a program started with New but not served yet.
 func stopNow(t *testing.T, a *App) {
 	t.Helper()
-	_ = a.listener.Close()
+	closeAll(a.listeners)
 	_ = a.lock.Close()
 }
 

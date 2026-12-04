@@ -411,12 +411,25 @@ func (w *Workspace) NewConsole(ctx context.Context, connID string, scope engine.
 	c.pending++
 	w.pending++
 	w.mu.Unlock()
+	// The place is given back in the same locked step that keeps the new
+	// console, so that the bound holds between the two; if the driver panics,
+	// the deferred call gives it back instead, so that a place is never lost.
+	released := false
+	defer func() {
+		if !released {
+			w.mu.Lock()
+			c.pending--
+			w.pending--
+			w.mu.Unlock()
+		}
+	}()
 
 	ec, err := s.Console(ctx, scope)
 
 	w.mu.Lock()
 	c.pending--
 	w.pending--
+	released = true
 	if err != nil {
 		w.mu.Unlock()
 		return "", err

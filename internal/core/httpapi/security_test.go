@@ -132,13 +132,14 @@ func TestTheSessionCookie(t *testing.T) {
 	req := e.request("GET", "/api/v1/connections", nil)
 	req.Header.Add(PageKeyHeader, key)
 	e.want(e.send(req), http.StatusUnauthorized, codeSignInRequired, nil)
-	// A second cookie of the same name, set by someone else, is refused.
+	// A second cookie of the same name, set by someone else, is passed over
+	// (see TestACookieFromAnotherPortDoesNotKeepThePersonOut).
 	req = e.request("GET", "/api/v1/connections", nil)
 	req.AddCookie(&http.Cookie{Name: "cdm_session", Value: "planted"})
-	e.want(e.send(req), http.StatusForbidden, codeForbidden, nil)
+	e.want(e.send(req), http.StatusOK, "", nil)
 	req = e.request("GET", "/api/v1/connections", nil)
 	req.Header.Set("Cookie", "cdm_session=planted; "+req.Header.Get("Cookie"))
-	e.want(e.send(req), http.StatusForbidden, codeForbidden, nil)
+	e.want(e.send(req), http.StatusOK, "", nil)
 
 	rec = e.do("POST", "/api/v1/sign-out", nil)
 	if c := rec.Result().Cookies(); len(c) != 1 || c[0].MaxAge >= 0 || c[0].Value != "" {

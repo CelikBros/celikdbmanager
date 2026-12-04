@@ -12,9 +12,10 @@ import (
 // lockDataDir holds the data directory for this process with an exclusive
 // lock on the lock file inside it (flock(2), LOCK_EX | LOCK_NB). A second
 // program that tries is refused; the system lets the lock go when the process
-// ends, however it ends.
+// ends, however it ends. A symbolic link in the lock file's place is refused,
+// not followed.
 func lockDataDir(dir string) (closer, error) {
-	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, lockFile), os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}

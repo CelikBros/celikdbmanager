@@ -424,3 +424,19 @@ func TestADirectoryThatCannotBeMadePrivateIsRefused(t *testing.T) {
 		t.Fatalf("a directory that cannot be made private: %v", err)
 	}
 }
+
+// checkOwnFileClosed checks one of the program's own files: its access list
+// lets in only this account and SYSTEM, taken over from the directory.
+func checkOwnFileClosed(t *testing.T, path string) {
+	t.Helper()
+	owners, err := dataDirOwners()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOwnFile(path); err != nil {
+		t.Errorf("%s: %v", path, err)
+	}
+	if err := checkPrivate(path, owners, false); err != nil {
+		t.Errorf("%s: %v", path, err)
+	}
+}

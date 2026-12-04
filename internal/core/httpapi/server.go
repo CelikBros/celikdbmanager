@@ -64,6 +64,12 @@ type Options struct {
 	// Port is the port the program listens on. Only requests that name it
 	// in their Host header are answered (see allowedHost).
 	Port string
+	// Hosts are the host names the Host header may name (see allowedHost):
+	// the loopback addresses the program holds, written without brackets
+	// ("127.0.0.1", "::1"), and "localhost" only when it holds both. The
+	// first is the address a refusal tells the person to open. When empty,
+	// the program is taken to hold both: 127.0.0.1, ::1 and localhost.
+	Hosts []string
 	// Log receives one line per request: method, path, status, duration.
 	Log io.Writer
 	// Now is the clock for idle limits; time.Now when nil.
@@ -82,6 +88,7 @@ type Server struct {
 	reg         *engine.Registry
 	auth        *standalone.Auth
 	port        string
+	hosts       []string
 	now         func() time.Time
 	consoleIdle time.Duration
 	bodyTimeout time.Duration
@@ -108,6 +115,7 @@ func New(o Options) *Server {
 		reg:         o.Registry,
 		auth:        o.Auth,
 		port:        o.Port,
+		hosts:       append([]string(nil), o.Hosts...),
 		now:         o.Now,
 		consoleIdle: o.ConsoleIdle,
 		bodyTimeout: o.BodyTimeout,
@@ -117,6 +125,9 @@ func New(o Options) *Server {
 		routeOf:     make(map[string]route),
 		attempts:    make(chan struct{}, maxAttempts),
 		anonymous:   make(chan struct{}, maxAnonymous),
+	}
+	if len(s.hosts) == 0 {
+		s.hosts = []string{"127.0.0.1", "::1", "localhost"}
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -228,26 +239,51 @@ func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Works
 	return sess, ws, nil
 }
 
-// errTwoCookies refuses a request that carries the sign-in cookie twice:
-// another program on the same host name may have set one of them, and the
-// server does not guess which is the tool's own.
-var errTwoCookies = errors.New("more than one sign-in cookie")
+// maxSessionCookies is the most sign-in cookies a request may carry. A browser
+// sends every cookie of the name that applies to the request: the program's
+// own, and any that a page on another port of the same host name set (cookies
+// do not keep ports apart, RFC 6265bis, section 8.5), with another path or
+// before the program's own was set. One more than this is refused.
+const maxSessionCookies = 8
+
+// errTooManyCookies refuses a request that carries more than maxSessionCookies
+// sign-in cookies.
+var errTooManyCookies = errors.New("too many sign-in cookies")
 
 // session returns the signed-in session the request's cookie and page key
 // belong to, or nil. It does not count as activity.
+//
+// Every sign-in cookie the request carries is looked at, at most
+// maxSessionCookies of them, never one chosen by its position: the request is
+// signed in when one of them names the live sign-in and the page key header
+// names the same sign-in (both compared in constant time, see
+// standalone.Auth.Lookup). A cookie that names no sign-in is passed over, not
+// refused, so that a cookie another program on the same host name set cannot
+// keep the person out.
+//
+// What remains: a page on another port of the same host name can still
+// overwrite the program's cookie itself (same name, path and host), which
+// signs the person out and no more, and it receives the cookie's value, which
+// is of no use without the page key, kept by the browser for this program's
+// own origin only.
 func (s *Server) session(r *http.Request) (*standalone.Session, error) {
 	cookies := r.CookiesNamed(standalone.SessionCookie)
 	if len(cookies) == 0 {
 		return nil, nil
 	}
-	if len(cookies) > 1 {
-		return nil, errTwoCookies
+	if len(cookies) > maxSessionCookies {
+		return nil, errTooManyCookies
 	}
 	keys := r.Header.Values(PageKeyHeader)
 	if len(keys) != 1 {
 		return nil, nil
 	}
-	return s.auth.Lookup(cookies[0].Value, keys[0]), nil
+	for _, c := range cookies {
+		if sess := s.auth.Lookup(c.Value, keys[0]); sess != nil {
+			return sess, nil
+		}
+	}
+	return nil, nil
 }
 
 // Sweep ends a sign-in that has been idle past its limit and closes consoles
@@ -378,7 +414,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.allowedHost(r) {
-		refuse(errWrongHost)
+		refuse(s.wrongHost())
 		return
 	}
 	if changes(r.Method) {
@@ -451,11 +487,13 @@ func changes(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead
 }
 
-// allowedHost checks the Host header: the name must be a loopback name or
-// address and the port the one this program listens on. A page on another
-// site that makes its own name resolve to 127.0.0.1 (DNS rebinding) sends its
-// own name here and is refused; the browser's same-origin rule alone would let
-// it read the answers.
+// allowedHost checks the Host header: the name must be one of the program's
+// own (Options.Hosts) and the port the one this program listens on. A page on
+// another site that makes its own name resolve to 127.0.0.1 (DNS rebinding)
+// sends its own name here and is refused; the browser's same-origin rule alone
+// would let it read the answers. "localhost" is accepted only when the program
+// holds both loopback addresses: with one held, a browser sent to "localhost"
+// may reach whoever listens on the other.
 func (s *Server) allowedHost(r *http.Request) bool {
 	host, port, err := net.SplitHostPort(r.Host)
 	if err != nil {
@@ -471,7 +509,35 @@ func (s *Server) allowedHost(r *http.Request) bool {
 	if port != s.port {
 		return false
 	}
-	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+	for _, h := range s.hosts {
+		if h == "localhost" && strings.EqualFold(host, h) || host == h {
+			return true
+		}
+	}
+	return false
+}
+
+// wrongHost is the refusal of a request to another host name or port. It names
+// the literal address to open.
+func (s *Server) wrongHost() error {
+	names := make([]string, len(s.hosts))
+	for i, h := range s.hosts {
+		names[i] = h
+		if strings.Contains(h, ":") {
+			names[i] = "[" + h + "]"
+		}
+	}
+	var to string
+	switch len(names) {
+	case 1:
+		to = names[0]
+	case 2:
+		to = names[0] + " or " + names[1]
+	default:
+		to = strings.Join(names[:len(names)-1], ", ") + " or " + names[len(names)-1]
+	}
+	return &hostError{"this program answers only to " + to + " on port " + s.port +
+		"; open http://" + net.JoinHostPort(s.hosts[0], s.port) + "/"}
 }
 
 // checkChange applies the rules for a request that may change something, and

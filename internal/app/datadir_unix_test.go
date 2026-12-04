@@ -126,8 +126,17 @@ func TestADirectoryOfAnotherUserIsRefused(t *testing.T) {
 		if err := os.Lchown(target, 4242, 4242); err != nil {
 			t.Fatal(err)
 		}
+		// A mode the program would change, so that a change shows.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		before := describeAccess(t, dir)
 		if _, err := startOn(t, dir); err == nil || !strings.Contains(err.Error(), "another user") {
 			t.Fatalf("the %s of another user: %v", own, err)
+		}
+		// Refused before anything in it was changed.
+		if after := describeAccess(t, dir); after != before {
+			t.Fatalf("the %s of another user was changed:\n%s\n%s", own, before, after)
 		}
 	}
 }
@@ -145,5 +154,41 @@ func TestCheckPrivateSeesAnybodyElse(t *testing.T) {
 		if err := checkPrivate(file, 0o600); err == nil {
 			t.Errorf("mode %v was taken as 0600", mode)
 		}
+	}
+}
+
+// checkOwnFileClosed checks one of the program's own files: mode 0600.
+func checkOwnFileClosed(t *testing.T, path string) {
+	t.Helper()
+	if err := checkPrivate(path, 0o600); err != nil {
+		t.Errorf("%s: %v", path, err)
+	}
+}
+
+// The data directory is opened as itself: a symbolic link in its place is
+// refused, never followed, even when what it leads to would pass every check.
+func TestTheDataDirectoryIsNeverOpenedThroughALink(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	makeDirLink(t, link, target)
+	if d, err := openDir(link); err == nil {
+		d.close()
+		t.Fatal("a symbolic link was opened as the data directory")
+	}
+	if err := secureDataDir(link); err == nil {
+		t.Fatal("a symbolic link was taken as the data directory")
+	}
+	if err := writeOwnFile(link, setupCodeFile, []byte("x")); err == nil {
+		t.Fatal("a file was written through a symbolic link")
+	}
+	if info, _ := os.Stat(target); info.Mode().Perm() != 0o755 {
+		t.Fatalf("the directory a link leads to was changed: %v", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(target, setupCodeFile)); err == nil {
+		t.Fatal("a file was made in the directory a link leads to")
 	}
 }

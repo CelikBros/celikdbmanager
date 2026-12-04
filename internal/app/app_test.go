@@ -282,26 +282,33 @@ func (l *fakeListener) Close() error {
 }
 
 func TestAListenerOffLoopbackIsRefused(t *testing.T) {
-	var made *fakeListener
-	listen = func(network, addr string) (net.Listener, error) {
-		inner, err := net.Listen(network, "127.0.0.1:0")
+	var made []*fakeListener
+	real := listenTCP
+	listenTCP = func(ip string, port int) (net.Listener, error) {
+		inner, err := real(ip, port)
 		if err != nil {
 			return nil, err
 		}
-		made = &fakeListener{Listener: inner, addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8480}}
-		return made, nil
+		f := &fakeListener{Listener: inner, addr: inner.Addr()}
+		if ip == loopbackV6 {
+			f.addr = &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8480}
+		}
+		made = append(made, f)
+		return f, nil
 	}
-	t.Cleanup(func() { listen = net.Listen })
+	t.Cleanup(func() { listenTCP = real })
 	dir := filepath.Join(t.TempDir(), "data")
 	_, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
-	if err == nil || !strings.Contains(err.Error(), "192.0.2.10") {
+	if hasIPv6Loopback() && (err == nil || !strings.Contains(err.Error(), "192.0.2.10")) {
 		t.Fatalf("a listener off loopback: %v", err)
 	}
-	if made == nil || !made.closed {
-		t.Fatal("the listener was not closed")
+	for _, l := range made {
+		if !l.closed {
+			t.Fatal("a listener was not closed")
+		}
 	}
 	// The refusal let the data directory go.
-	listen = net.Listen
+	listenTCP = real
 	a, err := New(Config{Listen: "localhost:0", Data: dir, Log: io.Discard})
 	if err != nil {
 		t.Fatal(err)

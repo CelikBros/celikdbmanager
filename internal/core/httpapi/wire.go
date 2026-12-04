@@ -24,7 +24,7 @@ import (
 // engine.Code through instead, with status 422.
 const (
 	codeSetupRequired = "setup_required"
-	// codeWrongSetupCode: setup without the code printed at start (403).
+	// codeWrongSetupCode: setup without the code made at start (403).
 	codeWrongSetupCode       = "wrong_setup_code"
 	codeAlreadySetUp         = "already_set_up"
 	codeSignInRequired       = "sign_in_required"
@@ -83,7 +83,6 @@ const (
 
 // Errors of the server itself, answered by fail.
 var (
-	errWrongHost = errors.New("the request names another host")
 	// errAttemptsUnderWay: maxAttempts setup and sign-in requests are under
 	// way already.
 	errAttemptsUnderWay = errors.New("too many sign-in attempts are under way")
@@ -91,6 +90,12 @@ var (
 	// way already.
 	errTooManyRequests = errors.New("too many requests without a sign-in are under way")
 )
+
+// hostError refuses a request that names another host or port; its message
+// names the address to open.
+type hostError struct{ message string }
+
+func (e *hostError) Error() string { return e.message }
 
 // forbiddenError refuses a request that may change something and does not come
 // from the screens.
@@ -183,10 +188,11 @@ func fail(w http.ResponseWriter, err error) {
 		secret   *secretRequired
 		forbid   *forbiddenError
 		tooLarge *tooLargeError
+		host     *hostError
 	)
 	switch {
-	case errors.Is(err, errWrongHost):
-		writeError(w, http.StatusMisdirectedRequest, coreError(codeWrongHost, "this program answers only to localhost, 127.0.0.1 or [::1] on its own port"))
+	case errors.As(err, &host):
+		writeError(w, http.StatusMisdirectedRequest, coreError(codeWrongHost, host.message))
 	case errors.As(err, &forbid):
 		writeError(w, http.StatusForbidden, coreError(codeForbidden, forbid.message))
 	case errors.Is(err, errAttemptsUnderWay):
@@ -262,8 +268,9 @@ func fail(w http.ResponseWriter, err error) {
 			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))
 	case errors.Is(err, work.ErrNotOpen):
 		writeError(w, http.StatusConflict, coreError(codeNotOpen, "the connection is not open; open it first"))
-	case errors.Is(err, errTwoCookies):
-		writeError(w, http.StatusForbidden, coreError(codeForbidden, "the browser sent the sign-in cookie twice; clear this site's cookies and sign in again"))
+	case errors.Is(err, errTooManyCookies):
+		writeError(w, http.StatusForbidden, coreError(codeForbidden,
+			"the browser sent the sign-in cookie more than 8 times; clear this site's cookies and sign in again"))
 	case errors.Is(err, work.ErrEnded), errors.Is(err, standalone.ErrKeyDropped):
 		writeError(w, http.StatusUnauthorized, coreError(codeSignInRequired, "sign in to continue"))
 	case errors.Is(err, standalone.ErrNotSetUp):
@@ -274,7 +281,8 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, coreError(codeWrongPassword, "the password is wrong"))
 	case errors.Is(err, standalone.ErrWrongSetupCode):
 		writeError(w, http.StatusForbidden, coreError(codeWrongSetupCode,
-			"the setup code is missing or wrong; it is printed where the program was started"))
+			"the setup code is missing or wrong; it is in the file setup-code.txt in the program's data directory, "+
+				"and a new one is made each time the program starts until the password is set"))
 	case errors.Is(err, standalone.ErrPasswordTooShort):
 		writeError(w, http.StatusUnprocessableEntity, coreError(codePasswordTooShort, "the password must be at least 12 characters long"))
 	default:
