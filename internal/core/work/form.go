@@ -35,7 +35,8 @@ var number = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
 //   - every key of values must be a field of the form that is not a secret,
 //     every key of secrets a field that is;
 //   - a required field that the form shows, by its own ShownWhen, must not be
-//     empty;
+//     empty: a value must hold more than blanks, a secret must be sent and
+//     not be "" (or, with keep, be kept as stored);
 //   - a choice must be one of its choices, a number a number, a toggle "true"
 //     or "false".
 //
@@ -47,10 +48,16 @@ var number = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
 // that is not one is never repeated, whatever its shape: it may be a password
 // pasted into the wrong place.
 //
-// secrets holds the keys of the secrets the request carries; their values are
-// not looked at here. With keep, a required secret counts as given (an edit
-// that leaves a stored password in place).
-func CheckConnection(reg *engine.Registry, driverID string, values map[string]string, secrets []string, keep func(key string) bool) (engine.Driver, error) {
+// secrets holds the keys of the secrets the request carries, each with whether
+// it holds a value: false for one sent as "". The values themselves are never
+// handed here. Only "" is no value: a secret of blanks is a secret (a password
+// may be blanks), which is the drivers' own rule, whose Open refuses only an
+// empty password (engine.CodeNoPasswordCheck, before any connection is made).
+// A required secret sent as "" is refused as one left out is: for an edit, ""
+// clears a stored secret, and a required one may not be cleared. With keep, a
+// required secret not sent counts as given (an edit that leaves a stored
+// password in place).
+func CheckConnection(reg *engine.Registry, driverID string, values map[string]string, secrets map[string]bool, keep func(key string) bool) (engine.Driver, error) {
 	d, ok := reg.Driver(driverID)
 	if !ok {
 		return nil, fieldError("driver", `the field "driver" names no driver this program has`)
@@ -70,8 +77,7 @@ func CheckConnection(reg *engine.Registry, driverID string, values map[string]st
 		}
 	}
 	given := make(map[string]bool)
-	sort.Strings(secrets)
-	for _, key := range secrets {
+	for _, key := range sortedKeys(secrets) {
 		f, ok := fields[key]
 		if !ok {
 			return nil, fieldError("secrets", `a field in "secrets" is not part of this driver's form`)
@@ -79,7 +85,7 @@ func CheckConnection(reg *engine.Registry, driverID string, values map[string]st
 		if f.Kind != engine.FieldSecret {
 			return nil, fieldError(key, "the field %q is not a secret and belongs in values, not in secrets", key)
 		}
-		given[key] = true
+		given[key] = secrets[key]
 	}
 
 	// What a field holds: the value given, or else the value an untouched
@@ -107,7 +113,11 @@ func CheckConnection(reg *engine.Registry, driverID string, values map[string]st
 		raw := current(f.Key)
 		v := strings.TrimSpace(raw)
 		if f.Kind == engine.FieldSecret {
-			if f.Required && shown(f) && !given[f.Key] && (keep == nil || !keep(f.Key)) {
+			// Sent as "" it is not given, and not kept either, whatever keep
+			// says: "" clears a stored secret.
+			_, sent := secrets[f.Key]
+			kept := !sent && keep != nil && keep(f.Key)
+			if f.Required && shown(f) && !given[f.Key] && !kept {
 				return nil, fieldError(f.Key, "the field %q is required", f.Key)
 			}
 			continue

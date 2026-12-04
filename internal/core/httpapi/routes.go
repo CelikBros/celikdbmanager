@@ -261,12 +261,14 @@ func checkName(name string) error {
 	return nil
 }
 
-func secretKeysOf(secrets map[string]string) []string {
-	keys := make([]string, 0, len(secrets))
-	for k := range secrets {
-		keys = append(keys, k)
+// secretsSent says, for the form check, which secrets a request carries and
+// whether each holds a value ("" holds none); the values stay here.
+func secretsSent(secrets map[string]string) map[string]bool {
+	sent := make(map[string]bool, len(secrets))
+	for k, v := range secrets {
+		sent[k] = v != ""
 	}
-	return keys
+	return sent
 }
 
 func (s *Server) createConnection(c *call) {
@@ -279,7 +281,7 @@ func (s *Server) createConnection(c *call) {
 		fail(c.w, err)
 		return
 	}
-	if _, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretKeysOf(body.Secrets), nil); err != nil {
+	if _, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), nil); err != nil {
 		fail(c.w, err)
 		return
 	}
@@ -305,8 +307,11 @@ func (e *secretRequired) Error() string { return "a stored secret must be sent a
 // secret. When the driver or any value changes, no stored secret is kept: the
 // request must carry each one again, or "" to clear it, and is otherwise
 // refused with secret_required, changing nothing. Present with "" a secret is
-// cleared. The connection's open engine session, if any, is closed: it was
-// opened with the old settings.
+// cleared, unless the form requires it: a required secret that the form shows
+// may be neither cleared nor missing (invalid_request, `the field "password"
+// is required`), so a connection stored without one (by an older version)
+// cannot be edited, not even renamed, until it is typed. The connection's open
+// engine session, if any, is closed: it was opened with the old settings.
 //
 // The request names the version of the connection the edit was made from; when
 // the stored connection has another version, it was changed since (in another
@@ -346,7 +351,7 @@ func (s *Server) updateConnection(c *call) {
 		_, given := body.Secrets[key]
 		return stored[key] && !given
 	}
-	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretKeysOf(body.Secrets), keep)
+	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), keep)
 	if err != nil {
 		fail(c.w, err)
 		return
@@ -400,7 +405,7 @@ func (s *Server) testConnection(c *call) {
 		fail(c.w, err)
 		return
 	}
-	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretKeysOf(body.Secrets), nil)
+	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), nil)
 	if err != nil {
 		fail(c.w, err)
 		return

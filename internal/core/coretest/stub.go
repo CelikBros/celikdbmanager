@@ -41,10 +41,13 @@ func undescribed() error {
 // password: Open answers engine.CodeNoPasswordCheck for it (a sign-in, a test
 // of a connection), as a driver must. A console opened in the place
 // ["nocheck"] answers the same, as a console's own connection that the server
-// let in so would. NoCheckMessage is the message both carry.
+// let in so would. NoCheckMessage is the message both carry. A sign-in
+// without a password (none stored, or "") is refused with the same code
+// before any connection is made, as the drivers do, with NoPasswordMessage.
 const (
-	NoCheckUser    = "nocheck"
-	NoCheckMessage = "the server let the sign-in through without checking the password"
+	NoCheckUser       = "nocheck"
+	NoCheckMessage    = "the server let the sign-in through without checking the password"
+	NoPasswordMessage = "no password was given; this tool signs in only with a password"
 )
 
 func noPasswordCheck() error {
@@ -412,7 +415,9 @@ func (Driver) ConnectionForm() []engine.Field {
 		{Key: "socket", Kind: engine.FieldPath, Label: "stub.socket", Help: "stub.socket.help", Required: true,
 			ShownWhen: &engine.When{Key: "via", Values: []string{"socket"}}},
 		{Key: "user", Kind: engine.FieldText, Label: "stub.user", Required: true},
-		{Key: "password", Kind: engine.FieldSecret, Label: "stub.password"},
+		// Required, as every driver's secret field must be (the
+		// conformance suite holds it): Open refuses a sign-in without it.
+		{Key: "password", Kind: engine.FieldSecret, Label: "stub.password", Required: true},
 		{Key: "compress", Kind: engine.FieldToggle, Label: "stub.compress"},
 	}
 }
@@ -455,6 +460,11 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	}
 	if target.Values["user"] == NoCheckUser {
 		return nil, noPasswordCheck()
+	}
+	if secrets["password"].Reveal() == "" {
+		// As the drivers do: a sign-in without a password is refused
+		// before any connection is made, with the same code.
+		return nil, &engine.Error{Code: engine.CodeNoPasswordCheck, Position: -1, Message: NoPasswordMessage}
 	}
 	if secrets["password"].Reveal() != Password {
 		return nil, &engine.Error{Code: engine.CodeSignIn, Message: "password authentication failed for user " + target.Values["user"], State: "28P01", Position: -1}

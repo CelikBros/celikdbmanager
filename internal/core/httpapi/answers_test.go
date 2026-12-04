@@ -185,7 +185,8 @@ func TestANewConnectionInAFullStoreIsAConflict(t *testing.T) {
 	e := newEnvAt(t, dir, nil)
 	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
 	rec := e.do("POST", "/api/v1/connections", map[string]any{"name": "one more", "driver": coretest.ID,
-		"values": map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"}})
+		"values":  map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"},
+		"secrets": map[string]string{"password": coretest.Password}})
 	var out struct{ Error apiError }
 	e.want(rec, http.StatusConflict, codeStoreFull, &out)
 	if !strings.Contains(out.Error.Message, "200") {

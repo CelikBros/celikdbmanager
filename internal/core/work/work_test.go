@@ -29,20 +29,26 @@ func TestCheckConnection(t *testing.T) {
 	good := func() map[string]string {
 		return map[string]string{"via": "network", "host": "db", "port": "5432", "user": "u"}
 	}
+	// A case without secrets sends the password, which the stub's form
+	// requires.
+	pw := map[string]bool{"password": true}
 	cases := []struct {
 		name    string
 		driver  string
 		change  func(map[string]string)
-		secrets []string
+		secrets map[string]bool
 		field   string
 	}{
-		{"a complete connection", coretest.ID, nil, []string{"password"}, ""},
-		{"no secret at all", coretest.ID, nil, nil, ""},
+		{"a complete connection", coretest.ID, nil, pw, ""},
+		// The stub's password is required, as every driver's secret is:
+		// left out, or sent as "", it is missing.
+		{"no secret at all", coretest.ID, nil, map[string]bool{}, "password"},
+		{"a required secret sent empty", coretest.ID, nil, map[string]bool{"password": false}, "password"},
 		{"an unknown driver", "nope", nil, nil, "driver"},
 		{"an unknown key", coretest.ID, func(v map[string]string) { v["colour"] = "red" }, nil, "values"},
 		{"a secret sent as a value", coretest.ID, func(v map[string]string) { v["password"] = "x" }, nil, "password"},
-		{"a value sent as a secret", coretest.ID, nil, []string{"host"}, "host"},
-		{"an unknown secret", coretest.ID, nil, []string{"token"}, "secrets"},
+		{"a value sent as a secret", coretest.ID, nil, map[string]bool{"password": true, "host": true}, "host"},
+		{"an unknown secret", coretest.ID, nil, map[string]bool{"password": true, "token": true}, "secrets"},
 		{"a required field missing", coretest.ID, func(v map[string]string) { delete(v, "user") }, nil, "user"},
 		{"a required field blank", coretest.ID, func(v map[string]string) { v["user"] = "  " }, nil, "user"},
 		{"a required field shown by its controller", coretest.ID, func(v map[string]string) { delete(v, "host") }, nil, "host"},
@@ -77,7 +83,11 @@ func TestCheckConnection(t *testing.T) {
 			if c.change != nil {
 				c.change(values)
 			}
-			_, err := CheckConnection(reg, c.driver, values, c.secrets, nil)
+			secrets := c.secrets
+			if secrets == nil {
+				secrets = pw
+			}
+			_, err := CheckConnection(reg, c.driver, values, secrets, nil)
 			if c.field == "" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)
@@ -92,6 +102,38 @@ func TestCheckConnection(t *testing.T) {
 				t.Fatalf("refused naming %q (%s), want %q", fe.Field, fe.Message, c.field)
 			}
 		})
+	}
+}
+
+// A required secret is given only when it is sent with a value, or kept as
+// stored; sent as "" it is neither, whatever keep says ("" clears a stored
+// secret). Its error is the one a missing field has.
+func TestARequiredSecretIsNeverEmpty(t *testing.T) {
+	reg, _ := registry(t)
+	values := map[string]string{"via": "network", "host": "db", "port": "5432", "user": "u"}
+	kept := func(string) bool { return true }
+	for _, c := range []struct {
+		name    string
+		secrets map[string]bool
+		keep    func(string) bool
+		ok      bool
+	}{
+		{"sent", map[string]bool{"password": true}, nil, true},
+		{"kept", nil, kept, true},
+		{"sent and kept", map[string]bool{"password": true}, kept, true},
+		{"left out", nil, nil, false},
+		{"left out, not kept", nil, func(string) bool { return false }, false},
+		{"sent empty", map[string]bool{"password": false}, nil, false},
+		{"sent empty where it would be kept", map[string]bool{"password": false}, kept, false},
+	} {
+		_, err := CheckConnection(reg, coretest.ID, values, c.secrets, c.keep)
+		var fe *FieldError
+		switch {
+		case c.ok && err != nil:
+			t.Errorf("%s: refused: %v", c.name, err)
+		case !c.ok && (!errors.As(err, &fe) || fe.Field != "password" || fe.Message != `the field "password" is required` || fe.Limit != 0):
+			t.Errorf("%s: %v", c.name, err)
+		}
 	}
 }
 
@@ -117,12 +159,12 @@ func TestCheckConnectionNeverRepeatsAValue(t *testing.T) {
 	}
 	for _, c := range []struct {
 		values  map[string]string
-		secrets []string
+		secrets map[string]bool
 		field   string
 	}{
 		{withKey, nil, "values"},
-		{good, []string{value}, "secrets"},
-		{good, []string{"password", "Host"}, "secrets"},
+		{good, map[string]bool{value: true}, "secrets"},
+		{good, map[string]bool{"password": true, "Host": true}, "secrets"},
 	} {
 		_, err := CheckConnection(reg, coretest.ID, c.values, c.secrets, nil)
 		var fe *FieldError

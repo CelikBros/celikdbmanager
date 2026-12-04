@@ -103,10 +103,13 @@ func TestSavedConnections(t *testing.T) {
 	e.want(e.put(id, edit), http.StatusOK, "", &c)
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusUnprocessableEntity, "sign_in_refused", nil)
 
+	// The password is required: sent as "" it is refused as a missing
+	// field is, and the stored one stays.
 	edit["secrets"] = map[string]string{"password": ""}
-	e.want(e.put(id, edit), http.StatusOK, "", &c)
-	if len(c.SecretsSet) != 0 {
-		t.Fatalf("an empty secret did not clear: %+v", c)
+	var refused errorBody
+	e.want(e.put(id, edit), http.StatusBadRequest, codeInvalidRequest, &refused)
+	if refused.Error.Field != "password" || refused.Error.Message != `the field "password" is required` || refused.Error.Limit != 0 {
+		t.Fatalf("an empty required secret: %+v", refused.Error)
 	}
 
 	e.want(e.put("nope", edit), http.StatusNotFound, codeNotFound, nil)
@@ -169,24 +172,28 @@ func TestChangingAConnectionsSettingsNeedsItsSecretAgain(t *testing.T) {
 	}
 	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
 
-	// Cleared on purpose, the change is taken and no password is kept.
+	// Cleared on purpose, the change is refused too: the password is
+	// required, so "" is no password (invalid_request, as a missing field).
 	moved := values()
 	moved["host"] = "elsewhere.example"
-	var c connectionJSON
+	var refused errorBody
 	e.want(e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved,
-		"secrets": map[string]string{"password": ""}}), http.StatusOK, "", &c)
-	if c.Values["host"] != "elsewhere.example" || len(c.SecretsSet) != 0 {
-		t.Fatalf("an edit that cleared the password: %+v", c)
+		"secrets": map[string]string{"password": ""}}), http.StatusBadRequest, codeInvalidRequest, &refused)
+	if refused.Error.Field != "password" || refused.Error.Message != `the field "password" is required` {
+		t.Fatalf("an edit that cleared the password: %+v", refused.Error)
 	}
-	e.want(e.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusUnprocessableEntity, "sign_in_refused", nil)
 	for _, s := range e.drv.Sessions() {
 		if s.Target().Values["host"] == "elsewhere.example" {
 			t.Fatal("the password saved for one host was sent to another")
 		}
 	}
-	// With no secret stored, a change needs none.
-	moved["host"] = "third.example"
-	e.want(e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved}), http.StatusOK, "", nil)
+	// Sent again, the change is taken.
+	var c connectionJSON
+	e.want(e.put(id, map[string]any{"name": "main", "driver": coretest.ID, "values": moved,
+		"secrets": map[string]string{"password": coretest.Password}}), http.StatusOK, "", &c)
+	if c.Values["host"] != "elsewhere.example" || strings.Join(c.SecretsSet, ",") != "password" {
+		t.Fatalf("an edit with the password sent again: %+v", c)
+	}
 }
 
 func TestAConnectionIsCheckedAgainstItsForm(t *testing.T) {

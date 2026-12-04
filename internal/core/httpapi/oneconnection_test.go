@@ -17,14 +17,16 @@ import (
 
 // GET /connections/{id} answers one saved connection exactly as the list
 // gives it: the same bytes as its entry in the list, no secret (only which
-// secrets are set); not_found for one that is not there, or no longer.
+// secrets are set); not_found for one that is not there, or no longer. (One
+// without a stored password: TestAConnectionStoredWithoutAPassword.)
 func TestOneConnectionIsAnsweredAsTheListGivesIt(t *testing.T) {
 	e := newEnv(t, nil)
 	e.setUp()
-	with := e.connection()
+	e.connection()
 	var without connectionJSON
 	e.want(e.do("POST", "/api/v1/connections", map[string]any{"name": `odd <name> & "quotes"`, "driver": coretest.ID,
-		"values": map[string]string{"via": "network", "host": "db", "port": "1", "user": "app"}}), http.StatusCreated, "", &without)
+		"values":  map[string]string{"via": "network", "host": "db", "port": "1", "user": "app"},
+		"secrets": map[string]string{"password": coretest.Password}}), http.StatusCreated, "", &without)
 	var list []json.RawMessage
 	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
 	if len(list) != 2 {
@@ -43,11 +45,7 @@ func TestOneConnectionIsAnsweredAsTheListGivesIt(t *testing.T) {
 		if strings.Contains(rec.Body.String(), coretest.Password) || strings.Contains(rec.Body.String(), `"secrets"`) {
 			t.Fatalf("a secret in the answer: %s", rec.Body.String())
 		}
-		set := `"secrets_set":[]`
-		if c.ID == with {
-			set = `"secrets_set":["password"]`
-		}
-		if !strings.Contains(rec.Body.String(), set) {
+		if !strings.Contains(rec.Body.String(), `"secrets_set":["password"]`) {
 			t.Fatalf("which secrets are set: %s", rec.Body.String())
 		}
 	}
