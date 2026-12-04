@@ -321,6 +321,27 @@ engines) is *planned*.
   11.8: 133) is written down with an example in `kinds_test.go` of its driver, and a test
   fails when a kind is in neither of the driver's two tables of forms. More than a third of
   the kinds are unknown on purpose.
+- The sixth independent review (4 December 2026) found no statement that the check reads
+  otherwise than the server. It found one high defect elsewhere, which is **not closed
+  yet**: the PostgreSQL driver's own questions (listing, describing, reading, opening a
+  console) name the catalogue's functions and tables without their schema, so whoever sets
+  a database's or a role's default search path can put a function of their own in front,
+  and it then runs with the rights of whoever opens that database in the tool. Also not
+  closed yet: `SET` of a setting whose name is written `U&"…"` skips the list of settings
+  that ask; `CREATE POLICY`, switching row level security or triggers off, `OWNER TO` and
+  `SECURITY DEFINER` change who may see or do what and do not ask; on MariaDB `SET
+  sql_select_limit = 0` makes the driver's own questions come back empty, so an open
+  transaction is not seen; several privileged session settings of MariaDB are not on its
+  list; after a console's connection is lost it still says a transaction is open; in a
+  PostgreSQL database of encoding `SQL_ASCII` an error's position counts wrongly and
+  `Console.Place` can fail on a name. The sixth fix round is under way.
+- Known and left: a built-in function that reads a file of the server (`pg_read_file`,
+  `pg_ls_dir`, `LOAD_FILE` and their relatives) is classed as a read; the server lets only
+  a user with that right call it. After the person's own `SET` of `extra_float_digits`,
+  `bytea_output`, `DateStyle` or `IntervalStyle` in a console, the console shows what the
+  server then writes. On PostgreSQL, asking for the place inside a transaction that has run
+  no query yet is that transaction's first query, so a `SET TRANSACTION` typed after it is
+  refused by the server; a `BEGIN` in the same script as the statements avoids it.
 - Where two tokens touch with nothing between them (a number, a string, a quoted name or a
   variable directly followed by a letter, a digit or a quote; a word directly followed by a
   quote, except the prefixes each engine documents), the server's lexer and the driver's
@@ -518,16 +539,21 @@ review of that round is owed.
   most 4 setup or sign-in requests are at work at once; a request takes its place among
   them only once its body is in, so a connection that sends nothing holds no place.
 - What a confirmation is for: the answer that asks for a confirmation names the connection
-  and the place the console is bound to, as its work was opened (not as the store reads
-  now), each statement's number and the total. An edit or removal of a connection closes
-  its open work and its consoles, a console is reached only by its own random name, and a
-  confirmation is signed for one console, one run and one script, so a confirmation given
-  for one connection runs on no other. **Not closed yet** (sixth review of the core): the
-  place named is the one the console was opened in, and a statement that moves the session
-  (`USE`, `SET search_path`, `SET ROLE`) is not asked about, so after it a confirmed
-  statement runs in another database or schema than the window names. The contract is
-  getting a way for a console to say where a statement would run now; until then the
-  window's place is where the console started.
+  as its work was opened (not as the store reads now), each statement's number and the
+  total, and where the statements would run now and as whom, as the server said when it
+  was asked (`Console.Place`): the place, the order in which names are looked up, the user.
+  Where the console was opened is given beside it and never as the place. When the server
+  cannot be asked, the answer says that the place is not known and why, in one of two
+  words (`not_now`, `error`). An edit or removal of a connection closes its open work and
+  its consoles, a console is reached only by its own random name, and a confirmation is
+  signed for one console, one run, one script and the place it showed. Before a confirmed
+  script runs the place is read again, and anything but the same answer is asked about
+  again and nothing runs. The sixth review of the core found the window naming the place a
+  console was opened in, after `USE` or `SET search_path` had moved it. Known and left: a
+  statement earlier in the same script can still move the session before the ones that
+  ask; the answer lists those statements, in a group of their own. What other sessions do
+  on the server between the reading and the run (a database dropped, a role taken away)
+  no reading can see.
 - Ending a sign-in (sign-out, the idle end, a new sign-in) stops its values and wipes its
   key at once; its open work is closed in the background, so a close that hangs keeps no
   later sign-in and no idle sweep waiting (a sign-out itself waits for the close, at most 15
