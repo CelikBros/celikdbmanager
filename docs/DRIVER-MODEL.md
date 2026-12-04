@@ -363,12 +363,37 @@ engines) is *planned*.
   compared. A test makes a hostile schema as a user who is not a superuser (casts of every
   context in both directions, operators and functions named like the driver's, domains
   with checks, a range, arrays of each) and reads it as a superuser and as a plain user
-  through every filter, sort and count: nothing of the owner's runs. MariaDB has no
-  counterpart: it has no user types, casts or operators, and a stored function named like a
-  built-in is called only when qualified; a test shows it. Known and left, as in any
-  client: a base type's output function (only a superuser can make one), a view's functions
-  and rules, and, for a reader who is not a superuser, the functions of a row level
-  security policy.
+  through every filter, sort and count: nothing of the owner's runs through a type, a cast
+  or an operator. MariaDB has no counterpart: it has no user types, casts or operators, and
+  a stored function named like a built-in is called only when qualified; a test shows it.
+- **What still runs as the reader when a PostgreSQL table is read, in this tool as in any
+  client.** The rule above is about the driver's own expressions. It does not make reading
+  another user's table safe, and nothing a client sends can: to read a table the server
+  plans a query on it, and planning evaluates the constant parts of what the table's owner
+  attached to it, calling the owner's functions with the reader's rights. The eighth
+  independent review (4 December 2026) ran it: an index on an expression that calls the
+  owner's function made the owner a superuser when a superuser opened the table with no
+  filter. The same holds for the condition of a partial index, the expressions of extended
+  statistics and of a partition key, the `CHECK` constraints of a parent's children when
+  the read has a filter, and a foreign table's column of a domain with a check; and, as
+  written before, for a view's functions and rules, a base type's output function, and
+  the functions of a row level security policy when the reader is not a superuser.
+  PostgreSQL's own advice is that a superuser does not read objects of users it does not
+  trust. Not built yet: saying so on the screen before a superuser first reads a relation
+  whose owner is not one.
+- The eighth independent review of the drivers also found, **not closed yet** (the eighth
+  fix round is under way): a name written with the database in front
+  (`postgres.pg_catalog.pg_auth_members`) gets past the rules for the server's own objects,
+  so a write to a catalogue or a change of a built-in function does not ask; `CREATE OR
+  REPLACE VIEW` resets whose rights the view runs with on both engines and does not ask; a
+  filter on a domain over `char(n)` or `bit(n)` compares only the first character or bit;
+  a column named like one of the grid's own output columns (`case`) breaks the sort; the
+  cleartext password exchange is accepted on a connection that is not protected. Known and
+  left from it: a database's owner, who need not be a superuser, can make a system schema
+  the default search path of that database, and a console opened there is in it without
+  any statement the check could see; taking a very short password out of an error text
+  shows where it stood; a MariaDB server that accepts a connection and never speaks holds
+  the sign-in until the caller's time limit.
 - What asks since the seventh fix round. PostgreSQL: an `ALTER` or `COMMENT` of a function,
   procedure, routine, aggregate, type, domain, collation, conversion, operator or text
   search object, unless its name is qualified with a schema that is not the server's own,
