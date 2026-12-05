@@ -1,0 +1,622 @@
+import { useCallback, useEffect, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+
+import { useI18n } from '../i18n/context.tsx';
+import { clockText, numberText } from '../i18n/i18n.ts';
+import type { Client } from '../lib/api.ts';
+import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
+import { ConsoleSession } from '../lib/consoleSession.ts';
+import { plainMarked } from '../lib/marks.ts';
+import { closeDocs, docKey, docsOf, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { engineMark } from '../lib/engines.ts';
+import { FEATURE, has } from '../lib/features.ts';
+import { CONSOLE_ROWS, CONSOLE_SECONDS, PAGE_SIZE, READ_SECONDS } from '../lib/limits.ts';
+import type { LookChoice } from '../lib/look.ts';
+import { browserConnTimers, elsewhere, OpenConnection } from '../lib/openConn.ts';
+import { changesStructure } from '../lib/run.ts';
+import type { Connection, Driver, Ref } from '../lib/wire.ts';
+import { Activity } from '../screens/Activity.tsx';
+import { ConnectionDialog } from '../screens/ConnectionForm.tsx';
+import { Connections } from '../screens/Connections.tsx';
+import { Explorer, type Picked } from '../screens/Explorer.tsx';
+import { ObjectDoc } from '../screens/ObjectDoc.tsx';
+import { SqlConsole } from '../screens/SqlConsole.tsx';
+import { StartPage } from '../screens/StartPage.tsx';
+import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
+import { ConfirmDialog } from '../ui/Dialog.tsx';
+import { Guidance } from '../ui/Guidance.tsx';
+import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
+import { Say, Shown } from '../ui/Shown.tsx';
+import { ScopeText } from '../screens/SqlConsole.tsx';
+import { ConnProblem } from '../screens/ConnProblem.tsx';
+import { TopBar } from './TopBar.tsx';
+
+// The signed-in window: the top bar, the explorer on the left (its width
+// set by the splitter in steps), the strip of open documents, the document
+// shown, and the status bar. Several connections may be open, each with its
+// own documents; every document stays as it was while another is shown.
+//
+// The list of saved connections refreshes by itself every 30 seconds; reading
+// it extends nothing. A refresh the program refuses because it makes as many
+// large answers as it makes at once keeps the list shown (lib/busy.ts).
+
+const REFRESH_MS = 30_000;
+/** How often a console's state is read while nothing runs; reading extends nothing. */
+const CONSOLE_STATUS_MS = 20_000;
+
+/** The explorer's widths: 200 px and then 24 px a step (styles/app.css, .sw-N). */
+export const SIDE_STEPS = 15;
+const SIDE_DEFAULT = 4;
+const sideWidth = (step: number) => 200 + step * 24;
+
+export interface ConnList {
+  list: Connection[] | null;
+  error: unknown;
+  readAt: number | null;
+  refusals: number;
+}
+
+type Ask =
+  | { kind: 'close-doc'; doc: Extract<Doc, { kind: 'sql' }>; running: boolean }
+  | { kind: 'close-conn'; connId: string; running: boolean; scope: string[] | null }
+  | null;
+
+type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
+
+export function Shell({ client, drivers, product, version, look, onSettings, onSignOut, warnLeft, idleLimit, unreachable }: {
+  client: Client;
+  drivers: Driver[];
+  product: string;
+  version: string;
+  look: LookChoice;
+  onSettings: () => void;
+  onSignOut: () => void;
+  warnLeft: number | null;
+  idleLimit: number | null;
+  unreachable: boolean;
+}) {
+  const { t, lang } = useI18n();
+  const [, bump] = useReducer((n: number) => n + 1, 0);
+
+  // --- the saved connections ------------------------------------------------
+  const [conns, setConns] = useState<ConnList>({ list: null, error: null, readAt: null, refusals: 0 });
+  const shownList = useRef(false);
+  const loadList = useCallback(
+    async (own = false) => {
+      try {
+        const l = await client.get<Connection[]>('/api/v1/connections');
+        shownList.current = true;
+        setConns({ list: l, error: null, readAt: Date.now(), refusals: 0 });
+      } catch (err) {
+        setConns((c) => {
+          const refusals = nextRefusals(c.refusals, err);
+          if (own && shownList.current && tooManyAnswers(err)) return { ...c, refusals };
+          return { ...c, error: err, refusals };
+        });
+      }
+    },
+    [client],
+  );
+  useEffect(() => {
+    void loadList();
+    const timer = setInterval(() => void loadList(true), REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [loadList]);
+
+  // --- one controller per connection touched --------------------------------
+  const ctls = useRef(new Map<string, OpenConnection>());
+  const ensureCtl = useCallback(
+    (c: Connection) => {
+      let ctl = ctls.current.get(c.id);
+      if (!ctl) {
+        ctl = new OpenConnection(client, c, browserConnTimers());
+        ctl.subscribe(bump);
+        ctls.current.set(c.id, ctl);
+      }
+      return ctl;
+    },
+    [client],
+  );
+  useEffect(() => {
+    for (const c of conns.list ?? []) ensureCtl(c).listed(c);
+    bump();
+  }, [conns.list, ensureCtl]);
+  // The tree shows the saved connections, and any this page still works on
+  // that the list no longer names (deleted elsewhere: said under its node).
+  const listed = new Set((conns.list ?? []).map((c) => c.id));
+  const treeConns = [...(conns.list ?? [])];
+  for (const c of ctls.current.values()) if (!listed.has(c.id) && c.state.phase.kind !== 'idle') treeConns.push(c.state.identity);
+
+  // --- documents and their consoles -----------------------------------------
+  const [docs, setDocs] = useState<Docs>(NO_DOCS);
+  const sessions = useRef(new Map<string, ConsoleSession>());
+  const [versions, setVersions] = useState<Record<string, number>>({});
+  const bumpVersion = useCallback((connId: string) => setVersions((v) => ({ ...v, [connId]: (v[connId] ?? 0) + 1 })), []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      for (const s of sessions.current.values()) void s.poll();
+    }, CONSOLE_STATUS_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Leaving (sign-out, the sign-in ended): no more checks, every console closed.
+  useEffect(
+    () => () => {
+      for (const s of sessions.current.values()) s.close();
+      sessions.current.clear();
+      for (const c of ctls.current.values()) c.dispose();
+      ctls.current.clear();
+    },
+    [],
+  );
+
+  const open = useCallback((wish: DocWish) => {
+    setDocs((d) => {
+      const next = openDoc(d, wish);
+      const made = next.list.find((x) => x.id === next.active);
+      if (made && made.kind === 'sql' && !sessions.current.has(made.id)) {
+        const ctl = ctls.current.get(made.connId);
+        if (ctl) {
+          const s = new ConsoleSession(ctl.work, made.connId, { onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined) });
+          sessions.current.set(made.id, s);
+        }
+      }
+      return next;
+    });
+  }, [bumpVersion]);
+
+  const dropDocs = useCallback((ids: string[]) => {
+    for (const id of ids) {
+      sessions.current.get(id)?.close();
+      sessions.current.delete(id);
+    }
+    setDocs((d) => closeDocs(d, ids));
+  }, []);
+
+  /** Closes a document, or asks first when its console has work under way; true when it closed. */
+  const closeDoc = (doc: Doc): boolean => {
+    if (doc.kind === 'sql') {
+      const v = sessions.current.get(doc.id)?.state;
+      if (v && (v.running || v.inTransaction) && !elsewhere(ctls.current.get(doc.connId)?.state.phase ?? { kind: 'idle' })) {
+        setAsk({ kind: 'close-doc', doc, running: v.running });
+        return false;
+      }
+    }
+    dropDocs([doc.id]);
+    return true;
+  };
+
+  // A connection closed, changed or deleted elsewhere: its consoles went with it.
+  const phases = [...ctls.current.values()].map((c) => `${c.id}:${c.state.phase.kind}`).join(',');
+  useEffect(() => {
+    for (const ctl of ctls.current.values()) {
+      if (!elsewhere(ctl.state.phase)) continue;
+      for (const d of docsOf(docs, ctl.id)) sessions.current.get(d.id)?.connectionClosed();
+    }
+  }, [phases, docs]);
+
+  // --- connections: open, close, edit ---------------------------------------
+  const [ask, setAsk] = useState<Ask>(null);
+  const [closing, setClosing] = useState(false);
+  const [form, setForm] = useState<Form>(null);
+  // What the last save or delete came to, said where it was done: in the
+  // Connections document when it was done there, else under the explorer's
+  // toolbar (the + above the tree, the start page), never over a table or an
+  // SQL tab. It goes when another document is shown, when the next add or
+  // edit window opens, or when dismissed.
+  const [note, setNote] = useState<{ key: 'conn.saved' | 'conn.deleted'; name: string; where: 'connections' | 'side' } | null>(null);
+  const formOpen = form !== null;
+  useEffect(() => {
+    if (formOpen) setNote(null);
+  }, [formOpen]);
+  useEffect(() => {
+    setNote(null);
+  }, [docs.active]);
+  const activeKind = useRef<string | null>(null);
+
+  // What the window works on: the explorer's pick, or the connection opened last.
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const openConnection = useCallback(
+    (c: Connection) => {
+      setPicked((p) => (p && p.connId === c.id ? p : { connId: c.id, place: [] }));
+      void ensureCtl(c).open();
+    },
+    [ensureCtl],
+  );
+
+  const reallyClose = async (connId: string) => {
+    const ctl = ctls.current.get(connId);
+    dropDocs(docsOf(docs, connId).map((d) => d.id));
+    // A place picked on it does not outlive it: opened again, it starts at its top.
+    setPicked((p) => (p && p.connId === connId ? null : p));
+    if (ctl) await ctl.close();
+  };
+
+  const closeConnection = (connId: string) => {
+    const ctl = ctls.current.get(connId);
+    if (ctl && !elsewhere(ctl.state.phase)) {
+      for (const d of docsOf(docs, connId)) {
+        const v = sessions.current.get(d.id)?.state;
+        if (v && (v.running || v.inTransaction)) {
+          setAsk({ kind: 'close-conn', connId, running: v.running, scope: v.scope });
+          return;
+        }
+      }
+    }
+    void reallyClose(connId);
+  };
+
+  const editConnection = (c: Connection) => setForm({ kind: 'edit', connection: c, round: 0 });
+
+  const onSaved = (saved: Connection | null, wasEdit: Connection | null) => {
+    setForm(null);
+    if (!saved) return;
+    // The note comes with the list that holds what was saved, not before it.
+    const where = activeKind.current === 'connections' ? 'connections' : 'side';
+    void loadList().finally(() => setNote({ key: 'conn.saved', name: saved.name, where }));
+    // An edit of a connection that did not open: it opens again only when asked.
+    const ctl = wasEdit ? ctls.current.get(wasEdit.id) : undefined;
+    if (ctl && (ctl.state.phase.kind === 'failed' || ctl.state.phase.kind === 'idle')) {
+      void ctl.close().then(() => ctl.listed(saved));
+    }
+  };
+
+  // --- what the window works on now -----------------------------------------
+  const activeDoc = docs.list.find((d) => d.id === docs.active) ?? null;
+  activeKind.current = activeDoc?.kind ?? null;
+  const currentConnId = activeDoc && activeDoc.kind !== 'connections' ? activeDoc.connId : picked?.connId ?? null;
+  const currentCtl = currentConnId ? ctls.current.get(currentConnId) : undefined;
+  const currentPhase = currentCtl?.state.phase;
+  const currentOpened = currentPhase?.kind === 'open' ? currentPhase.opened : null;
+  const openCount = [...ctls.current.values()].filter((c) => c.state.phase.kind === 'open').length;
+
+  /** Where a new console opens: the container picked in the explorer when it is on this connection. */
+  const newConsole = () => {
+    if (!currentConnId || !currentOpened) return;
+    const place = picked && picked.connId === currentConnId ? picked.place : [];
+    open({ kind: 'sql', connId: currentConnId, place });
+  };
+
+  // --- the explorer's width -------------------------------------------------
+  const [side, setSide] = useState(SIDE_DEFAULT);
+  const drag = useRef<{ x: number; step: number } | null>(null);
+  const onSplitDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    drag.current = { x: e.clientX, step: side };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onSplitMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!drag.current) return;
+    const step = Math.max(0, Math.min(SIDE_STEPS, Math.round(drag.current.step + (e.clientX - drag.current.x) / 24)));
+    if (step !== side) setSide(step);
+  };
+  const onSplitKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const next = e.key === 'ArrowLeft' ? side - 1 : e.key === 'ArrowRight' ? side + 1 : e.key === 'Home' ? 0 : e.key === 'End' ? SIDE_STEPS : null;
+    if (next === null) return;
+    e.preventDefault();
+    setSide(Math.max(0, Math.min(SIDE_STEPS, next)));
+  };
+
+  // --- the strip of documents -----------------------------------------------
+  const stripRef = useRef<HTMLDivElement>(null);
+  // A document closed from the keyboard: the focus goes to the tab shown next, not the page's body.
+  const focusStrip = useRef(false);
+  useEffect(() => {
+    if (!focusStrip.current) return;
+    focusStrip.current = false;
+    const to = stripRef.current?.querySelector<HTMLElement>(`[data-doc="${docs.active}"]`);
+    if (to) to.focus();
+    else document.getElementById('main')?.focus();
+  }, [docs]);
+  const onStripKey = (e: KeyboardEvent<HTMLButtonElement>, doc: Doc) => {
+    if (e.key === 'Delete') {
+      e.preventDefault();
+      if (closeDoc(doc)) focusStrip.current = true;
+      return;
+    }
+    const to = docKey(docs, doc.id, e.key);
+    if (!to) return;
+    e.preventDefault();
+    setDocs((d) => showDoc(d, to));
+    stripRef.current?.querySelector<HTMLElement>(`[data-doc="${to}"]`)?.focus();
+  };
+
+  const driverOf = useCallback((c: Connection | null | undefined) => (c ? drivers.find((d) => d.id === c.driver) ?? null : null), [drivers]);
+  const identityOf = (connId: string) => ctls.current.get(connId)?.state.identity ?? conns.list?.find((c) => c.id === connId) ?? null;
+
+  const docTitle = (doc: Doc): { icon: IconName; name: string; where: string[] } => {
+    if (doc.kind === 'connections') return { icon: 'plug', name: t('conn.title'), where: [] };
+    if (doc.kind === 'activity') return { icon: 'activity', name: t('activity.title'), where: [identityOf(doc.connId)?.name ?? ''] };
+    if (doc.kind === 'sql') return { icon: 'sql', name: t('doc.sql', { n: doc.n }), where: doc.place.length > 0 ? doc.place : [identityOf(doc.connId)?.name ?? ''] };
+    return { icon: doc.ref.kind === 'view' ? 'view' : 'table', name: doc.ref.name, where: doc.ref.path };
+  };
+
+  const ctlOf = (connId: string) => ctls.current.get(connId);
+  const activeLimits = activeDoc?.kind === 'object'
+    ? t('status.limits.read', { rows: numberText(PAGE_SIZE, lang), seconds: READ_SECONDS })
+    : activeDoc?.kind === 'sql'
+      ? t('status.limits.sql', { rows: numberText(CONSOLE_ROWS, lang), seconds: CONSOLE_SECONDS })
+      : null;
+
+  const topActions = (
+    <div className="group">
+      <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'connections' })} title={t('conn.title')} aria-label={t('conn.title')} data-testid="open-connections">
+        <Icon name="plug" />
+        <span className="tl">{t('conn.title')}</span>
+      </button>
+      {currentOpened && has(currentOpened.features, FEATURE.sqlRun) && (
+        <button type="button" className="btn btn-icon" onClick={newConsole} title={t('doc.new_sql')} aria-label={t('doc.new_sql')} data-testid="new-sql">
+          <Icon name="sqlnew" />
+          <span className="tl">{t('doc.new_sql')}</span>
+        </button>
+      )}
+      {currentOpened && currentConnId && has(currentOpened.features, FEATURE.activityList) && (
+        <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'activity', connId: currentConnId })} title={t('activity.title')} aria-label={t('activity.title')} data-testid="open-activity">
+          <Icon name="activity" />
+          <span className="tl">{t('activity.title')}</span>
+        </button>
+      )}
+    </div>
+  );
+
+  const noteShown = note && (
+    <div className={`note ok strip${note.where === 'side' ? ' side-note' : ''}`} data-testid="conn-note" data-where={note.where}>
+      <Icon name="ok" size="s" />
+      <p role="status">
+        <Say k={note.key} data={{ name: note.name }} />
+      </p>
+      <button type="button" className="btn btn-icon" onClick={() => setNote(null)} aria-label={t('note.dismiss')} title={t('note.dismiss')} data-testid="conn-note-close">
+        <Icon name="x" size="s" />
+      </button>
+    </div>
+  );
+
+  const currentIdentity = currentConnId ? identityOf(currentConnId) : null;
+  const currentMark = currentIdentity ? engineMark(drivers, currentIdentity.driver) : null;
+
+  return (
+    <div className={`app sw-${side}`}>
+      <TopBar product={product} version={version} look={look} onSettings={onSettings} actions={topActions} onSignOut={onSignOut} />
+
+      <aside className="side" aria-label={t('tree.label')} hidden={unreachable}>
+        <Explorer
+          client={client}
+          drivers={drivers}
+          conns={conns}
+          connections={treeConns}
+          ctlOf={ctlOf}
+          versions={versions}
+          onOpen={openConnection}
+          onClose={closeConnection}
+          onEdit={editConnection}
+          onAdd={() => setForm({ kind: 'new' })}
+          onReloadList={() => void loadList()}
+          onOpenObject={(connId: string, ref: Ref) => open({ kind: 'object', connId, ref })}
+          onPicked={setPicked}
+          shownRef={activeDoc?.kind === 'object' ? { connId: activeDoc.connId, ref: activeDoc.ref } : null}
+          note={note?.where === 'side' ? noteShown : null}
+        />
+      </aside>
+      <div
+        className="splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('shell.splitter')}
+        aria-valuemin={sideWidth(0)}
+        aria-valuemax={sideWidth(SIDE_STEPS)}
+        aria-valuenow={sideWidth(side)}
+        tabIndex={0}
+        hidden={unreachable}
+        onPointerDown={onSplitDown}
+        onPointerMove={onSplitMove}
+        onPointerUp={() => (drag.current = null)}
+        onKeyDown={onSplitKey}
+        data-testid="splitter"
+      />
+
+      <div className="main">
+        {/* The live region stays in place and its sentence stays still; the
+            clock beside it is not announced at every tick. */}
+        <div className={warnLeft !== null ? 'idle-warning' : 'idle-quiet'} data-testid={warnLeft !== null ? 'idle-warning' : undefined}>
+          <Icon name="clock" />
+          <p role="status" className="idle-sentence">
+            {warnLeft !== null ? t('idle.warning') : ''}
+          </p>
+          {warnLeft !== null && (
+            <p className="idle-left" data-testid="idle-left">
+              {t('idle.left', { time: clockText(warnLeft / 1000) })}
+            </p>
+          )}
+        </div>
+        {unreachable && (
+          <div className="cover" data-testid="not-answering">
+            <Guidance tone="failed" title={t('gone.title')} why={t('gone.why')} next={t('gone.next')} />
+          </div>
+        )}
+        <div className="docs-area" hidden={unreachable}>
+          {docs.list.length > 0 && (
+            <div className="docs" role="tablist" aria-label={t('doc.strip')} ref={stripRef} data-testid="docs">
+              {docs.list.map((doc) => {
+                const title = docTitle(doc);
+                const on = doc.id === docs.active;
+                const ident = doc.kind === 'connections' ? null : identityOf(doc.connId);
+                const mark = ident ? engineMark(drivers, ident.driver) : null;
+                return (
+                  <div key={doc.id} className={`doc${on ? ' on' : ''}`} data-testid="doc-tab" data-kind={doc.kind} data-name={title.name}>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="doc-pick"
+                      id={`tab-${doc.id}`}
+                      aria-selected={on}
+                      aria-controls={`pane-${doc.id}`}
+                      tabIndex={on ? 0 : -1}
+                      data-doc={doc.id}
+                      onClick={() => setDocs((d) => showDoc(d, doc.id))}
+                      onKeyDown={(e) => onStripKey(e, doc)}
+                      title={plainMarked([ident?.name, ...title.where.filter((w) => w !== ident?.name), title.name].filter(Boolean).join(' › '))}
+                    >
+                      {mark && <EngineTag letters={mark.letters} tone={mark.tone} />}
+                      <Icon name={title.icon} />
+                      <Shown text={title.name} oneLine className="doc-name" />
+                      {title.where.some((w) => w !== '') && (
+                        <span className="where">
+                          <ScopeText scope={title.where} fallback="" />
+                        </span>
+                      )}
+                    </button>
+                    <button type="button" className="x" tabIndex={-1} onClick={() => closeDoc(doc)} aria-label={t('doc.close', { name: plainMarked(title.name) })} title={t('doc.close_hint')} data-testid="doc-close">
+                      <Icon name="x" size="s" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          <main id="main" className="doc-area" tabIndex={-1}>
+            {docs.list.length === 0 && (
+              <StartPage
+                product={product}
+                version={version}
+                drivers={drivers}
+                conns={conns}
+                idleLimit={idleLimit}
+                onAdd={() => setForm({ kind: 'new' })}
+                onManage={() => open({ kind: 'connections' })}
+                onOpen={openConnection}
+                ctlOf={ctlOf}
+              />
+            )}
+            {docs.list.map((doc) => {
+              const on = doc.id === docs.active;
+              const ctl = doc.kind === 'connections' ? null : ctlOf(doc.connId);
+              const phase = ctl?.state.phase;
+              const away = ctl && phase && phase.kind !== 'open' ? (
+                <div className="doc-away">
+                  <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={editConnection} onDismiss={() => void reallyClose(ctl.id)} />
+                </div>
+              ) : null;
+              return (
+                <section key={doc.id} id={`pane-${doc.id}`} role="tabpanel" aria-labelledby={`tab-${doc.id}`} className="doc-pane" hidden={!on} data-testid="doc" data-kind={doc.kind}>
+                  {doc.kind === 'connections' && (
+                    <Connections client={client} drivers={drivers} conns={conns} onReload={() => loadList()} onAdd={() => setForm({ kind: 'new' })} onEdit={editConnection} onOpen={openConnection} onDeleted={(name) => setNote({ key: 'conn.deleted', name, where: 'connections' })} ctlOf={ctlOf} active={on} note={note?.where === 'connections' ? noteShown : null} />
+                  )}
+                  {away}
+                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'object' && (
+                    <ObjectDoc key={doc.id} work={ctl.work} connId={doc.connId} identity={ctl.state.identity} relation={doc.ref} features={phase.opened.features} active={on} />
+                  )}
+                  {doc.kind === 'sql' && ctl && sessions.current.get(doc.id) && (
+                    <div hidden={away !== null} className="doc-fill">
+                      <SqlConsole session={sessions.current.get(doc.id)!} place={doc.place} connection={ctl.state.identity} drivers={drivers} />
+                    </div>
+                  )}
+                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'activity' && <Activity client={ctl.work} connId={doc.connId} active={on} />}
+                </section>
+              );
+            })}
+          </main>
+        </div>
+      </div>
+
+      <footer className="status" data-testid="status">
+        {currentIdentity && currentMark ? (
+          <span className="cell" data-testid="status-conn">
+            <span className={`dot${currentPhase?.kind === 'open' ? '' : ' off'}`} aria-hidden="true" />
+            <EngineTag letters={currentMark.letters} tone={currentMark.tone} />
+            <Shown text={currentIdentity.name} oneLine className="name strong" />
+            {/* Where it points, read aloud with the name; the screen shows it in the tree and the Connections document. */}
+            <span className="sr-only" data-testid="ws-identity">
+              <ConnectionIdentity connection={currentIdentity} driver={driverOf(currentIdentity)} />
+            </span>
+          </span>
+        ) : (
+          <span className="cell">
+            <span className={`dot${openCount > 0 ? '' : ' off'}`} aria-hidden="true" />
+            {openCount > 0 ? t('status.open_n', { n: openCount }) : t('status.none_open')}
+          </span>
+        )}
+        {currentOpened && (
+          <span className="cell" data-testid="server">
+            <span>
+              <Say k="ws.server" data={{ product: currentOpened.server.product, version: currentOpened.server.version, user: currentOpened.server.user }} />
+            </span>
+          </span>
+        )}
+        <span className="grow" />
+        {activeLimits && (
+          <span className="cell r" data-testid="status-limits">
+            <Icon name="clock" size="s" />
+            {activeLimits}
+          </span>
+        )}
+        {idleLimit !== null && (
+          <span className="cell r" data-testid="status-idle">
+            {t('status.idle', { minutes: idleLimit })}
+          </span>
+        )}
+      </footer>
+
+      {ask?.kind === 'close-doc' && (
+        <ConfirmDialog
+          title={t('doc.close_confirm.title')}
+          confirmLabel={t('doc.close_confirm.yes')}
+          danger
+          onConfirm={() => {
+            dropDocs([ask.doc.id]);
+            setAsk(null);
+          }}
+          onCancel={() => setAsk(null)}
+          describedBy="doc-close-lead"
+          testId="doc-close-confirm"
+        >
+          <p id="doc-close-lead">{ask.running ? t('doc.close_confirm.running') : t('doc.close_confirm.tx')}</p>
+        </ConfirmDialog>
+      )}
+      {ask?.kind === 'close-conn' && (() => {
+        const identity = identityOf(ask.connId);
+        return (
+          <ConfirmDialog
+            title={t('ws.close_confirm.title')}
+            confirmLabel={t('ws.close_confirm.yes')}
+            danger
+            busy={closing}
+            onConfirm={() => {
+              setClosing(true);
+              void reallyClose(ask.connId).finally(() => {
+                setClosing(false);
+                setAsk(null);
+              });
+            }}
+            onCancel={() => setAsk(null)}
+            describedBy="ws-close-which ws-close-lead"
+          >
+            {identity && (
+              <p data-testid="ws-close-which" id="ws-close-which">
+                <Shown text={identity.name} className="name" /> · <ConnectionIdentity connection={identity} driver={driverOf(identity)} />
+              </p>
+            )}
+            <p id="ws-close-lead">{ask.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
+            {ask.scope && (
+              <p className="muted">
+                <ScopeText scope={ask.scope} fallback={t('sql.scope.default')} />
+              </p>
+            )}
+          </ConfirmDialog>
+        );
+      })()}
+      {form && (
+        <ConnectionDialog
+          key={form.kind === 'edit' ? `${form.connection.id} ${form.round}` : 'new'}
+          client={client}
+          drivers={drivers}
+          stored={form.kind === 'edit' ? form.connection : undefined}
+          onDone={(saved) => onSaved(saved, form.kind === 'edit' ? form.connection : null)}
+          onReloaded={(fresh) => {
+            void loadList(true);
+            setForm(fresh && form.kind === 'edit' ? { kind: 'edit', connection: fresh, round: form.round + 1 } : null);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+

@@ -10,8 +10,11 @@
 //     version it showed. A different version or a missing connection stops the
 //     request before it is sent: the program would sign in with the new
 //     settings, to what may be another server or database.
-//   - Any answer not_open for the connection says that its session was closed;
-//     the page then says so and opens nothing by itself.
+//   - Any answer not_open for the connection says that its session was closed.
+//     An edit or a deletion elsewhere closes it too, so the page reads the
+//     connection again first: changed or deleted, it says that; otherwise that
+//     the connection was closed. Either way it opens nothing by itself. The
+//     request rejects once the page has said which.
 //
 // The connection is read from GET /api/v1/connections/{id}, which answers it
 // exactly as an entry of the list, or 404 not_found when it is not saved
@@ -61,8 +64,8 @@ export function needsCheck(method: Method, path: string, connId: string): boolea
 export interface GuardHooks {
   /** Resolves when the connection is still the one shown; rejects otherwise (and says so on the page). */
   check: () => Promise<void>;
-  /** An answer said that the connection's session is closed. */
-  onNotOpen: () => void;
+  /** An answer said that the connection's session is closed; resolves once the page says why. */
+  onNotOpen: () => void | Promise<void>;
 }
 
 /**
@@ -84,7 +87,9 @@ export function guardedClient(client: Client, connId: string, hooks: GuardHooks)
     try {
       return await client.request<T>(method, path, body, signal);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'not_open' && path.startsWith(connectionPath(connId, '/'))) hooks.onNotOpen();
+      if (err instanceof ApiError && err.code === 'not_open' && path.startsWith(connectionPath(connId, '/'))) {
+        await Promise.resolve(hooks.onNotOpen()).catch(() => undefined);
+      }
       throw err;
     }
   };

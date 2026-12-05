@@ -64,6 +64,8 @@ export interface WatchOptions {
   onWarn: (left: number | null) => void;
   /** true: the program did not answer twice in a row; false: it answers again. */
   onUnreachable?: (unreachable: boolean) => void;
+  /** The idle limit in minutes as the program's answers show it; null before the first answer. */
+  onLimit?: (minutes: number | null) => void;
 }
 
 type Reading = { kind: 'alive'; remaining: number } | { kind: 'gone' } | { kind: 'no_answer' } | { kind: 'failed' };
@@ -198,7 +200,10 @@ export class SessionWatcher {
       return;
     }
     this.counted(r);
-    if (r.kind === 'alive') this.clock.observe(r.remaining, this.o.timers.now());
+    if (r.kind === 'alive') {
+      this.clock.observe(r.remaining, this.o.timers.now());
+      this.o.onLimit?.(this.clock.limitMinutes());
+    }
     // A failed reading: the next one, or the page's own clock, decides.
     if (this.poll !== null) this.o.timers.clearTimeout(this.poll);
     this.poll = this.o.timers.setTimeout(() => void this.readState(), Math.min(STATE_MS, this.clock.nextPoll(this.o.timers.now())));

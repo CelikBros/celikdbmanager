@@ -2,90 +2,83 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 
 import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
-import { nextSort, operatorsFor, pageRange, takesValue } from '../lib/cells.ts';
+import { canSort, nextSort, operatorsFor, pageRange, takesValue } from '../lib/cells.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
 import { tooManyAnswers } from '../lib/busy.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import { keyOf, Latest, shownFor, type Outcome } from '../lib/latest.ts';
+import { PAGE_SIZE, PAGE_SIZES, READ_SECONDS } from '../lib/limits.ts';
 import { plainMarked } from '../lib/marks.ts';
 import type { Cell, Column, Condition, CountAnswer, Described, Feature, Operator, Order, ReadAnswer, Ref } from '../lib/wire.ts';
 import { CellDetail, DataGrid } from '../ui/Cells.tsx';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
-import { Say, Shown } from '../ui/Shown.tsx';
+import { Icon } from '../ui/Icon.tsx';
+import { Shown } from '../ui/Shown.tsx';
 
-// A table or view, read page by page under the program's row limit
-// (POST .../describe, .../read, .../count). A page may hold fewer rows than
-// asked for while more exist (the program also limits a page's size in
+// The Data tab of a table or view: its rows read page by page under the
+// program's row limit (POST .../read, .../count). A page may hold fewer rows
+// than asked for while more exist (the program also limits a page's size in
 // bytes): the next page starts after the rows received, never after the page
-// size.
+// size. Conditions (joined with "and") and the sort are the program's: the
+// screen offers on each column only what the program says the column accepts,
+// and everything when it does not say, a refusal then explained.
 //
 // Every answer is tied to the question it was asked for (lib/latest.ts): the
-// rows shown are always those of the page, sort and filter the screen names,
-// and an earlier question's rows, count or failure are never shown under a
-// later question's label. While a page is read, or when its read failed, no
-// rows are shown.
-
-export const PAGE_SIZE = 100;
+// rows shown are always those of the page, sort and conditions the screen
+// names, and an earlier question's rows, count or failure are never shown
+// under a later question's label. While a page is read, or when its read
+// failed, no rows are shown.
 
 type CountState = { status: 'none' } | { status: 'busy' } | { status: 'done'; answer: CountAnswer; filtered: boolean } | { status: 'failed'; error: unknown };
 
-export function Grid({ client, connId, relation, features }: { client: Client; connId: string; relation: Ref; features: Feature[] }) {
+export function Grid({ client, connId, relation, features, described, describeError, onRetryDescribe, onEstimate }: {
+  client: Client;
+  connId: string;
+  relation: Ref;
+  features: Feature[];
+  described: Described | null;
+  describeError: unknown;
+  onRetryDescribe: () => void;
+  /** The engine's estimate of the rows, for the document's heading. */
+  onEstimate: (rows: number | null) => void;
+}) {
   const { t, lang } = useI18n();
-  const [described, setDescribed] = useState<Described | null>(null);
-  // A failed description is shown as the error it is: without it the filter
-  // and the key columns are missing, and the screen says why.
-  const [describeError, setDescribeError] = useState<unknown>(null);
-  const [describeRound, setDescribeRound] = useState(0);
   const [sort, setSort] = useState<Order | null>(null);
-  const [filter, setFilter] = useState<Condition | null>(null);
+  const [filters, setFilters] = useState<Condition[]>([]);
+  const [pageSize, setPageSize] = useState(PAGE_SIZE);
   const [offset, setOffset] = useState(0);
   const [history, setHistory] = useState<number[]>([]);
   const [picked, setPicked] = useState<{ row: number; col: number } | null>(null);
   const estimate = has(features, FEATURE.countEstimate);
 
-  // The filter being written, applied only with Apply.
+  // The condition being written, added only with Apply.
+  const [adding, setAdding] = useState(false);
   const [draftColumn, setDraftColumn] = useState('');
   const [draftOp, setDraftOp] = useState<Operator>('eq');
   const [draftValue, setDraftValue] = useState('');
   const filterId = useId();
 
-  useEffect(() => {
-    let gone = false;
-    setDescribed(null);
-    setDescribeError(null);
-    client
-      .post<Described>(connectionPath(connId, '/describe'), relation)
-      .then((d) => {
-        if (gone) return;
-        setDescribed(d);
-        setDraftColumn(d.columns[0]?.name ?? '');
-      })
-      .catch((err: unknown) => {
-        if (!gone) setDescribeError(err);
-      });
-    return () => {
-      gone = true;
-    };
-  }, [client, connId, relation, describeRound]);
-
   // --- the page ------------------------------------------------------------
   const reads = useRef(new Latest());
   const [kept, setKept] = useState<Outcome<ReadAnswer> | null>(null);
+  const [took, setTook] = useState<{ key: string; ms: number } | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
-  const pageKey = keyOf({ offset, sort, filter });
+  const pageKey = keyOf({ offset, sort, filters, pageSize });
 
   const read = useCallback(async () => {
-    const key = keyOf({ offset, sort, filter });
+    const key = keyOf({ offset, sort, filters, pageSize });
     setAsking(key);
     setPicked(null);
-    const body: Record<string, unknown> = { relation, offset, page_size: PAGE_SIZE };
+    const body: Record<string, unknown> = { relation, offset, page_size: pageSize };
     if (sort) body.sort = [sort];
-    if (filter) body.filter = [filter];
+    if (filters.length > 0) body.filter = filters;
+    const began = performance.now();
     const out = await reads.current.ask(key, () => client.post<ReadAnswer>(connectionPath(connId, '/read'), body));
     if (out === null) return; // a later question was asked
     setKept(out);
+    setTook({ key, ms: Math.round(performance.now() - began) });
     setAsking(null);
-  }, [client, connId, relation, offset, sort, filter]);
+  }, [client, connId, relation, offset, sort, filters, pageSize]);
 
   useEffect(() => {
     void read();
@@ -99,52 +92,57 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
   // --- the count -------------------------------------------------------------
   const counts = useRef(new Latest());
   const [count, setCount] = useState<{ key: string; state: CountState } | null>(null);
-  const countKey = keyOf(filter);
+  const countKey = keyOf(filters);
 
   /** own: the estimate the page asks for by itself; refused because the program is busy, it says nothing, and Count rows stays. */
   const countRows = useCallback(
     async (asEstimate: boolean, own = false) => {
-      const key = keyOf(filter);
+      const key = keyOf(filters);
       setCount({ key, state: { status: 'busy' } });
       const body: Record<string, unknown> = { relation, estimate: asEstimate };
-      if (filter) body.filter = [filter];
+      if (filters.length > 0) body.filter = filters;
       const out = await counts.current.ask(key, () => client.post<CountAnswer>(connectionPath(connId, '/count'), body));
       if (out === null) return;
       if (own && !out.ok && tooManyAnswers(out.error)) {
         setCount(null);
         return;
       }
-      setCount({ key, state: out.ok ? { status: 'done', answer: out.value, filtered: filter !== null } : { status: 'failed', error: out.error } });
+      setCount({ key, state: out.ok ? { status: 'done', answer: out.value, filtered: filters.length > 0 } : { status: 'failed', error: out.error } });
     },
-    [client, connId, relation, filter],
+    [client, connId, relation, filters],
   );
 
   // The engine's estimate costs nothing to ask for, where the driver says it
-  // has one. Another filter forgets the count of the earlier one.
+  // has one. Other conditions forget the count of the earlier ones.
   useEffect(() => {
     counts.current.drop();
     setCount(null);
-    if (estimate && filter === null) void countRows(true, true);
-  }, [estimate, filter, countRows]);
+    if (estimate && filters.length === 0) void countRows(true, true);
+  }, [estimate, filters, countRows]);
 
   const countNow: CountState = count && count.key === countKey ? count.state : { status: 'none' };
+  useEffect(() => {
+    if (countNow.status === 'done' && !countNow.filtered) onEstimate(countNow.answer.rows);
+  }, [countNow, onEstimate]);
 
   // --- the screen ------------------------------------------------------------
   const columns: Column[] = page?.columns ?? described?.columns ?? [];
   const keyColumns = new Set(described?.key ?? []);
-  const draftCol = columns.find((c) => c.name === draftColumn);
+  // Only columns that accept a condition are offered for one.
+  const filterable = columns.filter((c) => operatorsFor(c).length > 0);
+  const draftCol = filterable.find((c) => c.name === draftColumn) ?? filterable[0];
   const ops = draftCol ? operatorsFor(draftCol) : [];
+  const op = ops.includes(draftOp) ? draftOp : (ops[0] ?? 'eq');
 
   const restart = () => {
     setOffset(0);
     setHistory([]);
   };
 
-  const applyFilter = (event: FormEvent) => {
+  const addFilter = (event: FormEvent) => {
     event.preventDefault();
     if (!draftCol) return;
-    const op = ops.includes(draftOp) ? draftOp : 'eq';
-    setFilter({ column: draftCol.name, op, value: takesValue(op) ? draftValue : '' });
+    setFilters((f) => [...f, { column: draftCol.name, op, value: takesValue(op) ? draftValue : '' }]);
     restart();
   };
 
@@ -157,32 +155,197 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
   const pickedColumn = picked ? columns[picked.col] : undefined;
   const prevOff = history.length === 0 || loading;
   const nextOff = !page || !page.more || loading || page.rows.length === 0;
+  const tookMs = took && took.key === pageKey && page ? took.ms : null;
+  const filtered = new Set(filters.map((f) => f.column));
+
+  const goPrev = () => {
+    if (prevOff) return;
+    setOffset(history[history.length - 1] ?? 0);
+    setHistory((h) => h.slice(0, -1));
+  };
+  const goNext = () => {
+    if (nextOff || !page) return;
+    setHistory((h) => [...h, offset]);
+    // A page may hold fewer rows than asked while more exist (the program
+    // keeps a page under a byte budget): continue from the rows received.
+    setOffset(typeof page.next_offset === 'number' && page.next_offset > offset ? page.next_offset : offset + page.rows.length);
+  };
+
+  const countWords = (() => {
+    if (countNow.status !== 'done') return null;
+    const n = numberText(countNow.answer.rows, lang);
+    if (countNow.answer.estimated) return t('grid.count.estimate', { n });
+    return countNow.filtered ? t('grid.count.exact_filtered', { n }) : t('grid.count.exact', { n });
+  })();
+  const countText =
+    countWords === null ? null : <span data-testid={countNow.status === 'done' && countNow.answer.estimated ? 'count-estimate' : 'count-exact'}>{countWords}</span>;
 
   return (
     <section className="grid-view" aria-label={plainMarked(relation.name)} data-testid="grid-view">
-      <div className="view-head">
-        <h2 className="view-title" data-testid="grid-title">
-          <Shown text={relation.name} className="name" />
-          <span className="tree-kind">{relation.kind === 'view' ? t('kind.view') : relation.kind === 'table' ? t('kind.table') : <Shown text={relation.kind} oneLine />}</span>
-        </h2>
-        <div className="count" data-testid="count">
-          {countNow.status === 'busy' && <Busy testId="count-busy">{t('grid.counting')}</Busy>}
-          {countNow.status === 'done' && (
-            <span data-testid={countNow.answer.estimated ? 'count-estimate' : 'count-exact'}>
-              {countNow.answer.estimated
-                ? t('grid.count.estimate', { n: numberText(countNow.answer.rows, lang) })
-                : countNow.filtered
-                  ? t('grid.count.exact_filtered', { n: numberText(countNow.answer.rows, lang) })
-                  : t('grid.count.exact', { n: numberText(countNow.answer.rows, lang) })}
-            </span>
-          )}
-          {countNow.status !== 'busy' && !(countNow.status === 'done' && !countNow.answer.estimated) && (
-            <button type="button" className="btn btn-small" onClick={() => void countRows(false)} data-testid="count-exact-button">
-              {filter ? t('grid.count.do_filtered') : countNow.status === 'done' ? t('grid.count.do_exact') : t('grid.count.do')}
-            </button>
-          )}
+      <div className="tb" role="toolbar" aria-label={t('grid.toolbar')}>
+        <button type="button" className="btn btn-icon" aria-disabled={prevOff} onClick={goPrev} title={t('grid.prev')} aria-label={t('grid.prev')} data-testid="page-prev">
+          <Icon name="prev" />
+          <span className="tl">{t('grid.prev')}</span>
+        </button>
+        <span className="range" data-testid="page-range">
+          {page && page.rows.length > 0 ? t('grid.range', { from: numberText(range.from, lang), to: numberText(range.to, lang) }) : ''}
+          {page ? (page.more ? ` · ${t('grid.more')}` : page.rows.length > 0 ? ` · ${t('grid.end')}` : '') : ''}
+        </span>
+        <button type="button" className="btn btn-icon" aria-disabled={nextOff} onClick={goNext} title={t('grid.next')} aria-label={t('grid.next')} data-testid="page-next">
+          <Icon name="next" />
+          <span className="tl">{t('grid.next')}</span>
+        </button>
+        <span className="sep" />
+        <button type="button" className="btn btn-icon" onClick={() => void read()} title={t('grid.refresh')} aria-label={t('grid.refresh')} data-testid="grid-refresh">
+          <Icon name="refresh" />
+          <span className="tl">{t('grid.refresh')}</span>
+        </button>
+        <button
+          type="button"
+          className={`btn btn-icon${adding ? ' on' : ''}`}
+          aria-pressed={adding}
+          onClick={() => setAdding((a) => !a)}
+          title={t('grid.filter.add')}
+          aria-label={t('grid.filter.add')}
+          data-testid="filter-toggle"
+        >
+          <Icon name="filter" />
+          <span className="tl">{t('grid.filter.add')}</span>
+        </button>
+        <div className="right">
+          <span className="count" data-testid="count">
+            {countNow.status === 'busy' && <Busy testId="count-busy">{t('grid.counting')}</Busy>}
+            {countText}
+            {countNow.status !== 'busy' && !(countNow.status === 'done' && !countNow.answer.estimated) && (
+              <button type="button" className="btn btn-line" onClick={() => void countRows(false)} data-testid="count-exact-button">
+                {filters.length > 0 ? t('grid.count.do_filtered') : countNow.status === 'done' ? t('grid.count.do_exact') : t('grid.count.do')}
+              </button>
+            )}
+          </span>
+          <label className="lbl" htmlFor={`${filterId}-size`}>
+            {t('grid.page_size')}
+          </label>
+          <select
+            id={`${filterId}-size`}
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              restart();
+            }}
+            data-testid="page-size"
+          >
+            {PAGE_SIZES.map((n) => (
+              <option key={n} value={n}>
+                {numberText(n, lang)}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
+
+      {(filters.length !== 0 || sort || adding) && (
+        <div className="filters" data-testid="filters">
+          {(filters.length !== 0 || adding) && (
+            <span className="lbl">
+              <Icon name="filter" size="s" />
+              {t('grid.filter.label')}
+            </span>
+          )}
+          {filters.map((f, i) => (
+            <span key={i} className="cond" data-testid="filter-on">
+              <span className="col">
+                <Shown text={f.column} oneLine />
+              </span>
+              <span className="op">{t(`op.${f.op}`)}</span>
+              {takesValue(f.op) && (
+                <span className="val">
+                  <Shown text={f.value} oneLine />
+                </span>
+              )}
+              <button
+                type="button"
+                className="x"
+                onClick={() => {
+                  setFilters((all) => all.filter((_, j) => j !== i));
+                  restart();
+                }}
+                aria-label={t('grid.filter.remove')}
+                title={t('grid.filter.remove')}
+                data-testid="filter-remove"
+              >
+                <Icon name="x" size="xs" />
+              </button>
+            </span>
+          ))}
+          {adding && (
+            <form className="filter" onSubmit={addFilter} aria-labelledby={filterId} data-testid="filter">
+              <span id={filterId} className="sr-only">
+                {t('grid.filter.add')}
+              </span>
+              <select aria-label={t('grid.filter.column')} value={draftCol?.name ?? ''} onChange={(e) => setDraftColumn(e.target.value)} data-testid="filter-column">
+                {filterable.map((c) => (
+                  <option key={c.name} value={c.name}>
+                    {plainMarked(c.name)}
+                  </option>
+                ))}
+              </select>
+              <select aria-label={t('grid.filter.op')} value={op} onChange={(e) => setDraftOp(e.target.value as Operator)} data-testid="filter-op">
+                {ops.map((o) => (
+                  <option key={o} value={o}>
+                    {t(`op.${o}`)}
+                  </option>
+                ))}
+              </select>
+              {takesValue(op) && (
+                <input type="text" aria-label={t('grid.filter.value')} value={draftValue} onChange={(e) => setDraftValue(e.target.value)} spellCheck={false} data-testid="filter-value" />
+              )}
+              <button type="submit" className="btn btn-line" disabled={!draftCol} data-testid="filter-apply">
+                <Icon name="plus" size="s" />
+                {t('grid.filter.apply')}
+              </button>
+            </form>
+          )}
+          {filters.length > 0 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setFilters([]);
+                restart();
+              }}
+              data-testid="filter-clear"
+            >
+              {t('grid.filter.clear')}
+            </button>
+          )}
+          {sort && (
+            <>
+              <span className="sep" />
+              <span className="lbl">{t('grid.sorting')}</span>
+              <span className="cond" data-testid="sort-on">
+                <span className="col">
+                  <Shown text={sort.column} oneLine />
+                </span>
+                <span className="op">{sort.descending ? t('grid.desc') : t('grid.asc')}</span>
+                <button
+                  type="button"
+                  className="x"
+                  onClick={() => {
+                    setSort(null);
+                    restart();
+                  }}
+                  aria-label={t('grid.sort_off')}
+                  title={t('grid.sort_off')}
+                  data-testid="sort-remove"
+                >
+                  <Icon name="x" size="xs" />
+                </button>
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
       {countNow.status === 'failed' && <ErrorGuide error={countNow.error} testId="count-failed" />}
       {describeError !== null && (
         <ErrorGuide
@@ -191,9 +354,9 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
           action={
             <button
               type="button"
-              className="btn"
+              className="btn btn-line"
               onClick={() => {
-                setDescribeRound((n) => n + 1);
+                onRetryDescribe();
                 if (bothBusy) void read();
               }}
             >
@@ -202,69 +365,25 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
           }
         />
       )}
-
-      <form className="filter" onSubmit={applyFilter} aria-labelledby={filterId} data-testid="filter">
-        <span id={filterId} className="filter-label">
-          {t('grid.filter.label')}
-        </span>
-        <select aria-label={t('grid.filter.column')} value={draftColumn} onChange={(e) => setDraftColumn(e.target.value)} data-testid="filter-column">
-          {columns.map((c) => (
-            <option key={c.name} value={c.name}>
-              {plainMarked(c.name)}
-            </option>
-          ))}
-        </select>
-        <select aria-label={t('grid.filter.op')} value={ops.includes(draftOp) ? draftOp : 'eq'} onChange={(e) => setDraftOp(e.target.value as Operator)} data-testid="filter-op">
-          {ops.map((op) => (
-            <option key={op} value={op}>
-              {t(`op.${op}`)}
-            </option>
-          ))}
-        </select>
-        {takesValue(ops.includes(draftOp) ? draftOp : 'eq') && (
-          <input type="text" aria-label={t('grid.filter.value')} value={draftValue} onChange={(e) => setDraftValue(e.target.value)} spellCheck={false} data-testid="filter-value" />
-        )}
-        <button type="submit" className="btn btn-small" data-testid="filter-apply">
-          {t('grid.filter.apply')}
-        </button>
-        {filter && (
-          <>
-            <span className="filter-on" data-testid="filter-on">
-              <Say k="grid.filter.on" data={{ column: filter.column }} vars={{ op: t(`op.${filter.op}`) }} />
-              {takesValue(filter.op) && (
-                <span className="mono">
-                  {' “'}
-                  <Shown text={filter.value} oneLine />
-                  {'”'}
-                </span>
-              )}
-            </span>
-            <button type="button" className="btn btn-small" onClick={() => { setFilter(null); restart(); }} data-testid="filter-clear">
-              {t('grid.filter.clear')}
-            </button>
-          </>
-        )}
-      </form>
-
       {error !== null && !bothBusy && (
         <ErrorGuide
           error={error}
           testId="grid-failed"
           action={
-            <button type="button" className="btn" onClick={() => void read()}>
+            <button type="button" className="btn btn-line" onClick={() => void read()}>
               {t('action.try_again')}
             </button>
           }
         >
-          <p className="small">{t('grid.failed_no_rows')}</p>
+          <p>{t('grid.failed_no_rows')}</p>
         </ErrorGuide>
       )}
       {loading && <Busy testId="grid-loading">{t('grid.loading')}</Busy>}
 
-      {/* While a page is read the headers stay (and keep the focus of a
-          person sorting by keyboard); the rows come with the answer. */}
-      {(page || (loading && columns.length > 0)) && (
-        <>
+      <div className="gridwrap">
+        {/* While a page is read the headers stay (and keep the focus of a
+            person sorting by keyboard); the rows come with the answer. */}
+        {(page || (loading && columns.length > 0)) && (
           <DataGrid
             columns={columns}
             rows={page?.rows ?? []}
@@ -275,60 +394,40 @@ export function Grid({ client, connId, relation, features }: { client: Client; c
             sort={{
               current: sort,
               hint: t('grid.sort_hint'),
+              canSort,
               onSort: (column) => {
                 setSort((s) => nextSort(s, column));
                 restart();
               },
             }}
             keyColumns={keyColumns}
+            filtered={filtered}
+            firstRow={offset + 1}
             testId="grid"
           />
-          {page && page.rows.length === 0 && <p className="muted" data-testid="grid-empty">{filter ? t('grid.empty_filtered') : t('grid.empty')}</p>}
-        </>
-      )}
-      {(page || loading) && (
-        <div className="pager">
-          <button
-            type="button"
-            className="btn btn-small"
-            aria-disabled={prevOff}
-            onClick={() => {
-              if (prevOff) return;
-              setOffset(history[history.length - 1] ?? 0);
-              setHistory((h) => h.slice(0, -1));
-            }}
-            data-testid="page-prev"
-          >
-            {t('grid.prev')}
-          </button>
-          <span data-testid="page-range">
-            {page && page.rows.length > 0 ? t('grid.range', { from: numberText(range.from, lang), to: numberText(range.to, lang) }) : ''}
-            {page ? (page.more ? ` · ${t('grid.more')}` : page.rows.length > 0 ? ` · ${t('grid.end')}` : '') : ''}
-          </span>
-          {page?.size_limited === true && (
-            <span className="muted" data-testid="page-size-limited">
-              {t('grid.size_limited')}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn btn-small"
-            aria-disabled={nextOff}
-            onClick={() => {
-              if (nextOff || !page) return;
-              setHistory((h) => [...h, offset]);
-              // A page may hold fewer rows than asked while more exist (the
-              // program keeps a page under a byte budget): continue from
-              // the rows received.
-              setOffset(typeof page.next_offset === 'number' && page.next_offset > offset ? page.next_offset : offset + page.rows.length);
-            }}
-            data-testid="page-next"
-          >
-            {t('grid.next')}
-          </button>
-        </div>
-      )}
+        )}
+        {page && page.rows.length === 0 && (
+          <p className="muted grid-empty" data-testid="grid-empty">
+            {filters.length > 0 ? t('grid.empty_filtered') : t('grid.empty')}
+          </p>
+        )}
+      </div>
       {pickedCell && pickedColumn && <CellDetail column={pickedColumn} cell={pickedCell} onClose={() => setPicked(null)} />}
+
+      <div className="foot" data-testid="grid-foot">
+        <span className="cell">
+          {page && page.rows.length > 0 ? t('grid.range', { from: numberText(range.from, lang), to: numberText(range.to, lang) }) : t('grid.no_rows_shown')}
+        </span>
+        {countWords && <span className="cell">{countWords}</span>}
+        {tookMs !== null && <span className="cell">{t('grid.took', { ms: numberText(tookMs, lang) })}</span>}
+        {page?.size_limited === true && (
+          <span className="cell warn" data-testid="page-size-limited">
+            {t('grid.size_limited')}
+          </span>
+        )}
+        <span className="grow" />
+        <span className="cell">{t('grid.limits', { rows: numberText(pageSize, lang), seconds: READ_SECONDS })}</span>
+      </div>
     </section>
   );
 }

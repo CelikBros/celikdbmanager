@@ -332,6 +332,22 @@ export async function openBrowser(program: Program, options: { locale?: string; 
     });
   });
   const page = await context.newPage();
+  watchPage(page, problems);
+  return {
+    browser,
+    context,
+    page,
+    problems,
+    presence,
+    close: async () => {
+      await context.close().catch(() => undefined);
+      await browser.close().catch(() => undefined);
+    },
+  };
+}
+
+/** What a page shows that a spec must hear of: console errors, page errors, browser dialogs. */
+function watchPage(page: Page, problems: string[]): void {
   page.on('console', (m) => {
     if (m.type() !== 'error' && m.type() !== 'warning') return;
     const text = m.text();
@@ -347,17 +363,38 @@ export async function openBrowser(program: Program, options: { locale?: string; 
     problems.push(`browser dialog: ${d.type()} ${d.message()}`);
     void d.dismiss();
   });
-  return {
-    browser,
-    context,
-    page,
-    problems,
-    presence,
-    close: async () => {
-      await context.close().catch(() => undefined);
-      await browser.close().catch(() => undefined);
-    },
-  };
+}
+
+/**
+ * After a failed test: a new window of the same sign-in, at the start, so the
+ * next test begins from a known place instead of from whatever the failure
+ * left. The failed test's window is closed first: what its body still awaits
+ * fails at once rather than acting on the next test's window. What the failed
+ * test saw is not carried into the next one's checks. Use it in an afterEach
+ * hook that is given the test context: if (!t.passed) page = await renewPage(g).
+ */
+export async function renewPage(g: Guarded): Promise<Page> {
+  const old = g.page;
+  const key = await old.evaluate((k) => sessionStorage.getItem(k), 'cdm.key').catch(() => null);
+  await old.close().catch(() => undefined);
+  const page = await g.context.newPage();
+  // The sign-in is handed over once: a later sign-out in this window is not undone by a reload.
+  if (key)
+    await page.addInitScript((k) => {
+      if (sessionStorage.getItem('cdm.renewed')) return;
+      sessionStorage.setItem('cdm.renewed', '1');
+      sessionStorage.setItem('cdm.key', k);
+    }, key);
+  watchPage(page, g.problems);
+  g.page = page;
+  await page.goto('/').catch(() => undefined);
+  await page
+    .locator('[data-testid="start"], [data-testid="signin"], [data-testid="setup"]')
+    .first()
+    .waitFor({ state: 'visible', timeout: 20_000 })
+    .catch(() => undefined);
+  g.problems.length = 0;
+  return page;
 }
 
 /** The violations the page saw itself; call before the page goes away. */
@@ -373,26 +410,126 @@ export async function shot(page: Page, name: string): Promise<void> {
 }
 
 /**
+ * Chooses the language, the colours or the density in the settings window
+ * (from the top bar) and saves them; what is not given stays as it is.
+ */
+export async function prefs(page: Page, choice: { lang?: 'en' | 'tr'; look?: 'device' | 'light' | 'dark'; density?: 'dense' | 'roomy' }): Promise<void> {
+  // While one of the program's windows is open the top bar cannot be reached:
+  // the settings are saved as another window of the same browser saves them,
+  // and the browser tells this page so (lib/look.ts, followOtherWindows).
+  if ((await page.locator('dialog[open]').count()) > 0) {
+    await page.evaluate((c) => {
+      const keys: Record<string, string> = { lang: 'cdm.lang', look: 'cdm.look', density: 'cdm.density' };
+      for (const [k, v] of Object.entries(c)) {
+        const key = keys[k]!;
+        const value = (k === 'look' && v === 'device') || (k === 'density' && v === 'dense') ? null : (v as string);
+        if (value === null) window.localStorage.removeItem(key);
+        else window.localStorage.setItem(key, value);
+        window.dispatchEvent(new StorageEvent('storage', { key, newValue: value, storageArea: window.localStorage }));
+      }
+    }, choice);
+    if (choice.lang) await page.locator(`html[lang=${css(choice.lang)}]`).waitFor({ state: 'attached' });
+    return;
+  }
+  await page.getByTestId('settings').click();
+  const dialog = page.getByTestId('settings-dialog');
+  await dialog.waitFor({ state: 'visible' });
+  if (choice.lang) await dialog.getByTestId('lang').selectOption(choice.lang);
+  if (choice.look) await dialog.getByTestId('look').selectOption(choice.look);
+  if (choice.density) await dialog.getByTestId('density').selectOption(choice.density);
+  await dialog.getByTestId('settings-save').click();
+  await dialog.waitFor({ state: 'detached' });
+}
+
+/**
  * Screenshots of what the page shows now in English and Turkish, each in the
  * light and the dark look (name-en-light, name-en-dark, name-tr-dark,
  * name-tr-light); turkish waits for the Turkish text. The page goes back to
  * English and to the device's look.
  */
 export async function fourWays(page: Page, name: string, turkish: () => Promise<unknown>): Promise<void> {
+  await prefs(page, { look: 'light' });
   await shot(page, `${name}-en-light`);
-  await page.getByTestId('look').selectOption('dark');
+  await prefs(page, { look: 'dark' });
   await shot(page, `${name}-en-dark`);
-  await page.getByTestId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   await turkish();
   await shot(page, `${name}-tr-dark`);
-  await page.getByTestId('look').selectOption('light');
+  await prefs(page, { look: 'light' });
   await shot(page, `${name}-tr-light`);
-  await page.getByTestId('lang').selectOption('en');
-  await page.getByTestId('look').selectOption('device');
+  await prefs(page, { lang: 'en', look: 'device' });
 }
 
 /** A CSS string for an attribute selector, any characters included. */
 export const css = (value: string) => JSON.stringify(value);
+
+const exact = (s: string) => new RegExp(`^${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+
+/**
+ * An element by its test id, outside every hidden part: a document that is
+ * not shown stays in the page (it keeps its state), so its parts must not be
+ * found.
+ */
+export const shownId = (page: Page, id: string): Locator => page.locator(`[data-testid=${css(id)}]:not([hidden] *)`);
+
+/** The document shown now. */
+export const current = (page: Page): Locator => page.locator('[data-testid="doc"]:not([hidden])');
+
+/** Opens the Connections document from the top bar (or shows it again). */
+export async function openConnectionsDoc(page: Page): Promise<void> {
+  await page.getByTestId('open-connections').click();
+  await shownId(page, 'connections').waitFor({ state: 'visible' });
+}
+
+/** The row of a saved connection in the Connections document, by its exact name. */
+export const connRow = (page: Page, name: string): Locator =>
+  page.getByTestId('conn-row').filter({ has: page.locator('.conn-name', { hasText: exact(name) }) });
+
+/** Picks a saved connection's row and presses Open, Edit or Delete on the toolbar. */
+export async function connAct(page: Page, name: string, act: 'open' | 'edit' | 'delete'): Promise<void> {
+  if ((await shownId(page, 'connections').count()) === 0) await openConnectionsDoc(page);
+  await connRow(page, name).click();
+  await shownId(page, `conn-${act}`).click();
+}
+
+/**
+ * Expands the tree's containers along a path (databases, schemas), each by
+ * its twisty, and picks the last one: it is the place a new console opens in.
+ * The tree remembers what was expanded, so a container already open is
+ * picked by a click on its name.
+ */
+export async function expandPath(page: Page, path: string[]): Promise<void> {
+  for (const [i, name] of path.entries()) {
+    const node = page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`).first();
+    await node.waitFor({ state: 'visible' });
+    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.getByTestId('tree-twisty').click();
+    else if (i === path.length - 1) await node.locator('.lb').first().click();
+  }
+}
+
+/** Opens a table or a view from the tree as a document (a double click), and waits for its rows. */
+export async function openRelationDoc(page: Page, name: string): Promise<Locator> {
+  const rel = page.locator(`[data-testid="tree-relation"][data-name=${css(name)}]`).first();
+  await rel.waitFor({ state: 'visible' });
+  await rel.dblclick();
+  await current(page).locator('[data-testid="grid"]').waitFor({ state: 'visible' });
+  await current(page).locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' }).catch(() => undefined);
+  return rel;
+}
+
+/** Shows the SQL console already open on the current connection, or opens one. */
+export async function toConsole(page: Page): Promise<void> {
+  const tab = page.locator('[data-testid="doc-tab"][data-kind="sql"]');
+  if ((await tab.count()) > 0) await tab.first().getByRole('tab').click();
+  else await page.getByTestId('new-sql').click();
+  await current(page).locator('[data-testid="sql-area"]').waitFor({ state: 'visible' });
+}
+
+/** Shows the Activity document of the current connection. */
+export async function toActivity(page: Page): Promise<void> {
+  await page.getByTestId('open-activity').click();
+  await current(page).locator('[data-testid="activity-view"]').waitFor({ state: 'visible' });
+}
 
 export async function visible(l: Locator, timeout = 20_000): Promise<Locator> {
   await l.first().waitFor({ state: 'visible', timeout });

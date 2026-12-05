@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { cellView, firstLine, lineAndColumn, nextSort, operatorsFor, pageRange, sizeText, takesValue } from './cells.ts';
+import { canSort, cellView, firstLine, lineAndColumn, nextSort, OPERATORS, operatorsFor, pageRange, sizeText, takesValue } from './cells.ts';
 import { explain, statementError } from './explain.ts';
 import { ApiError } from './api.ts';
 import { IdleClock, POLL_MS, WARN_BEFORE_MS } from './idle.ts';
@@ -48,6 +48,16 @@ test('the filter offers the program’s conditions; NULL tests only where NULL c
   assert.ok(!operatorsFor({ nullable: true, class: 'binary' }).includes('contains'));
   assert.equal(takesValue('is_null'), false);
   assert.equal(takesValue('eq'), true);
+});
+
+test('when the program says which conditions a column accepts, and whether it sorts, the screen offers only that', () => {
+  assert.deepEqual(operatorsFor({ nullable: true, class: 'json', filters: ['is_null', 'is_not_null'] }), ['is_null', 'is_not_null']);
+  assert.deepEqual(operatorsFor({ nullable: false, class: 'text', filters: [] }), [], 'no condition at all');
+  assert.deepEqual(operatorsFor({ nullable: false, class: 'text', filters: ['eq', 'bogus' as never] }), ['eq'], 'an operator this page does not know is not offered');
+  assert.equal(canSort({}), true, 'not said: offered, and a refusal is explained');
+  assert.equal(canSort({ sortable: true }), true);
+  assert.equal(canSort({ sortable: false }), false);
+  assert.equal(OPERATORS.length, 10);
 });
 
 test('the engine’s byte offset becomes a line and a character', () => {

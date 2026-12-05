@@ -8,6 +8,7 @@ import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
 import type { ActivityEntry } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Icon } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 
 // The statements running on the server that this database user may see
@@ -30,7 +31,7 @@ interface ActivityList {
   more?: boolean;
 }
 
-export function Activity({ client, connId }: { client: Client; connId: string }) {
+export function Activity({ client, connId, active = true }: { client: Client; connId: string; active?: boolean }) {
   const { t, locale } = useI18n();
   const [list, setList] = useState<ActivityEntry[] | null>(null);
   const [more, setMore] = useState(false);
@@ -47,6 +48,9 @@ export function Activity({ client, connId }: { client: Client; connId: string })
   /** Where the focus goes when the window closes: the list's heading once its row is gone, else the Stop button. */
   const returnTo = useRef<HTMLElement | null>(null);
   const busyRef = useRef(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const [pickedId, setPickedId] = useState<string | null>(null);
 
   /**
    * Reads the list; returns it, or why it could not be read. own: the list's
@@ -71,10 +75,16 @@ export function Activity({ client, connId }: { client: Client; connId: string })
     }
   }, [client, connId]);
 
+  // Shown again: the list is read at once.
+  useEffect(() => {
+    if (active && shown.current) void load(true);
+  }, [active, load]);
+
   useEffect(() => {
     void load();
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && !busyRef.current) void load(true);
+      // Refreshed only while its document is shown and the page is visible.
+      if (document.visibilityState === 'visible' && activeRef.current && !busyRef.current) void load(true);
       setNow(Date.now());
     }, REFRESH_MS);
     return () => clearInterval(timer);
@@ -118,36 +128,54 @@ export function Activity({ client, connId }: { client: Client; connId: string })
     return Number.isNaN(started) ? '' : clockText((now - started) / 1000);
   };
 
+  const picked = list?.find((a) => a.id === pickedId) ?? null;
+
   return (
     <section className="activity-view" aria-label={t('activity.title')} data-testid="activity-view">
-      <div className="view-head">
+      <div className="tb">
         <h2 className="view-title" tabIndex={-1} ref={headRef} data-testid="activity-heading">
+          <Icon name="activity" />
           {t('activity.title')}
         </h2>
-        <p className="muted small">{t('activity.lead')}</p>
+        <span className="sep" />
+        <span className="muted">{t('activity.lead')}</span>
+        <div className="right">
+          {readAt !== null && <span className="muted">{t('activity.read_at', { time: new Date(readAt).toLocaleTimeString(locale) })}</span>}
+          <button type="button" className="btn btn-icon" onClick={() => void load()} title={t('grid.refresh')} aria-label={t('grid.refresh')} data-testid="activity-refresh">
+            <Icon name="refresh" />
+          </button>
+        </div>
       </div>
-      {stopResult?.kind === 'stopped' && <Guidance tone="success" title={t('activity.stopped')} testId="activity-stopped" />}
-      {stopResult?.kind === 'ended' && <Guidance tone="neutral" title={t('activity.ended')} next={t('activity.ended_next')} testId="activity-ended" />}
-      {stopResult?.kind === 'failed' && <ErrorGuide error={stopResult.error} testId="activity-stop-failed" />}
-      {error !== null && (
-        <ErrorGuide error={error} testId="activity-failed">
-          {list !== null && readAt !== null && <p className="small">{t('activity.stale', { time: new Date(readAt).toLocaleTimeString(locale) })}</p>}
-        </ErrorGuide>
-      )}
-      {error === null && list !== null && readAt !== null && saysBusy(refusals) && (
-        <p className="small" role="status" data-testid="activity-busy">
-          {t('activity.busy', { time: new Date(readAt).toLocaleTimeString(locale) })}
-        </p>
-      )}
+      <div className="notes">
+        {stopResult?.kind === 'stopped' && <Guidance tone="success" title={t('activity.stopped')} testId="activity-stopped" />}
+        {stopResult?.kind === 'ended' && <Guidance tone="neutral" title={t('activity.ended')} next={t('activity.ended_next')} testId="activity-ended" />}
+        {stopResult?.kind === 'failed' && <ErrorGuide error={stopResult.error} testId="activity-stop-failed" />}
+        {error !== null && (
+          <ErrorGuide error={error} testId="activity-failed">
+            {list !== null && readAt !== null && <p>{t('activity.stale', { time: new Date(readAt).toLocaleTimeString(locale) })}</p>}
+          </ErrorGuide>
+        )}
+        {error === null && list !== null && readAt !== null && saysBusy(refusals) && (
+          <p className="muted pad" role="status" data-testid="activity-busy">
+            {t('activity.busy', { time: new Date(readAt).toLocaleTimeString(locale) })}
+          </p>
+        )}
+        {more && (
+          <p className="note" data-testid="activity-more">
+            <Icon name="info" size="s" />
+            <span>{t('activity.more')}</span>
+          </p>
+        )}
+      </div>
       {list === null && error === null && <Busy>{t('activity.loading')}</Busy>}
-      {list !== null && list.length === 0 && <p className="muted" data-testid="activity-empty">{t('activity.empty')}</p>}
-      {list !== null && list.length > 0 && (
-        <div className="table-wrap" role="region" aria-label={t('activity.title')}>
+      {list !== null && list.length === 0 && <p className="muted pad" data-testid="activity-empty">{t('activity.empty')}</p>}
+      <div className="gridwrap">
+        {list !== null && list.length > 0 && (
           <table className="grid activity" data-testid="activity">
             <thead>
               <tr>
                 <th scope="col">{t('activity.col.statement')}</th>
-                <th scope="col">{t('activity.col.time')}</th>
+                <th scope="col" className="r">{t('activity.col.time')}</th>
                 <th scope="col">{t('activity.col.user')}</th>
                 <th scope="col">{t('activity.col.where')}</th>
                 <th scope="col">
@@ -157,35 +185,38 @@ export function Activity({ client, connId }: { client: Client; connId: string })
             </thead>
             <tbody>
               {list.map((a) => (
-                <tr key={a.id} data-testid="activity-row">
-                  <td>
+                <tr key={a.id} className={a.id === pickedId ? 'sel' : undefined} onClick={() => setPickedId(a.id)} data-testid="activity-row">
+                  <td className="stmt">
+                    {a.own && <span className="chip acc own">{t('activity.own')}</span>}
                     {a.statement !== '' ? (
-                      <pre className="sql-text activity-sql">
-                        <Shown text={a.statement} />
-                      </pre>
+                      <button type="button" className="link-cell" onClick={() => setPickedId(a.id)} aria-pressed={a.id === pickedId}>
+                        <Shown text={a.statement} oneLine className="mono activity-sql" />
+                      </button>
                     ) : (
                       <span className="muted">{t('activity.hidden')}</span>
                     )}
-                    {a.own && <span className="own">{t('activity.own')}</span>}
+                    {a.statement_cut && <span className="cut"> {t('cell.cut')}</span>}
                   </td>
-                  <td className="num">{since(a)}</td>
+                  <td className="r num">{since(a)}</td>
                   <td>
                     <Shown text={a.user} oneLine className="name" />
                   </td>
                   <td>
                     <Shown text={a.container} oneLine className="name" />
                   </td>
-                  <td>
+                  <td className="act">
                     <button
                       type="button"
-                      className="btn btn-small btn-danger"
-                      onClick={() => {
+                      className="btn btn-line"
+                      onClick={(e) => {
+                        e.stopPropagation();
                         returnTo.current = null;
                         setStopResult(null);
                         setStopping(a);
                       }}
                       data-testid="activity-stop"
                     >
+                      <Icon name="stop" size="s" />
                       {t('activity.stop')}
                     </button>
                   </td>
@@ -193,9 +224,26 @@ export function Activity({ client, connId }: { client: Client; connId: string })
               ))}
             </tbody>
           </table>
-        </div>
+        )}
+      </div>
+      {picked && picked.statement !== '' && (
+        <section className="detail" aria-label={t('activity.detail')} data-testid="activity-detail">
+          <div className="panel-head">
+            <Icon name="sql" size="s" />
+            <span className="title">{t('activity.detail')}</span>
+            <span className="muted">
+              <Say k="activity.confirm.who" data={{ user: picked.user, container: picked.container }} vars={{ time: startedAt(picked) }} />
+            </span>
+            <button type="button" className="btn btn-icon" onClick={() => setPickedId(null)} aria-label={t('action.close')} title={t('action.close')}>
+              <Icon name="x" size="s" />
+            </button>
+          </div>
+          <pre className="sql-text detail-body">
+            <Shown text={picked.statement} />
+          </pre>
+          {picked.statement_cut && <p className="muted pad">{t('activity.cut')}</p>}
+        </section>
       )}
-      {more && <p className="muted small" data-testid="activity-more">{t('activity.more')}</p>}
       {stopping && (
         <ConfirmDialog
           title={t('activity.confirm.title')}

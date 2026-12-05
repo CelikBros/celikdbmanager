@@ -10,27 +10,33 @@
 // Run with `npm run e2e`.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 
 import { chromium, type Browser, type Page, type Request, type Response, type Route } from 'playwright-core';
 
 import {
   cspViolations,
+  expandPath,
   dropFixture,
   fourWays,
   leftovers,
   makeFixture,
   openBrowser,
+  openConnectionsDoc,
   PG_PORT,
   pgAs,
+  prefs,
   shot,
+  shownId,
   startProgram,
   textMatches,
+  toActivity,
+  toConsole,
   visible,
-  css,
   type Fixture,
   type Guarded,
   type Program,
+  renewPage,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `limits-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -62,7 +68,14 @@ after(async () => {
   }
 });
 
-const byId = (id: string, p: Page = page) => p.getByTestId(id);
+// A failed test leaves a new window of the same sign-in at the start, so the
+// next test's setup begins from a known place (harness.ts, renewPage).
+afterEach(async (t) => {
+  if (!t.passed) page = await renewPage(g);
+});
+
+/** A part of a page by its test id, outside the documents that are not shown. */
+const byId = (id: string, p: Page = page) => shownId(p, id);
 
 async function clean(label: string, expected: RegExp[] = [/status of 4\d\d/]) {
   const csp = await cspViolations(page);
@@ -74,24 +87,36 @@ async function clean(label: string, expected: RegExp[] = [/status of 4\d\d/]) {
 /** A screenshot in English and one in Turkish of what the page shows now; the language goes back to English. */
 async function bothLanguages(p: Page, name: string, turkish: () => Promise<unknown>) {
   await shot(p, `${name}-en`);
-  await byId('lang', p).selectOption('tr');
+  await prefs(p, { lang: 'tr' });
   await turkish();
   await shot(p, `${name}-tr`);
-  await byId('lang', p).selectOption('en');
+  await prefs(p, { lang: 'en' });
 }
 
 const row = (p: Page, name: string) => p.getByTestId('conn-row').filter({ has: p.locator('.conn-name', { hasText: new RegExp(`^${name}$`) }) });
 
+/** Shows a page's Connections document, opening it if it is not open. */
+async function connectionsOf(p: Page) {
+  if ((await shownId(p, 'connections').count()) === 0) await openConnectionsDoc(p);
+}
+
+/** Picks a saved connection's row in a page's Connections document and presses a toolbar button. */
+async function onRow(p: Page, name: string, act: 'open' | 'edit') {
+  await connectionsOf(p);
+  await row(p, name).click();
+  await shownId(p, `conn-${act}`).click();
+}
+
 /** Fills the PostgreSQL form, as a person types it. */
 async function fillPg(p: Page, name: string, password: string) {
   assert.ok(fixture);
-  await p.getByTestId('add-connection').click();
+  await p.getByTestId('tree-add').click();
   await visible(p.getByTestId('conn-form'));
   await p.getByTestId('driver-postgresql').check();
   await p.locator('#conn-name').fill(name);
   await p.locator('#f-host').fill('127.0.0.1');
   await p.locator('#f-port').fill(PG_PORT);
-  await p.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await p.locator('#f-tls').selectOption('encrypt');
   await p.locator('#f-user').fill(fixture.name);
   await p.locator('#f-database').fill(fixture.name);
   await p.locator('#f-password').fill(password);
@@ -111,16 +136,12 @@ async function addPg(p: Page, name: string) {
 }
 
 async function openConn(p: Page, name: string) {
-  await row(p, name).getByTestId('conn-open').click();
+  await onRow(p, name, 'open');
   await visible(p.getByTestId('server'), 40_000);
 }
 
-async function openTreePath(p: Page, path: string[]) {
-  for (const name of path) {
-    const node = await visible(p.locator(`[data-testid="tree-container"][data-name=${css(name)}]`));
-    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.click();
-  }
-}
+/** Expands the tree along a path; the last container is the place picked. */
+const openTreePath = (p: Page, path: string[]) => expandPath(p, path);
 
 /** Another window of the same browser, signed in as this one. */
 async function window2(): Promise<Page> {
@@ -135,7 +156,7 @@ async function window2(): Promise<Page> {
     void d.dismiss();
   });
   await other.goto('/');
-  await visible(other.getByTestId('connections'));
+  await visible(other.getByTestId('start'));
   return other;
 }
 
@@ -183,7 +204,7 @@ test('setup, and the connections the checks use', async () => {
   assert.equal(await page.getByTestId('error').count(), 0, 'said at the field, not below the form');
   await page.unroute('**/api/v1/setup');
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await addPg(page, 'PG lab');
   await addPg(page, 'PG busy');
   await clean('setup');
@@ -284,6 +305,7 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   };
   page.on('response', onResponse);
   page.on('request', onRequest);
+  await toConsole(page);
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
@@ -291,10 +313,11 @@ test('too_many_answers, for real: what the person asked is answered with the ref
 
   const activityWindow = await window2();
   await openConn(activityWindow, 'PG lab');
-  await byId('view-activity', activityWindow).click();
+  await toActivity(activityWindow);
   await visible(byId('activity-view', activityWindow));
   await visible(activityWindow.locator('[data-testid="activity"], [data-testid="activity-empty"]'));
   const listWindow = await window2();
+  await connectionsOf(listWindow);
   await visible(byId('conn-row', listWindow));
 
   const started = Date.now();
@@ -331,17 +354,17 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   assert.equal(await byId('sql-refused').count(), 1, 'a refused Run is never sent again by itself');
 
   // A table opened: the refusal at the table, with Try again.
-  await page.locator(`[data-testid="tree-relation"][data-name="scratch"]`).click();
+  await page.locator(`[data-testid="tree-relation"][data-name="scratch"]`).dblclick();
   await textMatches(byId('describe-failed'), /^The program is already making eight large answers\./);
   assert.match(await byId('describe-failed').innerText(), /Wait for one of them to end, or stop SQL that runs in an SQL tab, then try again\./);
   await visible(byId('describe-failed').getByRole('button', { name: 'Try again' }));
-  await page.locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' });
+  await byId('grid-loading').waitFor({ state: 'detached' });
   assert.equal(await byId('grid-failed').count(), 0, 'the page refused alike is not said twice');
   assert.equal(await byId('count-failed').count(), 0, 'the estimate the page asked by itself says nothing');
   // A count is not among the large answers, and the check before it reads the
   // one connection, which is not either: it may be answered while the program
   // is busy, or its button stays.
-  await visible(page.locator('[data-testid="count-exact-button"], [data-testid="count-exact"], [data-testid="count-estimate"]'));
+  await visible(page.locator('[data-testid="doc"]:not([hidden])').locator('[data-testid="count-exact-button"], [data-testid="count-exact"], [data-testid="count-estimate"]'));
   await bothLanguages(page, 'busy-table-refused', () => textMatches(byId('describe-failed'), /^Program zaten sekiz büyük yanıt hazırlıyor\./));
 
   // The connections screen opened: the refusal, with Try again.
@@ -351,6 +374,8 @@ test('too_many_answers, for real: what the person asked is answered with the ref
     if (k) sessionStorage.setItem('cdm.key', k);
   }, key);
   await fresh.goto('/');
+  await visible(byId('start', fresh));
+  await openConnectionsDoc(fresh);
   await textMatches(byId('connections', fresh).getByTestId('error'), /^The program is already making eight large answers\./);
   await visible(byId('connections', fresh).getByRole('button', { name: 'Try again' }));
   await bothLanguages(fresh, 'busy-connections-refused', () => textMatches(byId('connections', fresh).getByTestId('error'), /^Program zaten sekiz büyük yanıt hazırlıyor\./));
@@ -401,7 +426,7 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   assert.equal(again.status, 200, `the refusal left the token valid: ${JSON.stringify(again.json)}`);
 
   // The page itself never sends the token again: its next Run is asked about anew.
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
@@ -428,7 +453,7 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
   await page.goto('/');
   await openConn(page, 'PG lab');
   await page.route('**/run', (route) => route.fulfill(STOPPED));
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
   await textMatches(byId('sql-stopped-before'), /^Stopped before anything ran: none of your SQL ran\./);
@@ -469,8 +494,8 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
   page.off('request', onRun);
-  await page.getByTestId('ws-close').click();
-  await visible(byId('connections'));
+  await page.getByTestId('ws-close').first().click();
+  await page.getByTestId('server').waitFor({ state: 'detached' });
   await clean('stopped');
 });
 
@@ -479,6 +504,7 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
 test('store_full, for real: the 201st connection is refused beside Save, with the bound and the number the answer names and what to do; what was typed stays', async () => {
   assert.ok(fixture && template);
   await page.goto('/');
+  await connectionsOf(page);
   await visible(byId('conn-row'));
   const have = ((await api(page, 'GET', '/api/v1/connections')).json as unknown[]).length;
   const made: string[] = [];
@@ -495,6 +521,7 @@ test('store_full, for real: the 201st connection is refused beside Save, with th
   assert.deepEqual([e.code, e.bound, e.limit], ['store_full', 'count', 200], 'the answer names its bound and number');
 
   await page.reload();
+  await connectionsOf(page);
   await visible(byId('conn-row'));
   await fillPg(page, 'The 201st', fixture.password);
   await byId('conn-save').click();
@@ -527,6 +554,7 @@ test('store_full, for real: the 201st connection is refused beside Save, with th
   }
   assert.equal(((await api(page, 'GET', '/api/v1/connections')).json as unknown[]).length, have);
   await page.goto('/');
+  await connectionsOf(page);
   await visible(byId('conn-row'));
   await clean('store_full');
 });
@@ -539,6 +567,7 @@ const refuse = (status: number, error: object) => (route: Route) =>
 test('a value too long, for real: said at the field the answer names, with the bound the answer carries', async () => {
   assert.ok(fixture);
   await page.goto('/');
+  await connectionsOf(page);
   await visible(byId('conn-row'));
   await fillPg(page, 'Too long', fixture.password);
   await page.locator('#f-host').fill('h'.repeat(1025));
@@ -580,6 +609,7 @@ test('a value too long, for real: said at the field the answer names, with the b
   assert.equal(await page.locator('.field-problem').count(), 0, 'no field is blamed');
   await page.unroute('**/api/v1/connections');
   await page.goto('/');
+  await connectionsOf(page);
   await visible(byId('conn-row'));
   assert.equal(await row(page, 'Too long').count(), 0, 'nothing was saved');
   await clean('too long');
@@ -588,7 +618,7 @@ test('a value too long, for real: said at the field the answer names, with the b
 test('a saved password longer than this version saves (the answer reshaped: an older version’s store cannot be made here): the field asks for it again with the bound, and Save with it typed goes through for real', async () => {
   assert.ok(fixture);
   await page.goto('/');
-  await row(page, 'PG lab').getByTestId('conn-edit').click();
+  await onRow(page, 'PG lab', 'edit');
   await visible(byId('secret-password-set'));
   // The password is required: the form offers to replace it, never to remove it.
   assert.equal(await byId('secret-password-set').getByRole('button').count(), 1, 'Replace only');
@@ -607,7 +637,9 @@ test('a saved password longer than this version saves (the answer reshaped: an o
   await textMatches(page.locator('#f-password-problem'), /^The saved password is longer than 4,096 bytes, which this version of the program no longer saves\. Type the password again, at most 4,096 bytes, then save\.$/);
   assert.equal(await byId('secret-password-set').count(), 0, 'no longer said to be kept');
   await visible(page.locator('#f-password[type="password"]'));
-  assert.equal(await byId('field-password').getByRole('button').count(), 0, 'the refused stored password is no longer offered to keep');
+  // The field's one button is the show-what-I-type switch; none offers to keep.
+  assert.equal(await byId('field-password').getByRole('button', { name: /Keep the saved one/ }).count(), 0, 'the refused stored password is no longer offered to keep');
+  assert.deepEqual(await byId('field-password').getByRole('button').evaluateAll((b) => b.map((x) => x.getAttribute('data-testid'))), ['secret-show']);
   assert.equal(await byId('conn-save-failed').count(), 0, 'said at the field, once');
   await fourWays(page, 'stored-too-long', () => textMatches(page.locator('#f-password-problem'), /^Kayıtlı parola 4\.096 bayttan uzun/));
   // Typed again, the edit goes to the program itself.
@@ -618,7 +650,7 @@ test('a saved password longer than this version saves (the answer reshaped: an o
   await visible(byId('conn-note'));
   await page.unroute('**/api/v1/connections/*');
   // The name back, for nothing else depends on it.
-  await row(page, 'PG lab \\(renamed\\)').getByTestId('conn-edit').click();
+  await onRow(page, 'PG lab \\(renamed\\)', 'edit');
   await visible(byId('secret-password-set'));
   await page.locator('#conn-name').fill('PG lab');
   await byId('conn-save').click();

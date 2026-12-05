@@ -109,7 +109,10 @@ test('requests at the same moment share one check', async () => {
 test('a not_open answer for the connection is reported, and nothing is sent to open it', async () => {
   const { client, seen } = fakeClient(() => json(409, { error: { code: 'not_open', message: 'the connection is not open; open it first' } }));
   let reported = 0;
-  const guarded = guardedClient(client, 'c1', { check: async () => undefined, onNotOpen: () => reported++ });
+  const onNotOpen = () => {
+    reported++;
+  };
+  const guarded = guardedClient(client, 'c1', { check: async () => undefined, onNotOpen });
   await assert.rejects(guarded.get(connectionPath('c1', '/activity')), (err: unknown) => err instanceof ApiError && err.code === 'not_open');
   assert.equal(reported, 1);
   assert.deepEqual(seen, ['GET /api/v1/connections/c1/activity'], 'no open request follows');

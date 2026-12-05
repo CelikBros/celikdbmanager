@@ -17,12 +17,11 @@
 // Run with `npm run e2e`.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 
 import type { Page, Route } from 'playwright-core';
 
 import {
-  css,
   cspViolations,
   dropFixture,
   fourWays,
@@ -30,14 +29,18 @@ import {
   makeFixture,
   MARIADB_PORT,
   openBrowser,
+  openConnectionsDoc,
   PG_PORT,
+  prefs,
   shot,
+  shownId,
   startProgram,
   textMatches,
   visible,
   type Fixture,
   type Guarded,
   type Program,
+  renewPage,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `nopw-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -66,7 +69,14 @@ after(async () => {
   }
 });
 
-const byId = (id: string) => page.getByTestId(id);
+// A failed test leaves a new window of the same sign-in at the start, so the
+// next test's setup begins from a known place (harness.ts, renewPage).
+afterEach(async (t) => {
+  if (!t.passed) page = await renewPage(g);
+});
+
+/** A part of the page by its test id, outside the documents that are not shown. */
+const byId = (id: string) => shownId(page, id);
 
 async function clean(label: string) {
   const csp = await cspViolations(page);
@@ -77,13 +87,25 @@ async function clean(label: string) {
 
 async function bothLanguages(name: string, turkish: () => Promise<unknown>) {
   await shot(page, `${name}-en`);
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   await turkish();
   await shot(page, `${name}-tr`);
-  await byId('lang').selectOption('en');
+  await prefs(page, { lang: 'en' });
 }
 
 const row = (name: string) => page.getByTestId('conn-row').filter({ has: page.locator('.conn-name', { hasText: new RegExp(`^${name}$`) }) });
+
+/** Shows the Connections document, opening it if it is not open. */
+async function connections() {
+  if ((await byId('connections').count()) === 0) await openConnectionsDoc(page);
+}
+
+/** Picks a saved connection's row in the Connections document and presses a toolbar button. */
+async function onRow(name: string, act: 'open' | 'edit') {
+  await connections();
+  await row(name).click();
+  await byId(`conn-${act}`).click();
+}
 
 /** Sends a request from inside the page, as the page itself does: same origin, its cookie and its key. */
 async function api(method: string, path: string, body?: unknown): Promise<{ status: number; json: unknown }> {
@@ -110,13 +132,13 @@ async function api(method: string, path: string, body?: unknown): Promise<{ stat
 
 async function fill(engine: 'postgresql' | 'mariadb', name: string, password: string) {
   assert.ok(fixture);
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId(`driver-${engine}`).check();
   await page.locator('#conn-name').fill(name);
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(engine === 'postgresql' ? PG_PORT : MARIADB_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   if (engine === 'postgresql') await page.locator('#f-database').fill(fixture.name);
   if (password !== '') await page.locator('#f-password').fill(password);
@@ -138,7 +160,7 @@ test('setup', async () => {
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await clean('setup');
 });
 
@@ -147,7 +169,7 @@ for (const engine of ['postgresql', 'mariadb'] as const) {
     assert.ok(fixture);
     const name = `Lab ${engine}`;
     await page.goto('/');
-    await visible(byId('connections'));
+    await visible(byId('start'));
     // The driver says the field is required: it is not marked optional.
     await fill(engine, name, '');
     assert.doesNotMatch(await byId('field-password').innerText(), /optional/, 'the password is not optional');
@@ -171,14 +193,14 @@ for (const engine of ['postgresql', 'mariadb'] as const) {
     await visible(byId('conn-test-ok'), 40_000);
     await byId('conn-save').click();
     await visible(byId('conn-note'));
-    await row(name).getByTestId('conn-open').click();
+    await onRow(name, 'open');
     await visible(byId('server'), 40_000);
-    await byId('ws-close').click();
-    await visible(byId('connections'));
+    await page.getByTestId('ws-close').first().click();
+    await page.getByTestId('server').waitFor({ state: 'detached' });
 
     // An edit keeps the saved password or takes another, and never removes it:
     // the program refuses "" as a missing password, and keeps the stored one.
-    await row(name).getByTestId('conn-edit').click();
+    await onRow(name, 'edit');
     await visible(byId('secret-password-set'));
     assert.equal(await byId('secret-password-set').getByRole('button').count(), 1, 'Replace only: no way to remove a required password');
     const saved = ((await api('GET', '/api/v1/connections')).json as Array<{ id: string; name: string; version: number; values: Record<string, string> }>).find((c) => c.name === name)!;
@@ -194,8 +216,8 @@ for (const engine of ['postgresql', 'mariadb'] as const) {
     assertRequired(await api('PUT', `/api/v1/connections/${saved.id}`, { name, driver: engine, values: saved.values, secrets: { password: '' }, version: saved.version }), 'an edit with ""');
     const one = await api('GET', `/api/v1/connections/${saved.id}`);
     assert.deepEqual((one.json as { secrets_set: string[] }).secrets_set, ['password'], 'the stored password stayed');
-    await page.locator('.actions-main button').nth(1).click();
-    await visible(byId('connections'));
+    await byId('conn-cancel').click();
+    await byId('conn-form').waitFor({ state: 'detached' });
     await clean(`password required, ${engine}`);
   });
 }
@@ -230,6 +252,7 @@ test('a connection an older version saved without a password (reshaped: it can n
   assert.ok(fixture);
   const name = 'Lab postgresql';
   await page.goto('/');
+  await connections();
   await visible(row(name));
   const restore = await withoutPassword(name);
   // The drivers refuse a sign-in without a password before connecting, in these words.
@@ -241,7 +264,7 @@ test('a connection an older version saved without a password (reshaped: it can n
     });
   await page.route('**/open', open);
   await page.reload();
-  await row(name).getByTestId('conn-open').click();
+  await onRow(name, 'open');
   await textMatches(byId('ws-open-failed'), /^A password is needed: this tool signs in to a database only with a password the database checks\./, 40_000);
   assert.match(await byId('ws-open-failed').innerText(), /Give the connection the database user’s password, then try again\./);
   const edit = await visible(byId('ws-edit'));
@@ -279,7 +302,7 @@ test('a connection an older version saved without a password (reshaped: it can n
   await visible(byId('conn-note'));
   await restore();
   // The name back.
-  await row(`${name} \\(renamed\\)`).getByTestId('conn-edit').click();
+  await onRow(`${name} \\(renamed\\)`, 'edit');
   await visible(byId('secret-password-set'));
   await page.locator('#conn-name').fill(name);
   await byId('conn-save').click();
@@ -290,6 +313,7 @@ test('a connection an older version saved without a password (reshaped: it can n
 test('the server let the sign-in through without checking the password (reshaped: the lab’s servers are not changed): the administrator’s, and no Edit', async () => {
   const name = 'Lab postgresql';
   await page.goto('/');
+  await connections();
   await visible(byId('conn-row'));
   await page.route('**/open', (route) =>
     route.fulfill({
@@ -298,7 +322,7 @@ test('the server let the sign-in through without checking the password (reshaped
       body: JSON.stringify({ error: { code: 'no_password_check', message: 'the server let the sign-in through without checking the password', position: -1 } }),
     }),
   );
-  await row(name).getByTestId('conn-open').click();
+  await onRow(name, 'open');
   await textMatches(byId('ws-open-failed'), /^The database let the sign-in through without checking the password\./, 40_000);
   const text = await byId('ws-open-failed').innerText();
   assert.match(text, /This tool signs in only where the database checks the password\. Ask the database’s administrator/);
@@ -308,6 +332,6 @@ test('the server let the sign-in through without checking the password (reshaped
   await bothLanguages('no-password-check', () => textMatches(byId('ws-open-failed'), /^Veritabanı girişi parolayı denetlemeden kabul etti\./));
   await page.unroute('**/open');
   await page.goto('/');
-  await visible(byId('conn-row'));
+  await visible(byId('start'));
   await clean('no password check');
 });

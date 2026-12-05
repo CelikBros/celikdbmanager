@@ -35,6 +35,9 @@ test('an unattended window signs itself out at the limit and says why', { timeou
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
+  await visible(page.getByTestId('start'));
+  // The Connections document open: its list refreshes by itself.
+  await page.getByTestId('open-connections').click();
   await visible(page.getByTestId('connections'));
   const lastInput = Date.now();
 

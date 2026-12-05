@@ -40,12 +40,26 @@ export function nextSort(current: Order | null, column: string): Order | null {
   return null;
 }
 
-/** The conditions the filter offers for a column. NULL tests only where the column may hold NULL. */
-export function operatorsFor(column: Pick<Column, 'nullable' | 'class'>): Operator[] {
+/**
+ * The conditions the filter offers for a column: the ones the program says
+ * the column accepts when it says so (filters); otherwise every condition,
+ * NULL tests only where the column may hold NULL, and a refusal is explained
+ * as the program answers it.
+ */
+export function operatorsFor(column: Pick<Column, 'nullable' | 'class' | 'filters'>): Operator[] {
+  if (Array.isArray(column.filters)) return column.filters.filter((op) => OPERATORS.includes(op));
   const ops: Operator[] = ['eq', 'ne', 'lt', 'le', 'gt', 'ge'];
   if (column.class !== 'binary') ops.push('contains', 'starts_with');
   if (column.nullable) ops.push('is_null', 'is_not_null');
   return ops;
+}
+
+/** Every operator this page knows, in the order the filter offers them. */
+export const OPERATORS: readonly Operator[] = ['eq', 'ne', 'lt', 'le', 'gt', 'ge', 'contains', 'starts_with', 'is_null', 'is_not_null'];
+
+/** Whether a header offers sorting by its column: unless the program says it cannot be sorted. */
+export function canSort(column: Pick<Column, 'sortable'>): boolean {
+  return column.sortable !== false;
 }
 
 /** Whether a condition takes a typed value. */

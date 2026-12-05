@@ -1,8 +1,9 @@
 // The SQL console of an open connection, without the screen: the script being
 // written, the run, the confirmation window's content, Stop, and the
-// console's state on the program's side. The workspace holds one, so that a
-// script keeps running, and an open transaction stays visible, while the
-// person looks at another view (screens/useConsole.ts gives it to React).
+// console's state on the program's side. The window holds one per console
+// document (app/Shell.tsx), so that a script keeps running, and an open
+// transaction stays visible, while the person looks at another document
+// (screens/SqlConsole.tsx subscribes to it).
 //
 // A console lives on the program side until it is closed, its connection is
 // closed, or it goes 10 minutes without running anything; closing rolls back a

@@ -9,13 +9,16 @@
 // language; Edit beside a failed open. Run with `npm run e2e`.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 
 import type { Locator, Page, Request } from 'playwright-core';
 
 import {
+  connAct,
   css,
   cspViolations,
+  current,
+  expandPath,
   dropFixture,
   leftovers,
   makeFixture,
@@ -23,15 +26,22 @@ import {
   makeSecondUser,
   MARIADB_PORT,
   openBrowser,
+  openConnectionsDoc,
+  openRelationDoc,
   PG_PORT,
   pgAs,
+  prefs,
   shot,
+  shownId,
   startProgram,
   textMatches,
+  toActivity,
+  toConsole,
   visible,
   type Fixture,
   type Guarded,
   type Program,
+  renewPage,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `third-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -100,7 +110,14 @@ after(async () => {
   }
 });
 
-const byId = (id: string) => page.getByTestId(id);
+// A failed test leaves a new window of the same sign-in at the start, so the
+// next test's setup begins from a known place (harness.ts, renewPage).
+afterEach(async (t) => {
+  if (!t.passed) page = await renewPage(g);
+});
+
+/** A part of the page by its test id, outside the documents that are not shown. */
+const byId = (id: string) => shownId(page, id);
 
 async function clean(label: string, expected: RegExp[] = []) {
   const csp = await cspViolations(page);
@@ -111,15 +128,27 @@ async function clean(label: string, expected: RegExp[] = []) {
 
 const row = (p: Page, name: string) => p.getByTestId('conn-row').filter({ has: p.locator(`.conn-name`, { hasText: new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) }) });
 
+/** Shows a page's Connections document, opening it if it is not open. */
+async function connectionsOf(p: Page) {
+  if ((await shownId(p, 'connections').count()) === 0) await openConnectionsDoc(p);
+}
+
+/** Picks a saved connection's row in a page's Connections document and presses a toolbar button. */
+async function onRow(p: Page, name: string, act: 'open' | 'edit' | 'delete') {
+  await connectionsOf(p);
+  await row(p, name).click();
+  await shownId(p, `conn-${act}`).click();
+}
+
 async function addPg(p: Page, name: string, database: string, password?: string) {
   assert.ok(fixture);
-  await p.getByTestId('add-connection').click();
+  await p.getByTestId('tree-add').click();
   await visible(p.getByTestId('conn-form'));
   await p.getByTestId('driver-postgresql').check();
   await p.locator('#conn-name').fill(name);
   await p.locator('#f-host').fill('127.0.0.1');
   await p.locator('#f-port').fill(PG_PORT);
-  await p.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await p.locator('#f-tls').selectOption('encrypt');
   await p.locator('#f-user').fill(fixture.name);
   await p.locator('#f-database').fill(database);
   await p.locator('#f-password').fill(password ?? fixture.password);
@@ -128,28 +157,31 @@ async function addPg(p: Page, name: string, database: string, password?: string)
 }
 
 async function openConn(p: Page, name: string) {
-  await row(p, name).getByTestId('conn-open').click();
+  await onRow(p, name, 'open');
   await visible(p.getByTestId('server'), 40_000);
 }
 
+/** Closes the open connection from its row in the tree; its documents close with it. */
 async function closeConn(p: Page) {
-  await p.getByTestId('ws-close').click();
-  await visible(p.getByTestId('connections'));
+  await p.getByTestId('ws-close').first().click();
+  await p.getByTestId('server').waitFor({ state: 'detached' });
 }
 
-async function openTreePath(p: Page, path: string[]) {
-  for (const name of path) {
-    const node = await visible(p.locator(`[data-testid="tree-container"][data-name=${css(name)}]`));
-    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.click();
-  }
-}
+/** Expands the tree along a path; the last container is the place picked. */
+const openTreePath = (p: Page, path: string[]) => expandPath(p, path);
 
 const relationItem = (name: string) => page.locator(`[data-testid="tree-relation"][data-name=${css(name)}]`);
 
-async function openRelation(name: string) {
-  await (await visible(relationItem(name))).click();
-  await visible(byId('grid'));
-  await page.locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' }).catch(() => undefined);
+const openRelation = (name: string) => openRelationDoc(page, name);
+
+/** The name in the tab of the document shown now. */
+const shownTab = () => page.locator('[data-testid="doc-tab"].on .doc-name');
+
+/** Puts a page's open connection away from its row in the tree after it was cut, and waits until it is gone. */
+async function dismissCut(p: Page) {
+  await p.getByTestId('ws-dismiss').first().click();
+  await p.getByTestId('ws-closed').waitFor({ state: 'detached' });
+  await p.getByTestId('ws-gone').waitFor({ state: 'detached' });
 }
 
 async function waitRunEnd(p: Page = page) {
@@ -157,8 +189,8 @@ async function waitRunEnd(p: Page = page) {
 }
 
 async function runSql(script: string, p: Page = page) {
-  await p.getByTestId('sql-area').fill(script);
-  await p.getByTestId('sql-run').click();
+  await shownId(p, 'sql-area').fill(script);
+  await shownId(p, 'sql-run').click();
 }
 
 /** A drawing of an element, with nothing under the pointer and no focus ring. */
@@ -189,7 +221,7 @@ async function secondWindow(): Promise<Page> {
     void d.dismiss();
   });
   await other.goto('/');
-  await visible(other.getByTestId('connections'));
+  await visible(other.getByTestId('start'));
   return other;
 }
 
@@ -220,7 +252,7 @@ async function typePassword(p: Page) {
 
 async function editConnection(p: Page, from: string, to: { name: string; database: string }) {
   assert.ok(fixture);
-  await row(p, from).getByTestId('conn-edit').click();
+  await onRow(p, from, 'edit');
   await visible(p.getByTestId('conn-form'));
   await p.locator('#conn-name').fill(to.name);
   await p.locator('#f-database').fill(to.database);
@@ -238,31 +270,31 @@ test('setup, and the connections the checks use', async () => {
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   assert.ok(fixture);
   await addPg(page, 'PG lab', fixture.name);
   await addPg(page, 'Edited', fixture.name);
   await addPg(page, CONN_1, fixture.name);
   await addPg(page, CONN_2, fixture.name);
   await addPg(page, 'Wrong password', fixture.name, 'not-the-password');
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-mariadb').check();
   await page.locator('#conn-name').fill('Lab MariaDB');
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(MARIADB_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-password').fill(fixture.password);
   await byId('conn-save').click();
   await visible(byId('conn-note'));
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-mariadb').check();
   await page.locator('#conn-name').fill('Edited MariaDB');
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(MARIADB_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-password').fill(fixture.password);
   await byId('conn-save').click();
@@ -285,8 +317,8 @@ const named = (text: string, label: string) => new RegExp(`${label}: (\\S+)`).ex
 async function changeIn(p: Page, from: string, change: Change) {
   assert.ok(fixture);
   await p.goto('/');
-  await visible(p.getByTestId('connections'));
-  await row(p, from).getByTestId('conn-edit').click();
+  await visible(p.getByTestId('start'));
+  await onRow(p, from, 'edit');
   await visible(p.getByTestId('conn-form'));
   await p.locator(change.field).fill(change.value());
   await typePassword(p);
@@ -307,7 +339,7 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
     const destructive = pg ? 'DROP TABLE public.cdm_never_made' : 'DROP TABLE cdm_never_made';
     await openConn(page, name);
     if (!pg) await openTreePath(page, [fixture.name]);
-    await byId('view-sql').click();
+    await toConsole(page);
     if (!other) other = await secondWindow();
 
     for (const change of changes) {
@@ -325,7 +357,9 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
       await visible(byId('ws-changed'), 15_000);
       await textMatches(byId('ws-changed-now'), new RegExp(`It now points at: ${name} · ${engine} .*${change.label}: ${change.value()}`));
       assert.equal(await byId('sql-confirm').count(), 0, 'no window is left naming the old target');
-      assert.equal(await byId('sql-view').count() + (await byId('tree').count()), 0, 'nothing of the old views is left to work with');
+      assert.equal(await byId('sql-area').count(), 0, 'the console is not shown: its document says what changed');
+      await visible(byId('doc-changed'));
+      assert.equal(await page.getByTestId('tree-container').count(), 0, 'nothing of the old tree is left to work with');
       await page.waitForTimeout(1_500);
       const bad = sent.seen.slice(from).filter((r) => r.method === 'POST' && /\/run$|\/open$|\/consoles$|\/list$|\/describe$|\/read$|\/count$/.test(r.path));
       assert.deepEqual(bad, [], `${change.label}: nothing was run, nothing was opened by itself`);
@@ -336,7 +370,7 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
       await byId('ws-open-now').click();
       await visible(byId('server'), 40_000);
       await textMatches(byId('ws-identity'), new RegExp(`${change.label}: ${change.value()}( ·|$)`));
-      await byId('view-sql').click();
+      await toConsole(page);
       await runSql(destructive);
       await visible(byId('sql-confirm'));
       const where = await byId('confirm-where').innerText();
@@ -348,7 +382,7 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
       // The same console answers where it is and as whom: what the window named.
       await runSql(pg ? 'SELECT current_database(), current_user, current_schema()' : 'SELECT DATABASE(), CURRENT_USER()');
       await waitRunEnd();
-      const cells = await byId('sql-results').locator('tbody tr').first().locator('td').allTextContents();
+      const cells = await byId('sql-results').locator('tbody tr').first().locator('td.cell').allTextContents();
       if (pg) assert.equal(cells[0], named(where, 'First database'), 'the window named the database the connection signs in to');
       assert.equal(cells[1]!.split('@')[0], named(where, 'User name'), 'the window named the user the connection signs in as');
       assert.equal(/^Runs in: (.+)$/m.exec(where)?.[1], pg ? `${cells[0]} › ${cells[2]}` : cells[0], 'the window’s Runs in is where the console runs');
@@ -381,12 +415,13 @@ test('finding 1: Open on a list row that is no longer current opens nothing and 
   assert.ok(fixture);
   await openConn(page, 'PG lab');
   await closeConn(page);
-  // The focus does not stay on the body when Close takes the button away.
-  assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'H1');
+  // The focus does not stay on the body when Close takes the button away: it stays on the connection's row.
+  assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('role')), 'treeitem');
+  await connectionsOf(page);
   await visible(row(page, 'Edited'));
   await editConnection(other, 'Edited', { name: 'Edited (back)', database: fixture.name });
   const sent = watchRequests(page);
-  await row(page, 'Edited').getByTestId('conn-open').click();
+  await onRow(page, 'Edited', 'open');
   await visible(byId('ws-changed'));
   await textMatches(byId('ws-changed-now'), new RegExp(`It now points at: Edited \\(back\\) · PostgreSQL .*First database: ${fixture.name}`));
   assert.deepEqual(sent.seen.filter((r) => r.method === 'POST'), [], 'the page read the connection first and opened nothing');
@@ -398,14 +433,23 @@ test('finding 1: Open on a list row that is no longer current opens nothing and 
   await clean('stale row', [/status of 4\d\d/]);
 });
 
+/**
+ * How often a shown activity list reads itself again (REFRESH_MS in
+ * src/screens/Activity.tsx, written here, not imported). A close from another
+ * window is learnt at the next read, which answers not_open.
+ */
+const ACTIVITY_REFRESH_MS = 3_000;
+
 test('finding 1: a connection closed from another window says so and opens again only when asked', async () => {
-  await byId('view-activity').click();
+  await toActivity(page);
   await visible(byId('activity-view'));
   await other.goto('/');
   await openConn(other, 'Edited (back)');
   const sent = watchRequests(page);
   await closeConn(other);
-  await visible(byId('ws-closed'), 10_000);
+  // Several refresh periods: one read may already be on its way when the
+  // close lands, and the lab may be slow. A passing case returns at once.
+  await visible(byId('ws-closed'), 5 * ACTIVITY_REFRESH_MS);
   await textMatches(byId('ws-closed'), /This connection was closed\..*changed or closed from another window/);
   await page.waitForTimeout(4_000);
   assert.deepEqual(sent.seen.filter((r) => r.method === 'POST'), [], 'nothing was opened by itself');
@@ -430,19 +474,19 @@ test('finding 2: right-to-left letters next to digits draw differently in the tr
 
   const tab = async (name: string) => {
     await openRelation(name);
-    return picture(byId('view-table').locator('.name'));
+    return picture(shownTab());
   };
   for (const [a, b] of [[HE_A, HE_B], [AR_A, AR_B]] as const) {
     assert.notEqual(Buffer.compare(await tab(a), await tab(b)), 0, `${a} and ${b} in the tab`);
   }
 
   await openRelation('rtl_values');
-  const cells = page.locator('[data-testid="grid"] tbody tr td:nth-child(2) [data-cell]');
+  const cells = current(page).locator('[data-testid="grid"] tbody tr td.cell:nth-child(3) [data-cell]');
   assert.equal(await cells.count(), 6);
   for (const [i, j] of [[0, 1], [2, 3], [4, 5]] as const) await drawsDifferently(cells.nth(i), cells.nth(j), `grid values ${i + 1} and ${j + 1}`);
   await shot(page, 'rtl-grid');
 
-  await byId('view-sql').click();
+  await toConsole(page);
   const confirmPicture = async (script: string) => {
     await runSql(script);
     await visible(byId('sql-confirm'));
@@ -512,14 +556,14 @@ test('finding 4: a copy gives the real text: names, values, the whole-value wind
   // A name in the tree, drawn in runs.
   assert.equal(await copyOf(relationItem(HE_B).locator('.name')), HE_B, 'a right-to-left name copies in stored order');
   await openRelation('copy_me');
-  const cell = (r: number, c: number) => page.locator('[data-testid="grid"] tbody tr').nth(r).locator('td').nth(c);
+  const cell = (r: number, c: number) => current(page).locator('[data-testid="grid"] tbody tr').nth(r).locator('td.cell').nth(c);
   assert.equal(await copyOf(cell(0, 1)), '  two leading', 'spaces shown as ␣ copy as spaces');
   assert.equal(await copyOf(cell(1, 1)), 'safe‮txt', 'a mark copies as its character');
   assert.equal(await copyOf(cell(3, 1)), 'a\r\nb', 'a line break shown as a mark copies as CR LF');
   assert.equal(await copyOf(cell(0, 2)), '', 'NULL copies as nothing');
   assert.equal(await copyOf(cell(2, 1)), '', 'the empty text copies as nothing');
   assert.equal(await copyOf(cell(1, 2)), '', 'binary data copies as nothing');
-  assert.equal(await copyOf(page.locator('[data-testid="grid"] tbody tr').nth(0)), '1\t  two leading\t', 'a row: cells apart by tabs');
+  assert.equal(await copyOf(current(page).locator('[data-testid="grid"] tbody tr').nth(0)), '1\t  two leading\t', 'a row: cells apart by tabs, without its number');
   // Part of a value: from inside "safe" to inside "txt", over the mark.
   const part = await copyOf(async () => {
     await cell(1, 1).evaluate((td) => {
@@ -542,7 +586,7 @@ test('finding 4: a copy gives the real text: names, values, the whole-value wind
   assert.equal(await copyOf(byId('cell-detail-value')), 'a\r\nb', 'the whole value copies exactly');
   await byId('cell-detail-close').click();
   // The script box of the confirmation window.
-  await byId('view-sql').click();
+  await toConsole(page);
   const script = 'DELETE FROM public.scratch -- a b  c ⁦x⁩';
   await runSql(script);
   await visible(byId('sql-confirm'));
@@ -550,7 +594,7 @@ test('finding 4: a copy gives the real text: names, values, the whole-value wind
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
   // The screens' own words copy as the browser copies them.
-  assert.equal(await copyOf(page.locator('#main .view-title').first()), 'SQL');
+  assert.equal(await copyOf(byId('sql-view').locator('.sql-results .panel-head .title')), 'Results');
   await page.evaluate(() => document.getSelection()?.removeAllRanges());
   await clean('copy');
 });
@@ -582,9 +626,10 @@ for (const width of [1366, 420]) {
   test(`finding 5 at ${width} px: names of 63 characters that differ only in the last are shown whole, in the list, windows, headings, the tree and "Runs in", on both engines`, async () => {
     assert.ok(fixture);
     await page.setViewportSize({ width, height: 800 });
-    if (await byId('ws-close').count()) await closeConn(page);
-    await wholeNames(page.locator('.conn-name').filter({ hasText: /^conn_/ }), [CONN_1, CONN_2], 'the list');
-    await row(page, CONN_1).getByTestId('conn-delete').click();
+    if (await page.getByTestId('ws-close').count()) await closeConn(page);
+    await connectionsOf(page);
+    await wholeNames(byId('connections').locator('.conn-name').filter({ hasText: /^conn_/ }), [CONN_1, CONN_2], 'the list');
+    await onRow(page, CONN_1, 'delete');
     await visible(byId('confirm'));
     await wholeNames(byId('confirm').locator('.dialog-title .shown'), [CONN_1], 'the delete window');
     await shot(page, `long-names-delete-window-${width}`);
@@ -592,8 +637,7 @@ for (const width of [1366, 420]) {
     await byId('confirm').waitFor({ state: 'detached' });
 
     await openConn(page, CONN_1);
-    await wholeNames(page.locator('.ws-title .name'), [CONN_1], 'the heading');
-    await wholeNames(byId('open-name').locator('.name'), [CONN_1], 'the top bar');
+    await wholeNames(page.locator('[data-testid="tree-conn"] .lb .name').filter({ hasText: /^conn_/ }), [CONN_1, CONN_2], 'the tree’s connections');
     await openTreePath(page, [fixture.name, LONG_SCHEMA]);
     await visible(relationItem(LONG_1));
     await visible(relationItem(LONG_2));
@@ -601,9 +645,9 @@ for (const width of [1366, 420]) {
     await wholeNames(page.locator('[data-testid="tree-relation"] .name').filter({ hasText: /^long_name_/ }), [LONG_1, LONG_2], 'the tree');
     await shot(page, `long-names-tree-${width}`);
     await openRelation(LONG_1);
-    await wholeNames(byId('view-table').locator('.name'), [LONG_1], 'the tab');
+    await wholeNames(shownTab(), [LONG_1], 'the tab');
     await wholeNames(byId('grid-title').locator('.name'), [LONG_1], 'the view heading');
-    await byId('view-sql').click();
+    await toConsole(page);
     await runSql(`DROP TABLE "${LONG_2}"`);
     await visible(byId('sql-confirm'));
     await wholeNames(byId('confirm-where').locator('p').first().locator('.name'), [CONN_1], 'the confirmation window’s connection');
@@ -613,7 +657,7 @@ for (const width of [1366, 420]) {
     await byId('sql-confirm').waitFor({ state: 'detached' });
     await runSql('BEGIN');
     await waitRunEnd();
-    await byId('ws-close').click();
+    await page.getByTestId('ws-close').first().click();
     await visible(byId('confirm'));
     await wholeNames(byId('ws-close-which').locator('.name'), [CONN_1], 'the close window');
     await shot(page, `long-names-close-window-${width}`);
@@ -640,7 +684,7 @@ test('finding 6: NULL, the empty text and binary data are read aloud with names 
   await openConn(page, 'PG lab');
   await openTreePath(page, [fixture.name, 'public']);
   await openRelation('labels');
-  const cell = (r: number, c: number) => page.locator('[data-testid="grid"] tbody tr').nth(r).locator('td').nth(c);
+  const cell = (r: number, c: number) => current(page).locator('[data-testid="grid"] tbody tr').nth(r).locator('td.cell').nth(c);
   const heard = async () => ({
     null: await cell(0, 1).ariaSnapshot(),
     nullText: await cell(1, 1).ariaSnapshot(),
@@ -659,17 +703,17 @@ test('finding 6: NULL, the empty text and binary data are read aloud with names 
   assert.notEqual(en.null, en.nullText);
   assert.notEqual(en.empty, en.emptyText);
   assert.notEqual(en.binary, en.binaryText);
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   const tr = await heard();
   assert.match(tr.null, /img "NULL, değer yok"/);
   assert.match(tr.empty, /img "Boş metin"/);
   assert.match(tr.binary, /img "İkili veri, 4 B"/);
-  await byId('lang').selectOption('en');
+  await prefs(page, { lang: 'en' });
   await clean('labels read aloud');
 });
 
 test('finding 7: while SQL runs, the live sentence stays still and the clock is outside it', async () => {
-  await byId('view-sql').click();
+  await toConsole(page);
   await runSql('SELECT pg_sleep(4)');
   const live = byId('sql-running').locator('[role="status"]');
   await visible(live);
@@ -695,12 +739,12 @@ async function described(dialog: Locator, must: RegExp[]) {
 test('finding 8: each window is described by where it acts and its lead sentence', async () => {
   await runSql('DROP TABLE public.scratch');
   await visible(byId('sql-confirm'));
-  await described(byId('sql-confirm'), [/Connection: PG lab/, /Runs in:/, /As user:/, /These statements remove data/]);
+  await described(byId('sql-confirm'), [/Connection: [A-Z]{2,5}PG lab/, /Runs in:/, /As user:/, /These statements remove data/]);
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
   await runSql('BEGIN');
   await waitRunEnd();
-  await byId('ws-close').click();
+  await page.getByTestId('ws-close').first().click();
   await visible(byId('confirm'));
   await described(byId('confirm'), [/PG lab · PostgreSQL/, /A transaction is open in the SQL tab/]);
   await page.keyboard.press('Escape');
@@ -708,7 +752,7 @@ test('finding 8: each window is described by where it acts and its lead sentence
   await runSql('ROLLBACK');
   await waitRunEnd();
   await closeConn(page);
-  await row(page, 'Wrong password').getByTestId('conn-delete').click();
+  await onRow(page, 'Wrong password', 'delete');
   await visible(byId('confirm'));
   await described(byId('confirm'), [/PostgreSQL/, /Only the saved connection and its saved password are removed/]);
   await page.keyboard.press('Escape');
@@ -717,7 +761,7 @@ test('finding 8: each window is described by where it acts and its lead sentence
 });
 
 test('finding 12: an open that fails for a reason an edit can fix offers Edit beside Try again', async () => {
-  await row(page, 'Wrong password').getByTestId('conn-open').click();
+  await onRow(page, 'Wrong password', 'open');
   await visible(byId('ws-open-failed'), 40_000);
   await visible(byId('ws-try-again'));
   await visible(byId('ws-edit'));
@@ -726,17 +770,18 @@ test('finding 12: an open that fails for a reason an edit can fix offers Edit be
   await visible(byId('conn-form'));
   assert.equal(await page.locator('#conn-name').inputValue(), 'Wrong password');
   await byId('conn-form').getByRole('button', { name: 'Cancel', exact: true }).click();
-  await visible(byId('connections'));
+  await byId('conn-form').waitFor({ state: 'detached' });
+  await page.getByTestId('ws-dismiss').first().click();
   await clean('edit beside', [/status of 4\d\d/]);
 });
 
 test('finding 10: after Stop and Delete the focus goes to the list heading or the next row, never the body', async () => {
   assert.ok(fixture);
   await openConn(page, 'PG lab');
-  await byId('view-sql').click();
+  await toConsole(page);
   await runSql('SELECT pg_sleep(20)');
   await visible(byId('sql-running'));
-  await byId('view-activity').click();
+  await toActivity(page);
   const r = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(20)' }), 10_000);
   await r.getByTestId('activity-stop').click();
   await visible(byId('activity-confirm'));
@@ -744,13 +789,14 @@ test('finding 10: after Stop and Delete the focus goes to the list heading or th
   await byId('activity-confirm').waitFor({ state: 'detached', timeout: 15_000 });
   await page.waitForTimeout(300);
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'activity-heading');
-  await byId('view-sql').click();
+  await toConsole(page);
   await waitRunEnd();
   await closeConn(page);
 
-  const names = await page.locator('.conn-name').allTextContents();
+  await connectionsOf(page);
+  const names = await byId('connections').locator('.conn-name').allTextContents();
   const at = names.indexOf(CONN_2);
-  await row(page, CONN_2).getByTestId('conn-delete').click();
+  await onRow(page, CONN_2, 'delete');
   await visible(byId('confirm'));
   await byId('confirm').getByTestId('confirm-yes').click();
   await byId('confirm').waitFor({ state: 'detached' });
@@ -759,8 +805,8 @@ test('finding 10: after Stop and Delete the focus goes to the list heading or th
     const el = document.activeElement;
     return { testid: el?.getAttribute('data-testid') ?? el?.tagName ?? null, row: el?.closest('[data-testid="conn-row"]')?.querySelector('.conn-name')?.textContent ?? null };
   });
-  const left = await page.locator('.conn-name').allTextContents();
-  assert.equal(focus.testid, 'conn-open', `the focus is on an Open button, not ${focus.testid}`);
+  const left = await byId('connections').locator('.conn-name').allTextContents();
+  assert.equal(focus.testid, 'conn-row', `the focus is on a row of the list, not ${focus.testid}`);
   assert.equal(focus.row, left[Math.min(at, left.length - 1)], 'the row that took the deleted one’s place');
   await clean('focus after');
 });
@@ -770,8 +816,8 @@ test('finding 11: the time of a stale list is in the chosen language’s format,
   const browsers = await page.evaluate(() => new Date(2026, 0, 1, 14, 5, 3).toLocaleTimeString());
   assert.match(browsers, /PM/, `the browser’s own format is the US one, so the check below can tell them apart: ${browsers}`);
   await openConn(page, 'PG lab');
-  await byId('view-activity').click();
-  await visible(page.locator('[data-testid="activity-empty"], [data-testid="activity"]'));
+  await toActivity(page);
+  await visible(current(page).locator('[data-testid="activity-empty"], [data-testid="activity"]'));
   await page.route('**/activity', (route) =>
     route.request().method() === 'GET'
       ? route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: { code: 'internal_error', message: '' } }) })
@@ -780,35 +826,35 @@ test('finding 11: the time of a stale list is in the chosen language’s format,
   const stale = await textMatches(byId('activity-failed'), /The list shown is from/, 10_000);
   assert.match(stale, /from \d{2}:\d{2}:\d{2}\./, 'British English: a 24-hour time');
   assert.doesNotMatch(stale, /AM|PM/, 'not the browser’s US format');
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   const tr = await textMatches(byId('activity-failed'), /Gösterilen liste saat/, 10_000);
   assert.match(tr, /saat \d{2}:\d{2}:\d{2} itibarıyla/);
-  await byId('lang').selectOption('en');
+  await prefs(page, { lang: 'en' });
   await page.unroute('**/activity');
   await shot(page, 'stale-list-time');
   await clean('stale time', [/status of 50\d/, /Failed to load resource/]);
 });
 
 test('finding 9: an open window gives way to the cover; Language, Colours and Sign out work under it', async () => {
-  await byId('view-sql').click();
+  await toConsole(page);
   await runSql('DROP TABLE public.scratch');
   await visible(byId('sql-confirm'));
   await page.route('**/api/v1/state', (route) => route.abort());
   await visible(byId('not-answering'), 30_000);
   assert.equal(await page.locator('dialog[open]').count(), 0, 'no window is left open behind the cover');
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   await textMatches(byId('not-answering'), /Program yanıt vermiyor/);
-  await byId('lang').selectOption('en');
-  await byId('look').selectOption('dark');
+  await prefs(page, { lang: 'en' });
+  await prefs(page, { look: 'dark' });
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-look')), 'dark');
-  await byId('look').selectOption('light');
+  await prefs(page, { look: 'light' });
   await shot(page, 'cover-without-window');
   await byId('sign-out').click();
   await visible(page.locator('#pw'), 10_000);
   await page.unroute('**/api/v1/state');
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await clean('cover with a window', [/ERR_FAILED|Failed to load resource/, /status of 4\d\d/]);
 });
 
@@ -818,7 +864,7 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
     const pg = engine === 'PostgreSQL';
     await openConn(page, pg ? 'PG lab' : 'Lab MariaDB');
     if (!pg) await openTreePath(page, [fixture.name]);
-    await byId('view-sql').click();
+    await toConsole(page);
     // A session statement before the asking one, one after it, and a read.
     const script = pg
       ? 'SET search_path TO public;\nDROP TABLE public.cdm_never_made;\nSET search_path TO public;\nSELECT 1'
@@ -846,11 +892,11 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
     // Asked before the script runs: where the session is now, not where its SET or USE would move it.
     await textMatches(byId('confirm-runs-in'), /^Runs in: /);
     await shot(page, `confirm-session-group-${engine}`);
-    await byId('lang').selectOption('tr');
+    await prefs(page, { lang: 'tr' });
     await textMatches(byId('confirm-before-lead'), /Bu komutlar önce çalışır ve oturumu değiştirir/);
     await textMatches(before.locator('.effect'), /^oturum ayarı$/);
     await textMatches(byId('confirm-runs-in'), /^Çalışacağı yer: /);
-    await byId('lang').selectOption('en');
+    await prefs(page, { lang: 'en' });
     await page.keyboard.press('Escape');
     await byId('sql-confirm').waitFor({ state: 'detached' });
     await closeConn(page);
@@ -882,22 +928,22 @@ const cuts = (): Cut[] => {
     await visible(relationItem('items'));
   };
   return [
-    { place: 'open', route: '**/open', method: 'POST', ready: async () => undefined, act: () => row(page, 'PG lab').getByTestId('conn-open').click() },
-    { place: 'list', route: '**/list', method: 'POST', ready: toWorkspace, act: async () => (await visible(page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`))).click() },
-    { place: 'describe', route: '**/describe', method: 'POST', ready: toTable, act: () => relationItem('items').click() },
-    { place: 'read', route: '**/read', method: 'POST', ready: toTable, act: () => relationItem('items').click() },
-    { place: 'count', route: '**/count', method: 'POST', ready: toTable, act: () => relationItem('items').click() },
-    { place: 'activity', route: '**/activity', method: 'GET', ready: toWorkspace, act: () => byId('view-activity').click() },
+    { place: 'open', route: '**/open', method: 'POST', ready: async () => undefined, act: () => onRow(page, 'PG lab', 'open') },
+    { place: 'list', route: '**/list', method: 'POST', ready: toWorkspace, act: async () => (await visible(page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`))).getByTestId('tree-twisty').click() },
+    { place: 'describe', route: '**/describe', method: 'POST', ready: toTable, act: () => relationItem('items').dblclick() },
+    { place: 'read', route: '**/read', method: 'POST', ready: toTable, act: () => relationItem('items').dblclick() },
+    { place: 'count', route: '**/count', method: 'POST', ready: toTable, act: () => relationItem('items').dblclick() },
+    { place: 'activity', route: '**/activity', method: 'GET', ready: toWorkspace, act: () => page.getByTestId('open-activity').click() },
     {
       place: 'activity/stop',
       route: '**/activity/stop',
       method: 'POST',
       ready: async () => {
         await openConn(page, 'PG lab');
-        await byId('view-sql').click();
+        await toConsole(page);
         await runSql('SELECT pg_sleep(4)');
         await visible(byId('sql-running'));
-        await byId('view-activity').click();
+        await toActivity(page);
         const r = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(4)' }), 10_000);
         await r.getByTestId('activity-stop').click();
         await visible(byId('activity-confirm'));
@@ -910,7 +956,7 @@ const cuts = (): Cut[] => {
       method: 'POST',
       ready: async () => {
         await openConn(page, 'PG lab');
-        await byId('view-sql').click();
+        await toConsole(page);
       },
       act: () => runSql('SELECT 1'),
     },
@@ -935,8 +981,7 @@ test('a call cut because its connection was closed or edited (not_open) says the
     sent.stop();
     await page.unroute(cut.route);
     if (cut.place === 'open') await shot(page, 'open-cut-not-open');
-    await byId('ws-back').first().click();
-    await visible(byId('connections'));
+    await dismissCut(page);
     await clean(`not_open, ${cut.place}`, [/status of 409/]);
   }
   // An open whose connection was deleted meanwhile (404) says it was deleted, not a raw error.
@@ -951,13 +996,12 @@ test('a call cut because its connection was closed or edited (not_open) says the
     if (route.request().method() !== 'GET' || !asked) return route.continue();
     return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: 'there is no such connection', position: -1 } }) });
   });
-  await row(page, 'PG lab').getByTestId('conn-open').click();
+  await onRow(page, 'PG lab', 'open');
   await visible(byId('ws-gone'), 15_000);
   assert.equal(await byId('ws-open-failed').count(), 0, 'a deleted connection is said as deleted');
   await page.unroute('**/open');
   await page.unroute('**/api/v1/connections/*');
-  await byId('ws-back').first().click();
-  await visible(byId('connections'));
+  await dismissCut(page);
   await clean('open of a deleted connection', [/status of 404/]);
 });
 
@@ -966,7 +1010,7 @@ test('a call cut because the sign-in ended (401) ends the page at once, in every
     await visible(page.locator('#pw'), 15_000);
     await page.locator('#pw').fill(ADMIN_PASSWORD);
     await page.locator('form button[type="submit"]').click();
-    await visible(byId('connections'));
+    await visible(byId('start'));
     await clean(`401, ${where}`, [/status of 401/]);
   };
   for (const cut of cuts()) {
@@ -978,7 +1022,7 @@ test('a call cut because the sign-in ended (401) ends the page at once, in every
   }
   // A connection test under way at sign-out.
   assert.ok(fixture);
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-postgresql').check();
   await page.locator('#f-host').fill('127.0.0.1');
@@ -995,7 +1039,7 @@ test('a call cut because the sign-in ended (401) ends the page at once, in every
 
 /** The first row of the last result, as the grid shows its cells. */
 async function firstRow(): Promise<string[]> {
-  return byId('sql-results').locator('tbody tr').first().locator('td').allTextContents();
+  return byId('sql-results').locator('tbody tr').first().locator('td.cell').allTextContents();
 }
 
 /** The console's id and the page key, to send a run to the same console while its window is open. */
@@ -1034,7 +1078,7 @@ test('the window’s place, PostgreSQL, from the program itself: after SET searc
   const other = 'Özel Şema';
   await openConn(page, 'PG lab');
   await openTreePath(page, [name, 'public']);
-  await byId('view-sql').click();
+  await toConsole(page);
   await textMatches(byId('sql-scope'), new RegExp(`^Opened in: ${name} › public$`));
   const same = consoleOf(page);
   await runSql(`SET search_path TO "${other}", public`);
@@ -1047,12 +1091,12 @@ test('the window’s place, PostgreSQL, from the program itself: after SET searc
   assert.equal(await byId('confirm-opened-in').count(), 0, 'the opened place is said only as where it was opened');
   await described(byId('sql-confirm'), [/Runs in:/, /As user:/, /moved it/]);
   await shot(page, 'confirm-place-moved');
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   await textMatches(byId('confirm-runs-in'), new RegExp(`^Çalışacağı yer: ${name} › ${other}$`));
   await textMatches(byId('confirm-as'), new RegExp(`^Kullanıcı: ${name}$`));
   await textMatches(byId('confirm-moved'), /oturumda daha önce çalışan bir komut onu taşıdı/);
   await textMatches(byId('sql-scope'), new RegExp(`^Açıldığı yer: ${name} › public$`));
-  await byId('lang').selectOption('en');
+  await prefs(page, { lang: 'en' });
   await cancelWindow();
   // The same console: where it is, as whom, and its search order, as the window named them.
   await runSql("SELECT current_database(), current_schema(), current_user, array_to_string(current_schemas(true), ', ')");
@@ -1102,7 +1146,7 @@ test('the window’s place, MariaDB, from the program itself: after USE it names
   const name = fixture.name;
   await openConn(page, 'Lab MariaDB');
   await openTreePath(page, [name]);
-  await byId('view-sql').click();
+  await toConsole(page);
   await runSql('USE information_schema');
   await waitRunEnd();
   await runSql('DROP TABLE cdm_never_made');
@@ -1122,7 +1166,7 @@ test('the window’s place, MariaDB, from the program itself: after USE it names
 
   // Opened at the top: no default database, said in words; the console agrees.
   await openConn(page, 'Lab MariaDB');
-  await byId('view-sql').click();
+  await toConsole(page);
   await runSql('DROP TABLE cdm_never_made');
   await visible(byId('sql-confirm'));
   await textMatches(byId('confirm-runs-in'), /^Runs in: no default database$/);
@@ -1139,7 +1183,7 @@ test('the window’s place when the server did not answer the question (an answe
   const name = fixture.name;
   await openConn(page, 'PG lab');
   await openTreePath(page, [name, 'public']);
-  await byId('view-sql').click();
+  await toConsole(page);
   await page.route('**/run', async (route) => {
     const res = await route.fetch();
     if (res.status() !== 409) return route.fulfill({ response: res });

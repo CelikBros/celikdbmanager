@@ -120,6 +120,14 @@ export interface DbObject {
   kind: string;
   container: boolean;
   comment: string;
+  /** The comment is only the beginning of the stored one (a later contract round; absent today). */
+  comment_cut?: boolean;
+}
+
+/** A listing (POST .../list). more: the container holds more entries than are shown. */
+export interface ListAnswer {
+  objects: DbObject[];
+  more?: boolean;
 }
 
 export interface Ref {
@@ -141,6 +149,21 @@ export interface Column {
   generated: boolean;
   choices: string[];
   comment: string;
+  /**
+   * The cut flags of a later contract round (absent today): the text, or the
+   * list of choices, is only the beginning of the engine's.
+   */
+  type_cut?: boolean;
+  default_cut?: boolean;
+  comment_cut?: boolean;
+  choices_cut?: boolean;
+  /**
+   * The filter operators a read accepts on the column, and whether it may sort
+   * by it (a later contract round; absent today, when every operator is
+   * offered and a refusal is explained as the program answers it).
+   */
+  filters?: Operator[];
+  sortable?: boolean;
 }
 
 export interface Cell {
@@ -192,6 +215,8 @@ export interface ActivityEntry {
   user: string;
   container: string;
   statement: string;
+  /** The statement is only the beginning of the server's text (a later contract round; absent today). */
+  statement_cut?: boolean;
   since: string;
   own: boolean;
 }

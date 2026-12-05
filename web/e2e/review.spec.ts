@@ -7,27 +7,36 @@
 // its own clock when the program no longer answers. Run with `npm run e2e`.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 
 import type { Locator, Page } from 'playwright-core';
 
 import {
   css,
   cspViolations,
+  current,
   dropFixture,
   HIDDEN,
   leftovers,
   makeFixture,
   makeHiddenTables,
   openBrowser,
+  openConnectionsDoc,
+  openRelationDoc,
+  expandPath,
   PG_PORT,
+  prefs,
   shot,
+  shownId,
   startProgram,
   textMatches,
+  toActivity,
+  toConsole,
   visible,
   type Fixture,
   type Guarded,
   type Program,
+  renewPage,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `review-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -60,7 +69,14 @@ after(async () => {
   }
 });
 
-const byId = (id: string) => page.getByTestId(id);
+// A failed test leaves a new window of the same sign-in at the start, so the
+// next test's setup begins from a known place (harness.ts, renewPage).
+afterEach(async (t) => {
+  if (!t.passed) page = await renewPage(g);
+});
+
+/** A part of the page by its test id, outside the documents that are not shown. */
+const byId = (id: string) => shownId(page, id);
 
 /** Problems the browser reported, apart from those a step caused on purpose. */
 async function clean(label: string, expected: RegExp[] = []) {
@@ -143,22 +159,27 @@ async function signIn(password: string) {
   await page.locator('form button[type="submit"]').click();
 }
 
-async function openTreePath(path: string[]) {
-  for (const name of path) {
-    const node = await visible(page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`));
-    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.click();
-  }
-}
+const openTreePath = (path: string[]) => expandPath(page, path);
+const openRelation = (name: string) => openRelationDoc(page, name);
 
-async function openRelation(name: string) {
-  await (await visible(page.locator(`[data-testid="tree-relation"][data-name=${css(name)}]`))).click();
-  await visible(byId('grid'));
-  await page.locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' }).catch(() => undefined);
-}
-
+/** Opens the saved connection from the Connections document: its row, then Open. */
 async function openConnection() {
-  await byId('conn-row').first().getByTestId('conn-open').click();
+  if ((await byId('connections').count()) === 0) await openConnectionsDoc(page);
+  await byId('conn-row').first().click();
+  await byId('conn-open').click();
   await visible(byId('server'), 40_000);
+}
+
+/** Closes the open connection from its row in the tree; its documents close with it. */
+async function closeConnection() {
+  await page.getByTestId('ws-close').first().click();
+  await page.getByTestId('server').waitFor({ state: 'detached' });
+}
+
+/** Opens the condition form above the grid, unless it is open already. */
+async function filterForm() {
+  if ((await byId('filter').count()) === 0) await byId('filter-toggle').click();
+  await visible(byId('filter-column'));
 }
 
 async function waitRunEnd() {
@@ -166,7 +187,7 @@ async function waitRunEnd() {
 }
 
 const activeTestId = () => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.tagName ?? null);
-const gridRows = () => page.locator('[data-testid="grid"] tbody tr');
+const gridRows = () => current(page).locator('[data-testid="grid"] tbody tr');
 
 test('setup, and a connection whose name holds a right-to-left override', async () => {
   assert.ok(fixture);
@@ -179,21 +200,24 @@ test('setup, and a connection whose name holds a right-to-left override', async 
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   assert.equal(await page.locator('#pw').getAttribute('autocomplete'), 'new-password', 'setup asks for a new password');
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
 
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-postgresql').check();
   await page.locator('#conn-name').fill(CONN);
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(PG_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-database').fill(fixture.name);
   await page.locator('#f-password').fill(fixture.password);
   assert.equal(await page.locator('#f-password').getAttribute('autocomplete'), 'new-password', 'a database password is never filled from the browser’s store');
   await byId('conn-save').click();
   await visible(byId('conn-note'));
+  const inTree = page.getByTestId('tree-conn').first();
+  assert.equal(await inTree.locator('[data-mark="U+202E"]').count() >= 1, true, 'the name in the tree shows its override as a mark');
+  await openConnectionsDoc(page);
   const row = byId('conn-row').first();
   assert.equal(await row.locator('[data-mark="U+202E"]').count() >= 1, true, 'the name shows its override as a mark');
   await noUnmarked('the connection list');
@@ -208,17 +232,17 @@ test('the tree and the grid: hidden characters in names and values are marks; a 
   const reversed = await visible(page.locator(`[data-testid="tree-relation"][data-name=${css(HIDDEN.reversed)}]`));
   assert.equal(await reversed.locator('.name [data-mark="U+202E"]').count(), 1);
   assert.equal(await reversed.locator('.name').textContent(), 'reports U+202Eweiv');
-  assert.equal(await reversed.getAttribute('title'), 'reports ⟦U+202E⟧weiv', 'the title names the mark in plain text');
+  assert.equal(await reversed.locator('.lb').getAttribute('title'), 'reports ⟦U+202E⟧weiv', 'the title names the mark in plain text');
   const hiddenTable = page.locator(`[data-testid="tree-relation"][data-name=${css(HIDDEN.table)}]`);
   assert.equal(await hiddenTable.locator('.name').textContent(), 'usU+200Bers', 'a zero-width space between two letters is shown');
 
-  // A long name: whole in the list (it wraps, never cut), in its title and in the heading.
+  // A long name: whole in the tree (it wraps, never cut), in its title and in the heading.
   const long = await visible(page.locator(`[data-testid="tree-relation"][data-name=${css(HIDDEN.long)}]`));
-  assert.equal(await long.getAttribute('title'), HIDDEN.long);
+  assert.equal(await long.locator('.lb').getAttribute('title'), HIDDEN.long);
   assert.equal(await long.locator('.name').textContent(), HIDDEN.long);
   const inList = await long.locator('.name').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
-  assert.ok(inList, 'the long name is whole in the list: it wraps, it is not cut');
-  await long.click();
+  assert.ok(inList, 'the long name is whole in the tree: it wraps, it is not cut');
+  await long.dblclick();
   await visible(byId('grid-title'));
   assert.equal(await byId('grid-title').locator('.name').textContent(), HIDDEN.long);
   const whole = await byId('grid-title').locator('.name').evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
@@ -228,22 +252,23 @@ test('the tree and the grid: hidden characters in names and values are marks; a 
   await openRelation(HIDDEN.table);
   await textMatches(byId('page-range'), /Rows 1–3/);
   assert.equal(await byId('grid-title').locator('[data-mark="U+200B"]').count(), 1);
-  const header = page.locator('[data-testid="grid"] thead th .name').first();
+  const header = current(page).locator('[data-testid="grid"] thead th .name').first();
   assert.equal(await header.textContent(), 'iU+200Bd');
+  await filterForm();
   const options = await byId('filter-column').locator('option').allTextContents();
   assert.deepEqual(options, ['i⟦U+200B⟧d', 'note'], 'the filter’s column list names the mark in plain text');
 
   // A value with line breaks stays on one line, its breaks shown as marks.
   const heights = await gridRows().evaluateAll((rows) => rows.map((r) => Math.round(r.getBoundingClientRect().height)));
   assert.equal(new Set(heights).size, 1, `every row is one line high: ${heights.join(', ')}`);
-  const multi = page.locator('[data-testid="grid"] [data-pos="1,1"]');
+  const multi = current(page).locator('[data-testid="grid"] [data-pos="1,1"]');
   assert.equal(await multi.locator('[data-mark="break"]').count(), 4);
   assert.equal(await multi.locator('[data-mark="U+202E"]').count(), 1);
   await noUnmarked('the tree and the grid');
   await shot(page, '03-tree-and-grid-marked');
 
   // The keyboard: one Tab stop for the grid, arrows inside, Enter for the whole value.
-  await page.locator('[data-testid="grid"] [data-pos="0,0"]').focus();
+  await current(page).locator('[data-testid="grid"] [data-pos="0,0"]').focus();
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-pos')), '1,1');
@@ -256,14 +281,16 @@ test('the tree and the grid: hidden characters in names and values are marks; a 
   await page.keyboard.press('Escape');
   await byId('cell-detail').waitFor({ state: 'detached' });
 
-  await byId('filter-apply').focus();
+  // The pager is the first thing after the document's tabs: two Tab presses
+  // from the Data tab (Previous, then Next).
+  await byId('tab-data').focus();
   let presses = 0;
   while (presses < 6 && (await activeTestId()) !== 'page-next') {
     await page.keyboard.press('Tab');
     presses++;
   }
   assert.equal(await activeTestId(), 'page-next');
-  assert.ok(presses <= 3, `the pager is ${presses} presses after Apply`);
+  assert.ok(presses <= 2, `the pager is ${presses} presses after the Data tab`);
   await clean('tree and grid');
 });
 
@@ -278,6 +305,7 @@ test('the grid drops an answer that comes after a later question, and a failed r
     await new Promise((r) => setTimeout(r, 2_000));
     await route.continue().catch(() => undefined);
   });
+  await filterForm();
   await byId('filter-column').selectOption('id');
   await byId('filter-op').selectOption('eq');
   await byId('filter-value').fill('8');
@@ -298,7 +326,7 @@ test('the grid drops an answer that comes after a later question, and a failed r
     await route.continue().catch(() => undefined);
   });
   const slow = page.waitForResponse((r) => r.url().endsWith('/read') && !(r.request().postDataJSON() as { filter?: unknown }).filter);
-  await page.locator('[data-testid="sort"][data-column="id"]').click();
+  await current(page).locator('[data-testid="sort"][data-column="id"]').click();
   await byId('filter-column').selectOption('id');
   await byId('filter-op').selectOption('eq');
   await byId('filter-value').fill('7');
@@ -307,7 +335,7 @@ test('the grid drops an answer that comes after a later question, and a failed r
   await slow;
   await page.waitForTimeout(500);
   assert.equal(await gridRows().count(), 1, 'only the filtered row is shown');
-  assert.equal((await gridRows().first().locator('td').first().textContent())?.trim(), '7');
+  assert.equal((await gridRows().first().locator('td.cell').first().textContent())?.trim(), '7');
   await textMatches(byId('page-range'), /Rows 1–1\b/);
   await page.unroute('**/read');
 
@@ -326,7 +354,9 @@ test('the grid drops an answer that comes after a later question, and a failed r
   assert.equal(await byId('count-estimate').count(), 0, 'the estimate for all rows is not shown under the filter');
   await page.unroute('**/count');
 
-  // A read that fails: its failure, and no rows under the new filter.
+  // A read that fails: its failure, and no rows under the new filter. (The
+  // grid holds several conditions; the earlier one is taken away first.)
+  await byId('filter-clear').click();
   await byId('filter-value').fill('not a number');
   await byId('filter-apply').click();
   await visible(byId('grid-failed'));
@@ -339,7 +369,7 @@ test('the grid drops an answer that comes after a later question, and a failed r
 });
 
 test('the confirmation window: the reviewer’s script is shown in reading order with its marks, and Confirm sends that script', async () => {
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill(HIDDEN.script);
   await visible(byId('sql-marked-notice'));
   await noUnmarked('the console with the script typed');
@@ -360,7 +390,7 @@ test('the confirmation window: the reviewer’s script is shown in reading order
   // The text area changes while the window is open (by code: the window
   // keeps the person's own input away). Confirm still sends what was shown.
   await page.evaluate(() => {
-    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="sql-area"]')!;
+    const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="doc"]:not([hidden]) [data-testid="sql-area"]')!;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(ta, 'SELECT 1');
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   });
@@ -388,7 +418,7 @@ test('activity: the Stop window closes when its statement ends, and the next sta
   await byId('sql-area').fill('SELECT pg_sleep(6);\nSELECT pg_sleep(30)');
   await byId('sql-run').click();
   await visible(byId('sql-running'));
-  await byId('view-activity').click();
+  await toActivity(page);
   const first = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(6)' }), 10_000);
   const stopSent: string[] = [];
   page.on('request', (r) => {
@@ -403,24 +433,24 @@ test('activity: the Stop window closes when its statement ends, and the next sta
   await shot(page, '05-stop-window-closed-statement-ended');
   assert.deepEqual(stopSent, [], 'nothing was sent to stop');
   await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(30)' }), 10_000);
-  await byId('view-sql').click();
+  await toConsole(page);
   assert.equal(await byId('sql-running').count(), 1, 'the second statement still runs');
   await byId('sql-stop').click();
   await waitRunEnd();
   await textMatches(byId('statement-failed'), /stopped/);
-  await byId('ws-close').click();
-  await visible(byId('connections'));
+  await closeConnection();
   await clean('activity', [/status of 4\d\d/]);
 });
 
 test('the connection test: an answer that comes after a field changed is not shown', async () => {
   assert.ok(fixture);
-  await byId('add-connection').click();
+  await byId('tree-add').click();
+  await visible(byId('conn-form'));
   await byId('driver-postgresql').check();
   await page.locator('#conn-name').fill('Test race');
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(PG_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-database').fill(fixture.name);
   await page.locator('#f-password').fill(fixture.password);
@@ -440,15 +470,17 @@ test('the connection test: an answer that comes after a field changed is not sho
   await byId('conn-test').click();
   await visible(byId('conn-test-ok'), 20_000);
   await page.unroute('**/api/v1/connections/test');
-  await page.locator('.actions-main button').nth(1).click();
+  await byId('conn-cancel').click();
   await visible(byId('confirm'));
   await page.getByTestId('confirm').getByTestId('confirm-yes').click();
-  await visible(byId('connections'));
+  await byId('conn-form').waitFor({ state: 'detached' });
   await clean('connection test');
 });
 
 test('an edit made from an older version is refused, said plainly, and offered again from the stored connection', async () => {
-  await byId('conn-row').first().getByTestId('conn-edit').click();
+  await openConnectionsDoc(page);
+  await byId('conn-row').first().click();
+  await byId('conn-edit').click();
   await visible(byId('conn-form'));
   // Meanwhile another window renames the connection.
   const status = await page.evaluate(async (newName) => {
@@ -470,7 +502,7 @@ test('an edit made from an older version is refused, said plainly, and offered a
   await visible(byId('conn-reload'));
   await shot(page, '11-edited-elsewhere');
   await byId('conn-reload').click();
-  await textMatches(page.locator('h1'), new RegExp(CONN_RENAMED));
+  await textMatches(page.locator('#conn-form-title'), new RegExp(CONN_RENAMED));
   assert.equal(await page.locator('#conn-name').inputValue(), CONN_RENAMED, 'the form starts again from the stored connection');
   await page.locator('#conn-name').fill(CONN);
   await byId('conn-save').click();
@@ -486,16 +518,16 @@ test('sign-out that gets no answer says so, and the page still forgets its sign-
   await page.unroute('**/api/v1/sign-out');
   assert.equal(await page.locator('#pw').getAttribute('autocomplete'), 'current-password');
   await signIn(ADMIN_PASSWORD);
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await clean('sign-out failure', [/ERR_FAILED/]);
 });
 
 test('the confirmation window in Turkish and in the dark look', async () => {
   assert.ok(fixture);
-  await byId('lang').selectOption('tr');
-  await textMatches(page.locator('h1'), /Bağlantılar/);
+  await prefs(page, { lang: 'tr' });
+  await textMatches(byId('start-manage'), /Bağlantıları yönet/);
   await openConnection();
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill(HIDDEN.script);
   await visible(byId('sql-marked-notice'));
   await byId('sql-run').click();
@@ -506,30 +538,28 @@ test('the confirmation window in Turkish and in the dark look', async () => {
   await shot(page, '07-confirm-turkish');
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
-  await byId('ws-close').click();
-  await visible(byId('connections'));
-  await byId('lang').selectOption('en');
-  await textMatches(page.locator('h1'), /Connections/);
+  await closeConnection();
+  await prefs(page, { lang: 'en' });
+  await textMatches(byId('connections').locator('h1'), /Connections/);
 
-  await byId('look').selectOption('dark');
+  await prefs(page, { look: 'dark' });
   await openConnection();
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill(HIDDEN.script);
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
   await shot(page, '08-confirm-dark');
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
-  await byId('ws-close').click();
-  await visible(byId('connections'));
-  await byId('look').selectOption('light');
+  await closeConnection();
+  await prefs(page, { look: 'light' });
   await clean('Turkish and dark');
 });
 
 test('the program stops answering: past the limit the page ends the sign-in by its own clock and says what to do', async () => {
   await page.clock.install();
   await page.reload();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await clean('reload');
   await program.stop();
   await page.clock.fastForward('25:00');

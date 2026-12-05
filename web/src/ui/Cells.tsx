@@ -3,7 +3,9 @@ import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from
 import { useI18n } from '../i18n/context.tsx';
 import { cellView, isNumeric, sizeText } from '../lib/cells.ts';
 import { gridMove, type GridPos } from '../lib/gridkeys.ts';
+import { numberText } from '../i18n/i18n.ts';
 import type { Cell, Column, Order } from '../lib/wire.ts';
+import { Icon } from './Icon.tsx';
 import { Shown } from './Shown.tsx';
 
 // A cell's value is always rendered as text (ui/Shown.tsx): whatever a
@@ -56,14 +58,16 @@ export function CellDetail({ column, cell, onClose }: { column: Column; cell: Ce
     ref.current?.scrollIntoView({ block: 'nearest' });
   }, [cell]);
   return (
-    <section ref={ref} className="cell-detail" aria-label={t('cell.detail.label')} data-testid="cell-detail">
-      <div className="cell-detail-head">
-        <Shown text={column.name} oneLine className="name" />
+    <section ref={ref} className="detail cell-detail" aria-label={t('cell.detail.label')} data-testid="cell-detail">
+      <div className="panel-head cell-detail-head">
+        <Icon name="props" size="s" />
+        <Shown text={column.name} oneLine className="name title" />
         <Shown text={column.type} oneLine className="muted mono" />
-        <button type="button" className="btn btn-small" onClick={onClose} data-testid="cell-detail-close">
-          {t('action.close')}
+        <button type="button" className="btn btn-icon" onClick={onClose} aria-label={t('action.close')} title={t('action.close')} data-testid="cell-detail-close">
+          <Icon name="x" size="s" />
         </button>
       </div>
+      <div className="detail-body">
       {v.kind === 'null' && <p>{t('cell.detail.null')}</p>}
       {v.kind === 'binary' && <p>{t('cell.detail.binary', { size: sizeText(v.size, locale) })}</p>}
       {v.kind === 'text' && (
@@ -82,6 +86,7 @@ export function CellDetail({ column, cell, onClose }: { column: Column; cell: Ce
           )}
         </>
       )}
+      </div>
     </section>
   );
 }
@@ -89,12 +94,14 @@ export function CellDetail({ column, cell, onClose }: { column: Column; cell: Ce
 const posKey = (p: GridPos) => `${p.row},${p.col}`;
 
 /**
- * A table of rows: one Tab stop. Inside it the arrow keys move between the
- * headers and the cells (Home, End, Page Up, Page Down and Ctrl+Home/End
- * too); Enter or Space on a cell shows its whole value below, on a header
- * sorts by it where sorting is offered; Escape closes the value.
+ * A table of rows: one Tab stop. Inside it the arrow keys move the current
+ * cell between the headers and the cells (Home, End, Page Up, Page Down and
+ * Ctrl+Home/End too, lib/gridkeys.ts); the current cell's row is the selected
+ * one. Enter or Space on a cell shows its whole value below, on a header sorts
+ * by it where sorting is offered; Escape closes the value. Each header gives
+ * the column's name and, under it, its type; numbers stand right-aligned.
  */
-export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort, keyColumns, testId }: {
+export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort, keyColumns, filtered, firstRow = 1, testId }: {
   columns: Column[];
   rows: Cell[][];
   /** The name read aloud for the table. */
@@ -102,14 +109,22 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
   picked: { row: number; col: number } | null;
   onPick: (row: number, col: number) => void;
   onUnpick: () => void;
-  /** Sorting by a header, where offered. */
-  sort?: { current: Order | null; onSort: (column: string) => void; hint: string };
+  /** Sorting by a header, where offered: canSort says for which columns. */
+  sort?: { current: Order | null; onSort: (column: string) => void; hint: string; canSort: (c: Column) => boolean };
   keyColumns?: Set<string>;
+  /** Columns a filter condition is on: their header says so. */
+  filtered?: Set<string>;
+  /** The number of the first row shown. */
+  firstRow?: number;
   testId?: string;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const tableRef = useRef<HTMLTableElement>(null);
   const [active, setActive] = useState<GridPos>({ row: rows.length > 0 ? 0 : -1, col: 0 });
+  // The current cell is the grid's one Tab stop from the start, but its row is
+  // marked only once the person works in the grid: a table just opened shows
+  // no row as chosen, and the first row's labels keep their own look.
+  const [engaged, setEngaged] = useState(false);
   // A new page or a new result keeps the active place inside what is shown.
   const at: GridPos = {
     row: Math.min(active.row, rows.length - 1),
@@ -121,6 +136,7 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
   };
 
   const onKey = (e: KeyboardEvent<HTMLTableElement>) => {
+    setEngaged(true);
     if (e.key === 'Escape' && picked) {
       e.preventDefault();
       onUnpick();
@@ -129,7 +145,7 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
     if ((e.key === 'Enter' || e.key === ' ') && !e.altKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       if (at.row >= 0) onPick(at.row, at.col);
-      else if (sort && columns[at.col]) sort.onSort(columns[at.col]!.name);
+      else if (sort && columns[at.col] && sort.canSort(columns[at.col]!)) sort.onSort(columns[at.col]!.name);
       return;
     }
     const next = gridMove(at, e.key, e.ctrlKey || e.metaKey, rows.length, columns.length);
@@ -141,6 +157,7 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
 
   // A cell focused by the pointer becomes the active one.
   const onFocus = (e: FocusEvent<HTMLTableElement>) => {
+    setEngaged(true);
     const pos = (e.target as HTMLElement).getAttribute('data-pos');
     if (!pos) return;
     const [row, col] = pos.split(',').map(Number) as [number, number];
@@ -151,25 +168,38 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
 
   return (
     <div className="table-wrap" role="region" aria-label={label}>
-      <table ref={tableRef} className="grid" role="grid" aria-label={label} aria-rowcount={rows.length + 1} onKeyDown={onKey} onFocus={onFocus} data-testid={testId}>
+      <table ref={tableRef} className="grid two" role="grid" aria-label={label} aria-rowcount={rows.length + 1} onKeyDown={onKey} onFocus={onFocus} data-testid={testId}>
         <thead>
           <tr>
+            <th className="rn" scope="col" aria-hidden="true" />
             {columns.map((c, i) => {
               const sorted = sort?.current?.column === c.name ? (sort.current.descending ? 'descending' : 'ascending') : undefined;
               const pos = { row: -1, col: i };
               const head = (
-                <>
-                  <Shown text={c.name} oneLine className="name" />
-                  {sorted && <span className="sort-mark">{sorted === 'ascending' ? ' ▲' : ' ▼'}</span>}
-                  <span className="col-type">
-                    <Shown text={c.type} oneLine />
-                    {keyColumns?.has(c.name) && ` · ${t('grid.key')}`}
+                <span className="th">
+                  <span className="nm">
+                    <Shown text={c.name} oneLine className="name" />
+                    <span className="ty col-type">
+                      <Shown text={c.type} oneLine />
+                      {keyColumns?.has(c.name) && ` · ${t('grid.key')}`}
+                    </span>
                   </span>
-                </>
+                  {filtered?.has(c.name) && (
+                    <span className="flt">
+                      <Icon name="filter" size="s" />
+                    </span>
+                  )}
+                  {sorted && (
+                    <span className="srt sort-mark">
+                      <Icon name={sorted === 'ascending' ? 'sortu' : 'sortd'} size="s" />
+                    </span>
+                  )}
+                </span>
               );
+              const sortable = sort !== undefined && sort.canSort(c);
               return (
-                <th key={i} scope="col" aria-sort={sorted} className={isNumeric(c) ? 'num' : undefined}>
-                  {sort ? (
+                <th key={i} scope="col" aria-sort={sorted} className={isNumeric(c) ? 'r num' : undefined}>
+                  {sortable ? (
                     <button
                       type="button"
                       className="th-button"
@@ -194,14 +224,19 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
         </thead>
         <tbody>
           {rows.map((row, r) => (
-            <tr key={r}>
+            <tr key={r} className={engaged && r === at.row ? 'sel' : undefined}>
+              {/* The row's number is a reading aid, like the header above it: not read aloud with the row, not copied with it. */}
+              <td className="rn" aria-hidden="true">
+                {numberText(firstRow + r, lang)}
+              </td>
               {row.map((cell, c) => {
                 const pos = { row: r, col: c };
                 const isPicked = picked?.row === r && picked.col === c;
+                const current = engaged && r === at.row && c === at.col;
                 return (
                   <td
                     key={c}
-                    className={`cell${isNumeric(columns[c]) ? ' num' : ''}${isPicked ? ' is-picked' : ''}`}
+                    className={`cell${isNumeric(columns[c]) ? ' num r' : ''}${isPicked ? ' is-picked' : ''}${current ? ' cur' : ''}`}
                     tabIndex={tab(pos)}
                     data-pos={posKey(pos)}
                     aria-selected={isPicked}

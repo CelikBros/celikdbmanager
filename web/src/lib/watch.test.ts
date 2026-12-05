@@ -137,6 +137,7 @@ function setup(opts: { stored?: Record<string, string> } = {}) {
   const ends: Array<{ reason: EndReason; minutes: number | null; at: number }> = [];
   const warnings: Array<number | null> = [];
   const covers: Array<{ covered: boolean; at: number }> = [];
+  const limits: Array<number | null> = [];
   const watcher = new SessionWatcher({
     client: program.client,
     timers: clock,
@@ -145,8 +146,9 @@ function setup(opts: { stored?: Record<string, string> } = {}) {
     onEnded: (reason, minutes) => ends.push({ reason, minutes, at: clock.t }),
     onWarn: (left) => warnings.push(left),
     onUnreachable: (covered) => covers.push({ covered, at: clock.t }),
+    onLimit: (m) => limits.push(m),
   });
-  return { clock, program, store, t, ends, warnings, watcher, covers };
+  return { clock, program, store, t, ends, warnings, watcher, covers, limits };
 }
 
 test('nobody at the page: no presence report at all over 30 minutes of the page clock, and the sign-in ends at the limit', async () => {
@@ -162,6 +164,14 @@ test('nobody at the page: no presence report at all over 30 minutes of the page 
   assert.ok(after >= LIMIT_S && after <= LIMIT_S + 15, `ended ${after} s after the sign-in`);
   assert.ok(warnings.some((w) => w !== null && w <= 2 * 60_000), 'the page warned before the end');
   assert.equal(program.forgotten.length, 1, 'the page forgot its key');
+});
+
+test('the idle limit is told as the answers show it, for the status bar', async () => {
+  const { clock, watcher, limits } = setup();
+  watcher.start(true);
+  await clock.advance(1_000);
+  assert.equal(limits[0], 15);
+  watcher.stop();
 });
 
 test('the person at the page: at most one report a minute, and the sign-in stays', async () => {

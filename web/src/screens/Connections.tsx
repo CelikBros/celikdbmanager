@@ -1,77 +1,55 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
+import type { ConnList } from '../app/Shell.tsx';
 import { useI18n } from '../i18n/context.tsx';
+import { numberText } from '../i18n/i18n.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
-import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
-import { readConnection } from '../lib/guard.ts';
+import { saysBusy } from '../lib/busy.ts';
+import { engineMark } from '../lib/engines.ts';
+import { summaryParts } from '../lib/form.ts';
+import type { OpenConnection } from '../lib/openConn.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
+import { EngineTag, Icon } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
-import { ConnectionForm } from './ConnectionForm.tsx';
 
-/**
- * The list refreshes by itself this often; reading it extends nothing. A
- * refresh the program refuses because it makes as many large answers as it
- * makes at once keeps the list shown, and the next refresh asks again; after
- * a few in a row the list says so (lib/busy.ts).
- */
-const REFRESH_MS = 30_000;
+// The saved connections as a document: one row each, the toolbar acting on
+// the row picked (Add, Open, Edit, Delete). The list is the window's own
+// (app/Shell.tsx), which refreshes by itself every 30 seconds; reading it
+// extends nothing. Delete asks in the program's own window and removes only
+// the saved connection, never anything in the database.
 
-type Editing = { kind: 'new' } | { kind: 'edit'; connection: Connection; round?: number } | null;
-
-export function Connections({ client, drivers, onOpen, editFirst, onEditStarted }: {
+export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, onOpen, onDeleted, ctlOf, note }: {
   client: Client;
   drivers: Driver[];
+  conns: ConnList;
+  onReload: () => Promise<void>;
+  onAdd: () => void;
+  onEdit: (c: Connection) => void;
   onOpen: (c: Connection) => void;
-  /** A connection whose edit form opens at once. */
-  editFirst?: Connection | null;
-  onEditStarted?: () => void;
+  /** Said by the window (app/Shell.tsx), which shows it here as the note. */
+  onDeleted: (name: string) => void;
+  ctlOf: (id: string) => OpenConnection | undefined;
+  active: boolean;
+  /** What the last add, edit or delete done from this document came to. */
+  note?: ReactNode;
 }) {
-  const { t, locale } = useI18n();
-  const [list, setList] = useState<Connection[] | null>(null);
-  const [loadError, setLoadError] = useState<unknown>(null);
-  const [readAt, setReadAt] = useState<number | null>(null);
-  /** The list's own refreshes refused in a row (lib/busy.ts). */
-  const [refusals, setRefusals] = useState(0);
-  const shown = useRef(false);
-  const [editing, setEditing] = useState<Editing>(editFirst ? { kind: 'edit', connection: editFirst } : null);
-  const [note, setNote] = useState<{ key: 'conn.saved' | 'conn.deleted'; name: string } | null>(null);
-
-  useEffect(() => {
-    if (editFirst) onEditStarted?.();
-  }, [editFirst, onEditStarted]);
+  const { t, lang, locale } = useI18n();
+  const list = conns.list;
+  const [pickedId, setPickedId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Connection | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<unknown>(null);
-  const headRef = useRef<HTMLHeadingElement>(null);
-  /** After a delete, the row whose Open button takes the focus: the next one, or the last. */
+  const bodyRef = useRef<HTMLTableSectionElement>(null);
+  /** After a delete, the row that takes the focus: the next one, or the last. */
   const focusRow = useRef<number | null>(null);
 
-  /** Reads the list; own: the list's own refresh, which keeps what is shown when refused for being busy. */
-  const load = useCallback(async (own = false) => {
-    try {
-      const l = await client.get<Connection[]>('/api/v1/connections');
-      shown.current = true;
-      setList(l);
-      setReadAt(Date.now());
-      setLoadError(null);
-      setRefusals(0);
-    } catch (err) {
-      setRefusals((n) => nextRefusals(n, err));
-      if (own && shown.current && tooManyAnswers(err)) return;
-      setLoadError(err);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(true), REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [load]);
-
+  const picked = list?.find((c) => c.id === pickedId) ?? list?.[0] ?? null;
   const driverOf = (c: Connection) => drivers.find((d) => d.id === c.driver);
+  const pickedDriver = picked ? driverOf(picked) : undefined;
+  const pickedPhase = picked ? (ctlOf(picked.id)?.state.phase.kind ?? 'idle') : 'idle';
 
   const remove = async () => {
     if (!deleting) return;
@@ -79,9 +57,9 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
     setDeleteError(null);
     try {
       await client.del(connectionPath(deleting.id));
-      setNote({ key: 'conn.deleted', name: deleting.name });
+      onDeleted(deleting.name);
       focusRow.current = Math.max(0, list?.findIndex((c) => c.id === deleting.id) ?? 0);
-      await load();
+      await onReload();
       setDeleting(null);
     } catch (err) {
       setDeleteError(err);
@@ -91,117 +69,147 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
     }
   };
 
-  // The deleted row took the focused button with it: the focus goes to the
-  // next row's Open button, or to the list's heading when no row is left.
+  // The deleted row took the focus with it: the next row takes it, or the
+  // toolbar's Add when no row is left.
   useEffect(() => {
     const row = focusRow.current;
-    if (row === null || deleting) return;
+    if (row === null || deleting || !list) return;
     focusRow.current = null;
-    const opens = document.querySelectorAll<HTMLElement>('[data-testid="conn-open"]');
-    (opens[Math.min(row, opens.length - 1)] ?? headRef.current)?.focus();
+    const next = list[Math.min(row, list.length - 1)];
+    if (next) {
+      setPickedId(next.id);
+      bodyRef.current?.querySelector<HTMLElement>(`[data-row="${Math.min(row, list.length - 1)}"]`)?.focus();
+    } else document.querySelector<HTMLElement>('[data-testid="add-connection"]')?.focus();
   }, [list, deleting]);
 
-  // The connection was changed in another window while it was edited here:
-  // the form starts again from the stored connection as it is now.
-  const reloadEditing = async () => {
-    if (editing?.kind !== 'edit') return;
-    const id = editing.connection.id;
-    const round = (editing.round ?? 0) + 1;
-    // The one connection is read (not the list): that read is not among the
-    // large answers the program may be busy with (lib/guard.ts).
-    const fresh = await readConnection(client, id);
-    void load(true);
-    if (fresh) setEditing({ kind: 'edit', connection: fresh, round });
-    else {
-      setEditing(null);
-      setNote({ key: 'conn.deleted', name: editing.connection.name });
+  const onKey = (e: KeyboardEvent<HTMLTableSectionElement>) => {
+    if (!list || list.length === 0) return;
+    const at = Math.max(0, list.findIndex((c) => c.id === picked?.id));
+    if (e.key === 'Enter' && picked && pickedDriver) {
+      e.preventDefault();
+      onOpen(picked);
+      return;
     }
+    const to = e.key === 'ArrowDown' ? at + 1 : e.key === 'ArrowUp' ? at - 1 : e.key === 'Home' ? 0 : e.key === 'End' ? list.length - 1 : null;
+    if (to === null) return;
+    e.preventDefault();
+    const n = Math.max(0, Math.min(list.length - 1, to));
+    setPickedId(list[n]!.id);
+    bodyRef.current?.querySelector<HTMLElement>(`[data-row="${n}"]`)?.focus();
   };
 
-  if (editing) {
-    return (
-      <ConnectionForm
-        key={editing.kind === 'edit' ? `${editing.connection.id} ${editing.round ?? 0}` : 'new'}
-        client={client}
-        drivers={drivers}
-        stored={editing.kind === 'edit' ? editing.connection : undefined}
-        onReload={reloadEditing}
-        onDone={(saved) => {
-          setEditing(null);
-          if (saved) {
-            setNote({ key: 'conn.saved', name: saved.name });
-            void load();
-          }
-        }}
-      />
-    );
-  }
-
   return (
-    <div className="page" data-testid="connections">
-      <div className="page-head">
-        <h1 tabIndex={-1} ref={headRef}>
-          {t('conn.title')}
-        </h1>
-        <button type="button" className="btn btn-primary" onClick={() => { setNote(null); setEditing({ kind: 'new' }); }} data-testid="add-connection">
+    <div className="conns-doc" data-testid="connections">
+      <div className="tb" role="toolbar" aria-label={t('conn.title')}>
+        <h1 className="sr-only">{t('conn.title')}</h1>
+        <button type="button" className="btn btn-primary" onClick={onAdd} data-testid="add-connection">
+          <Icon name="plus" />
           {t('conn.add')}
         </button>
+        <button type="button" className="btn" onClick={() => picked && onOpen(picked)} disabled={!picked || !pickedDriver || pickedPhase === 'open' || pickedPhase === 'opening'} data-testid="conn-open">
+          <Icon name="open" />
+          {t('action.open')}
+        </button>
+        <button type="button" className="btn" onClick={() => picked && onEdit(picked)} disabled={!picked || !pickedDriver} data-testid="conn-edit">
+          <Icon name="edit" />
+          {t('action.edit')}
+        </button>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => {
+            if (!picked) return;
+            setDeleteError(null);
+            setDeleting(picked);
+          }}
+          disabled={!picked}
+          data-testid="conn-delete"
+        >
+          <Icon name="trash" />
+          {t('action.delete')}
+        </button>
+        {picked && !pickedDriver && <span className="reason">{t('conn.no_driver')}</span>}
+        <div className="right muted">{list && t('start.saved_n', { n: numberText(list.length, lang) })}</div>
       </div>
-      {note && (
-        <Guidance tone="success" title={<Say k={note.key} data={{ name: note.name }} />} testId="conn-note" />
-      )}
-      {deleteError !== null && <ErrorGuide error={deleteError} />}
-      {loadError !== null && (
-        <ErrorGuide
-          error={loadError}
-          action={
-            <button type="button" className="btn" onClick={() => void load()}>
-              {t('action.try_again')}
-            </button>
-          }
-        />
-      )}
-      {loadError === null && list !== null && readAt !== null && saysBusy(refusals) && (
-        <p className="muted small" role="status" data-testid="conn-busy">
-          {t('conn.busy', { time: new Date(readAt).toLocaleTimeString(locale) })}
+      <div className="notes">
+        {note}
+        {deleteError !== null && <ErrorGuide error={deleteError} />}
+        {conns.error !== null && (
+          <ErrorGuide
+            error={conns.error}
+            action={
+              <button type="button" className="btn btn-line" onClick={() => void onReload()}>
+                {t('action.try_again')}
+              </button>
+            }
+          />
+        )}
+        {conns.error === null && list !== null && conns.readAt !== null && saysBusy(conns.refusals) && (
+          <p className="muted pad" role="status" data-testid="conn-busy">
+            {t('conn.busy', { time: new Date(conns.readAt).toLocaleTimeString(locale) })}
+          </p>
+        )}
+      </div>
+      {list === null && conns.error === null && <Busy>{t('conn.loading')}</Busy>}
+      {list !== null && list.length === 0 && (
+        <p className="muted pad" data-testid="conn-empty">
+          {t('conn.empty.title')} {t('conn.empty.next')}
         </p>
       )}
-      {list === null && loadError === null && <Busy>{t('conn.loading')}</Busy>}
-      {list !== null && list.length === 0 && (
-        <Guidance
-          tone="neutral"
-          testId="conn-empty"
-          title={t('conn.empty.title')}
-          next={t('conn.empty.next')}
-        />
-      )}
-      {list !== null && list.length > 0 && (
-        <ul className="conn-list" aria-label={t('conn.title')}>
-          {list.map((c) => {
-            const d = driverOf(c);
-            return (
-              <li key={c.id} className="conn-row" data-testid="conn-row">
-                <div className="conn-main">
-                  <Shown text={c.name} oneLine className="conn-name name" />
-                  <ConnectionIdentity connection={c} driver={d ?? null} />
-                </div>
-                <div className="conn-actions">
-                  <button type="button" className="btn btn-primary" onClick={() => onOpen(c)} disabled={!d} data-testid="conn-open">
-                    {t('action.open')}
-                  </button>
-                  <button type="button" className="btn" onClick={() => { setNote(null); setEditing({ kind: 'edit', connection: c }); }} disabled={!d} data-testid="conn-edit">
-                    {t('action.edit')}
-                  </button>
-                  <button type="button" className="btn" onClick={() => { setNote(null); setDeleteError(null); setDeleting(c); }} data-testid="conn-delete">
-                    {t('action.delete')}
-                  </button>
-                  {!d && <span className="reason">{t('conn.no_driver')}</span>}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <div className="gridwrap">
+        {list !== null && list.length > 0 && (
+          <table className="grid conns" aria-label={t('conn.title')}>
+            <thead>
+              <tr>
+                <th className="i" scope="col" aria-hidden="true" />
+                <th scope="col">{t('conn.col.name')}</th>
+                <th scope="col">{t('conn.col.engine')}</th>
+                <th scope="col">{t('conn.col.where')}</th>
+                <th scope="col">{t('conn.col.password')}</th>
+                <th scope="col">{t('conn.col.state')}</th>
+              </tr>
+            </thead>
+            <tbody ref={bodyRef} onKeyDown={onKey}>
+              {list.map((c, i) => {
+                const d = driverOf(c);
+                const mark = engineMark(drivers, c.driver);
+                const on = c.id === picked?.id;
+                const phase = ctlOf(c.id)?.state.phase.kind ?? 'idle';
+                return (
+                  <tr
+                    key={c.id}
+                    className={on ? 'sel' : undefined}
+                    tabIndex={on ? 0 : -1}
+                    aria-selected={on}
+                    data-row={i}
+                    onClick={() => setPickedId(c.id)}
+                    onFocus={() => setPickedId(c.id)}
+                    onDoubleClick={() => d && onOpen(c)}
+                    data-testid="conn-row"
+                    data-name={c.name}
+                  >
+                    <td className="i">
+                      <EngineTag letters={mark.letters} tone={mark.tone} />
+                    </td>
+                    <td>
+                      <Shown text={c.name} oneLine className="conn-name name" />
+                    </td>
+                    <td>{d ? d.name : <Shown text={c.driver} oneLine />}</td>
+                    <td className="mono">
+                      <span className="sr-only">
+                        <ConnectionIdentity connection={c} driver={d ?? null} />
+                      </span>
+                      <span aria-hidden="true">{d ? summaryParts(d.form, c.values).join(' · ') : ''}</span>
+                    </td>
+                    <td>{c.secrets_set.length > 0 ? t('conn.password.saved') : t('conn.password.none')}</td>
+                    <td className={phase === 'open' ? 'ok-t' : 'muted'}>{phase === 'open' ? t('conn.state.open') : phase === 'opening' ? t('ws.opening') : t('conn.state.closed')}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
       {deleting && (
         <ConfirmDialog
           title={<Say k="conn.delete.title" data={{ name: deleting.name }} />}

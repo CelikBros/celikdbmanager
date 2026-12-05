@@ -1,79 +1,195 @@
-/* The look as named tokens: one layout (app.css), two token sets chosen by
-   data-look on <html> (set before the first paint by public/look.js).
-   Components never use a literal colour; every set defines every token
-   (src/lib/look.test.ts checks both, and the text contrast of each pair the
-   layout uses).
+/* The look as named tokens: one layout (app.css), two colour sets chosen by
+   data-look on <html>, and two size sets chosen by data-density (both set
+   before the first paint by public/look.js). Components never use a literal
+   colour; every colour set defines every token (src/lib/look.test.ts checks
+   both, and the contrast of each pair the layout uses: text 4.5:1, outlines
+   and icon tints 3:1).
 
    Pattern from the owner's catalogue, entry M (bioexamine, gorunum.css):
-   token sets over one layout, the same names in every set, no rounded boxes. */
+   token sets over one layout, the same names in every set, no rounded boxes.
+   The values are those of the approved design of 5 December 2026. */
 
 :root,
 html[data-look='light'] {
   color-scheme: light;
-  --bg: #f3f4f6;
+  /* surfaces, from the frame inwards */
+  --bg: #dfe3e8;
+  --chrome: #eef0f3;
   --surface: #ffffff;
-  --surface-2: #eceef1;
-  --surface-3: #dde1e6;
-  --border: #c5cad2;
-  --border-strong: #7b8491;
-  --text: #15181c;
-  --text-muted: #4a5260;
-  --accent: #0b57a4;
-  --accent-text: #ffffff;
-  --accent-hover: #08457f;
-  --accent-soft: #e2edf9;
-  --selected: #d6e6f8;
-  --focus: #0b57a4;
-  --danger: #a3221a;
-  --danger-text: #ffffff;
-  --danger-hover: #7f1913;
-  --danger-soft: #fbe8e6;
-  --warn: #6f4400;
-  --warn-soft: #fff1d6;
-  --ok: #1b6538;
-  --ok-soft: #e2f2e7;
-  --null-text: #6a3c9e;
-  --null-bg: #f1eafa;
-  --code-bg: #f6f7f9;
-  --backdrop: rgb(10 14 20 / 55%);
-  --mark-text: #8a1c5c;
-  --mark-bg: #fbe6f1;
+  --surface-2: #f2f4f6;
+  --raised: #ffffff;
+  --hover: #e6ebf1;
+  --row-alt: #f7f8fa;
+  --field: #ffffff;
+  --border: #cfd5dc;
+  --grid-line: #e4e8ec;
+  --border-strong: #7d8792;
+  --guide: #d9dee4;
+
+  /* text */
+  --text: #1a1e23;
+  --text-muted: #4b5460;
+  --text-faint: #5c6570;
+
+  /* action and state */
+  --accent: #0b5cad;
+  --accent-bg: #0b5cad;
+  --accent-bg-text: #ffffff;
+  --accent-soft: #e1ecf8;
+  --selected: #cfe2f8;
+  --selected-text: #0c2440;
+  --selected-idle: #e4e8ed;
+  --focus: #0b5cad;
+  --danger: #b42318;
+  --danger-bg: #b42318;
+  --danger-bg-text: #ffffff;
+  --danger-soft: #fdecea;
+  --warn: #7a4a00;
+  --warn-soft: #fff2d4;
+  --ok: #1b6a39;
+  --ok-soft: #e2f3e7;
+  --null: #6d3fb5;
+  --backdrop: rgb(20 26 34 / 45%);
+  --shadow: 0 12px 40px rgb(20 26 34 / 28%);
+
+  /* object kinds: icon tints */
+  --k-server: #5c6570;
+  --k-db: #3c6a9a;
+  --k-schema: #6b52b8;
+  --k-table: #0b5cad;
+  --k-view: #0f7a6c;
+  --k-column: #5c6570;
+  --k-key: #9a6a00;
+  --k-fk: #7b45c4;
+  --k-check: #1b6a39;
+  --k-index: #0f7680;
+  --k-trigger: #b25110;
+  --k-rule: #5c6570;
+  --k-policy: #b0305e;
+  --k-seq: #5c6570;
+  --k-func: #7b45c4;
+
+  /* engine marks, by the driver's place in the program's list */
+  --eng-1-bg: #2f5f94;
+  --eng-1-text: #ffffff;
+  --eng-2-bg: #8a5a12;
+  --eng-2-text: #ffffff;
+  --eng-3-bg: #4b5460;
+  --eng-3-text: #ffffff;
+
+  /* SQL highlighting */
+  --syn-kw: #0b54a6;
+  --syn-type: #0f7268;
+  --syn-str: #8f5400;
+  --syn-num: #b0401a;
+  --syn-com: #5f6873;
+  --syn-fn: #7338b8;
+  --syn-punct: #4b5460;
+  --syn-mark: #fff1ef;
 }
 
 html[data-look='dark'] {
   color-scheme: dark;
-  --bg: #111315;
-  --surface: #1a1d21;
-  --surface-2: #23272c;
-  --surface-3: #2e333a;
-  --border: #3b4149;
-  --border-strong: #7d8794;
-  --text: #e8eaed;
-  --text-muted: #b2b9c2;
-  --accent: #82bcf5;
-  --accent-text: #0b1824;
-  --accent-hover: #b0d6fa;
-  --accent-soft: #1b2e44;
-  --selected: #223a57;
-  --focus: #9ccbf8;
-  --danger: #f39a90;
-  --danger-text: #2a0f0c;
-  --danger-hover: #f8bcb4;
-  --danger-soft: #3a1c19;
-  --warn: #f0c46e;
-  --warn-soft: #362a12;
-  --ok: #86d29f;
-  --ok-soft: #163222;
-  --null-text: #cfaef7;
-  --null-bg: #2c2339;
-  --code-bg: #15181b;
-  --backdrop: rgb(0 0 0 / 65%);
-  --mark-text: #f5a3d2;
-  --mark-bg: #3a1a2d;
+  --bg: #111316;
+  --chrome: #1d2024;
+  --surface: #17191c;
+  --surface-2: #22262b;
+  --raised: #23272c;
+  --hover: #2a2f35;
+  --row-alt: #1b1e21;
+  --field: #121417;
+  --border: #2e3338;
+  --grid-line: #262a2f;
+  --border-strong: #6b747e;
+  --guide: #33383e;
+
+  --text: #e3e6ea;
+  --text-muted: #a9b1ba;
+  --text-faint: #939ca6;
+
+  --accent: #79b6f2;
+  --accent-bg: #2a6cb3;
+  --accent-bg-text: #ffffff;
+  --accent-soft: #1b2c40;
+  --selected: #234769;
+  --selected-text: #ffffff;
+  --selected-idle: #2b3138;
+  --focus: #8cc6ff;
+  --danger: #ff9a8f;
+  --danger-bg: #b3261e;
+  --danger-bg-text: #ffffff;
+  --danger-soft: #3b1e1c;
+  --warn: #ebc56b;
+  --warn-soft: #362d17;
+  --ok: #82d39e;
+  --ok-soft: #173020;
+  --null: #bba2f2;
+  --backdrop: rgb(4 6 8 / 62%);
+  --shadow: 0 12px 40px rgb(0 0 0 / 55%);
+
+  --k-server: #a9b1ba;
+  --k-db: #8fb8e0;
+  --k-schema: #b5a3e6;
+  --k-table: #79b6f2;
+  --k-view: #5fcab8;
+  --k-column: #a9b1ba;
+  --k-key: #e8c063;
+  --k-fk: #c6a2f5;
+  --k-check: #82d39e;
+  --k-index: #6fcfcf;
+  --k-trigger: #f0a46c;
+  --k-rule: #a9b1ba;
+  --k-policy: #f08fae;
+  --k-seq: #a9b1ba;
+  --k-func: #d7b3ff;
+
+  --eng-1-bg: #2f5f94;
+  --eng-1-text: #ffffff;
+  --eng-2-bg: #8a5a12;
+  --eng-2-text: #ffffff;
+  --eng-3-bg: #4b5460;
+  --eng-3-text: #ffffff;
+
+  --syn-kw: #82b8f7;
+  --syn-type: #5fcab8;
+  --syn-str: #e5bb72;
+  --syn-num: #f2a083;
+  --syn-com: #949da7;
+  --syn-fn: #d2adff;
+  --syn-punct: #b4bcc5;
+  --syn-mark: #2b2522;
 }
 
+/* Type and size: dense (the default) and roomy, the same structure. */
 :root {
-  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', 'Liberation Sans', Arial, sans-serif;
-  --font-mono: ui-monospace, 'Cascadia Mono', Consolas, 'Liberation Mono', Menlo, monospace;
+  --font: 'Segoe UI', system-ui, -apple-system, 'Noto Sans', 'Liberation Sans', Arial, sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, ui-monospace, 'Liberation Mono', Menlo, monospace;
   --radius: 0;
+  --fs: 12px; /* everything: tree, grid, forms */
+  --fs-s: 11px; /* counts, units, status bar */
+  --fs-l: 13px; /* object title, dialog title */
+  --row: 20px; /* tree row, grid row */
+  --top: 34px; /* top bar */
+  --bar: 30px; /* toolbars */
+  --tab: 27px; /* tab strips */
+  --stat: 22px; /* status bar */
+  --pad: 6px; /* cell padding */
+  --code-line: 18px;
+  --btn: 24px;
+  --field-h: 22px;
+}
+
+html[data-density='roomy'] {
+  --fs: 13px;
+  --fs-s: 12px;
+  --fs-l: 14px;
+  --row: 25px;
+  --top: 40px;
+  --bar: 36px;
+  --tab: 32px;
+  --stat: 24px;
+  --pad: 9px;
+  --code-line: 20px;
+  --btn: 28px;
+  --field-h: 26px;
 }

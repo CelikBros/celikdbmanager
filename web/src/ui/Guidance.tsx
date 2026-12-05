@@ -4,8 +4,8 @@ import { useI18n } from '../i18n/context.tsx';
 import { explain, type Who } from '../lib/explain.ts';
 import { Shown } from './Shown.tsx';
 
-// The one guidance block: a title that says what is going on, then Why, Who
-// acts and Next step, and at most one action. The tone tells apart work in
+// The one guidance block: a title that says what is going on, then Why and
+// the fix line (who acts, then the next step), and at most one action. The tone tells apart work in
 // progress, waiting, an unmet prerequisite, a verified failure, an unknown
 // result, success and a neutral lead. Only the title is a live region: an
 // alert for a failure, polite otherwise.
@@ -39,8 +39,9 @@ export function Guidance({ tone, title, why, who, next, action, children, live, 
   const announce = live ?? (tone === 'failed' ? 'alert' : 'status');
   const rows: Array<[string, ReactNode]> = [];
   if (why) rows.push([t('guide.why'), why]);
-  if (who) rows.push([t('guide.who'), who]);
-  if (next) rows.push([t('guide.next'), next]);
+  // Who acts is said as the start of the fix line ("You can fix this: …"),
+  // not as a label of its own.
+  if (next && !who) rows.push([t('guide.next'), next]);
   return (
     <div className={`guide guide-${tone}`} data-guidance={tone} data-testid={testId}>
       <p className="guide-title" role={announce === 'off' ? undefined : announce}>
@@ -56,6 +57,12 @@ export function Guidance({ tone, title, why, who, next, action, children, live, 
           ))}
         </dl>
       )}
+      {who && (
+        <p className="guide-fix">
+          <span className="who">{who}</span>
+          {next && <> {next}</>}
+        </p>
+      )}
       {children}
       {action && <div className="guide-action">{action}</div>}
       {details && (
@@ -68,9 +75,10 @@ export function Guidance({ tone, title, why, who, next, action, children, live, 
   );
 }
 
+/** Who acts, as the start of the fix line; nobody: no start, the next step says it (wait, nothing to do). */
 export function useWho(): (who: Who) => string {
   const { t } = useI18n();
-  return (who) => (who === 'you' ? t('who.you') : who === 'dbadmin' ? t('who.dbadmin') : t('who.nobody'));
+  return (who) => (who === 'you' ? t('who.you') : who === 'dbadmin' ? t('who.dbadmin') : '');
 }
 
 /**

@@ -11,6 +11,8 @@ import { browserTimers, sessionStore, SessionWatcher } from '../lib/watch.ts';
 export interface SessionWatch {
   /** Milliseconds left before the idle limit, when the page should warn; else null. */
   warnLeft: number | null;
+  /** The idle limit in minutes as the program's answers show it; null before the first. */
+  limit: number | null;
 }
 
 export function useSessionWatch(
@@ -23,6 +25,7 @@ export function useSessionWatch(
   onUnreachable: (unreachable: boolean) => void = () => undefined,
 ): SessionWatch {
   const [warnLeft, setWarnLeft] = useState<number | null>(null);
+  const [limit, setLimit] = useState<number | null>(null);
   const endedRef = useRef(onEnded);
   endedRef.current = onEnded;
   const freshRef = useRef(fresh);
@@ -40,10 +43,11 @@ export function useSessionWatch(
       onEnded: (reason, minutes) => endedRef.current(reason, minutes),
       onWarn: setWarnLeft,
       onUnreachable: (u) => unreachableRef.current(u),
+      onLimit: setLimit,
     });
     watcher.start(freshRef.current());
     return () => watcher.stop();
   }, [active, client]);
 
-  return { warnLeft };
+  return { warnLeft, limit };
 }

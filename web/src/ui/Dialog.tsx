@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
+import { Icon } from './Icon.tsx';
+import { keepTabInside } from './keepTab.ts';
 
 // The tool's own confirmation window. Never the browser's confirm, alert or
 // prompt: the element is the page's own <dialog>, opened modal so that the
@@ -35,9 +37,13 @@ export interface ConfirmProps {
   /** The ids of the parts that describe the window: where it acts and its lead sentence. */
   describedBy?: string;
   testId?: string;
+  /** A wider window, for statements and scripts. */
+  wide?: boolean;
+  /** A quiet line at the left of the buttons (the limits in force). */
+  footNote?: ReactNode;
 }
 
-export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onConfirm, onCancel, returnFocus, describedBy, testId }: ConfirmProps) {
+export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onConfirm, onCancel, returnFocus, describedBy, testId, wide, footNote }: ConfirmProps) {
   const { t } = useI18n();
   const covered = useContext(CoveredContext);
   const ref = useRef<HTMLDialogElement>(null);
@@ -79,23 +85,28 @@ export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onC
   return (
     <dialog
       ref={ref}
-      className="dialog"
+      className={`dialog dialog-confirm${wide ? ' wide' : ''}`}
       aria-labelledby={titleId}
       aria-describedby={describedBy ?? bodyId}
       data-testid={testId ?? 'confirm'}
+      onKeyDown={keepTabInside}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onCancel();
       }}
     >
-      <h2 id={titleId} className="dialog-title">
-        {title}
-      </h2>
-      <div className="dialog-body" id={bodyId}>
+      <div className={`dh${danger ? ' danger' : ''}`}>
+        <Icon name={danger ? 'warn' : 'info'} />
+        <h2 id={titleId} className="dialog-title">
+          {title}
+        </h2>
+      </div>
+      <div className="db dialog-body" id={bodyId}>
         {children}
       </div>
-      <div className="dialog-actions">
-        <button ref={cancelRef} type="button" className="btn" onClick={onCancel} disabled={busy} data-testid="confirm-no">
+      <div className="df dialog-actions">
+        <span className="left">{footNote}</span>
+        <button ref={cancelRef} type="button" className="btn btn-line" onClick={onCancel} disabled={busy} data-testid="confirm-no">
           {t('action.cancel')}
         </button>
         <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} onClick={onConfirm} disabled={busy} data-testid="confirm-yes">

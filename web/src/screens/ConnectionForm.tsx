@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
@@ -27,11 +27,15 @@ import {
   type Secrets,
   type Values,
 } from '../lib/form.ts';
+import { engineMark } from '../lib/engines.ts';
+import { readConnection } from '../lib/guard.ts';
 import { Latest } from '../lib/latest.ts';
 import { fieldNotes, plainMarked } from '../lib/marks.ts';
 import type { Connection, Driver, Field, Server } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
+import { keepTabInside } from '../ui/keepTab.ts';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { EngineTag, Icon } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 
 // The connection form is drawn from the driver's own fields: their kinds,
@@ -86,6 +90,18 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   const [askDiscard, setAskDiscard] = useState(false);
   const [reloading, setReloading] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!dialog.open) dialog.showModal();
+    formRef.current?.querySelector<HTMLElement>('input:not([type="radio"]), select')?.focus();
+    return () => {
+      if (dialog.open) dialog.close();
+      if (before && before.isConnected) before.focus();
+    };
+  }, []);
   const testReasonId = useId();
 
   const switchDriver = (id: string) => {
@@ -232,26 +248,48 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   };
 
   return (
-    <div className="page narrow-form" data-testid="conn-form">
-      <h1>{stored ? <Say k="form.edit_title" data={{ name: stored.name }} /> : t('form.new_title')}</h1>
+    <dialog
+      ref={dialogRef}
+      className="dialog dialog-form"
+      aria-labelledby="conn-form-title"
+      data-testid="conn-form"
+      onKeyDown={keepTabInside}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!saving) cancel();
+      }}
+    >
       <form ref={formRef} className="form" onSubmit={(e) => void save(e)} noValidate>
+        <div className="dh">
+          <Icon name="plug" />
+          <h2 id="conn-form-title">{stored ? <Say k="form.edit_title" data={{ name: stored.name }} /> : t('form.new_title')}</h2>
+        </div>
+        <div className="db form-body">
         {!stored && drivers.length > 1 && (
           <fieldset className="field">
             <legend>{t('form.engine')}</legend>
-            <div className="choices">
-              {drivers.map((d) => (
-                <label key={d.id} className="choice">
-                  <input type="radio" name="driver" value={d.id} checked={driverId === d.id} onChange={() => switchDriver(d.id)} data-testid={`driver-${d.id}`} />
-                  <span>{d.name}</span>
-                </label>
-              ))}
+            <div className="segs">
+              {drivers.map((d) => {
+                const mark = engineMark(drivers, d.id);
+                return (
+                  <label key={d.id} className={`seg${driverId === d.id ? ' on' : ''}`}>
+                    <input type="radio" name="driver" value={d.id} checked={driverId === d.id} onChange={() => switchDriver(d.id)} data-testid={`driver-${d.id}`} />
+                    <EngineTag letters={mark.letters} tone={mark.tone} />
+                    <span>{d.name}</span>
+                  </label>
+                );
+              })}
             </div>
           </fieldset>
         )}
         {stored && driver && (
-          <p className="lead">
-            {t('form.engine_fixed')} <strong>{driver.name}</strong>
-          </p>
+          <div className="field">
+            <span className="lab">{t('form.engine')}</span>
+            <span className="fixed">
+              <EngineTag letters={engineMark(drivers, driver.id).letters} tone={engineMark(drivers, driver.id).tone} />
+              <strong>{driver.name}</strong>
+            </span>
+          </div>
         )}
 
         <div className="field">
@@ -285,8 +323,8 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           )}
         </div>
 
-        {fields.map((f) =>
-          isShown(f, values, fields) ? (
+        {pairUp(fields.filter((f) => isShown(f, values, fields))).map((group) => {
+          const inputs = group.map((f) => (
             <FieldInput
               key={`${driverId}.${f.key}`}
               field={f}
@@ -303,18 +341,27 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
               help={f.help ? dt(f.help) : ''}
               choiceLabel={dt}
             />
-          ) : null,
-        )}
+          ));
+          return group.length > 1 ? (
+            <div key={group.map((f) => f.key).join('+')} className="pair">
+              {inputs}
+            </div>
+          ) : (
+            inputs[0]
+          );
+        })}
 
+        <div className="test-row">
         <div className="actions">
           <button
             type="button"
-            className="btn"
+            className="btn btn-line"
             onClick={() => void test()}
             disabled={testing || retype.length > 0}
             aria-describedby={retype.length > 0 ? testReasonId : undefined}
             data-testid="conn-test"
           >
+            <Icon name="plug" />
             {t('form.test')}
           </button>
           {retype.length > 0 && (
@@ -333,6 +380,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           />
         )}
         {tested?.ok === false && <ErrorGuide error={tested.error} testId="conn-test-failed" passwordGiven={anySecretGiven(secrets)} />}
+        </div>
 
         {saveError !== null && (
           <ErrorGuide
@@ -382,12 +430,15 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
             next={t('form.record_too_long.next')}
           />
         )}
-        <div className="actions actions-main">
-          <button type="submit" className="btn btn-primary" disabled={saving} data-testid="conn-save">
-            {saving ? t('form.saving') : t('action.save')}
-          </button>
-          <button type="button" className="btn" onClick={cancel} disabled={saving}>
+        </div>
+        <div className="df">
+          <span className="left">{t('form.foot')}</span>
+          <button type="button" className="btn btn-line" onClick={cancel} disabled={saving} data-testid="conn-cancel">
             {t('action.cancel')}
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={saving} data-testid="conn-save">
+            <Icon name="save" />
+            {saving ? t('form.saving') : t('action.save')}
           </button>
         </div>
       </form>
@@ -402,7 +453,49 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           <p>{t('form.discard.body')}</p>
         </ConfirmDialog>
       )}
-    </div>
+    </dialog>
+  );
+}
+
+/** A number field right after a text field shares its row (a server and its port), when neither has help. */
+export function pairUp(fields: Field[]): Field[][] {
+  const out: Field[][] = [];
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i]!;
+    const next = fields[i + 1];
+    if (next && f.kind === 'text' && next.kind === 'number' && !f.help && !next.help) {
+      out.push([f, next]);
+      i++;
+    } else out.push([f]);
+  }
+  return out;
+}
+
+/** The form in the tool's own window: opened modal, Escape asks before it drops what was typed. */
+export function ConnectionDialog({ client, drivers, stored, onDone, onReloaded }: {
+  client: Client;
+  drivers: Driver[];
+  stored?: Connection;
+  onDone: (saved: Connection | null) => void;
+  /** The stored connection read again (null: it was deleted meanwhile). */
+  onReloaded: (fresh: Connection | null) => void;
+}) {
+  return (
+    <ConnectionForm
+      client={client}
+      drivers={drivers}
+      stored={stored}
+      onDone={onDone}
+      onReload={
+        stored
+          ? async () => {
+              // The one connection is read (not the list): that read is not
+              // among the large answers the program may be busy with (lib/guard.ts).
+              onReloaded(await readConnection(client, stored.id));
+            }
+          : undefined
+      }
+    />
   );
 }
 
@@ -426,6 +519,7 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, missin
   choiceLabel: (key: string) => string;
 }) {
   const { t, lang } = useI18n();
+  const [showSecret, setShowSecret] = useState(false);
   const id = `f-${field.key}`;
   const helpId = `${id}-help`;
   const problemId = `${id}-problem`;
@@ -442,7 +536,7 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, missin
     </p>
   ) : null;
 
-  if (field.kind === 'choice' && field.choices.length <= 4) {
+  if (field.kind === 'choice' && field.choices.length <= 2) {
     return (
       <fieldset className="field" data-testid={`field-${field.key}`}>
         <legend>
@@ -527,7 +621,7 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, missin
             <input
               id={id}
               data-field={field.key}
-              type="password"
+              type={showSecret ? 'text' : 'password'}
               autoComplete="new-password"
               spellCheck={false}
               value={s.value}
@@ -535,6 +629,9 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, missin
               aria-describedby={described}
               onChange={(e) => onSecret({ mode: s.mode, value: e.target.value })}
             />
+            <button type="button" className="btn btn-icon btn-line" aria-pressed={showSecret} onClick={() => setShowSecret((v) => !v)} title={t('signin.show')} aria-label={t('signin.show')} data-testid="secret-show">
+              <Icon name="eye" />
+            </button>
             {s.mode === 'replace' && canKeep && (
               <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'keep', value: '' })}>
                 {t('form.secret_keep')}

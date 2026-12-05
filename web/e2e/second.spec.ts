@@ -9,27 +9,36 @@
 // `npm run e2e`.
 
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
+import { after, afterEach, before, test } from 'node:test';
 
 import type { Locator, Page } from 'playwright-core';
 
 import {
   css,
   cspViolations,
+  current,
+  expandPath,
   dropFixture,
   leftovers,
   makeFixture,
   MARIADB_PORT,
   openBrowser,
+  openConnectionsDoc,
+  openRelationDoc,
   PG_PORT,
   pgAs,
+  prefs,
   shot,
+  shownId,
   startProgram,
   textMatches,
+  toActivity,
+  toConsole,
   visible,
   type Fixture,
   type Guarded,
   type Program,
+  renewPage,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `second-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -75,7 +84,14 @@ after(async () => {
   }
 });
 
-const byId = (id: string) => page.getByTestId(id);
+// A failed test leaves a new window of the same sign-in at the start, so the
+// next test's setup begins from a known place (harness.ts, renewPage).
+afterEach(async (t) => {
+  if (!t.passed) page = await renewPage(g);
+});
+
+/** A part of the page by its test id, outside the documents that are not shown. */
+const byId = (id: string) => shownId(page, id);
 
 async function clean(label: string, expected: RegExp[] = []) {
   const csp = await cspViolations(page);
@@ -197,19 +213,22 @@ async function buttonStates(l: Locator, label: string): Promise<string[]> {
   return bad;
 }
 
-async function openTreePath(path: string[]) {
-  for (const name of path) {
-    const node = await visible(page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`));
-    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.click();
-  }
-}
+const openTreePath = (path: string[]) => expandPath(page, path);
 
 const relationItem = (name: string) => page.locator(`[data-testid="tree-relation"][data-name=${css(name)}]`);
 
-async function openRelation(name: string) {
-  await (await visible(relationItem(name))).click();
-  await visible(byId('grid'));
-  await page.locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' }).catch(() => undefined);
+const openRelation = (name: string) => openRelationDoc(page, name);
+
+/** Closes a tree container and opens it again, by its twisty: it is listed again at once. */
+async function reopen(node: Locator) {
+  await node.getByTestId('tree-twisty').click();
+  await node.getByTestId('tree-twisty').click();
+}
+
+/** Closes the open connection from its row in the tree; its documents close with it. */
+async function closeConnection() {
+  await page.getByTestId('ws-close').first().click();
+  await page.getByTestId('server').waitFor({ state: 'detached' });
 }
 
 async function waitRunEnd() {
@@ -218,13 +237,13 @@ async function waitRunEnd() {
 
 async function addPg(name: string, database: string, user?: string) {
   assert.ok(fixture);
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-postgresql').check();
   await page.locator('#conn-name').fill(name);
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(PG_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(user ?? fixture.name);
   await page.locator('#f-database').fill(database);
   await page.locator('#f-password').fill(fixture.password);
@@ -246,10 +265,10 @@ test('first run: the setup screen says where the setup code is, in both language
   await textMatches(page.locator('#setup-code-help'), /setup-code\.txt in CelikDBManager's data directory/);
   await textMatches(page.locator('#setup-code-help'), /started in a terminal window, it writes the code itself too/);
   await shot(page, 'first-run-setup-code-en');
-  await byId('lang').selectOption('tr');
+  await prefs(page, { lang: 'tr' });
   await textMatches(page.locator('#setup-code-help'), /veri dizinindeki setup-code\.txt dosyasındadır/);
   await shot(page, 'first-run-setup-code-tr');
-  await byId('lang').selectOption('en');
+  await prefs(page, { lang: 'en' });
   // No code: the problem names the file too.
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
@@ -260,11 +279,11 @@ test('first run: the setup screen says where the setup code is, in both language
   assert.ok(code, 'the setup code is in setup-code.txt');
   await byId('setup-code').fill(code);
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await page.waitForTimeout(300);
   const f = await focused();
   assert.equal(f.tag, 'H1', `the focus is on the heading, not ${f.tag}`);
-  assert.equal(f.text, 'Connections');
+  assert.equal(f.text, 'CelikDBManager', 'the start page’s heading');
   await clean('setup', [/status of 4\d\d/]);
 });
 
@@ -273,19 +292,22 @@ test('buttons keep a readable label at rest, under the pointer, with focus and p
   await byId('conn-save').click();
   await visible(byId('conn-note'));
   const bad: string[] = [];
+  await openConnectionsDoc(page);
   for (const look of ['light', 'dark'] as const) {
-    await byId('look').selectOption(look);
+    await prefs(page, { look });
+    await byId('conn-row').first().click();
     bad.push(...(await buttonStates(byId('add-connection'), `${look} primary`)));
-    bad.push(...(await buttonStates(byId('conn-row').first().getByTestId('conn-edit'), `${look} plain`)));
-    bad.push(...(await buttonStates(byId('sign-out'), `${look} small`)));
-    await byId('conn-row').first().getByTestId('conn-delete').click();
+    bad.push(...(await buttonStates(byId('conn-edit'), `${look} plain`)));
+    bad.push(...(await buttonStates(byId('sign-out'), `${look} top bar`)));
+    await byId('conn-row').first().click();
+    await byId('conn-delete').click();
     await visible(byId('confirm'));
     bad.push(...(await buttonStates(byId('confirm').getByTestId('confirm-yes'), `${look} danger`)));
     bad.push(...(await buttonStates(byId('confirm').getByTestId('confirm-no'), `${look} plain in a window`)));
     await page.keyboard.press('Escape');
     await byId('confirm').waitFor({ state: 'detached' });
   }
-  await byId('look').selectOption('light');
+  await prefs(page, { look: 'light' });
   assert.deepEqual(bad, [], 'every button state keeps its label at 4.5:1 or more');
   await clean('buttons');
 });
@@ -324,7 +346,8 @@ test('two connections with the same name are told apart in the list and in the d
   page.on('request', (r) => {
     if (r.method() === 'DELETE' && /\/api\/v1\/connections\/[^/]+$/.test(new URL(r.url()).pathname)) deletes.push(r.url());
   });
-  await rows.nth(1).getByTestId('conn-delete').click();
+  await rows.nth(1).click();
+  await byId('conn-delete').click();
   await visible(byId('confirm'));
   const which = await byId('conn-delete-which').textContent();
   assert.equal(which, texts[1], 'the window shows the same identity as the row');
@@ -354,9 +377,11 @@ test('two connections with the same name are told apart in the list and in the d
 
 test('look-alike names in the tree: every one drawn differently, the spaces and the foreign letter shown; a comment’s override in the title is a mark', async () => {
   assert.ok(fixture);
-  await byId('conn-row').filter({ hasText: `First database: ${fixture.name}` }).first().getByTestId('conn-open').click();
+  const mine = byId('conn-row').filter({ hasText: `First database: ${fixture.name}` }).first();
+  await mine.click();
+  await byId('conn-open').click();
   await visible(byId('server'), 40_000);
-  await textMatches(byId('ws-identity'), new RegExp(`User name: ${fixture.name} · First database: ${fixture.name}`));
+  await textMatches(mine.locator('td').last(), /^open$/);
   await openTreePath([fixture.name, 'public']);
   for (const n of LOOKALIKE) await visible(relationItem(n));
   const drawn = await Promise.all(LOOKALIKE.map((n) => relationItem(n).locator('.name').textContent()));
@@ -367,7 +392,7 @@ test('look-alike names in the tree: every one drawn differently, the spaces and 
   assert.equal(await relationItem('r\u0435port').locator('[data-mark="U+0435"]').count(), 1, 'the Cyrillic letter is a mark');
   assert.equal(await relationItem('report\u00A0').locator('[data-mark="U+00A0"]').count(), 1, 'a no-break space is a mark');
   assert.equal(await relationItem('report').locator('[data-mark]').count(), 0, 'the plain name has no mark');
-  assert.match((await relationItem('report').getAttribute('title')) ?? '', /⟦U\+202E⟧/, 'the comment’s override is named in the title');
+  assert.match((await relationItem('report').locator('.lb').getAttribute('title')) ?? '', /⟦U\+202E⟧/, 'the comment’s override is named in the title');
   await noUnmarked('the tree');
   await shot(page, 'tree-lookalike-names');
   await clean('look-alike names');
@@ -387,11 +412,11 @@ test('drawing stays in its box: stacked marks do not draw over the heading, tabs
   const clips = (v: string) => v === 'clip' || v === 'hidden';
   const loose = boxes.filter((b) => !clips(b.x) || !clips(b.y) || b.lh === 'normal');
   assert.deepEqual(loose, [], 'every drawn name and value clips its own drawing at a fixed line height');
-  // The heading stays below the tabs: nothing of the name is drawn over them.
+  // The heading stays above the document's tabs: nothing of the name is drawn over them.
   const title = byId('grid-title').locator('.name');
-  const tabs = await page.locator('.view-switch').boundingBox();
+  const tabs = await current(page).locator('[role="tablist"]').boundingBox();
   const head = await title.boundingBox();
-  assert.ok(tabs && head && head.y >= tabs.y + tabs.height, 'the name’s box starts below the tabs');
+  assert.ok(tabs && head && head.y + head.height <= tabs.y + 0.5, 'the name’s box ends above the tabs');
   assert.equal(await title.locator('[data-mark="U+0301"]').count() + (await title.locator('[data-mark="U+0308"]').count()), 22, 'marks past the second are shown');
   await shot(page, 'stacked-marks-clipped');
   await clean('stacked marks');
@@ -399,7 +424,7 @@ test('drawing stays in its box: stacked marks do not draw over the heading, tabs
 
 test('values: spaces at the ends and in runs are shown; the empty text, the text "empty", NULL and the text "NULL" all differ', async () => {
   await openRelation('report');
-  const cells = page.locator('[data-testid="grid"] tbody td');
+  const cells = current(page).locator('[data-testid="grid"] tbody td.cell');
   await textMatches(byId('page-range'), /Rows 1–10\b/);
   const kinds = await cells.evaluateAll((tds) => tds.map((td) => td.querySelector('[data-cell]')?.getAttribute('data-cell')));
   assert.deepEqual(kinds, ['text', 'text', 'text', 'text', 'text', 'empty', 'text', 'null', 'text', 'text']);
@@ -415,19 +440,20 @@ test('values: spaces at the ends and in runs are shown; the empty text, the text
   assert.equal(await cells.nth(3).locator('[data-mark]').count(), 0, 'one space between words is plain');
   assert.equal(await cells.nth(4).locator('[data-mark="U+0020"]').count(), 3, 'a value of spaces');
   assert.equal(await cells.nth(9).locator('[data-mark="U+00A0"]').count(), 1, 'a no-break space');
-  // The screen's own labels are boxed, never drawn like a value.
+  // The screen's own labels are quiet and slanted, never drawn like a value:
+  // NULL plain, the empty text underlined with dashes, binary data with dots.
   const label = (n: number) => cells.nth(n).locator('[data-cell]').evaluate((el) => {
     const cs = getComputedStyle(el);
-    return { border: cs.borderTopStyle, italic: cs.fontStyle };
+    return { underline: cs.borderBottomStyle, italic: cs.fontStyle };
   });
-  assert.deepEqual(await label(7), { border: 'solid', italic: 'normal' }, 'NULL is a boxed label');
-  assert.deepEqual(await label(5), { border: 'dashed', italic: 'normal' }, 'the empty text is a dashed label');
-  assert.equal((await label(8)).border, 'none', 'the stored text "NULL" is a value');
-  assert.equal((await label(6)).border, 'none', 'the stored text "empty" is a value');
-  // How a label box is drawn, apart from its border's style.
+  assert.deepEqual(await label(7), { underline: 'none', italic: 'italic' }, 'NULL is a slanted label');
+  assert.deepEqual(await label(5), { underline: 'dashed', italic: 'italic' }, 'the empty text is a slanted label underlined with dashes');
+  assert.deepEqual(await label(8), { underline: 'none', italic: 'normal' }, 'the stored text "NULL" is a value');
+  assert.deepEqual(await label(6), { underline: 'none', italic: 'normal' }, 'the stored text "empty" is a value');
+  // How a label is drawn, apart from its underline.
   const box = (cell: ReturnType<typeof page.locator>) => cell.evaluate((el) => {
     const cs = getComputedStyle(el);
-    return { background: cs.backgroundColor, weight: cs.fontWeight, family: cs.fontFamily, borderWidth: cs.borderTopWidth, borderColor: cs.borderTopColor };
+    return { colour: cs.color, style: cs.fontStyle, weight: cs.fontWeight, family: cs.fontFamily, size: cs.fontSize };
   });
   const nullBox = await box(cells.nth(7).locator('[data-cell]'));
   await noUnmarked('the values');
@@ -435,17 +461,17 @@ test('values: spaces at the ends and in runs are shown; the empty text, the text
 
   // Binary data and a text that reads like its label draw differently.
   await openRelation('bin_or_text');
-  const row = page.locator('[data-testid="grid"] tbody tr').first();
-  const bin = row.locator('td').nth(0).locator('[data-cell]');
-  const text = row.locator('td').nth(1).locator('[data-cell]');
+  const row = current(page).locator('[data-testid="grid"] tbody tr').first();
+  const bin = row.locator('td.cell').nth(0).locator('[data-cell]');
+  const text = row.locator('td.cell').nth(1).locator('[data-cell]');
   assert.equal(await bin.getAttribute('data-cell'), 'binary');
   assert.equal(await text.getAttribute('data-cell'), 'text');
   assert.equal(await text.textContent(), await bin.textContent(), 'the same words');
   await page.mouse.move(1, 1);
   assert.notEqual(Buffer.compare(await bin.screenshot(), await text.screenshot()), 0, 'binary data and the text "binary, 4 B" draw differently');
-  assert.equal(await bin.evaluate((el) => getComputedStyle(el).borderTopStyle), 'dotted', 'binary data is a boxed label');
-  assert.deepEqual(await box(bin), nullBox, 'binary data is drawn in the same box as the other labels, only its border dotted');
-  assert.notEqual((await box(text)).background, nullBox.background, 'the text that reads like the label has no label box');
+  assert.equal(await bin.evaluate((el) => getComputedStyle(el).borderBottomStyle), 'dotted', 'binary data is a label underlined with dots');
+  assert.deepEqual(await box(bin), nullBox, 'binary data is drawn as the other labels are, only its underline added');
+  assert.notEqual((await box(text)).style, nullBox.style, 'the text that reads like the label is drawn as a value');
   await shot(page, 'values-binary-and-its-words');
   await clean('values');
 });
@@ -454,8 +480,7 @@ test('the tree lists again by itself: at once when a container is opened again, 
   assert.ok(fixture);
   pgAs(fixture, 'CREATE TABLE public.made_elsewhere (id int);');
   const pub = page.locator('[data-testid="tree-container"][data-name="public"]');
-  await pub.click();
-  await pub.click();
+  await reopen(pub);
   await visible(relationItem('made_elsewhere'), 5_000);
   await openRelation('gone_soon');
   const lists: number[] = [];
@@ -478,10 +503,10 @@ test('the tree lists again by itself: at once when a container is opened again, 
 test('a view’s tab says View; a description that fails is shown as an error in the database’s words', async () => {
   pgAs(fixture!, 'CREATE VIEW public.report_view AS SELECT v FROM public."report";');
   const pub = page.locator('[data-testid="tree-container"][data-name="public"]');
-  await pub.click();
-  await pub.click();
+  await reopen(pub);
   await openRelation('report_view');
-  await textMatches(byId('view-table'), /^View: report_view/);
+  await textMatches(byId('grid-title'), /^report_view\s*view$/);
+  assert.equal(await page.locator('[data-testid="doc-tab"][data-name="report_view"]').count(), 1, 'the view has a document of its own');
   await page.route('**/describe', (route) =>
     route.fulfill({
       status: 422,
@@ -497,7 +522,7 @@ test('a view’s tab says View; a description that fails is shown as an error in
 });
 
 test('results: a statement that returns rows says how many it returned; numbers line up with their headers', async () => {
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-area').fill("INSERT INTO public.users VALUES (1, 'a'), (2, 'b'), (3, 'c') RETURNING id, name");
   await byId('sql-run').click();
   await waitRunEnd();
@@ -510,6 +535,7 @@ test('results: a statement that returns rows says how many it returned; numbers 
     const out: string[] = [];
     const heads = [...root.querySelectorAll('thead th')];
     heads.forEach((th, i) => {
+      if (th.classList.contains('rn')) return; // the row numbers
       const label = th.querySelector('.name') ?? th;
       const right = label.getBoundingClientRect().right;
       for (const tr of root.querySelectorAll('tbody tr')) {
@@ -532,7 +558,7 @@ test('the confirmation window names the connection and places each statement; Co
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
   const where = (await byId('confirm-where').textContent()) ?? '';
-  assert.match(where, new RegExp(`Connection: ${SAME}`));
+  assert.match(where, new RegExp(`Connection: [A-Z]{2,5}${SAME}`), 'the connection, after its engine tag');
   assert.match(where, /PostgreSQL/);
   assert.match(where, /127\.0\.0\.1/);
   assert.match(where, new RegExp(PG_PORT));
@@ -551,7 +577,7 @@ test('the confirmation window names the connection and places each statement; Co
   await shot(page, 'confirm-450-hovered-light');
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
-  await byId('look').selectOption('dark');
+  await prefs(page, { look: 'dark' });
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
   await byId('sql-confirm').getByTestId('confirm-yes').hover();
@@ -561,7 +587,7 @@ test('the confirmation window names the connection and places each statement; Co
   await shot(page, 'confirm-450-hovered-dark');
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
-  await byId('look').selectOption('light');
+  await prefs(page, { look: 'light' });
 
   // Two statements concerned: both are listed, each with its own line.
   await byId('sql-area').fill('SELECT 1;\nDELETE FROM public.scratch;\nSELECT 2;\nTRUNCATE public.scratch');
@@ -588,7 +614,7 @@ test('the confirmation window names the connection and places each statement; Co
     // The text area changes behind the window (by code; the window keeps the
     // person's own input away): the window and Confirm keep to the script asked about.
     await page.evaluate(() => {
-      const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="sql-area"]')!;
+      const ta = document.querySelector<HTMLTextAreaElement>('[data-testid="doc"]:not([hidden]) [data-testid="sql-area"]')!;
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(ta, 'SELECT 1');
       ta.dispatchEvent(new Event('input', { bubbles: true }));
     });
@@ -663,7 +689,7 @@ test('the Stop window names who runs it, in which database, since when', async (
   await byId('sql-area').fill('SELECT pg_sleep(20)');
   await byId('sql-run').click();
   await visible(byId('sql-running'));
-  await byId('view-activity').click();
+  await toActivity(page);
   const row = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(20)' }), 10_000);
   await row.getByTestId('activity-stop').click();
   await visible(byId('activity-confirm'));
@@ -671,7 +697,7 @@ test('the Stop window names who runs it, in which database, since when', async (
   await shot(page, 'stop-window-who-where-when');
   await page.keyboard.press('Escape');
   await byId('activity-confirm').waitFor({ state: 'detached' });
-  await byId('view-sql').click();
+  await toConsole(page);
   await byId('sql-stop').click();
   await waitRunEnd();
   await clean('stop window', [/status of 4\d\d/]);
@@ -696,14 +722,13 @@ test('any 401 ends the page at once; after signing in again the focus is on the 
     route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { code: 'something_else', message: '', state: '', position: -1 } }) }),
   );
   const pub = page.locator('[data-testid="tree-container"][data-name="public"]');
-  await pub.click();
-  await pub.click();
+  await reopen(pub);
   await visible(page.locator('#pw'), 10_000);
   assert.equal(await page.evaluate(() => sessionStorage.getItem('cdm.key')), null, 'the page forgot its key');
   await page.unroute('**/api/v1/connections/*/list');
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
-  await visible(byId('connections'));
+  await visible(byId('start'));
   await page.waitForTimeout(300);
   const f = await focused();
   assert.equal(f.tag, 'H1');
@@ -712,21 +737,24 @@ test('any 401 ends the page at once; after signing in again the focus is on the 
 
 test('MariaDB: numbers in a result line up with their headers', async () => {
   assert.ok(fixture);
-  await byId('add-connection').click();
+  await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-mariadb').check();
   await page.locator('#conn-name').fill('Lab MariaDB');
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-port').fill(MARIADB_PORT);
-  await page.locator(`[data-choice=${css('tls=encrypt')}]`).check();
+  await page.locator('#f-tls').selectOption('encrypt');
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-password').fill(fixture.password);
   await byId('conn-save').click();
   await visible(byId('conn-note'));
-  await byId('conn-row').filter({ hasText: 'Lab MariaDB' }).getByTestId('conn-open').click();
+  await openConnectionsDoc(page);
+  await byId('conn-row').filter({ hasText: 'Lab MariaDB' }).click();
+  await byId('conn-open').click();
   await visible(byId('server'), 40_000);
   await openTreePath([fixture.name]);
-  await byId('view-sql').click();
+  await page.locator(`[data-testid="tree-container"][data-name=${css(fixture.name)}]`).last().click();
+  await toConsole(page);
   await byId('sql-area').fill('SELECT CAST(1 AS SIGNED) AS i, CAST(12345.678 AS DECIMAL(10,3)) AS n, CAST(2.5 AS DOUBLE) AS f, CAST(18446744073709551615 AS UNSIGNED) AS b, id FROM items WHERE id <= 2');
   await byId('sql-run').click();
   await waitRunEnd();
@@ -734,6 +762,7 @@ test('MariaDB: numbers in a result line up with their headers', async () => {
     const res: string[] = [];
     const heads = [...root.querySelectorAll('thead th')];
     heads.forEach((th, i) => {
+      if (th.classList.contains('rn')) return; // the row numbers
       if (!th.classList.contains('num')) res.push(`column ${i} is not numeric`);
       const right = (th.querySelector('.name') ?? th).getBoundingClientRect().right;
       for (const tr of root.querySelectorAll('tbody tr')) {
@@ -744,7 +773,6 @@ test('MariaDB: numbers in a result line up with their headers', async () => {
     return res;
   });
   assert.deepEqual(out, []);
-  await byId('ws-close').click();
-  await visible(byId('connections'));
+  await closeConnection();
   await clean('MariaDB numbers');
 });
