@@ -625,8 +625,7 @@ engines) is *planned*.
   most eight, flagged). Sequences, functions and procedures are shared kinds; PostgreSQL
   lists a function by its name with its argument types, which is unique in its schema. A
   partition is not in its schema's list of tables or in the group's count; it opens by its
-  name. Known and left: no test says so yet (a mutation that listed partitions again
-  passed the suite).
+  name, and a test says so.
 - Every structure read, and `Describe`, has a lock limit and a statement limit on the
   server (PostgreSQL: a read-only transaction with `lock_timeout` 2 s and
   `statement_timeout` 15 s; MariaDB: `SET STATEMENT lock_wait_timeout = 1,
@@ -640,16 +639,81 @@ engines) is *planned*.
   and a warning 1205; the driver reads the warnings after each structure read and answers
   `locked`. Its `COLUMNS` and `STATISTICS` tables wait twice the limit, so the limit there
   is one second. Counting the groups does not read the warning: a locked table is still
-  counted. Known and left: MariaDB's listing and reading of rows have no lock limit and
-  wait up to the request's own time.
+  counted. A read and a count of rows have the lock limit too: PostgreSQL's wait two
+  seconds behind another session's ACCESS EXCLUSIVE lock, MariaDB's listings, reads and
+  counts one second, and each answers `locked`; before, they waited until their own time
+  limit.
 - PostgreSQL's structure reads use `pg_catalog` only, under the pool's pinned search path,
   find an object by joining on its names (never by a cast to `regclass`), and never call
   `pg_get_partition_constraintdef`, which ran an owner's function when the design was
   tried. The suite reads a hostile set of objects (defaults, checks, index expressions and
   the like that call a recording function) through every structure call and finds nothing
-  recorded, then shows that the recorder does fire when called. Known and left: the reader
-  in that test is the lab's owner account, not a superuser; the warning for a privileged
-  reader is not written.
+  recorded, then shows that the recorder does fire when called. The same set is read by a
+  superuser on a private server the test starts, with nothing recorded; there every
+  relation that has a caution (next point) is also read and counted without its token, and
+  each is refused.
+- A caution for a privileged reader. A relation's description carries a caution when
+  reading its rows may run another account's code with the reader's rights: the owners to
+  name (at most 32, flagged when cut), a reason that is a text the driver ships, and a
+  token. A read or a count of that relation is refused with the code `caution` (409 on the
+  wire, the caution inside the error) until the request carries the present token in
+  `acknowledged`. The driver computes the caution again inside the read and compares; the
+  token changes when what the read reaches changes, so an old acknowledgement does not
+  pass. The tool stores no acknowledgement: every request carries it, and the core names
+  no engine. A count that only reads the engine's estimate runs nothing and is not held.
+  The conformance suite checks each case a driver's harness gives: no token, another
+  token, the right one, and after a change the old one refused.
+- PostgreSQL gives the caution only to a superuser (asked on every read): an account that
+  is not one runs nothing it could not run itself. What a read reaches is computed from
+  the catalogues in one query: through each view's rule the relations it reads, every
+  child and partition, to a depth of 8 and at most 10,000 relations; of each its indexes,
+  constraints, extended statistics, rules, defaults and generated columns, and policies;
+  the types these name and the types inside them (a domain's base, an array's element, a
+  composite's attributes, a range's subtype), each domain's constraints; the functions
+  and operators all of these call, each aggregate's support functions and each range
+  type's functions. Named are the owners who are not superusers of a relation, of a
+  function, and of a domain or composite type. A SECURITY DEFINER function's owner is
+  named too: what counts is who can change what the read runs, and on the lab its owner
+  made it INVOKER, without waiting, between the check and the read, after which the read
+  ran it with the superuser's rights. Each way was first shown to run the account's code
+  with a superuser's rights and no caution (a cast to a domain, also inside a composite or
+  an array; an aggregate over the account's transition or final function; a range type's
+  `subtype_diff`, which the planner calls), then closed; the tests record a run with a
+  session-level advisory lock, which a rollback does not release and a read-only
+  transaction may take. Past its bounds or its time limit the reach fails closed: the
+  caution applies with a reason that says so.
+- For a superuser the relation is locked ACCESS SHARE (a table, a partitioned table, a
+  view; the server refuses that lock on a materialized view and a foreign table) before
+  the caution is computed again. That holds off what needs ACCESS EXCLUSIVE until the
+  read ends (a change of owner, a new policy, a view replaced). It does not hold off a new
+  index, a new child, or a change to a function, a domain, a composite type or an
+  aggregate; each of those needs an owner who is already named or a superuser. Known and
+  left: a function called from inside another function's body is not followed (PL/pgSQL
+  records no dependency), so a superuser's own function that calls another account's
+  gives no caution; types named only by a called function's arguments or result are not
+  followed; no test fails when the lock is not taken or when a range's subtype is not
+  followed (two mutations passed). Only 17.12 was run.
+- PostgreSQL's reads and counts of rows run in a READ ONLY transaction that is rolled
+  back: a grid read changes nothing, and a view whose function writes is refused in the
+  server's own words (the console still runs it). READ ONLY is not what protects a
+  superuser: on the lab a superuser's code inside one took an advisory lock that outlasted
+  it and wrote a file with `COPY ... TO`. The caution is.
+- MariaDB gives the caution for a view with SQL SECURITY INVOKER whose definer is not the
+  account that reads: its functions run with the reader's rights. Known and left: the
+  person's own DEFINER view over another account's INVOKER view gets none; nothing holds
+  the view between the check and the read; a read runs in autocommit, so a view's stored
+  function that writes does write during a grid read (seen on the lab: four inserts for
+  two rows read).
+- A page of PostgreSQL's routines is bounded by the bytes of its names as well (4 MiB): a
+  routine's listed name can reach 26,163 bytes with 100 arguments of the longest type
+  names.
+- The reading routes (list, kinds, outline, facts, section, describe, read, count) take
+  `"open_only": true` and then answer `not_open` instead of signing in when the
+  connection is not open, so that a screen that refreshes by itself never signs in; an
+  unknown connection is still `not_found`.
+- The refusal of an edit that does not send a stored secret again says whether the field
+  can be cleared (a required one cannot), and a stored secret that is too long names its
+  field.
 - MariaDB's refusal to send the password in clear text now carries the tool's own message
   and the TLS code, where it carried the library's advice to change a setting the person
   cannot reach.
