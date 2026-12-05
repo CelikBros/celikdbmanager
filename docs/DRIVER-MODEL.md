@@ -360,9 +360,10 @@ engines) is *planned*.
   functions. A column of any other type that a
   database user or an extension made is compared only by its text (contains, starts with)
   and by whether it is empty; the other comparisons are refused with a message that says
-  so, where the sixth review's limit said "compared as its text or refused". The screens
-  learn of the refusal when they try; the contract does not yet say per column what can be
-  compared. A test makes a hostile schema as a user who is not a superuser (casts of every
+  so, where the sixth review's limit said "compared as its text or refused". Each column
+  of a description says which filters it takes and whether it can be sorted, and the answer
+  comes from the same functions that write the SQL, so the two cannot drift apart; a filter
+  or a sort outside them is refused before any SQL is sent. A test makes a hostile schema as a user who is not a superuser (casts of every
   context in both directions, operators and functions named like the driver's, domains
   with checks, a range, arrays of each) and reads it as a superuser and as a plain user
   through every filter, sort and count: the driver's SQL calls nothing of the owner's
@@ -389,8 +390,8 @@ engines) is *planned*.
   superuser, can make a system schema the default search path of that database, and a
   console opened there is in it without any statement the check could see; taking a very
   short password out of an error text shows where it stood; a MariaDB server that accepts a
-  connection and never speaks holds the sign-in until the caller's time limit; a type that a
-  user names `citext` is taken for the extension's.
+  connection and never speaks holds the sign-in until the caller's time limit. Closed since:
+  `citext` counts as text only when it is the extension's type, not a type a user named so.
 - What asks since the eighth fix round. PostgreSQL: a statement that names a system schema
   in any part of any name, however quoted and wherever the name stands, so also with the
   database in front (`postgres.pg_catalog.pg_auth_members` was written to without a
@@ -556,8 +557,46 @@ engines) is *planned*.
   the session opens a new connection for its next piece of work, and a console cannot go
   on. A single text of a listing, a description, the activity list or an error is cut at
   16 KiB and marked (`bounds.go` in each driver); names are not cut, the engine bounds
-  them. The number of entries of a listing (objects, columns, choices) is not bounded by the
-  driver: that needs a change of the contract.
+  them.
+- What a listing, a description and the activity list hand out is bounded in the contract
+  (`internal/engine/bounds.go`), and the bound is applied on the server: the driver asks for
+  one entry more than the bound and for texts a little over theirs, and reads nothing else.
+  A listing is one page of at most 5,000 names in the order of the names' bytes; it says
+  whether more follow, and the next page is asked for with the last name. An object's
+  comment in a listing is cut to 256 bytes; a column's type, default and comment to 1 KiB
+  each; a column's choices to 1,000; the activity list to 1,000 statements, the longest
+  running first, each text cut to 2 KiB. Every cut has a flag of its own. A relation is
+  found by its name whatever page it is on. The engines bound the columns themselves
+  (PostgreSQL 1,600, MariaDB 4,096 and InnoDB 1,017). Run on the lab with 5,001 objects in
+  one container, on both engines. Known and left: a PostgreSQL table of 1,600 enum columns
+  with 1,000 labels each still makes a description of about 100 MB, which the core refuses
+  as too large after the driver has made it; a bound on the choices of a whole relation is
+  owed. PostgreSQL itself keeps only `track_activity_query_size` bytes of a running
+  statement (1,024 by default), so the 2 KiB cut does not show there.
+- What a column can be filtered and sorted by. PostgreSQL: a comparison is offered where
+  the server's catalogue has the operator for the column's type (or for its array element,
+  range, or the one type it converts to by itself); text search and the empty checks
+  always; a composite and a `citext` column are not sorted. Of 369 built-in types tried as
+  columns, every comparison the driver offers was taken by the server; many the server
+  would take are not offered, which is the safe side. MariaDB takes every comparison and
+  sort on every column (a value that does not fit gives a warning, not an error), except
+  text search on a `VECTOR` column, which the server refuses.
+- A session's methods may be called from several goroutines at once, and `Close` may be
+  called while others run: they end with the connection-lost code, and so does every call
+  after it. PostgreSQL makes the pool of a database outside the session's lock, one pool
+  for each database however many callers ask at once; before, a slow first connection to
+  one database held up every other call. Shown with a stand-in that stalls a sign-in. Not
+  run: the race detector (the lab builds without cgo).
+- PostgreSQL's console makes a round trip to the server before each statement. Inside a
+  transaction it was an empty query, which is a statement: it armed the person's own
+  `statement_timeout`, and with a limit of a millisecond the timer could fire after it and
+  fail the person's next statement before it ran (seen once on the lab as a test that
+  failed by chance). It is now a lone protocol `Sync`, which starts no statement. Known and
+  left: outside a transaction the round trip sets the engine's time limit, which is a
+  statement too; under a session-level limit of a millisecond the same could happen there.
+- MariaDB's refusal to send the password in clear text now carries the tool's own message
+  and the TLS code, where it carried the library's advice to change a setting the person
+  cannot reach.
 - Never run: MySQL itself; MariaDB's Mroonga plugin (its functions ask by their prefix) and
   its CONNECT engine (tables with its options ask).
 
@@ -641,12 +680,11 @@ review of that round is owed.
 - The eighth independent review of the core (4 December 2026) found no critical or high
   defect: no statement run without its confirmation or at another place than shown, no
   secret out, nobody let in. The eighth fix round closed what it found, as the next points
-  say, except one. **Not closed yet**: the memory figure above holds for runs, pages of rows
-  and the saved connections, but not for a list, a description or the activity list, which
-  are cut to the answer's bound only after the driver has handed over everything, and the
-  contract does not bound how many objects that is (eight listings of 4,096 objects with
-  long comments held 797 MiB; a database user who can create tables decides the number).
-  It needs a bound in the contract, which is designed and not built. Measured for the
+  say. The one it left open is closed by the contract's bounds (see the drivers' limits
+  above): a list, a description and the activity list were cut to the answer's bound only
+  after the driver had handed over everything (eight listings of 4,096 objects with long
+  comments held 797 MiB). A listing is now at most about 14 MB and the activity list about
+  13 MB before the core counts them. Measured for the
   bounded answers: while eight answers of 16 MiB are being written, 127.5 MiB is live, and
   the program's memory as the system sees it stood between 265 and 724 MiB; made at the
   same instant, 612 to 836 MiB.
