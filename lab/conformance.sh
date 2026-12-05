@@ -41,7 +41,10 @@ export CDM_LAB_REQUIRED=1
 status=0
 for t in "$dir"/*.test; do
 	echo "== $(basename "$t" .test)"
-	"$t" -test.count=1 "$@" || status=1
+	# A time limit for each program, so that a test that hangs ends with
+	# the stack of every goroutine instead of holding the lab; a -test.timeout
+	# of the caller, given later, overrides it.
+	"$t" -test.count=1 -test.timeout=20m "$@" || status=1
 done
 exit $status
 ' lab "$win" "$@"

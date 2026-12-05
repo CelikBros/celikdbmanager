@@ -198,15 +198,19 @@ func nameKey(column string) string {
 
 // relkinds are the values of pg_class.relkind a listing of a schema answers for
 // kinds: r a table, p a partitioned table, f a foreign table, v a view, m a
-// materialized view ("pg_class", system catalogs). Every one of them is a
-// relation, and the names of the relations of one schema are unique whatever
-// their kind ("CREATE TABLE": the name "must be distinct from the name of any
-// other relation (table, sequence, index, view, materialized view, or foreign
-// table) in the same schema"), so one listing pages through all of them in one
-// order.
+// materialized view, S a sequence ("pg_class", system catalogs). Every one of
+// them is a relation, and the names of the relations of one schema are unique
+// whatever their kind ("CREATE TABLE": the name "must be distinct from the
+// name of any other relation (table, sequence, index, view, materialized view,
+// or foreign table) in the same schema"), so one listing pages through all of
+// them in one order. A partition (relispartition) is not listed: it belongs
+// under its partitioned table, and still opens by its name. Functions and
+// procedures share another namespace (pg_proc, unique by name, argument types
+// and schema), so they are listed apart (procName); a listing that asks for
+// both a relation and a routine is refused (mixed).
 func relkinds(kinds []engine.Kind) []string {
 	if len(kinds) == 0 {
-		return []string{"r", "p", "f", "v", "m"}
+		return []string{"r", "p", "f", "v", "m", "S"}
 	}
 	var out []string
 	for _, k := range kinds {
@@ -217,10 +221,24 @@ func relkinds(kinds []engine.Kind) []string {
 			out = append(out, "v")
 		case KindMaterializedView:
 			out = append(out, "m")
+		case engine.KindSequence:
+			out = append(out, "S")
 		}
 	}
 	return out
 }
+
+// routines are the pg_proc.prokind values a listing asks for (prokinds).
+func routines(kinds []engine.Kind) []string {
+	var out []string
+	for _, k := range kinds {
+		out = append(out, prokinds(k)...)
+	}
+	return out
+}
+
+var mixed = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
+	Message: "functions and procedures are listed apart from tables, views and sequences: their names are kept apart"}
 
 func wants(kinds []engine.Kind, kind engine.Kind) bool {
 	if len(kinds) == 0 {
@@ -292,17 +310,33 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		if !exists {
 			return out, notFound("there is no schema %s", parent[1])
 		}
-		wanted := relkinds(kinds)
-		if len(wanted) == 0 {
+		wanted, procs := relkinds(kinds), routines(kinds)
+		switch {
+		case len(wanted) > 0 && len(procs) > 0:
+			return out, mixed
+		case len(procs) > 0:
+			// The name is computed for every routine of the schema
+			// before the page is taken: pg_proc has no index on it.
+			rows, err = pool.Query(ctx, `
+				SELECT x.name, x.kind, x.comment FROM (
+				  SELECT `+procName+` AS name, CASE WHEN p.prokind = 'p' THEN 'P' ELSE 'F' END AS kind,
+				         coalesce(left(obj_description(p.oid, 'pg_proc'), `+listCut+`), '') AS comment
+				  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+				  WHERE n.nspname = $1 AND p.prokind::text = ANY ($2::text[])) x
+				WHERE `+nameKey("x.name")+` > $3
+				ORDER BY `+nameKey("x.name")+`
+				LIMIT `+pageCut, parent[1], procs, afterKey(after))
+		case len(wanted) > 0:
+			rows, err = pool.Query(ctx, `
+				SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+listCut+`), '')
+				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = $1 AND c.relkind::text = ANY ($2::text[]) AND NOT c.relispartition
+				  AND `+nameKey("c.relname")+` > $3
+				ORDER BY `+nameKey("c.relname")+`
+				LIMIT `+pageCut, parent[1], wanted, afterKey(after))
+		default:
 			return out, nil
 		}
-		rows, err = pool.Query(ctx, `
-			SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+listCut+`), '')
-			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1 AND c.relkind::text = ANY ($2::text[])
-			  AND `+nameKey("c.relname")+` > $3
-			ORDER BY `+nameKey("c.relname")+`
-			LIMIT `+pageCut, parent[1], wanted, afterKey(after))
 	}
 	if err != nil {
 		return out, s.wrap(ctx, err)
@@ -328,12 +362,20 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 	return out, s.wrap(ctx, rows.Err())
 }
 
+// kindOf reads pg_class.relkind, and the letters F (function) and P
+// (procedure) that the listing of routines writes.
 func kindOf(relkind string) engine.Kind {
 	switch relkind {
 	case "v":
 		return engine.KindView
 	case "m":
 		return KindMaterializedView
+	case "S":
+		return engine.KindSequence
+	case "F":
+		return engine.KindFunction
+	case "P":
+		return engine.KindProcedure
 	default:
 		return engine.KindTable
 	}
@@ -470,12 +512,29 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 	if len(ref.Path) != 2 {
 		return rel, notFound("%s is not inside a schema", ref.Name)
 	}
-	pool, err := s.pool(ctx, ref.Path[0])
-	if err != nil {
-		return rel, err
-	}
+	err := s.inRead(ctx, ref.Path[0], func(tx pgx.Tx) error {
+		var err error
+		rel, err = s.describeIn(ctx, tx, ref)
+		return err
+	})
+	return rel, err
+}
+
+// maxRelationChoices bounds the labels of every enum column of one relation
+// together, on the server, besides engine.MaxChoices for each column: a table
+// of 1,600 columns of an enum of 1,000 labels of 63 bytes each would otherwise
+// describe in about 100 MB. A column whose labels the bound leaves out, all or
+// some, is flagged (Column.ChoicesCut) as one past MaxChoices is. It is a
+// variable so that a lab test can lower it.
+var maxRelationChoices = 20000
+
+// maxColumnKeys is engine.MaxColumnKeys; a lab test lowers it.
+var maxColumnKeys = engine.MaxColumnKeys
+
+func (s *session) describeIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (relation, error) {
+	var rel relation
 	var relkind string
-	err = pool.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT c.oid, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+textCut+`), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')`,
@@ -484,13 +543,19 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		return rel, notFound("there is no table or view %s", ref.Name)
 	}
 	if err != nil {
-		return rel, s.wrap(ctx, err)
+		return rel, err
 	}
 	rel.Comment = bound(rel.Comment)
 	rel.Ref = engine.Ref{Path: append(engine.Path(nil), ref.Path...), Kind: kindOf(relkind), Name: ref.Name}
 
-	// Catalogs pg_attribute, pg_type, pg_attrdef, pg_enum, pg_depend and
-	// pg_extension. A domain is classed by the type it is built on.
+	// Catalogs pg_attribute, pg_type, pg_attrdef, pg_enum, pg_collation,
+	// pg_depend and pg_extension. A domain is classed by the type it is
+	// built on. attidentity is a (always) or d (by default), attgenerated s
+	// (stored) or, from version 18, v (virtual) ("pg_attribute"); the
+	// expression of a generated column is its pg_attrdef entry, as a
+	// default's is. attcollation is 0 for a type without collation
+	// ("pg_attribute": "The defined collation of the column, or zero if the
+	// column is not of a collatable data type").
 	//
 	// citext is classed as text only where the type is the one the citext
 	// extension made: a type is a member of an extension where pg_depend
@@ -498,12 +563,12 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 	// "Packaging Related Objects into an Extension"). Anybody who may create
 	// a type in a schema may name it citext; the eighth review asked that
 	// such a type not be taken for text. TestOnlyTheExtensionsCitextIsText.
-	rows, err := pool.Query(ctx, `
-		SELECT a.attname::text,
+	rows, err := tx.Query(ctx, `
+		SELECT a.attnum, a.attname::text,
 		       left(format_type(a.atttypid, a.atttypmod), `+columnCut+`),
 		       NOT a.attnotnull,
 		       left(pg_get_expr(d.adbin, d.adrelid), `+columnCut+`),
-		       a.attgenerated::text <> '',
+		       a.attgenerated::text, a.attidentity::text, coalesce(co.collname::text, ''),
 		       coalesce(left(col_description(a.attrelid, a.attnum), `+columnCut+`), ''),
 		       CASE WHEN b.oid < 16384 OR (b.typname = 'citext' AND EXISTS (
 		           SELECT FROM pg_depend dep JOIN pg_extension x ON x.oid = dep.refobjid
@@ -511,9 +576,7 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		             AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e' AND x.extname = 'citext'))
 		       THEN b.typname::text ELSE '' END,
 		       b.typtype::text, b.typcategory::text,
-		       CASE WHEN b.typtype = 'e' THEN ARRAY(
-		           SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder LIMIT `+choicesCut+`)
-		       END,
+		       CASE WHEN b.typtype = 'e' THEN (SELECT count(*) FROM pg_enum e WHERE e.enumtypid = b.oid) ELSE 0 END,
 		       t.oid, t.typtype::text, b.oid, format_type(b.oid, -1),
 		       `+comparable+`,
 		       `+sortableType+`
@@ -522,48 +585,173 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
 		LEFT JOIN pg_type el ON el.oid = b.typelem
 		LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+		LEFT JOIN pg_collation co ON co.oid = a.attcollation
 		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 		ORDER BY a.attnum`, rel.oid)
 	if err != nil {
-		return rel, s.wrap(ctx, err)
+		return rel, err
 	}
 	defer rows.Close()
+	at := make(map[int16]int)
+	labelsOf := make(map[int16]int64)
 	for rows.Next() {
 		var (
 			col                        engine.Column
+			num                        int16
 			expr                       *string
+			generated, identity        string
 			typname, typtype, category string
-			labels                     []string
+			labels                     int64
 			ct                         columnType
 		)
-		if err := rows.Scan(&col.Name, &col.Type, &col.Nullable, &expr, &col.Generated, &col.Comment,
+		if err := rows.Scan(&num, &col.Name, &col.Type, &col.Nullable, &expr, &generated, &identity, &col.Collation, &col.Comment,
 			&typname, &typtype, &category, &labels, &ct.oid, &ct.kind, &ct.base, &ct.baseName,
 			&ct.ops, &ct.sortable); err != nil {
-			return rel, s.wrap(ctx, err)
+			return rel, err
 		}
-		if !col.Generated && expr != nil {
+		col.Generated = generated != ""
+		col.Stored = generated == "s"
+		switch {
+		case col.Generated && expr != nil:
+			e, cut := cutText(*expr, engine.ColumnText)
+			col.Expression, col.ExpressionCut = &e, cut
+		case expr != nil:
 			d, cut := cutText(*expr, engine.ColumnText)
 			col.Default, col.DefaultCut = &d, cut
+		}
+		switch identity {
+		case "a":
+			col.Identity = engine.IdentityAlways
+		case "d":
+			col.Identity = engine.IdentityByDefault
 		}
 		col.Type, col.TypeCut = cutText(col.Type, engine.ColumnText)
 		col.Comment, col.CommentCut = cutText(col.Comment, engine.ColumnText)
 		col.Class = classOf(typname, typtype, category)
-		if len(labels) > engine.MaxChoices {
-			labels, col.ChoicesCut = labels[:engine.MaxChoices], true
+		col.Keys = []engine.ColumnKey{}
+		if labels > 0 {
+			labelsOf[num] = labels
+			col.Choices = []string{}
 		}
-		col.Choices = labels
 		ct.baseKind = typtype
 		ct.own, ct.baseOwn = ct.oid < firstNormalObjectId, ct.base < firstNormalObjectId
 		if rel.types == nil {
 			rel.types = make(map[string]columnType)
 		}
 		rel.types[col.Name] = ct
+		at[num] = len(rel.Columns)
 		rel.Columns = append(rel.Columns, col)
 	}
 	if err := rows.Err(); err != nil {
-		return rel, s.wrap(ctx, err)
+		return rel, err
 	}
 	rows.Close()
+
+	if len(labelsOf) > 0 {
+		// The labels of the enum columns, in the type's order, at most
+		// MaxChoices and one more for each column, and at most
+		// maxRelationChoices and one more in all.
+		rows, err := tx.Query(ctx, `
+			SELECT a.attnum, l.label
+			FROM pg_attribute a
+			JOIN pg_type t ON t.oid = a.atttypid
+			JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+			CROSS JOIN LATERAL (SELECT e.enumlabel::text AS label, e.enumsortorder FROM pg_enum e
+			                    WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder LIMIT `+choicesCut+`) l
+			WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped AND b.typtype = 'e'
+			ORDER BY a.attnum, l.enumsortorder
+			LIMIT $2`, rel.oid, maxRelationChoices+1)
+		if err != nil {
+			return rel, err
+		}
+		defer rows.Close()
+		taken := 0
+		for rows.Next() {
+			var (
+				num   int16
+				label string
+			)
+			if err := rows.Scan(&num, &label); err != nil {
+				return rel, err
+			}
+			i, ok := at[num]
+			if !ok || taken == maxRelationChoices || len(rel.Columns[i].Choices) == engine.MaxChoices {
+				continue
+			}
+			taken++
+			rel.Columns[i].Choices = append(rel.Columns[i].Choices, label)
+		}
+		if err := rows.Err(); err != nil {
+			return rel, err
+		}
+		rows.Close()
+		for num, n := range labelsOf {
+			c := &rel.Columns[at[num]]
+			c.ChoicesCut = int64(len(c.Choices)) < n
+		}
+	}
+
+	// The keys each column takes part in: the primary, unique and foreign
+	// key constraints whose columns (conkey) hold it, at most maxColumnKeys
+	// and one more for each column, and for a foreign key the column of the
+	// table it points at in the same place (confkey) ("pg_constraint").
+	rows, err = tx.Query(ctx, `
+		SELECT a.attnum, k.contype::text, k.conname::text, tn.nspname::text, tc.relname::text, ta.attname::text
+		FROM pg_attribute a
+		CROSS JOIN LATERAL (
+		    SELECT c.contype, c.conname, c.confrelid, c.confkey[array_position(c.conkey, a.attnum)] AS fk,
+		           CASE c.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 ELSE 2 END AS rank, `+nameKey("c.conname")+` AS key
+		    FROM pg_constraint c
+		    WHERE c.conrelid = a.attrelid AND c.contype IN ('p', 'u', 'f') AND a.attnum = ANY (c.conkey)
+		    ORDER BY rank, key
+		    LIMIT $2) k
+		LEFT JOIN pg_class tc ON tc.oid = k.confrelid
+		LEFT JOIN pg_namespace tn ON tn.oid = tc.relnamespace
+		LEFT JOIN pg_attribute ta ON ta.attrelid = k.confrelid AND ta.attnum = k.fk
+		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY a.attnum, k.rank, k.key`, rel.oid, maxColumnKeys+1)
+	if err != nil {
+		return rel, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			num                 int16
+			kind, name          string
+			schema, table, attr *string
+		)
+		if err := rows.Scan(&num, &kind, &name, &schema, &table, &attr); err != nil {
+			return rel, err
+		}
+		i, ok := at[num]
+		if !ok {
+			continue
+		}
+		c := &rel.Columns[i]
+		if len(c.Keys) == maxColumnKeys {
+			c.KeysCut = true
+			continue
+		}
+		k := engine.ColumnKey{Kind: engine.KeyUnique, Constraint: name}
+		switch kind {
+		case "p":
+			k.Kind = engine.KeyPrimary
+		case "f":
+			k.Kind = engine.KeyForeign
+			if schema != nil && table != nil {
+				k.Target = &engine.Ref{Path: engine.Path{ref.Path[0], *schema}, Kind: engine.KindTable, Name: *table}
+			}
+			if attr != nil {
+				k.TargetColumn = *attr
+			}
+		}
+		c.Keys = append(c.Keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return rel, err
+	}
+	rows.Close()
+
 	for i := range rel.Columns {
 		rel.Columns[i].Filters = filtersOf(rel, rel.Columns[i].Name)
 		_, err := ordered(rel, rel.Columns[i].Name)
@@ -573,7 +761,7 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 	// The key: the primary key, or else the smallest unique index that is
 	// complete (no condition, no expression), checked at once, and has no
 	// column that may be NULL. Catalog pg_index.
-	err = pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT ARRAY(
 		    SELECT a.attname::text
 		    FROM unnest(i.indkey::int2[]) WITH ORDINALITY k(attnum, ord)
@@ -590,7 +778,7 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		ORDER BY i.indisprimary DESC, i.indnkeyatts, i.indexrelid
 		LIMIT 1`, rel.oid).Scan(&rel.Key)
 	if err != nil && err != pgx.ErrNoRows {
-		return rel, s.wrap(ctx, err)
+		return rel, err
 	}
 	return rel, nil
 }

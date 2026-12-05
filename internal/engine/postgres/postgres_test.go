@@ -118,7 +118,22 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			pid, _, _ := strings.Cut(other, "-")
 			return pid + "-" + rest
 		},
-		Moves: moves,
+		Moves:       moves,
+		Structure:   structureFixture,
+		SectionPage: lowerPage,
+		Lock: func(table string) []string {
+			return []string{"BEGIN", "LOCK TABLE " + quote(table) + " IN ACCESS EXCLUSIVE MODE"}
+		},
+		// pg_get_expr, pg_get_indexdef and the size functions wait for the
+		// relation's lock (the structure design's §3, run on the lab):
+		// Describe writes the default of a with pg_get_expr, the indexes
+		// their definitions, the checks their expressions. A foreign key's
+		// definition (pg_get_constraintdef) did not wait on the lab, nor do
+		// the outline, the referencing keys and the groups, which read the
+		// catalogue only.
+		LockedCalls: []string{"describe", string(engine.StructureIndexes), string(engine.StructureChecks)},
+		LockedFacts: []string{"table_bytes", "index_bytes", "total_bytes"},
+		Canary:      canaryOf(env),
 	}
 }
 

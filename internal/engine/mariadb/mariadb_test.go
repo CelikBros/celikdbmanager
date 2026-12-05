@@ -138,7 +138,15 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			conn, _, _ := strings.Cut(other, "-")
 			return conn + "-" + query
 		},
-		Moves: moves,
+		Moves:       moves,
+		Structure:   structureFixture,
+		SectionPage: lowerPage,
+		// LOCK TABLES ... WRITE takes the lock that keeps every other session
+		// from the table's rows ("LOCK TABLES": "Only the session that holds
+		// the lock can access the table"). Whether the catalogue's reads wait
+		// for it is what the suite finds out; none must.
+		Lock:   func(table string) []string { return []string{"LOCK TABLES " + quote(table) + " WRITE"} },
+		Canary: canaryOf(env),
 	}
 }
 

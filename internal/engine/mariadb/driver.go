@@ -32,10 +32,6 @@ import (
 // ID is the driver's identifier.
 const ID = "mariadb"
 
-// KindSequence is a MariaDB sequence: an object that hands out numbers and can
-// be read like a one-row table ("CREATE SEQUENCE", MariaDB documentation).
-const KindSequence engine.Kind = ID + ":sequence"
-
 // The products the driver tells apart, as Server.Product names them.
 const (
 	productMariaDB = "MariaDB"
@@ -63,12 +59,59 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "The figure is the storage engine's own: exact for some engines, an estimate that may be far off for InnoDB; a view is always counted."},
 		engine.SQLServerTimeLimit: {Support: engine.Differs,
 			Note: "MariaDB ends any statement that runs past its limit; MySQL ends only SELECT statements."},
-		engine.ConnectSocket: yes,
-		engine.ConnectTLS:    yes,
+		engine.ConnectSocket:        yes,
+		engine.ConnectTLS:           yes,
+		engine.StructureRead:        yes,
+		engine.StructureIndexes:     yes,
+		engine.StructureForeignKeys: yes,
+		engine.StructureReferencing: {Support: engine.Differs,
+			Note: "Only the foreign keys of tables in the same database are shown."},
+		engine.StructureChecks: {Support: engine.Differs,
+			Note: "Shown on MariaDB only, not on MySQL."},
 	}
 }
 
 func (Driver) OwnFeatures() []engine.OwnFeature { return nil }
+
+// OwnKinds: none. A sequence is the shared kind.
+func (Driver) OwnKinds() []engine.OwnKind { return nil }
+
+// The driver's own columns of its sections.
+const (
+	colIgnored = ID + ":ignored"
+	colPrefix  = ID + ":prefix"
+	colLevel   = ID + ":level"
+	colMatch   = ID + ":match"
+)
+
+func column(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind}
+}
+
+func own(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind, Title: engine.Text(strings.Replace(key, ":", ".column.", 1))}
+}
+
+// Sections: the shared sections of a table, each with what this engine adds.
+func (Driver) Sections() []engine.SectionInfo {
+	table := []engine.Kind{engine.KindTable}
+	return []engine.SectionInfo{
+		{ID: engine.StructureIndexes, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("kind", engine.CellWord), column("columns", engine.CellNames),
+			own(colPrefix, engine.CellNames), column("method", engine.CellText), own(colIgnored, engine.CellFlag),
+			column("comment", engine.CellText)}},
+		{ID: engine.StructureForeignKeys, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("columns", engine.CellNames), column("target", engine.CellRef),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord),
+			own(colMatch, engine.CellText)}},
+		{ID: engine.StructureReferencing, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("source", engine.CellRef), column("columns", engine.CellNames),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord)}},
+		{ID: engine.StructureChecks, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("expression", engine.CellCode), column("columns", engine.CellNames),
+			own(colLevel, engine.CellText)}},
+	}
+}
 
 // Hierarchy has one level: in this engine a database and a schema are the same
 // thing ("CREATE DATABASE": "CREATE SCHEMA is a synonym").
@@ -316,6 +359,12 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 		// ("Server System Variables", MySQL).
 		answers[engine.SQLServerTimeLimit] = engine.Answer{Support: engine.Differs,
 			Note: "MySQL ends only SELECT statements that run past their limit."}
+		// MySQL's CHECK_CONSTRAINTS has no TABLE_NAME ("The
+		// INFORMATION_SCHEMA CHECK_CONSTRAINTS Table", MySQL); its table is
+		// in TABLE_CONSTRAINTS. The driver reads MariaDB's column, and no
+		// MySQL server was run, so the section is not offered there.
+		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported,
+			Note: "This driver reads check constraints on MariaDB only."}
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil

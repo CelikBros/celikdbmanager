@@ -8,11 +8,29 @@ package engine
 type Kind string
 
 const (
-	KindDatabase Kind = "database"
-	KindSchema   Kind = "schema"
-	KindTable    Kind = "table"
-	KindView     Kind = "view"
+	KindDatabase  Kind = "database"
+	KindSchema    Kind = "schema"
+	KindTable     Kind = "table"
+	KindView      Kind = "view"
+	KindSequence  Kind = "sequence"
+	KindFunction  Kind = "function"
+	KindProcedure Kind = "procedure"
 )
+
+// SharedKinds returns the shared kinds.
+func SharedKinds() []Kind {
+	return []Kind{KindDatabase, KindSchema, KindTable, KindView, KindSequence, KindFunction, KindProcedure}
+}
+
+// IsShared reports whether k is one of the shared kinds.
+func (k Kind) IsShared() bool {
+	for _, s := range SharedKinds() {
+		if s == k {
+			return true
+		}
+	}
+	return false
+}
 
 // Path names a container: one name per level of the driver's Hierarchy,
 // outermost first. The empty path is the server itself. Names are exactly as
@@ -124,6 +142,61 @@ type Column struct {
 	// a column that is not is refused with CodeNotSupported before anything
 	// is sent to the server.
 	Sortable bool
+
+	// The fields below are given by Describe only.
+
+	// Identity says how the engine numbers the column by itself: "" when it
+	// does not, else IdentityAlways, IdentityByDefault or IdentityAuto.
+	Identity string
+	// Expression is the expression a generated column is computed from, at
+	// most ColumnText bytes of it, cut at the start of a character without a
+	// mark (ExpressionCut); nil when the column is not generated or the
+	// engine does not say.
+	Expression    *string
+	ExpressionCut bool
+	// Stored reports that a generated column's values are stored, not
+	// computed when read.
+	Stored bool
+	// Collation and Charset are the column's collation and character set
+	// as the engine names them, where the engine gives the column one; ""
+	// otherwise. Each engine bounds these names itself.
+	Collation string
+	Charset   string
+	// Keys are the primary, unique and foreign keys the column takes part
+	// in, at most MaxColumnKeys of them; KeysCut reports that there are more.
+	Keys    []ColumnKey
+	KeysCut bool
+}
+
+// The values of Column.Identity.
+const (
+	// IdentityAlways: the engine always gives the value; one given in an
+	// insert is refused unless the statement says to override it.
+	IdentityAlways = "always"
+	// IdentityByDefault: the engine gives the value when none is given.
+	IdentityByDefault = "by_default"
+	// IdentityAuto: the engine's own counter gives the value when none (or,
+	// as the engine decides, a zero or a NULL) is given.
+	IdentityAuto = "auto"
+)
+
+// The values of ColumnKey.Kind.
+const (
+	KeyPrimary = "primary"
+	KeyUnique  = "unique"
+	KeyForeign = "foreign"
+)
+
+// ColumnKey is one key a column takes part in.
+type ColumnKey struct {
+	// Kind is KeyPrimary, KeyUnique or KeyForeign.
+	Kind string
+	// Constraint is the key's name as the engine stores it.
+	Constraint string
+	// Target is the table a foreign key points at, and TargetColumn the
+	// column of it this column matches; nil and "" for the other kinds.
+	Target       *Ref
+	TargetColumn string
 }
 
 // Accepts reports whether op is among the column's Filters.

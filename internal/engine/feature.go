@@ -38,6 +38,19 @@ const (
 	ConnectSocket Feature = "connect.socket"
 	// ConnectTLS: a network connection protected by TLS.
 	ConnectTLS Feature = "connect.tls"
+
+	// StructureRead: the groups of objects in a container with their counts
+	// (Session.Kinds), the parts of one object (Session.Outline) and its
+	// facts (Session.Facts) can be read.
+	StructureRead Feature = "structure.read"
+	// The shared sections (Session.Section): a table's indexes, its foreign
+	// keys, the foreign keys of other tables that point at it, and its
+	// check constraints. Each is a feature of its own, and a section of its
+	// own (see SectionInfo).
+	StructureIndexes     Feature = "structure.indexes"
+	StructureForeignKeys Feature = "structure.foreign_keys"
+	StructureReferencing Feature = "structure.referencing"
+	StructureChecks      Feature = "structure.checks"
 )
 
 // Class says who owns a shared feature.
@@ -74,10 +87,15 @@ var sharedFeatures = []FeatureInfo{
 	{SQLRun, Common, "Run SQL under a time limit and a row limit"},
 	{SQLCancel, Common, "Stop a running statement"},
 	{ActivityList, Common, "List the running statements"},
+	{StructureRead, Common, "Show an object's parts and facts, and the groups of a container with their counts"},
 	{DataCountEstimate, Varying, "Row count without reading the whole table"},
 	{SQLServerTimeLimit, Varying, "Time limit enforced by the engine itself"},
 	{ConnectSocket, Varying, "Connect through a local socket"},
 	{ConnectTLS, Varying, "Connect over the network with TLS"},
+	{StructureIndexes, Varying, "Show a table's indexes"},
+	{StructureForeignKeys, Varying, "Show a table's foreign keys"},
+	{StructureReferencing, Varying, "Show the foreign keys of other tables that point at a table"},
+	{StructureChecks, Varying, "Show a table's check constraints"},
 }
 
 // Support is a driver's answer for one feature.

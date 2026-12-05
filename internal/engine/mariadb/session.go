@@ -371,7 +371,7 @@ func tableTypes(kinds []engine.Kind) (string, bool) {
 			parts = append(parts, "TABLE_TYPE NOT IN ('VIEW', 'SYSTEM VIEW', 'SEQUENCE')")
 		case engine.KindView:
 			parts = append(parts, "TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW')")
-		case KindSequence:
+		case engine.KindSequence:
 			parts = append(parts, "TABLE_TYPE = 'SEQUENCE'")
 		}
 	}
@@ -380,6 +380,35 @@ func tableTypes(kinds []engine.Kind) (string, bool) {
 	}
 	return " AND (" + strings.Join(parts, " OR ") + ")", true
 }
+
+// routineType is the ROUTINES.ROUTINE_TYPE a listing of a database asks for,
+// or "". Functions and procedures have namespaces of their own, apart from the
+// tables' and from each other's ("Stored Routines": a function and a procedure
+// may have the same name; "CREATE FUNCTION"), so each is listed apart, and a
+// listing that asks for two namespaces at once is refused (mixed).
+func routineType(kinds []engine.Kind) (string, error) {
+	var routine string
+	tables := false
+	for _, k := range kinds {
+		switch k {
+		case engine.KindFunction, engine.KindProcedure:
+			t := strings.ToUpper(string(k))
+			if routine != "" && routine != t {
+				return "", mixed
+			}
+			routine = t
+		case engine.KindTable, engine.KindView, engine.KindSequence:
+			tables = true
+		}
+	}
+	if routine != "" && tables {
+		return "", mixed
+	}
+	return routine, nil
+}
+
+var mixed = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
+	Message: "functions, procedures and tables are listed apart: their names are kept apart"}
 
 func (s *session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
 	ctx, done := s.bind(ctx)
@@ -426,6 +455,25 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		if !exists {
 			return notFound("there is no database %s", parent[0])
 		}
+		routine, err := routineType(kinds)
+		if err != nil {
+			return err
+		}
+		if routine != "" {
+			// "Information Schema ROUTINES Table": the routines the user
+			// has some right on.
+			return p.each(ctx, `SELECT ROUTINE_NAME, LEFT(ROUTINE_COMMENT, `+listCut+`) FROM information_schema.ROUTINES
+				WHERE `+sameName("ROUTINE_SCHEMA")+` AND ROUTINE_TYPE = ? AND `+nameKey("ROUTINE_NAME")+` > ?
+				ORDER BY `+nameKey("ROUTINE_NAME")+` LIMIT `+pageCut, []any{parent[0], parent[0], routine, afterKey(after)},
+				func(rows *sql.Rows) error {
+					var name, comment string
+					if err := rows.Scan(&name, &comment); err != nil {
+						return err
+					}
+					add(engine.Kind(strings.ToLower(routine)), name, comment, false)
+					return nil
+				})
+		}
 		types, some := tableTypes(kinds)
 		if !some {
 			return nil
@@ -471,7 +519,7 @@ func kindOf(tableType string) engine.Kind {
 	case "VIEW", "SYSTEM VIEW":
 		return engine.KindView
 	case "SEQUENCE":
-		return KindSequence
+		return engine.KindSequence
 	default:
 		return engine.KindTable
 	}
@@ -503,7 +551,7 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 	}
 	db := ref.Path[0]
 	var tableType string
-	found, err := p.one(ctx, `SELECT TABLE_TYPE, LEFT(TABLE_COMMENT, `+textCut+`) FROM information_schema.TABLES
+	found, err := p.read(ctx, `SELECT TABLE_TYPE, LEFT(TABLE_COMMENT, `+textCut+`) FROM information_schema.TABLES
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME"),
 		[]any{db, db, ref.Name, ref.Name}, &tableType, &rel.Comment)
 	if err != nil {
@@ -523,16 +571,24 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 
 	// "Information Schema COLUMNS Table". COLUMN_TYPE is the type as the
 	// engine writes it; COLUMN_DEFAULT is the default as stored (MariaDB
-	// quotes a literal since 10.2.7, MySQL does not). The texts are bounded
-	// by engine.ColumnText and flagged; COLUMN_TYPE is read whole (maxText).
+	// quotes a literal since 10.2.7, MySQL does not); GENERATION_EXPRESSION
+	// is a generated column's expression, and EXTRA says whether its values
+	// are stored (STORED GENERATED, MariaDB's PERSISTENT GENERATED) and
+	// whether the engine numbers the column (auto_increment). The texts are
+	// bounded by engine.ColumnText and flagged; COLUMN_TYPE is read whole
+	// (maxText). CHARACTER_SET_NAME and COLLATION_NAME are names, bounded by
+	// the engine at 32 and 64 characters ("Information Schema
+	// CHARACTER_SETS", "COLLATIONS").
 	//
 	// The number of columns is bounded by the engine: at most 4096 per table,
 	// and fewer where the row or the table's definition does not fit ("MariaDB
 	// Server Limitations": "Maximum number of columns in a table is 4096");
 	// InnoDB, the default storage engine, takes at most 1017 ("InnoDB
 	// Limitations": "InnoDB tables can have a maximum of 1,017 columns").
-	err = p.each(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, LEFT(COLUMN_DEFAULT, `+columnCut+`), EXTRA,
-			COALESCE(GENERATION_EXPRESSION, '') <> '', LEFT(COLUMN_COMMENT, `+columnCut+`)
+	at := make(map[string]int)
+	err = p.eachRead(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, LEFT(COLUMN_DEFAULT, `+columnCut+`), EXTRA,
+			LEFT(GENERATION_EXPRESSION, `+columnCut+`), LEFT(COLUMN_COMMENT, `+columnCut+`),
+			COALESCE(COLLATION_NAME, ''), COALESCE(CHARACTER_SET_NAME, '')
 		FROM information_schema.COLUMNS
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME")+`
 		ORDER BY ORDINAL_POSITION`, []any{db, db, ref.Name, ref.Name},
@@ -540,18 +596,27 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 			var (
 				col                       engine.Column
 				dataType, nullable, extra string
-				expression                bool
-				def                       sql.NullString
+				def, expression           sql.NullString
 			)
-			if err := rows.Scan(&col.Name, &col.Type, &dataType, &nullable, &def, &extra, &expression, &col.Comment); err != nil {
+			if err := rows.Scan(&col.Name, &col.Type, &dataType, &nullable, &def, &extra, &expression, &col.Comment,
+				&col.Collation, &col.Charset); err != nil {
 				return err
 			}
 			dataType = strings.ToLower(dataType)
 			col.Nullable = nullable == "YES"
-			col.Generated = expression || generatedExtra(extra)
+			col.Generated = expression.String != "" || generatedExtra(extra)
 			if def.Valid && !col.Generated {
 				d, cut := cutText(def.String, engine.ColumnText)
 				col.Default, col.DefaultCut = &d, cut
+			}
+			if expression.String != "" {
+				e, cut := cutText(expression.String, engine.ColumnText)
+				col.Expression, col.ExpressionCut = &e, cut
+			}
+			upper := strings.ToUpper(extra)
+			col.Stored = strings.Contains(upper, "STORED GENERATED") || strings.Contains(upper, "PERSISTENT GENERATED")
+			if strings.Contains(upper, "AUTO_INCREMENT") {
+				col.Identity = engine.IdentityAuto
 			}
 			col.Class = classOf(dataType)
 			if col.Class == engine.ClassEnum || col.Class == engine.ClassSet {
@@ -562,8 +627,56 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 			}
 			col.Type, col.TypeCut = cutText(col.Type, engine.ColumnText)
 			col.Comment, col.CommentCut = cutText(col.Comment, engine.ColumnText)
+			col.Keys = []engine.ColumnKey{}
+			at[col.Name] = len(rel.Columns)
 			rel.Columns = append(rel.Columns, col)
 			rel.dataTypes[col.Name] = dataType
+			return nil
+		})
+	if err != nil {
+		return rel, err
+	}
+	// The keys each column takes part in: "Information Schema
+	// KEY_COLUMN_USAGE Table" lists the columns of every primary key
+	// (CONSTRAINT_NAME PRIMARY), unique key and foreign key (with
+	// REFERENCED_TABLE_NAME) of the table; at most maxColumnKeys and one more
+	// for each column, the primary key first, then the unique keys, then the
+	// foreign keys, each by name.
+	err = p.eachRead(ctx, `SELECT COLUMN_NAME, CONSTRAINT_NAME, REFERENCED_TABLE_SCHEMA, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
+		FROM (SELECT k.COLUMN_NAME, k.CONSTRAINT_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
+		        ROW_NUMBER() OVER (PARTITION BY k.COLUMN_NAME ORDER BY
+		          CASE WHEN k.CONSTRAINT_NAME = 'PRIMARY' THEN 0 WHEN k.REFERENCED_TABLE_NAME IS NULL THEN 1 ELSE 2 END,
+		          CAST(k.CONSTRAINT_NAME AS BINARY)) AS n
+		      FROM information_schema.KEY_COLUMN_USAGE k
+		      WHERE `+sameName("k.TABLE_SCHEMA")+` AND `+sameName("k.TABLE_NAME")+`) x
+		WHERE n <= ? ORDER BY COLUMN_NAME, n`, []any{db, db, ref.Name, ref.Name, maxColumnKeys + 1},
+		func(rows *sql.Rows) error {
+			var (
+				name, constraint      string
+				schema, table, target sql.NullString
+			)
+			if err := rows.Scan(&name, &constraint, &schema, &table, &target); err != nil {
+				return err
+			}
+			i, ok := at[name]
+			if !ok {
+				return nil
+			}
+			c := &rel.Columns[i]
+			if len(c.Keys) == maxColumnKeys {
+				c.KeysCut = true
+				return nil
+			}
+			k := engine.ColumnKey{Kind: engine.KeyUnique, Constraint: constraint}
+			switch {
+			case table.Valid:
+				k.Kind = engine.KeyForeign
+				k.Target = &engine.Ref{Path: engine.Path{schema.String}, Kind: engine.KindTable, Name: table.String}
+				k.TargetColumn = target.String
+			case constraint == "PRIMARY":
+				k.Kind = engine.KeyPrimary
+			}
+			c.Keys = append(c.Keys, k)
 			return nil
 		})
 	if err != nil {
@@ -594,7 +707,7 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 	}
 	indexes := make(map[string]*index)
 	var order []string
-	err = p.each(ctx, `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, NULLABLE
+	err = p.eachRead(ctx, `SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SUB_PART, NULLABLE
 		FROM information_schema.STATISTICS
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME")+`
 		ORDER BY INDEX_NAME, SEQ_IN_INDEX`, []any{db, db, ref.Name, ref.Name},

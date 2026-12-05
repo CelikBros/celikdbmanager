@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -70,6 +71,12 @@ func (s *Server) routes() {
 	s.handle("POST "+v1+"/connections/{id}/close", signedIn, s.closeConnection)
 	s.handleLarge("POST "+v1+"/connections/{id}/list", s.list)
 	s.handleLarge("POST "+v1+"/connections/{id}/describe", s.describe)
+	// An object's structure: the groups of a container, the sections of an
+	// object, its facts, and one page of one section.
+	s.handle("POST "+v1+"/connections/{id}/kinds", signedIn, s.kinds)
+	s.handle("POST "+v1+"/connections/{id}/outline", signedIn, s.outline)
+	s.handle("POST "+v1+"/connections/{id}/facts", signedIn, s.facts)
+	s.handleLarge("POST "+v1+"/connections/{id}/section", s.section)
 	s.handleLarge("POST "+v1+"/connections/{id}/read", s.read)
 	s.handle("POST "+v1+"/connections/{id}/count", signedIn, s.count)
 	s.handleLarge("GET "+v1+"/connections/{id}/activity", s.activity)
@@ -617,6 +624,226 @@ func (s *Server) describe(c *call) {
 		return
 	}
 	writeJSON(c.w, http.StatusOK, describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment})
+}
+
+// kindsBody asks for the groups of one container.
+type kindsBody struct {
+	Path []string `json:"path"`
+}
+
+// kindsJSON is the groups of a container, in the driver's order: every kind
+// the engine has at that place, with how many objects of it there are (0
+// included). At most engine.MaxKinds groups, each a kind and a number: under
+// 4 KiB with the engines' kinds, so the answer is not counted against
+// maxAnswers (see handleLarge).
+type kindsJSON struct {
+	Kinds []kindCountJSON `json:"kinds"`
+	Cut   bool            `json:"cut"`
+}
+
+func (s *Server) kinds(c *call) {
+	var body kindsBody
+	if err := decode(c.r, &body); err != nil {
+		fail(c.w, err)
+		return
+	}
+	ec, done, ok := s.engineCall(c)
+	if !ok {
+		return
+	}
+	defer done()
+	if !ec.Session.Features().Has(engine.StructureRead) {
+		fail(c.w, notOffered(engine.StructureRead))
+		return
+	}
+	kinds, err := ec.Session.Kinds(ec.Ctx, engine.Path(body.Path))
+	if err != nil {
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
+		return
+	}
+	out := kindsJSON{Kinds: []kindCountJSON{}}
+	for i, k := range kinds {
+		if i == engine.MaxKinds {
+			out.Cut = true
+			break
+		}
+		out.Kinds = append(out.Kinds, kindCountJSON{Kind: string(k.Kind), Count: k.Count})
+	}
+	writeJSON(c.w, http.StatusOK, out)
+}
+
+// notOffered refuses a structure read the session does not offer.
+func notOffered(id engine.Feature) error {
+	return &engine.Error{Code: engine.CodeNotSupported, Message: "this connection does not offer " + string(id), Position: -1}
+}
+
+// outlineJSON is the sections an object has, in the driver's order. At most
+// engine.MaxOutline parts, each a section's identifier and a number: under 4
+// KiB with the drivers' identifiers, so the answer is not counted against
+// maxAnswers.
+//
+// Cut, here and in the kinds and the facts, says that the driver handed out
+// more than the contract allows and the rest was left out.
+type outlineJSON struct {
+	Parts []outlinePartJSON `json:"parts"`
+	Cut   bool              `json:"cut"`
+}
+
+func (s *Server) outline(c *call) {
+	var body refJSON
+	if err := decode(c.r, &body); err != nil {
+		fail(c.w, err)
+		return
+	}
+	ec, done, ok := s.engineCall(c)
+	if !ok {
+		return
+	}
+	defer done()
+	set := ec.Session.Features()
+	if !set.Has(engine.StructureRead) {
+		fail(c.w, notOffered(engine.StructureRead))
+		return
+	}
+	outline, err := ec.Session.Outline(ec.Ctx, body.ref())
+	if err != nil {
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
+		return
+	}
+	out := outlineJSON{Parts: []outlinePartJSON{}}
+	for _, p := range outline.Parts {
+		if len(out.Parts) == engine.MaxOutline {
+			out.Cut = true
+			break
+		}
+		// A part the session does not offer is never shown, whatever the
+		// driver answered (engine.Session.Outline).
+		if !set.Has(p.Section) {
+			continue
+		}
+		out.Parts = append(out.Parts, outlinePartJSON{Section: string(p.Section), Count: p.Count})
+	}
+	writeJSON(c.w, http.StatusOK, out)
+}
+
+// factsJSON is what is known of an object as a whole. At most engine.MaxFacts
+// facts whose keys and texts together are at most engine.FactsBytes (16 KiB):
+// at most 64 × (112 + 80) bytes of overhead and 6 × 16 KiB of escaped text,
+// about 110 KiB written, so the answer is not counted against maxAnswers.
+type factsJSON struct {
+	Facts []factJSON `json:"facts"`
+	Cut   bool       `json:"cut"`
+}
+
+func (s *Server) facts(c *call) {
+	var body refJSON
+	if err := decode(c.r, &body); err != nil {
+		fail(c.w, err)
+		return
+	}
+	ec, done, ok := s.engineCall(c)
+	if !ok {
+		return
+	}
+	defer done()
+	if !ec.Session.Features().Has(engine.StructureRead) {
+		fail(c.w, notOffered(engine.StructureRead))
+		return
+	}
+	facts, err := ec.Session.Facts(ec.Ctx, body.ref())
+	if err != nil {
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
+		return
+	}
+	out := factsJSON{Facts: []factJSON{}}
+	total := 0
+	for i, f := range facts {
+		// The contract's bounds, held here too: a fact past them is not
+		// passed on.
+		if total += len(f.Key) + len(f.Title) + len(f.Note) + engine.CellSize(f.Value); i == engine.MaxFacts || total > engine.FactsBytes {
+			out.Cut = true
+			break
+		}
+		out.Facts = append(out.Facts, factJSON{Key: f.Key, Kind: string(f.Kind), Title: string(f.Title),
+			Value: toSectionCellJSON(f.Value), Heading: f.Heading, Note: f.Note})
+	}
+	writeJSON(c.w, http.StatusOK, out)
+}
+
+// sectionBody asks for one page of one section of an object: the rows after
+// the row whose key is After (from the first when it is empty).
+type sectionBody struct {
+	Object  refJSON `json:"object"`
+	Section string  `json:"section"`
+	After   string  `json:"after"`
+}
+
+// sectionJSON is one page of a section, in the order of the rows' keys. More
+// says that rows follow the last one: the driver's page ended
+// (engine.SectionPageRows, engine.SectionPageBytes), or the answer would have
+// passed its budget with the next row. The next page is asked for with the
+// last row's key as after.
+type sectionJSON struct {
+	Rows []sectionRowJSON `json:"rows"`
+	More bool             `json:"more"`
+}
+
+func (s *Server) section(c *call) {
+	var body sectionBody
+	if err := decode(c.r, &body); err != nil {
+		fail(c.w, err)
+		return
+	}
+	if body.Section == "" {
+		fail(c.w, invalid(`the field "section" is required`))
+		return
+	}
+	if len(body.After) > engine.MaxRowKey {
+		fail(c.w, &work.FieldError{Field: "after", Message: `the field "after" is longer than ` + strconv.Itoa(engine.MaxRowKey) +
+			` bytes, the longest key of a section's row`, Limit: engine.MaxRowKey})
+		return
+	}
+	ec, done, ok := s.engineCall(c)
+	if !ok {
+		return
+	}
+	defer done()
+	id := engine.Feature(body.Section)
+	if !ec.Session.Features().Has(id) {
+		fail(c.w, notOffered(id))
+		return
+	}
+	page, err := ec.Session.Section(ec.Ctx, body.Object.ref(), id, body.After)
+	if err != nil {
+		callFail(c.w, ec, err)
+		return
+	}
+	if interrupted(c.w, ec) {
+		return
+	}
+	out := sectionJSON{Rows: []sectionRowJSON{}, More: page.More}
+	budget := answerBudget
+	for _, r := range page.Rows {
+		if budget -= work.SectionRowCost(r); budget < 0 {
+			out.More = true
+			break
+		}
+		cells := make(map[string]sectionCellJSON, len(r.Cells))
+		for k, v := range r.Cells {
+			cells[k] = toSectionCellJSON(v)
+		}
+		out.Rows = append(out.Rows, sectionRowJSON{Key: r.Key, Cells: cells})
+	}
+	writeJSON(c.w, http.StatusOK, out)
 }
 
 type readRequestBody struct {

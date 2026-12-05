@@ -111,6 +111,27 @@ type Harness struct {
 	// scope; start is what such a console reports before anything ran. The
 	// statements may make objects in the fixture's container.
 	Moves func(scope engine.Path, start engine.Place) []Move
+	// Structure returns the statements that make the structure fixture
+	// (Checks) in the fixture's container, replacing an older one, with
+	// checks checks on the table checked, and those that remove it.
+	Structure func(checks int) Fixture
+	// SectionPage sets the most rows a page of a section holds and returns
+	// a function that sets the driver's own again.
+	SectionPage func(rows int) (restore func())
+	// Lock returns statements that, run in a console at the fixture's
+	// container, take a lock on the table of the kind a change of its
+	// structure takes, held until the console closes.
+	Lock func(table string) []string
+	// LockedCalls are the calls that must answer engine.CodeLocked while
+	// Lock's lock is held on the structure fixture's table children:
+	// "describe", "kinds", "outline", "facts" or a section's feature.
+	// The others must answer, or answer CodeLocked, within the time limit.
+	LockedCalls []string
+	// LockedFacts are the facts of children that must be NULL with the
+	// note engine.NoteLocked while the lock is held.
+	LockedFacts []string
+	// Canary makes a hostile fixture (Canary), and removes it when t ends.
+	Canary func(t *testing.T, s engine.Session) Canary
 }
 
 // Move is one way to change a console's place.
@@ -172,6 +193,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Pages", func(t *testing.T) { pages(t, h, s) })
 	t.Run("Filters", func(t *testing.T) { filters(t, h, s, scope) })
 	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
+	t.Run("Structure", func(t *testing.T) { structure(t, h, s, scope) })
 }
 
 func signIn(t *testing.T, h Harness, s engine.Session) {

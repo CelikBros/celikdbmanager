@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -732,7 +733,10 @@ func TestHSettingsDoNotChangeTheDriversAnswers(t *testing.T) {
 func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 	_, c := throwaway(t, "cdmtest_fix6e_pg_tiny")
 	must(t, c, "CREATE TABLE t (n int)")
-	ctx := context.Background()
+	// A deadline of its own: a round trip that waits for an answer that
+	// never comes fails the test instead of holding it (5 December 2026).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	const tries = 500
 	for _, set := range []string{"SET LOCAL lock_timeout = 1", "SET LOCAL statement_timeout = 1",
 		"SET LOCAL lock_timeout = 1; SET LOCAL statement_timeout = 1"} {
@@ -837,5 +841,71 @@ func TestAPlaceBoundsItsSearchPath(t *testing.T) {
 	set(engine.MaxSearch)
 	if _, err := c.Place(context.Background()); engine.CodeOf(err) != engine.CodeNotNow {
 		t.Errorf("a search path of %d schemas: %v, want code %q", engine.MaxSearch+1, err, engine.CodeNotNow)
+	}
+}
+
+// TestASyncAnsweredWithAnErrorStaysInStep holds syncRoundTrip to the case that
+// held the lab for two hours on 5 December 2026: a Sync answered with an
+// error, after which the server owes one more ReadyForQuery or none
+// (syncRoundTrip). Under a time limit of 1 ms either order arises only by
+// timing; here each is made on purpose, with messages the driver sends itself:
+//
+//   - none owed: a Describe of a portal that does not exist, sent before the
+//     Sync, is answered with an error, and the Sync with the only
+//     ReadyForQuery. The driver before the fix waited here for a second one
+//     for ever.
+//   - one owed: a query that fails, sent before the Sync and not read, leaves
+//     its error and its ReadyForQuery, which the library takes as the Sync's
+//     answer; the Sync's own ReadyForQuery is owed.
+//
+// Either way the connection must be kept and in step: the next statement gets
+// its own answer. Every round trip has a deadline, so a wait for an answer
+// that never comes fails the test.
+func TestASyncAnsweredWithAnErrorStaysInStep(t *testing.T) {
+	_, c := throwaway(t, "cdmtest_fix6e_pg_resync")
+	for i, kase := range []struct {
+		name string
+		send func(f *pgproto3.Frontend)
+		owed int64
+	}{
+		{"none owed", func(f *pgproto3.Frontend) {
+			f.SendDescribe(&pgproto3.Describe{ObjectType: 'P', Name: "cdm_no_such_portal"})
+		}, 0},
+		{"one owed", func(f *pgproto3.Frontend) { f.SendQuery(&pgproto3.Query{String: "SELECT 1/0"}) }, 1},
+	} {
+		for _, inTx := range []bool{false, true} {
+			if inTx {
+				must(t, c, "BEGIN")
+			}
+			sent, owed := resyncs.sent.Load(), resyncs.owed.Load()
+			c.run.Lock()
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			kase.send(c.conn.Frontend())
+			if err := c.conn.Frontend().Flush(); err != nil {
+				t.Fatal(err)
+			}
+			err := syncRoundTrip(ctx, c.conn)
+			lost, late := c.conn.IsClosed(), ctx.Err()
+			cancel()
+			c.run.Unlock()
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				t.Errorf("%s: the Sync was not answered with the error: %v", kase.name, err)
+			}
+			if lost || late != nil {
+				t.Fatalf("%s: the connection was given up (%v) or the round trip passed its deadline (%v)", kase.name, lost, late)
+			}
+			if got := resyncs.owed.Load() - owed; resyncs.sent.Load()-sent != 1 || got != kase.owed {
+				t.Errorf("%s: %d markers sent, %d ReadyForQuery passed over; want 1 and %d", kase.name,
+					resyncs.sent.Load()-sent, got, kase.owed)
+			}
+			if inTx {
+				must(t, c, "ROLLBACK")
+			}
+			word := fmt.Sprintf("step-%d-%v", i, inTx)
+			if got := must(t, c, "SELECT '"+word+"'"); len(got) != 1 || got[0] != word {
+				t.Fatalf("%s: the answer to the next statement is %q", kase.name, got)
+			}
+		}
 	}
 }

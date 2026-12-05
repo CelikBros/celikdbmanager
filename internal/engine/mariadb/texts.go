@@ -20,6 +20,17 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.form.tls.off":     "Not protected",
 			"mariadb.form.user":        "User name",
 			"mariadb.form.password":    "Password",
+
+			"mariadb.column.ignored":      "Ignored",
+			"mariadb.column.prefix":       "Prefix lengths",
+			"mariadb.column.level":        "Level",
+			"mariadb.column.match":        "Match",
+			"mariadb.fact.engine":         "Storage engine",
+			"mariadb.fact.row_format":     "Row format",
+			"mariadb.fact.collation":      "Collation",
+			"mariadb.fact.auto_increment": "Next automatic number",
+			"mariadb.fact.definer":        "Definer",
+			"mariadb.fact.security":       "Runs with the rights of",
 		},
 		"tr": {
 			"mariadb.level.database":   "Veritabanı",
@@ -37,6 +48,17 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.form.tls.off":     "Korumasız",
 			"mariadb.form.user":        "Kullanıcı adı",
 			"mariadb.form.password":    "Parola",
+
+			"mariadb.column.ignored":      "Yok sayılır",
+			"mariadb.column.prefix":       "Ön ek uzunlukları",
+			"mariadb.column.level":        "Düzey",
+			"mariadb.column.match":        "Eşleşme",
+			"mariadb.fact.engine":         "Depolama motoru",
+			"mariadb.fact.row_format":     "Satır biçimi",
+			"mariadb.fact.collation":      "Karşılaştırma düzeni",
+			"mariadb.fact.auto_increment": "Sıradaki otomatik sayı",
+			"mariadb.fact.definer":        "Tanımlayan",
+			"mariadb.fact.security":       "Kimin yetkileriyle çalışır",
 		},
 	}
 }

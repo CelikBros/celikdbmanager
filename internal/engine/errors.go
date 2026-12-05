@@ -48,6 +48,13 @@ const (
 	// running or its outcome is still open, or the server will not answer in
 	// the console's present state (Console.Place).
 	CodeNotNow Code = "not_now"
+	// CodeLocked: the work waited for a lock that another session holds on
+	// the object (a change of its structure under way, a table locked for
+	// writing) past the tool's lock time limit (StructureLockWait), and was
+	// stopped. Nothing was changed; asked again once the other session is
+	// done, the question is answered. The structure reads (Kinds, Outline,
+	// Facts, Section) and Describe answer it.
+	CodeLocked Code = "locked"
 	// CodeEngine: the engine reported an error that fits none of the above.
 	CodeEngine Code = "engine_error"
 )

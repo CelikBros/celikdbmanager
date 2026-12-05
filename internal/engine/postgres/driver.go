@@ -46,13 +46,73 @@ func (Driver) Declaration() engine.Declaration {
 		engine.ActivityList: yes,
 		engine.DataCountEstimate: {Support: engine.Differs,
 			Note: "The estimate exists only after the table has been analysed; until then the rows are counted."},
-		engine.SQLServerTimeLimit: yes,
-		engine.ConnectSocket:      yes,
-		engine.ConnectTLS:         yes,
+		engine.SQLServerTimeLimit:   yes,
+		engine.ConnectSocket:        yes,
+		engine.ConnectTLS:           yes,
+		engine.StructureRead:        yes,
+		engine.StructureIndexes:     yes,
+		engine.StructureForeignKeys: yes,
+		engine.StructureReferencing: {Support: engine.Differs,
+			Note: "A foreign key that points at a partitioned table is shown on that table, not again on each of its partitions."},
+		engine.StructureChecks: yes,
 	}
 }
 
 func (Driver) OwnFeatures() []engine.OwnFeature { return nil }
+
+// OwnKinds: a materialized view is the engine's own ("CREATE MATERIALIZED
+// VIEW").
+func (Driver) OwnKinds() []engine.OwnKind {
+	return []engine.OwnKind{{Kind: KindMaterializedView, Title: "postgresql.kind.materialized_view",
+		Group: "postgresql.kind.materialized_views"}}
+}
+
+// The driver's own columns of its sections and its own facts.
+const (
+	colValid      = ID + ":valid"
+	colClustered  = ID + ":clustered"
+	colMatch      = ID + ":match"
+	colDeferrable = ID + ":deferrable"
+	colDeferred   = ID + ":deferred"
+	colValidated  = ID + ":validated"
+	colNoInherit  = ID + ":no_inherit"
+	wordExclusion = ID + ":exclusion"
+)
+
+func column(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind}
+}
+
+func own(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind, Title: engine.Text(strings.Replace(key, ":", ".column.", 1))}
+}
+
+// Sections: the shared sections, each with what this engine adds to it.
+// Indexes belong to tables and materialized views; the other sections to
+// tables only ("CREATE INDEX", "CREATE MATERIALIZED VIEW": a materialized view
+// may have indexes and no constraint).
+func (Driver) Sections() []engine.SectionInfo {
+	table := []engine.Kind{engine.KindTable}
+	kind := column("kind", engine.CellWord)
+	kind.Words = []engine.Word{{Word: wordExclusion, Title: "postgresql.word.exclusion"}}
+	return []engine.SectionInfo{
+		{ID: engine.StructureIndexes, Kinds: []engine.Kind{engine.KindTable, KindMaterializedView}, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), kind, column("columns", engine.CellNames), column("included", engine.CellNames),
+			column("method", engine.CellText), column("predicate", engine.CellCode), own(colValid, engine.CellFlag),
+			own(colClustered, engine.CellFlag), column("definition", engine.CellCode)}},
+		{ID: engine.StructureForeignKeys, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("columns", engine.CellNames), column("target", engine.CellRef),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord),
+			own(colMatch, engine.CellText), own(colDeferrable, engine.CellFlag), own(colDeferred, engine.CellFlag),
+			own(colValidated, engine.CellFlag), column("definition", engine.CellCode)}},
+		{ID: engine.StructureReferencing, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("source", engine.CellRef), column("columns", engine.CellNames),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord)}},
+		{ID: engine.StructureChecks, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("expression", engine.CellCode), column("columns", engine.CellNames),
+			own(colValidated, engine.CellFlag), own(colNoInherit, engine.CellFlag)}},
+	}
+}
 
 func (Driver) Hierarchy() []engine.Level {
 	return []engine.Level{

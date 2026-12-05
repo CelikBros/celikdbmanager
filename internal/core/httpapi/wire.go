@@ -22,8 +22,9 @@ import (
 
 // Error codes of the tool itself. An engine's error passes its own
 // engine.Code through instead, with status 422; engine.CodeNotNow ("not_now":
-// the engine cannot answer at this moment, and nothing was changed) with
-// status 409.
+// the engine cannot answer at this moment, and nothing was changed) and
+// engine.CodeLocked ("locked": another session holds a lock on the object
+// past the tool's lock time limit, and nothing was changed) with status 409.
 const (
 	codeSetupRequired = "setup_required"
 	// codeWrongSetupCode: setup without the code made at start (403).
@@ -323,7 +324,7 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
 		writeJSON(w, http.StatusConflict, toConfirmationBody(confirm))
-	case errors.As(err, &ee) && ee.Code == engine.CodeNotNow:
+	case errors.As(err, &ee) && (ee.Code == engine.CodeNotNow || ee.Code == engine.CodeLocked):
 		// The engine cannot answer at this moment, though it may later and
 		// nothing was changed: a conflict with the present state, as busy
 		// is, under the engine's own code.
@@ -601,13 +602,51 @@ type ownFeatureJSON struct {
 	Note  string `json:"note"`
 }
 
+// wordJSON is one of a driver's own words of a word column, with the key of
+// its text.
+type wordJSON struct {
+	Word  string `json:"word"`
+	Title string `json:"title"`
+}
+
+// sectionColumnJSON is one column of a section: its key in every row's cells,
+// the kind of its cells, and for a column of the driver's own the key of its
+// title ("" for a shared column, whose title is the screens' own); a word
+// column lists the driver's own words it may hold besides the shared ones.
+type sectionColumnJSON struct {
+	Key   string     `json:"key"`
+	Kind  string     `json:"kind"`
+	Title string     `json:"title"`
+	Words []wordJSON `json:"words"`
+}
+
+// sectionInfoJSON declares one section (engine.SectionInfo): its feature, the
+// key of its title ("" for a shared section), the kinds of object it belongs
+// to and its columns in order.
+type sectionInfoJSON struct {
+	ID      string              `json:"id"`
+	Title   string              `json:"title"`
+	Kinds   []string            `json:"kinds"`
+	Columns []sectionColumnJSON `json:"columns"`
+}
+
+// ownKindJSON gives a driver's own kind the keys of its texts: one object of
+// it, and the tree's group of them.
+type ownKindJSON struct {
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+	Group string `json:"group"`
+}
+
 type driverJSON struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Levels      []levelJSON      `json:"levels"`
-	Form        []fieldJSON      `json:"form"`
-	Features    []featureJSON    `json:"features"`
-	OwnFeatures []ownFeatureJSON `json:"own_features"`
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Levels      []levelJSON       `json:"levels"`
+	Form        []fieldJSON       `json:"form"`
+	Features    []featureJSON     `json:"features"`
+	OwnFeatures []ownFeatureJSON  `json:"own_features"`
+	Sections    []sectionInfoJSON `json:"sections"`
+	OwnKinds    []ownKindJSON     `json:"own_kinds"`
 }
 
 var fieldKinds = map[engine.FieldKind]string{
@@ -663,8 +702,28 @@ func driverInfoJSON(d engine.Driver) driverJSON {
 	for _, f := range d.OwnFeatures() {
 		own = append(own, ownFeatureJSON{ID: string(f.ID), Title: f.Title, Note: f.Note})
 	}
+	sections := []sectionInfoJSON{}
+	for _, sec := range d.Sections() {
+		sj := sectionInfoJSON{ID: string(sec.ID), Title: string(sec.Title), Kinds: []string{}, Columns: []sectionColumnJSON{}}
+		for _, k := range sec.Kinds {
+			sj.Kinds = append(sj.Kinds, string(k))
+		}
+		for _, c := range sec.Columns {
+			cj := sectionColumnJSON{Key: c.Key, Kind: string(c.Kind), Title: string(c.Title), Words: []wordJSON{}}
+			for _, w := range c.Words {
+				cj.Words = append(cj.Words, wordJSON{Word: w.Word, Title: string(w.Title)})
+			}
+			sj.Columns = append(sj.Columns, cj)
+		}
+		sections = append(sections, sj)
+	}
+	kinds := []ownKindJSON{}
+	for _, k := range d.OwnKinds() {
+		kinds = append(kinds, ownKindJSON{Kind: string(k.Kind), Title: string(k.Title), Group: string(k.Group)})
+	}
 	info := d.Info()
-	return driverJSON{ID: info.ID, Name: info.Name, Levels: levelsJSON(d), Form: formJSON(d), Features: features, OwnFeatures: own}
+	return driverJSON{ID: info.ID, Name: info.Name, Levels: levelsJSON(d), Form: formJSON(d), Features: features, OwnFeatures: own,
+		Sections: sections, OwnKinds: kinds}
 }
 
 // setJSON lists a session's answers: the shared features in the order of the
@@ -792,6 +851,70 @@ func (r refJSON) ref() engine.Ref {
 	return engine.Ref{Path: engine.Path(r.Path), Kind: engine.Kind(r.Kind), Name: r.Name}
 }
 
+func toRefJSON(r engine.Ref) *refJSON {
+	return &refJSON{Path: nonNil(r.Path), Kind: string(r.Kind), Name: r.Name}
+}
+
+// --- structure ------------------------------------------------------------
+
+// kindCountJSON is one group of a container: a kind and how many objects of it
+// it holds.
+type kindCountJSON struct {
+	Kind  string `json:"kind"`
+	Count int64  `json:"count"`
+}
+
+// outlinePartJSON is one section an object has, and how many rows it holds,
+// or null where the engine does not count it cheaply.
+type outlinePartJSON struct {
+	Section string `json:"section"`
+	Count   *int64 `json:"count"`
+}
+
+// sectionCellJSON is one value of a section or of a fact. Only the fields of
+// its kind are written; a field that is absent is empty, false or null. null
+// says the engine holds no value; text is the text of a text, code, number,
+// bytes, word or time cell (cut says it was cut); flag a flag's value; names a
+// names cell's list (names_cut says there are more); ref the object a
+// reference cell names.
+type sectionCellJSON struct {
+	Null     bool     `json:"null,omitempty"`
+	Text     string   `json:"text,omitempty"`
+	Cut      bool     `json:"cut,omitempty"`
+	Flag     bool     `json:"flag,omitempty"`
+	Names    []string `json:"names,omitempty"`
+	NamesCut bool     `json:"names_cut,omitempty"`
+	Ref      *refJSON `json:"ref,omitempty"`
+}
+
+func toSectionCellJSON(c engine.Cell) sectionCellJSON {
+	out := sectionCellJSON{Null: c.Null, Text: c.Text, Cut: c.Cut, Flag: c.Flag, Names: c.Names, NamesCut: c.NamesCut}
+	if c.Ref != nil {
+		out.Ref = toRefJSON(*c.Ref)
+	}
+	return out
+}
+
+// sectionRowJSON is one row of a section: its key, and its cells by column key.
+type sectionRowJSON struct {
+	Key   string                     `json:"key"`
+	Cells map[string]sectionCellJSON `json:"cells"`
+}
+
+// factJSON is one fact of an object: its key, the kind of its value, the key
+// of its title for a fact of the driver's own ("" for a shared one), its value,
+// whether the heading shows it, and why the value is null when it is one the
+// engine has and could not give ("locked", "time_limit", "denied", or the key
+// of a text of the driver's).
+type factJSON struct {
+	Key     string          `json:"key"`
+	Kind    string          `json:"kind"`
+	Title   string          `json:"title"`
+	Value   sectionCellJSON `json:"value"`
+	Heading bool            `json:"heading"`
+	Note    string          `json:"note"`
+}
+
 type objectJSON struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
@@ -822,6 +945,31 @@ type columnJSON struct {
 	// may sort by it. A console's result columns have neither.
 	Filters  []string `json:"filters"`
 	Sortable bool     `json:"sortable"`
+	// What a description adds (engine.Column): how the engine numbers the
+	// column ("", "always", "by_default", "auto"); a generated column's
+	// expression (null otherwise), cut and flagged as the other texts, and
+	// whether its values are stored; the column's collation and character
+	// set ("" where it has none); the keys it takes part in, at most 8, and
+	// whether there are more. A read's and a console's columns leave them
+	// empty.
+	Identity      string          `json:"identity"`
+	Expression    *string         `json:"expression"`
+	ExpressionCut bool            `json:"expression_cut"`
+	Stored        bool            `json:"stored"`
+	Collation     string          `json:"collation"`
+	Charset       string          `json:"charset"`
+	Keys          []columnKeyJSON `json:"keys"`
+	KeysCut       bool            `json:"keys_cut"`
+}
+
+// columnKeyJSON is one key a column takes part in: "primary", "unique" or
+// "foreign", the key's name, and for a foreign key the table it points at and
+// the column of it this one matches (null and "" otherwise).
+type columnKeyJSON struct {
+	Kind         string   `json:"kind"`
+	Constraint   string   `json:"constraint"`
+	Target       *refJSON `json:"target"`
+	TargetColumn string   `json:"target_column"`
 }
 
 var classes = map[engine.TypeClass]string{
@@ -861,10 +1009,20 @@ func columnsJSON(cols []engine.Column) []columnJSON {
 				filters = append(filters, name)
 			}
 		}
+		keys := []columnKeyJSON{}
+		for _, k := range c.Keys {
+			kj := columnKeyJSON{Kind: k.Kind, Constraint: k.Constraint, TargetColumn: k.TargetColumn}
+			if k.Target != nil {
+				kj.Target = toRefJSON(*k.Target)
+			}
+			keys = append(keys, kj)
+		}
 		out = append(out, columnJSON{Name: c.Name, Type: c.Type, Class: class, Nullable: c.Nullable,
 			Default: c.Default, Generated: c.Generated, Choices: choices, Comment: c.Comment,
 			TypeCut: c.TypeCut, DefaultCut: c.DefaultCut, CommentCut: c.CommentCut, ChoicesCut: c.ChoicesCut,
-			Filters: filters, Sortable: c.Sortable})
+			Filters: filters, Sortable: c.Sortable, Identity: c.Identity, Expression: c.Expression,
+			ExpressionCut: c.ExpressionCut, Stored: c.Stored, Collation: c.Collation, Charset: c.Charset,
+			Keys: keys, KeysCut: c.KeysCut})
 	}
 	return out
 }

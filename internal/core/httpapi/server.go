@@ -105,21 +105,39 @@ const (
 //     most about 35 MB (1,000 × (2 KiB + 2 × 16 KiB)), a few MB from real
 //     names.
 //   - A description: as many columns as the engine allows (1,600 and 4,096 on
-//     the first two drivers' engines), each with a type, a default and a
-//     comment of at most 1 KiB and up to 1,000 choices. Written, up to 1,600
-//     × 1,000 labels of 63 bytes on the first engine alone, about 100 MB, far
-//     past the budget: a description over 16 MiB is refused with too_large.
-//     Held while made, that same 100 MB at worst (every column of one enum
-//     type of 1,000 long labels: the driver receives each column's labels
-//     apart); on the second engine a table's definition, all its enum and
-//     set labels included, must fit the server's limit (about 64 KiB), so
-//     about 13 MB at worst (4,096 × 3 KiB). Each driver states its engine's
-//     limits where it describes.
+//     the first two drivers' engines), each with a type, a default, a comment
+//     and a generation expression of at most 1 KiB each (engine.ColumnText),
+//     a collation and a character set (names the engines bound at 63 bytes,
+//     and at 64 and 32 characters), up to 1,000 choices (engine.MaxChoices)
+//     and up to 8 keys (engine.MaxColumnKeys), each a constraint's name and a
+//     table and a column it points at (about 250 bytes on the first engine,
+//     at most 768 on the second). Since 5 December 2026 the first driver also
+//     bounds the choices of one relation at 20,000 in all, so held while made
+//     its worst is about 1,600 × (4 KiB + 2 KiB of keys and names) + 20,000
+//     labels of 63 bytes: about 11 MB. On the second engine a table's
+//     definition, its types, defaults, comments, expressions and labels
+//     included, must fit the server's limit (about 64 KiB), and what is
+//     outside it is the keys and the names: about 4,096 × (8 × 768 + 300)
+//     bytes, about 26 MB at worst (no table of the default storage engine
+//     passes 1,017 columns: about 7 MB). Written, a text costs up to six
+//     times its bytes, so either can pass the budget (the first: 1,600 × 4
+//     KiB × 6, about 39 MB): a description over 16 MiB is refused with
+//     too_large, never cut. Each driver states its engine's limits where it
+//     describes.
+//   - A section page (Session.Section): at most engine.SectionPageRows rows
+//     and engine.SectionPageBytes of texts held, each cell's text at most
+//     engine.MaxCellText and its names engine.CellNamesBytes; cut to the
+//     budget as it is written (work.SectionRowCost), with more.
 //
-// So a listing and the activity list are now bounded in what is held, and a
-// description is bounded only by the engine's own limits, at worst about 100
-// MB held while it is made. The figures below are for runs, pages and the
-// saved connections; for one of them:
+// The kinds of a container (at most engine.MaxKinds), an outline (at most
+// engine.MaxOutline parts) and an object's facts (at most engine.MaxFacts, and
+// engine.FactsBytes of texts, at most about 100 KB written) are small answers
+// and are not counted here.
+//
+// So a listing, the activity list and a section page are bounded in what is
+// held, and a description by the contract's bounds and the engine's own
+// limits, at worst about 26 MB held while it is made. The figures below are
+// for runs, pages and the saved connections; for one of them:
 //
 //   - While it is written (the long part: a client that reads slowly), the
 //     encoded answer, once: at most 16 MiB and the fixed part. The values it
@@ -359,7 +377,8 @@ func (s *Server) handleAttempt(pattern string, h func(*call)) {
 // the data decide, up to a budget of 16 MiB: it counts against maxAnswers from
 // the moment its body is in until its answer is written or its connection is
 // cut. The routes that are not counted answer at most tens of KiB (the drivers'
-// texts), or one saved connection (one connection, an open connection), which
+// texts; the kinds, the outline and the facts of an object, at most about 100
+// KB), or one saved connection (one connection, an open connection), which
 // is at most about 64 KiB when it was saved within the store's bounds and
 // otherwise counts against maxAnswers itself (see connectionPlace); among them
 // are those a person needs when eight answers are under way: the presence

@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -302,13 +303,51 @@ func check(stmt engine.Statement, r reading) error {
 // roundTrip is Run's round trip before a statement (see Run): outside a
 // transaction it sets the engine's own time limit, inside one it is a lone
 // Sync. The caller holds c.run.
+//
+// The SET is a statement, and runs under the time limit in force, which may
+// be the person's own: after the person's SET statement_timeout = 1, its
+// timer can fire after the SET has done its work and before the server
+// disarms it, and the server raises the cancel at its next read, the person's
+// statement, which then fails without having run (TestTheRoundTripUnderATiny
+// TimeLimit, once in 3,000 on the lab's 17.12 on 5 December 2026: the
+// server's log has the error with no statement). So the SET is followed by a
+// lone Sync (idleSync), on which such a cancel is raised instead; outside a
+// transaction it changes nothing. A lone Sync before the SET takes a cancel
+// that the previous statement's own limit left the same way. A SET that the
+// limit stopped while it ran is asked once more: nothing was changed.
 func (c *console) roundTrip(ctx context.Context, limits engine.Limits) error {
 	if c.conn.TxStatus() == 'I' && limits.Timeout > 0 {
+		if err := c.idleSync(ctx); err != nil {
+			return err
+		}
 		ms := (limits.Timeout + 2*time.Second).Milliseconds()
-		_, err := c.conn.Exec(ctx, timeoutText(ms)).ReadAll()
-		return err
+		var err error
+		for range 2 {
+			_, err = c.conn.Exec(ctx, timeoutText(ms)).ReadAll()
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != "57014" || ctx.Err() != nil || c.conn.TxStatus() != 'I' {
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
+		return c.idleSync(ctx)
 	}
 	return syncRoundTrip(ctx, c.conn)
+}
+
+// idleSync is a lone Sync outside a transaction (syncRoundTrip). An error that
+// answers it is a cancel left by a statement before it (query_canceled,
+// 57014); outside a transaction it fails nothing, and is passed over while
+// the connection is kept and stays outside a transaction.
+func (c *console) idleSync(ctx context.Context) error {
+	err := syncRoundTrip(ctx, c.conn)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "57014" && !c.conn.IsClosed() && c.conn.TxStatus() == 'I' && ctx.Err() == nil {
+		return nil
+	}
+	return err
 }
 
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
@@ -751,17 +790,31 @@ func (r *consoleRows) Close() error {
 // (ParameterStatus), as it does for any message.
 //
 // A Sync itself fails in no way but the end of the connection. An error that
-// answers it was raised while the server waited for the message: the time
-// limit (statement_timeout) of the statement before it fired after that
+// answers it was raised while the server waited for or took the message: the
+// time limit (statement_timeout) of the statement before it fired after that
 // statement had done its work and before the server disarmed it, and the
 // server raised the cancel at its next read (ProcessClientReadInterrupt and
 // ProcessInterrupts, src/backend/tcop/postgres.c: a statement timeout is
-// raised also while a command is read). The server then sends the error and a
-// ReadyForQuery of its own, and reads the Sync, which it answers with another
-// ReadyForQuery. The library takes the first as the Sync's answer; the second
-// is read here, so that the next message's answer is not taken from it. The
-// error stands: inside a transaction the server has marked the transaction
-// failed.
+// raised also while a command is read). The error stands: inside a
+// transaction the server has marked the transaction failed.
+//
+// After such an error the server may owe one more ReadyForQuery, or none: when
+// the cancel was raised before it read the Sync, it sends the error and a
+// ReadyForQuery of its own and then answers the Sync with another; when it was
+// raised while the Sync was being taken, the error and one ReadyForQuery are
+// all. Both happened on the lab (17.12): waiting for a second ReadyForQuery
+// that never came held a test for two hours on 5 December 2026. The library
+// takes the first ReadyForQuery as the Sync's answer, and the two cases cannot
+// be told apart by what has come. So the driver then sends a marker, a Close
+// of a prepared statement no one made and a Sync, and reads up to the answer
+// of the marker: whatever came before it (an owed ReadyForQuery) is passed
+// over. Closing a name that does not exist is no error ("Message Flow",
+// "Extended Query": "It is not an error to issue Close against a nonexistent
+// statement or portal name"), and the server answers it with CloseComplete;
+// if it answers with an error instead, that error and its ReadyForQuery end
+// the marker as well. The reading has a deadline of its own (markerWait);
+// past it, or on any other answer, the connection cannot be trusted to answer
+// in step and is given up.
 func syncRoundTrip(ctx context.Context, conn *pgconn.PgConn) error {
 	p := conn.StartPipeline(ctx)
 	err := p.Sync()
@@ -769,13 +822,53 @@ func syncRoundTrip(ctx context.Context, conn *pgconn.PgConn) error {
 		err = closeErr
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		msg, rerr := conn.ReceiveMessage(ctx)
-		if _, ok := msg.(*pgproto3.ReadyForQuery); rerr != nil || !ok {
-			// Not the answer the protocol promises: the connection cannot
-			// be trusted to answer in step, and is given up.
-			_ = conn.Close(context.Background())
-		}
+	if errors.As(err, &pgErr) && !resync(ctx, conn) {
+		_ = conn.Close(context.Background())
 	}
 	return err
+}
+
+// markerName is the prepared statement the marker closes; the driver never
+// prepares a statement of that name.
+const markerName = "cdm_resync_marker"
+
+// markerWait bounds the reading of the marker's answer.
+var markerWait = 10 * time.Second
+
+// resyncs counts the markers sent and the ReadyForQuery messages the server
+// owed before their answers, for the lab test that shows both cases.
+var resyncs struct{ sent, owed atomic.Int64 }
+
+// resync sends the marker (see syncRoundTrip) and reads up to its answer. It
+// reports whether the connection is in step again.
+func resync(ctx context.Context, conn *pgconn.PgConn) bool {
+	ctx, cancel := context.WithTimeout(ctx, markerWait)
+	defer cancel()
+	resyncs.sent.Add(1)
+	f := conn.Frontend()
+	f.SendClose(&pgproto3.Close{ObjectType: 'S', Name: markerName})
+	f.SendSync(&pgproto3.Sync{})
+	if err := f.Flush(); err != nil {
+		return false
+	}
+	answered := false
+	for {
+		msg, err := conn.ReceiveMessage(ctx)
+		if err != nil {
+			return false
+		}
+		switch msg.(type) {
+		case *pgproto3.CloseComplete, *pgproto3.ErrorResponse:
+			answered = true
+		case *pgproto3.ReadyForQuery:
+			if answered {
+				return true
+			}
+			// The ReadyForQuery the server owed for the Sync.
+			resyncs.owed.Add(1)
+		case *pgproto3.ParameterStatus, *pgproto3.NoticeResponse, *pgproto3.NotificationResponse:
+		default:
+			return false
+		}
+	}
 }

@@ -28,8 +28,21 @@ const (
 	// "default":null,"generated":false,"choices":[],"comment":"","type_cut":false,
 	// "default_cut":false,"comment_cut":false,"choices_cut":false,"filters":["eq",
 	// "ne","lt","le","gt","ge","contains","starts_with","is_null","is_not_null"],
-	// "sortable":false}, (307 bytes)
-	columnOverhead = 320
+	// "sortable":false,"identity":"by_default","expression":null,
+	// "expression_cut":false,"stored":false,"collation":"","charset":"",
+	// "keys":[],"keys_cut":false}, (443 bytes)
+	columnOverhead = 448
+	// keyOverhead: one key of a column, its texts aside:
+	// {"kind":"primary","constraint":"","target":{"path":[],"kind":"","name":""},
+	// "target_column":""}, (89 bytes)
+	keyOverhead = 96
+	// sectionCellOverhead: one cell of a section, its key and texts aside,
+	// with every field written: "":{"null":true,"text":"","cut":true,
+	// "flag":true,"names":[],"names_cut":true,"ref":{"path":[],"kind":"",
+	// "name":""}}, (108 bytes)
+	sectionCellOverhead = 112
+	// sectionRowOverhead: {"key":"","cells":{}}, (22 bytes)
+	sectionRowOverhead = 24
 	// resultOverhead: one result of a statement without columns, rows or
 	// messages: {"columns":null,"rows":[],"more":false,"affected":-9223372036854775808,"messages":[]},
 	resultOverhead = 128
@@ -122,12 +135,49 @@ func RowCost(row []engine.Value) int {
 
 // ColumnCost is what the description of one column counts.
 func ColumnCost(c engine.Column) int {
-	n := columnOverhead + escapedLen(c.Name) + escapedLen(c.Type) + escapedLen(c.Comment)
+	n := columnOverhead + escapedLen(c.Name) + escapedLen(c.Type) + escapedLen(c.Comment) +
+		escapedLen(c.Collation) + escapedLen(c.Charset)
 	if c.Default != nil {
 		n += TextCost(*c.Default)
 	}
+	if c.Expression != nil {
+		n += TextCost(*c.Expression)
+	}
 	for _, choice := range c.Choices {
 		n += TextCost(choice)
+	}
+	for _, k := range c.Keys {
+		n += keyOverhead + escapedLen(k.Constraint) + escapedLen(k.TargetColumn)
+		if k.Target != nil {
+			n += refCost(*k.Target)
+		}
+	}
+	return n
+}
+
+// refCost is what a reference to an object counts, its fixed part aside.
+func refCost(r engine.Ref) int {
+	return pathCost(r.Path) + escapedLen(string(r.Kind)) + escapedLen(r.Name)
+}
+
+// SectionCellCost is what one cell of a section, or a fact's value, counts,
+// under its key.
+func SectionCellCost(key string, c engine.Cell) int {
+	n := sectionCellOverhead + escapedLen(key) + escapedLen(c.Text)
+	for _, name := range c.Names {
+		n += TextCost(name)
+	}
+	if c.Ref != nil {
+		n += refCost(*c.Ref)
+	}
+	return n
+}
+
+// SectionRowCost is what one row of a section counts.
+func SectionRowCost(r engine.SectionRow) int {
+	n := sectionRowOverhead + escapedLen(r.Key)
+	for key, c := range r.Cells {
+		n += SectionCellCost(key, c)
 	}
 	return n
 }
