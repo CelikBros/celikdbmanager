@@ -671,7 +671,9 @@ engines) is *planned*.
   the types these name and the types inside them (a domain's base, an array's element, a
   composite's attributes, a range's subtype), each domain's constraints; the functions
   and operators all of these call, each aggregate's support functions and each range
-  type's functions. Named are the owners who are not superusers of a relation, of a
+  type's functions; and the result and argument types of the functions the relation
+  names (a superuser's function that returns another account's domain ran that account's
+  CHECK). The query runs without JIT, which cost about 125 ms for a millisecond of work. Named are the owners who are not superusers of a relation, of a
   function, and of a domain or composite type. A SECURITY DEFINER function's owner is
   named too: what counts is who can change what the read runs, and on the lab its owner
   made it INVOKER, without waiting, between the check and the read, after which the read
@@ -690,9 +692,8 @@ engines) is *planned*.
   aggregate; each of those needs an owner who is already named or a superuser. Known and
   left: a function called from inside another function's body is not followed (PL/pgSQL
   records no dependency), so a superuser's own function that calls another account's
-  gives no caution; types named only by a called function's arguments or result are not
-  followed; no test fails when the lock is not taken or when a range's subtype is not
-  followed (two mutations passed). Only 17.12 was run.
+  gives no caution; the signatures of functions found only through a domain's
+  constraints are not followed. Only 17.12 was run.
 - PostgreSQL's reads and counts of rows run in a READ ONLY transaction that is rolled
   back: a grid read changes nothing, and a view whose function writes is refused in the
   server's own words (the console still runs it). READ ONLY is not what protects a
@@ -701,9 +702,13 @@ engines) is *planned*.
 - MariaDB gives the caution for a view with SQL SECURITY INVOKER whose definer is not the
   account that reads: its functions run with the reader's rights. Known and left: the
   person's own DEFINER view over another account's INVOKER view gets none; nothing holds
-  the view between the check and the read; a read runs in autocommit, so a view's stored
-  function that writes does write during a grid read (seen on the lab: four inserts for
-  two rows read).
+  the view between the check and the read.
+- MariaDB's reads and counts of rows run their statement inside `START TRANSACTION READ
+  ONLY`, ended by a rollback: a view whose stored function writes is refused in the
+  server's own words (error 1792), also for a MyISAM or an Aria table; before, a grid read
+  of such a view wrote and committed a row for each time the function ran. A connection
+  whose rollback fails is closed instead of going back to the pool. As on PostgreSQL this
+  is not what protects the reader (`GET_LOCK` still works inside it). MySQL was never run.
 - A page of PostgreSQL's routines is bounded by the bytes of its names as well (4 MiB): a
   routine's listed name can reach 26,163 bytes with 100 arguments of the longest type
   names.
