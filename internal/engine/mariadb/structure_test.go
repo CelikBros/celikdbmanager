@@ -165,7 +165,8 @@ var hostile = []string{
 
 // While another session holds a table's exclusive metadata lock (CREATE
 // TABLE ... SELECT holds the new table's until it ends, "Metadata Locking"),
-// every structure read of the table and its description answer
+// every structure read of the table, its description and the listing of its
+// database answer
 // engine.CodeLocked within the lock time limit and slack, though the server
 // answers the catalogue's statements with a warning only (eachRead); the
 // groups of the database answer, the locked table counted.
@@ -203,6 +204,9 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 		{"describe", func() error { _, err := s.Describe(ctx, obj); return err }},
 		{"facts", func() error { _, err := s.Facts(ctx, obj); return err }},
 		{"outline", func() error { _, err := s.Outline(ctx, obj); return err }},
+		// The listing reads the table's comment, which waits for its
+		// definition; it runs as a structure read does (List).
+		{"list", func() error { _, err := s.List(ctx, scope, ""); return err }},
 	} {
 		start := time.Now()
 		err := call.fn()

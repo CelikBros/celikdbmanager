@@ -53,8 +53,15 @@ const (
 	// writing) past the tool's lock time limit (StructureLockWait), and was
 	// stopped. Nothing was changed; asked again once the other session is
 	// done, the question is answered. The structure reads (Kinds, Outline,
-	// Facts, Section) and Describe answer it.
+	// Facts, Section), List, Describe, Read and Count answer it.
 	CodeLocked Code = "locked"
+	// CodeCaution: a Read or a Count was refused before a row was read,
+	// because reading the relation would run what another account wrote with
+	// the reader's rights (Relation.Caution), and the request did not carry
+	// the caution's present token. Error.Caution holds the caution as it
+	// stands now; sent again with its token, the request is answered, unless
+	// the caution has changed meanwhile.
+	CodeCaution Code = "caution"
 	// CodeEngine: the engine reported an error that fits none of the above.
 	CodeEngine Code = "engine_error"
 )
@@ -72,6 +79,9 @@ type Error struct {
 	// run), never a count of characters, or -1 when the engine points nowhere
 	// in it. A driver whose engine counts otherwise converts.
 	Position int
+	// Caution is, with CodeCaution only, the caution that refused the read
+	// as it stands now; nil otherwise.
+	Caution *Caution
 }
 
 func (e *Error) Error() string {

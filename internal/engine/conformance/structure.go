@@ -42,12 +42,59 @@ type Fixture struct {
 type Canary struct {
 	// Scope is the container of the hostile objects.
 	Scope engine.Path
-	// Calls returns how many calls were recorded since the fixture was made.
+	// Calls returns how many calls were recorded since the fixture was made,
+	// or how many sessions recorded one: zero only when nothing ran.
 	Calls func(t *testing.T) int
 	// Fire is a statement that, run by the harness's Login in a console at
 	// Scope, runs the recorded code: the control that proves the record
 	// works.
 	Fire string
+}
+
+// HostileRead makes the harness's hostile fixture (Harness.Canary) and reads
+// its whole structure through the session: nothing may be recorded. Every
+// relation whose description carries a caution is then read and counted
+// without its token, which must be refused, again with nothing recorded.
+// Last, the control: the fixture's Fire, run in a console, must record a
+// call. A driver's own test may call it with a session of another account
+// (a superuser on a private server, for example).
+func HostileRead(t *testing.T, h Harness, s engine.Session) {
+	if h.Canary == nil {
+		t.Fatal("the harness makes no hostile fixture")
+	}
+	start := time.Now()
+	canary := h.Canary(t, s)
+	t.Logf("the hostile fixture made in %v", time.Since(start).Round(time.Millisecond))
+	if n := canary.Calls(t); n != 0 {
+		t.Fatalf("%d calls recorded before anything was read", n)
+	}
+	read := walk(t, h, s, canary.Scope)
+	if n := canary.Calls(t); n != 0 {
+		t.Errorf("reading the hostile fixture's structure ran its code %d times", n)
+	}
+	t.Logf("%d objects read", read)
+	refusals := 0
+	ctx := context.Background()
+	for _, k := range []engine.Kind{engine.KindTable, engine.KindView} {
+		for _, o := range listAll(t, s, canary.Scope, k) {
+			rel, err := s.Describe(ctx, o.Ref)
+			if err != nil || rel.Caution == nil {
+				continue
+			}
+			refusals++
+			if engine.CodeOf(readAll(s, o.Ref, "")) != engine.CodeCaution || engine.CodeOf(countAll(s, o.Ref, "")) != engine.CodeCaution {
+				t.Errorf("the %s %q has a caution, and a read or count without its token was not refused", o.Ref.Kind, o.Ref.Name)
+			}
+		}
+	}
+	if n := canary.Calls(t); n != 0 {
+		t.Errorf("reads refused for their caution ran the fixture's code %d times", n)
+	}
+	t.Logf("%d relations with a caution refused a read without its token", refusals)
+	Exec(t, open(t, s, canary.Scope), canary.Fire)
+	if n := canary.Calls(t); n == 0 {
+		t.Errorf("the control %q recorded no call: the record does not work", canary.Fire)
+	}
 }
 
 // structureLimit is how long a structure read may take while another session
@@ -445,27 +492,30 @@ func structure(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		for _, id := range offered(h.Driver, set, engine.KindTable) {
 			timed(string(id), func() error { _, err := s.Section(ctx, obj, id, ""); return err })
 		}
+		timed("list", func() error { _, err := s.List(ctx, scope, ""); return err })
+		timed("read", func() error {
+			rows, err := s.Read(ctx, engine.ReadRequest{Relation: obj, Limits: Limits})
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next(ctx) {
+			}
+			return rows.Err()
+		})
+		timed("count", func() error {
+			_, err := s.Count(ctx, engine.CountRequest{Relation: obj, Limits: Limits})
+			return err
+		})
 	})
 
-	t.Run("a hostile fixture is read without running its code", func(t *testing.T) {
-		if h.Canary == nil {
-			t.Fatal("the harness makes no hostile fixture")
+	t.Run("a hostile fixture is read without running its code", func(t *testing.T) { HostileRead(t, h, s) })
+
+	t.Run("a caution is given where a read may run another account's code, and holds until acknowledged", func(t *testing.T) {
+		if h.Cautions == nil {
+			t.Fatal("the harness makes no fixture for the caution")
 		}
-		start := time.Now()
-		canary := h.Canary(t, s)
-		t.Logf("the hostile fixture made in %v", time.Since(start).Round(time.Millisecond))
-		if n := canary.Calls(t); n != 0 {
-			t.Fatalf("%d calls recorded before anything was read", n)
-		}
-		read := walk(t, h, s, canary.Scope)
-		if n := canary.Calls(t); n != 0 {
-			t.Errorf("reading the hostile fixture's structure ran its code %d times", n)
-		}
-		t.Logf("%d objects read", read)
-		Exec(t, open(t, s, canary.Scope), canary.Fire)
-		if n := canary.Calls(t); n == 0 {
-			t.Errorf("the control %q recorded no call: the record does not work", canary.Fire)
-		}
+		CheckCautions(t, h.Driver, s, h.Cautions(t, s))
 	})
 
 	t.Run("a user without rights is refused or sees what the owner sees", func(t *testing.T) {
@@ -610,9 +660,13 @@ func walk(t *testing.T, h Harness, s engine.Session, scope engine.Path) int {
 			} else if err := engine.CheckFacts(h.Driver, facts); err != nil {
 				t.Errorf("the facts of the %s %q: %v", o.Ref.Kind, o.Ref.Name, err)
 			}
-			if _, err := s.Describe(ctx, o.Ref); err != nil && engine.CodeOf(err) != engine.CodeNotFound &&
+			rel, err := s.Describe(ctx, o.Ref)
+			if err != nil && engine.CodeOf(err) != engine.CodeNotFound &&
 				engine.CodeOf(err) != engine.CodeNotSupported {
 				t.Errorf("describing the %s %q: %v", o.Ref.Kind, o.Ref.Name, err)
+			}
+			if err := engine.CheckCaution(h.Driver, rel.Caution); err != nil {
+				t.Errorf("the caution of the %s %q: %v", o.Ref.Kind, o.Ref.Name, err)
 			}
 		}
 	}

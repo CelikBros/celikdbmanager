@@ -160,9 +160,19 @@ type object struct {
 // proname, proargtypes, pronamespace, "pg_proc"), and format_type writes two
 // types apart where they are apart (a type that is not on the search path is
 // written with its schema), so the name is unique in its schema and stays the
-// same as long as the function does. A function has at most 100 arguments
-// (FUNC_MAX_ARGS, "Appendix K. PostgreSQL Limits"), so the name is at most
-// about 14 KB.
+// same as long as the function does.
+//
+// A function has at most 100 arguments (FUNC_MAX_ARGS, "Appendix K.
+// PostgreSQL Limits"), and a name is at most 63 bytes (NAMEDATALEN, the same
+// appendix). format_type writes a type outside the search path as
+// schema.type, each part quoted where it needs it, a quote inside doubled
+// (quote_ident, "String Functions and Operators"), and an array type as its
+// element's name and []. So one argument's type is at most 2 × (2 + 2 × 63) +
+// 1 + 2 = 259 bytes, and the name at most 63 + 1 + 100 × 259 + 99 × 2 + 1 =
+// 26,163 bytes (TestTheLongestRoutineNames, run on the lab: a function of 100
+// arguments, each an array of a type named by 63 quotes in a schema named
+// so, is listed and found by a name of that length). A page of routines is
+// bounded by the bytes of its names as well (procPage).
 const procName = `(p.proname::text || '(' || coalesce((SELECT string_agg(format_type(a.t, NULL), ', ' ORDER BY a.o)
 	FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t, o)), '') || ')')`
 

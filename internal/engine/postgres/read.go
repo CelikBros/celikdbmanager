@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -269,19 +271,73 @@ func where(rel relation, filter []engine.Condition, args *[]any) (string, error)
 	return " WHERE " + strings.Join(parts, " AND "), nil
 }
 
+// readGuard begins the transaction of a Read or a Count: the lock limit of a
+// structure read (readBegin), so that a read behind another session's ACCESS
+// EXCLUSIVE lock (an ALTER TABLE, a VACUUM FULL, a LOCK TABLE) is answered
+// with engine.CodeLocked instead of waiting until its own time limit (run on
+// the lab's 17.12: a SELECT and a count(*) waited until then before), and the
+// statement limit of a structure read for the description and the caution
+// (guarded). The statement limit is set back to the session's own before the
+// rows are read (readRows); the lock limit stays.
+//
+// The transaction is READ ONLY ("BEGIN", "SET TRANSACTION"): a grid read
+// changes nothing, as every change is shown as SQL before it runs. A view or
+// a column's expression that calls a function that writes fails with the
+// server's own words (25006; run on the lab's 17.12: an INSERT, a nextval and
+// a CREATE TEMP TABLE are each refused, "cannot execute ... in a read-only
+// transaction"); the console still runs it. READ ONLY is not what protects a
+// superuser: code run with a superuser's rights still acts outside the
+// transaction (run so too: in a read-only transaction a superuser took a
+// session's advisory lock, which outlasted it, and wrote a file with COPY ...
+// TO). The caution is what does (guarded).
+var readGuard = "BEGIN READ ONLY; SET LOCAL lock_timeout = " +
+	strconv.FormatInt(engine.StructureLockWait.Milliseconds(), 10) +
+	"; SET LOCAL statement_timeout = " + strconv.FormatInt(engine.StructureTimeout.Milliseconds(), 10)
+
+// readRows sets a read's statement limit back to the session's own: "SET
+// LOCAL ... TO DEFAULT" is the value the session would have without the SET
+// LOCAL of readGuard ("SET": DEFAULT).
+const readRows = "SET LOCAL statement_timeout TO DEFAULT"
+
+// rollback ends a read's transaction, under a time of its own: the request's
+// context may have ended.
+func rollback(ctx context.Context, tx pgx.Tx) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	_ = tx.Rollback(rctx)
+	cancel()
+}
+
 func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
 	// The rows keep the session's life until they are closed (bind).
 	ctx, done := s.bind(ctx)
 	ctx, stop := withLimit(ctx, req.Limits)
+	var tx pgx.Tx
 	cancel := func() {
+		if tx != nil {
+			rollback(ctx, tx)
+		}
 		stop()
 		done()
 	}
-	rel, err := s.describe(ctx, req.Relation)
-	if err != nil {
-		err = s.wrap(ctx, err)
+	fail := func(err error) (engine.Rows, error) {
+		err = s.readWrap(ctx, err)
 		cancel()
 		return nil, err
+	}
+	if len(req.Relation.Path) != 2 {
+		return fail(notFound("%s is not inside a schema", req.Relation.Name))
+	}
+	pool, err := s.pool(ctx, req.Relation.Path[0])
+	if err != nil {
+		return fail(err)
+	}
+	if tx, err = pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: readGuard}); err != nil {
+		tx = nil
+		return fail(err)
+	}
+	rel, err := s.guarded(ctx, tx, req.Relation, req.Acknowledged)
+	if err != nil {
+		return fail(err)
 	}
 
 	byName := make(map[string]engine.Column, len(rel.Columns))
@@ -294,8 +350,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 		for _, name := range req.Columns {
 			c, ok := byName[name]
 			if !ok {
-				cancel()
-				return nil, notFound("there is no column %s", name)
+				return fail(notFound("there is no column %s", name))
 			}
 			columns = append(columns, c)
 		}
@@ -339,8 +394,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 
 	cond, err := where(rel, req.Filter, &args)
 	if err != nil {
-		cancel()
-		return nil, err
+		return fail(err)
 	}
 	sql += cond
 
@@ -352,13 +406,11 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	sorted := make(map[string]bool)
 	for _, o := range req.Sort {
 		if _, ok := byName[o.Column]; !ok {
-			cancel()
-			return nil, notFound("there is no column %s", o.Column)
+			return fail(notFound("there is no column %s", o.Column))
 		}
 		column, err := ordered(rel, o.Column)
 		if err != nil {
-			cancel()
-			return nil, err
+			return fail(err)
 		}
 		dir := " ASC"
 		if o.Descending {
@@ -384,17 +436,12 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	// are there.
 	sql += fmt.Sprintf(" LIMIT %d OFFSET %d", maxRows+1, max(req.Offset, 0))
 
-	pool, err := s.pool(ctx, rel.Ref.Path[0])
-	if err != nil {
-		err = s.wrap(ctx, err)
-		cancel()
-		return nil, err
+	if _, err := tx.Exec(ctx, readRows); err != nil {
+		return fail(err)
 	}
-	rows, err := pool.Query(ctx, sql, args...)
+	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
-		err = s.wrap(ctx, err)
-		cancel()
-		return nil, err
+		return fail(err)
 	}
 	return &tableRows{s: s, ctx: ctx, cancel: cancel, rows: rows, columns: columns, maxRows: maxRows, maxCell: maxCell}, nil
 }
@@ -424,7 +471,7 @@ func (r *tableRows) Next(context.Context) bool {
 		return false
 	}
 	if !r.rows.Next() {
-		r.err = r.s.wrap(r.ctx, r.rows.Err())
+		r.err = r.s.readWrap(r.ctx, r.rows.Err())
 		return false
 	}
 	if r.count == r.maxRows {
@@ -530,37 +577,57 @@ func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 	defer done()
 	ctx, cancel := withLimit(ctx, req.Limits)
 	defer cancel()
-	rel, err := s.describe(ctx, req.Relation)
-	if err != nil {
-		return engine.Count{}, s.wrap(ctx, err)
+	n, err := s.count(ctx, req)
+	return n, s.readWrap(ctx, err)
+}
+
+// count is Count in a read's transaction (readGuard).
+func (s *session) count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	if len(req.Relation.Path) != 2 {
+		return engine.Count{}, notFound("%s is not inside a schema", req.Relation.Name)
 	}
-	pool, err := s.pool(ctx, rel.Ref.Path[0])
+	pool, err := s.pool(ctx, req.Relation.Path[0])
 	if err != nil {
-		return engine.Count{}, s.wrap(ctx, err)
+		return engine.Count{}, err
 	}
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{BeginQuery: readGuard})
+	if err != nil {
+		return engine.Count{}, err
+	}
+	defer rollback(ctx, tx)
 
 	if req.Estimate && len(req.Filter) == 0 {
 		// pg_class.reltuples is the planner's estimate; it is -1 for a
 		// table that has never been vacuumed or analysed ("pg_class",
-		// system catalogs).
-		var estimate int64
-		err := pool.QueryRow(ctx, `SELECT reltuples::bigint FROM pg_class WHERE oid = $1`, rel.oid).Scan(&estimate)
+		// system catalogs). It reads no row, so no caution holds it.
+		rel, err := s.describeIn(ctx, tx, req.Relation)
 		if err != nil {
-			return engine.Count{}, s.wrap(ctx, err)
+			return engine.Count{}, err
+		}
+		var estimate int64
+		if err := tx.QueryRow(ctx, `SELECT reltuples::bigint FROM pg_class WHERE oid = $1`, rel.oid).Scan(&estimate); err != nil {
+			return engine.Count{}, err
 		}
 		if estimate >= 0 {
 			return engine.Count{Rows: estimate, Estimated: true}, nil
 		}
 	}
 
+	rel, err := s.guarded(ctx, tx, req.Relation, req.Acknowledged)
+	if err != nil {
+		return engine.Count{}, err
+	}
 	var args []any
 	cond, err := where(rel, req.Filter, &args)
 	if err != nil {
 		return engine.Count{}, err
 	}
+	if _, err := tx.Exec(ctx, readRows); err != nil {
+		return engine.Count{}, err
+	}
 	var n int64
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+qualified(rel.Ref)+cond, args...).Scan(&n); err != nil {
-		return engine.Count{}, s.wrap(ctx, err)
+	if err := tx.QueryRow(ctx, "SELECT count(*) FROM "+qualified(rel.Ref)+cond, args...).Scan(&n); err != nil {
+		return engine.Count{}, err
 	}
 	return engine.Count{Rows: n}, nil
 }

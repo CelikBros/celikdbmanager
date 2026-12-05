@@ -30,7 +30,12 @@ type ReadRequest struct {
 	Sort    []Order
 	// Offset is the number of matching rows to skip.
 	Offset int64
-	Limits Limits
+	// Acknowledged is the Token of the relation's Caution that the person
+	// has seen and accepted, or "". Where a caution applies and its present
+	// token is not this one, the read is refused with CodeCaution before a
+	// row is read. Where none applies, it is ignored.
+	Acknowledged string
+	Limits       Limits
 }
 
 // Condition is one filter on one column. Conditions are joined with "and".
@@ -87,7 +92,10 @@ type CountRequest struct {
 	// honoured only without a filter and only where the session has
 	// DataCountEstimate; otherwise the rows are counted.
 	Estimate bool
-	Limits   Limits
+	// Acknowledged is as ReadRequest's. An estimate the engine answers from
+	// its own figures reads no row and needs none; a count does.
+	Acknowledged string
+	Limits       Limits
 }
 
 // Count is the answer to a CountRequest.

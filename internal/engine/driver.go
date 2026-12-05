@@ -138,9 +138,18 @@ type Session interface {
 	Describe(ctx context.Context, ref Ref) (Relation, error)
 
 	// Read returns rows of a table or view.
+	//
+	// Where the relation has a Caution, the driver computes it again for the
+	// read, under the read's own lock where the engine has one, and refuses
+	// with CodeCaution (Error.Caution set to the caution as it stands) unless
+	// the request's Acknowledged is its token. A wait for a lock that another
+	// session holds past StructureLockWait is answered with CodeLocked, as a
+	// structure read's is.
 	Read(ctx context.Context, req ReadRequest) (Rows, error)
 
-	// Count returns the number of rows the request's filter matches.
+	// Count returns the number of rows the request's filter matches. The
+	// caution and the lock limit hold for it as for Read, for a count; an
+	// estimate from the engine's own figures reads no row.
 	Count(ctx context.Context, req CountRequest) (Count, error)
 
 	// Console opens a place to run the person's own SQL, inside the given

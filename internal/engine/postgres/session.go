@@ -280,7 +280,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		// Privilege Inquiry Functions".
 		kind = engine.KindDatabase
 		rows, err = pool.Query(ctx, `
-			SELECT d.datname::text, 'd', coalesce(left(shobj_description(d.oid, 'pg_database'), `+listCut+`), '')
+			SELECT d.datname::text, 'd', coalesce(left(shobj_description(d.oid, 'pg_database'), `+listCut+`), ''), 0::bigint
 			FROM pg_database d
 			WHERE d.datallowconn AND NOT d.datistemplate AND has_database_privilege(d.oid, 'CONNECT')
 			  AND `+nameKey("d.datname")+` > $1
@@ -293,7 +293,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		}
 		kind = engine.KindSchema
 		rows, err = pool.Query(ctx, `
-			SELECT n.nspname::text, 's', coalesce(left(obj_description(n.oid, 'pg_namespace'), `+listCut+`), '')
+			SELECT n.nspname::text, 's', coalesce(left(obj_description(n.oid, 'pg_namespace'), `+listCut+`), ''), 0::bigint
 			FROM pg_namespace n
 			WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
 			  AND has_schema_privilege(n.oid, 'USAGE')
@@ -316,19 +316,30 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 			return out, mixed
 		case len(procs) > 0:
 			// The name is computed for every routine of the schema
-			// before the page is taken: pg_proc has no index on it.
+			// before the page is taken: pg_proc has no index on it. The
+			// page is bounded by the bytes of its names too (procPage):
+			// each row comes with the bytes of the names before it
+			// (start), and the rows are sent up to the first whose start
+			// reaches the bound, which only says that more follow.
 			rows, err = pool.Query(ctx, `
-				SELECT x.name, x.kind, x.comment FROM (
-				  SELECT `+procName+` AS name, CASE WHEN p.prokind = 'p' THEN 'P' ELSE 'F' END AS kind,
-				         coalesce(left(obj_description(p.oid, 'pg_proc'), `+listCut+`), '') AS comment
-				  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-				  WHERE n.nspname = $1 AND p.prokind::text = ANY ($2::text[])) x
-				WHERE `+nameKey("x.name")+` > $3
-				ORDER BY `+nameKey("x.name")+`
-				LIMIT `+pageCut, parent[1], procs, afterKey(after))
+				SELECT z.name, z.kind, z.comment, z.start FROM (
+				  SELECT y.name, y.kind, y.comment, y.key, y.start, lag(y.start) OVER (ORDER BY y.key) AS before FROM (
+				    SELECT x.name, x.kind, x.comment, x.key, coalesce(sum(octet_length(x.key))
+				           OVER (ORDER BY x.key ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::bigint AS start
+				    FROM (
+				      SELECT w.name, w.kind, w.comment, `+nameKey("w.name")+` AS key FROM (
+				        SELECT `+procName+` AS name, CASE WHEN p.prokind = 'p' THEN 'P' ELSE 'F' END AS kind,
+				               coalesce(left(obj_description(p.oid, 'pg_proc'), `+listCut+`), '') AS comment
+				        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+				        WHERE n.nspname = $1 AND p.prokind::text = ANY ($2::text[])) w
+				      WHERE `+nameKey("w.name")+` > $3
+				      ORDER BY key
+				      LIMIT `+pageCut+`) x) y) z
+				WHERE coalesce(z.before, -1) < $4
+				ORDER BY z.key`, parent[1], procs, afterKey(after), procPage)
 		case len(wanted) > 0:
 			rows, err = pool.Query(ctx, `
-				SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+listCut+`), '')
+				SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+listCut+`), ''), 0::bigint
 				FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 				WHERE n.nspname = $1 AND c.relkind::text = ANY ($2::text[]) AND NOT c.relispartition
 				  AND `+nameKey("c.relname")+` > $3
@@ -343,11 +354,14 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var name, relkind, comment string
-		if err := rows.Scan(&name, &relkind, &comment); err != nil {
+		var (
+			name, relkind, comment string
+			start                  int64
+		)
+		if err := rows.Scan(&name, &relkind, &comment, &start); err != nil {
 			return out, s.wrap(ctx, err)
 		}
-		if len(out.Objects) == engine.ListPage {
+		if len(out.Objects) == engine.ListPage || start >= int64(procPage) {
 			out.More = true
 			break
 		}
@@ -500,24 +514,24 @@ var sortableType = `(` + defaultClass("b", "403") + ` AND (NOT ` + trueArray("b"
 // setting compiled into PostgreSQL; in standard builds this means at most 63
 // bytes"), and is never cut.
 
+// Describe describes the relation, and gives its caution for the session's
+// user (cautionIn) from the same transaction.
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
-	rel, err := s.describe(ctx, ref)
-	return rel.Relation, err
-}
-
-func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error) {
 	var rel relation
 	if len(ref.Path) != 2 {
-		return rel, notFound("%s is not inside a schema", ref.Name)
+		return rel.Relation, notFound("%s is not inside a schema", ref.Name)
 	}
 	err := s.inRead(ctx, ref.Path[0], func(tx pgx.Tx) error {
 		var err error
-		rel, err = s.describeIn(ctx, tx, ref)
+		if rel, err = s.describeIn(ctx, tx, ref); err != nil {
+			return err
+		}
+		rel.Caution, err = s.cautionIn(ctx, tx, rel)
 		return err
 	})
-	return rel, err
+	return rel.Relation, err
 }
 
 // maxRelationChoices bounds the labels of every enum column of one relation

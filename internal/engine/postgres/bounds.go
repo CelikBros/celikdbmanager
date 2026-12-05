@@ -62,6 +62,13 @@ var (
 	pageCut     = strconv.Itoa(engine.ListPage + 1)
 )
 
+// procPage is the most bytes of names one page of a listing of routines holds,
+// past the name that reaches it: a routine's name is up to 26,163 bytes
+// (procName), so ListPage of them would be about 130 MB. With 4 MiB a page
+// stays under the answer's budget of the core even with every byte of the
+// names escaped. It is a variable so that a lab test can lower it.
+var procPage = 4 << 20
+
 // maxActivity is the most statements Activity hands out. It is a variable so
 // that a lab test can lower it (TestActivityIsBoundedOnTheServer).
 var maxActivity = engine.MaxActivity

@@ -212,14 +212,27 @@ func where(rel relation, filter []engine.Condition, args *[]any) (string, error)
 // server to stop it. MariaDB: SET STATEMENT max_statement_time = seconds FOR
 // ("SET STATEMENT"). MySQL: the optimizer hint MAX_EXECUTION_TIME(milliseconds)
 // ("Optimizer Hints").
+//
+// On MariaDB it also puts the lock limit of a structure read on it,
+// lock_wait_timeout = lockWait ("SET STATEMENT"; structured): a SELECT waits
+// for a table's metadata lock while another session holds a lock that
+// excludes reading (LOCK TABLES ... WRITE, an ALTER TABLE that copies), and
+// is then refused with error 1205, engine.CodeLocked (readWrap), instead of
+// waiting until its own time limit (run on the lab's 11.8.9: a SELECT and a
+// COUNT(*) waited until then before). MySQL has no SET STATEMENT, and no lock
+// limit is set there, as for the structure reads.
 func (s *session) limited(text string, timeout time.Duration) string {
+	if s.mariadb {
+		set := "SET STATEMENT lock_wait_timeout = " + strconv.FormatInt(int64(lockWait/time.Second), 10)
+		if timeout > 0 {
+			set += ", max_statement_time = " + strconv.FormatFloat((timeout+2*time.Second).Seconds(), 'f', 3, 64)
+		}
+		return set + " FOR " + text
+	}
 	if timeout <= 0 {
 		return text
 	}
 	timeout += 2 * time.Second
-	if s.mariadb {
-		return "SET STATEMENT max_statement_time = " + strconv.FormatFloat(timeout.Seconds(), 'f', 3, 64) + " FOR " + text
-	}
 	rest, _ := strings.CutPrefix(text, "SELECT ")
 	return fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ %s", timeout.Milliseconds(), rest)
 }
@@ -246,6 +259,9 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	rel, err := s.describe(ctx, p, req.Relation)
 	if err != nil {
 		return fail(err)
+	}
+	if rel.Caution != nil && rel.Caution.Token != req.Acknowledged {
+		return fail(errCaution(rel.Caution))
 	}
 
 	byName := make(map[string]engine.Column, len(rel.Columns))
@@ -339,7 +355,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	lib, g := s.watch(ctx, p.id)
 	rows, err := p.conn.QueryContext(lib, s.limited(text, req.Limits.Timeout), args...)
 	if err != nil {
-		err = p.wrap(ctx, err)
+		err = s.readWrap(p.wrap(ctx, err))
 		g.end()
 		p.release()
 		cancel()
@@ -382,7 +398,7 @@ func (r *tableRows) Next(context.Context) bool {
 		if err == nil && r.g.killed.Load() {
 			err = r.ctx.Err()
 		}
-		r.err = r.p.wrap(r.ctx, err)
+		r.err = r.s.readWrap(r.p.wrap(r.ctx, err))
 		return false
 	}
 	r.p.meter.reset()
@@ -496,6 +512,11 @@ func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 			return err
 		}
 		db := rel.Ref.Path[0]
+		// A view has no estimate (below), so its caution holds every
+		// count of it.
+		if rel.Caution != nil && rel.Caution.Token != req.Acknowledged {
+			return errCaution(rel.Caution)
+		}
 		if req.Estimate && len(req.Filter) == 0 && rel.Ref.Kind != engine.KindView {
 			// TABLES.TABLE_ROWS is the storage engine's own figure: exact
 			// for MyISAM and Aria, an estimate for InnoDB, NULL for a view
@@ -519,7 +540,7 @@ func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 			return err
 		}
 		_, err = p.one(ctx, s.limited("SELECT COUNT(*) FROM "+qualified(rel.Ref)+cond, req.Limits.Timeout), args, &out.Rows)
-		return err
+		return s.readWrap(err)
 	})
 	if err != nil {
 		return engine.Count{}, s.wrap(ctx, err)

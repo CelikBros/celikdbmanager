@@ -239,3 +239,34 @@ func TestCheckFactsKindsAndOutline(t *testing.T) {
 		t.Error("a section the session does not offer was accepted")
 	}
 }
+
+func TestCheckCaution(t *testing.T) {
+	d := structured()
+	if err := CheckCaution(d, nil); err != nil {
+		t.Fatalf("no caution: %v", err)
+	}
+	good := Caution{Owners: []string{"ada", "bob"}, Reason: "alpha.valid", Token: "0a1b"}
+	if err := CheckCaution(d, &good); err != nil {
+		t.Fatalf("a good caution: %v", err)
+	}
+	many := make([]string, MaxCautionOwners+1)
+	for i := range many {
+		many[i] = strings.Repeat("o", i+1)
+	}
+	for name, c := range map[string]Caution{
+		"a reason the driver does not ship": {Owners: []string{"ada"}, Reason: "alpha.unknown", Token: "0a"},
+		"a reason of another driver":        {Owners: []string{"ada"}, Reason: "beta.valid", Token: "0a"},
+		"owners out of order":               {Owners: []string{"bob", "ada"}, Reason: "alpha.valid", Token: "0a"},
+		"an owner given twice":              {Owners: []string{"ada", "ada"}, Reason: "alpha.valid", Token: "0a"},
+		"an empty owner":                    {Owners: []string{""}, Reason: "alpha.valid", Token: "0a"},
+		"an owner too long":                 {Owners: []string{strings.Repeat("o", CautionOwnerBytes+1)}, Reason: "alpha.valid", Token: "0a"},
+		"too many owners":                   {Owners: many, Reason: "alpha.valid", Token: "0a"},
+		"no token":                          {Reason: "alpha.valid"},
+		"a token with other characters":     {Reason: "alpha.valid", Token: "0A-"},
+		"a token too long":                  {Reason: "alpha.valid", Token: strings.Repeat("a", MaxCautionToken+1)},
+	} {
+		if err := CheckCaution(d, &c); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

@@ -24,7 +24,10 @@ import (
 // engine.Code through instead, with status 422; engine.CodeNotNow ("not_now":
 // the engine cannot answer at this moment, and nothing was changed) and
 // engine.CodeLocked ("locked": another session holds a lock on the object
-// past the tool's lock time limit, and nothing was changed) with status 409.
+// past the tool's lock time limit, and nothing was changed) and
+// engine.CodeCaution ("caution": a read or count that needs the person's
+// acknowledgement of the relation's caution, nothing read; the answer carries
+// the caution) with status 409.
 const (
 	codeSetupRequired = "setup_required"
 	// codeWrongSetupCode: setup without the code made at start (403).
@@ -135,7 +138,9 @@ type apiError struct {
 	Position int    `json:"position"`
 	// Field names the input of the request the error is about, when the
 	// error is about one (invalid_request from a form check, secret_required).
-	// It is only ever a field key of plain lower-case letters and "_".
+	// It is only ever a field key of plain lower-case letters and "_", or,
+	// for a stored secret that is too long, the key of a secret field of the
+	// driver's form (formKey).
 	Field string `json:"field,omitempty"`
 	// Limit is the bound a value passed, when the error is that one is too
 	// long: in bytes (a value, a secret, the administrator password, a whole
@@ -153,6 +158,35 @@ type apiError struct {
 	Bound string `json:"bound,omitempty"`
 	// RetryAfter is set only with too_many_attempts.
 	RetryAfter *int `json:"retry_after_seconds,omitempty"`
+	// Caution is set only with caution: the caution that refused the read
+	// or count, as it stands now (see cautionJSON).
+	Caution *cautionJSON `json:"caution,omitempty"`
+}
+
+// cautionJSON is an engine.Caution: reading the relation's rows may run, with
+// the reader's rights, code that the accounts in Owners wrote. Owners are at
+// most engine.MaxCautionOwners names as the engine writes them (OwnersCut says
+// that there are more); Reason is a text key of the connection's driver, shown
+// in the person's language from the driver's texts; Token is what a read or a
+// count sends back as "acknowledged" once the person has accepted it.
+type cautionJSON struct {
+	Owners    []string `json:"owners"`
+	OwnersCut bool     `json:"owners_cut"`
+	Reason    string   `json:"reason"`
+	Token     string   `json:"token"`
+}
+
+// toCautionJSON writes a caution, or nil, holding the contract's bound on the
+// number of owners.
+func toCautionJSON(c *engine.Caution) *cautionJSON {
+	if c == nil {
+		return nil
+	}
+	out := &cautionJSON{Owners: nonNil(c.Owners), OwnersCut: c.OwnersCut, Reason: string(c.Reason), Token: c.Token}
+	if len(out.Owners) > engine.MaxCautionOwners {
+		out.Owners, out.OwnersCut = out.Owners[:engine.MaxCautionOwners], true
+	}
+	return out
 }
 
 type errorBody struct {
@@ -320,6 +354,11 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.As(err, &secret):
 		e := coreError(codeSecretRequired, "the field \""+secret.field+"\" holds a stored secret, which is not kept when "+
 			"the connection's driver or values change; send it again, or send \"\" to clear it")
+		if secret.required {
+			// "" would be refused: a required secret is never cleared.
+			e.Message = "the field \"" + secret.field + "\" holds a stored secret, which is not kept when " +
+				"the connection's driver or values change; send it again: the field is required, so it cannot be cleared"
+		}
 		e.Field = secret.field
 		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
@@ -329,6 +368,15 @@ func fail(w http.ResponseWriter, err error) {
 		// nothing was changed: a conflict with the present state, as busy
 		// is, under the engine's own code.
 		writeError(w, http.StatusConflict, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
+	case errors.As(err, &ee) && ee.Code == engine.CodeCaution:
+		// Nothing was read: the request conflicts with what the relation
+		// reaches now, and is answered once it carries the present caution's
+		// token, as confirmation_required is once it carries its
+		// confirmation. The caution travels with the refusal, so that the
+		// screen asks with what holds now, without describing again.
+		e := apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position,
+			Caution: toCautionJSON(ee.Caution)}
+		writeError(w, http.StatusConflict, e)
 	case errors.As(err, &ee):
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
 	case errors.As(err, &field):
@@ -347,7 +395,7 @@ func fail(w http.ResponseWriter, err error) {
 		case long.Field == "":
 			e.Message = "the connection, as it would be stored, is longer than " + sizeText(int64(long.Limit)) +
 				"; shorten its values"
-		case long.Stored && plainName.MatchString(long.Field):
+		case long.Stored && formKey.MatchString(long.Field):
 			// A secret an older version stored, which the edit would
 			// keep: the values sent are not the cause.
 			e.Message = "the field \"" + long.Field + "\" holds a stored secret longer than " + strconv.Itoa(long.Limit) +
@@ -477,6 +525,14 @@ func (e badRequest) Is(target error) bool {
 func invalid(message string) error { return badRequest{message} }
 
 var plainName = regexp.MustCompile(`^[a-z_]{1,40}$`)
+
+// formKey is the shape of a field key a driver's form declares (lower-case
+// letters, digits and "_", a letter first; engine.Field). A stored secret's
+// key is always one: the store keeps a secret only under a secret field of
+// the form (standalone.Store.Update), never under a key a request chose, so a
+// stored secret that is too long is named by its key even where it holds a
+// digit.
+var formKey = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 
 // decode reads a request body into v. Unknown fields, a second value after the
 // first, and a body over the limit are refused. An empty body counts as {} so

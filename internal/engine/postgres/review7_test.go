@@ -38,7 +38,10 @@ var castContexts = []struct{ suffix, clause string }{
 // named as the driver's own over it, a domain whose CHECK calls the owner's
 // function, a range over the owner's enum whose subtype_diff is the owner's,
 // a composite holding the domain, and arrays of each. Every function of the
-// owner's writes to hostile.log when it runs. The table hostile.t holds one
+// owner's takes, when it runs, a session-level advisory lock keyed by the
+// phase in hostile.phase, which no rollback releases and which a read-only
+// transaction may take ("Advisory Locks"; run on the lab's 17.12), and writes
+// to hostile.log where its transaction may write. The table hostile.t holds one
 // column of each, and columns of built-in types whose text a cast to text
 // writes otherwise than the type's output (char(6), inet, bool). Every role
 // may read it. It returns the hostile columns with the literal their filters
@@ -57,9 +60,13 @@ func hostileSchema(t *testing.T, admin engine.Console) []hostileType {
 		"SET ROLE cdmtest_fix7e_owner",
 		"CREATE TABLE hostile.log (who text, what text)",
 		"GRANT INSERT, SELECT ON hostile.log TO PUBLIC",
+		"CREATE TABLE hostile.phase (n integer)",
+		"INSERT INTO hostile.phase VALUES (1)",
+		"GRANT SELECT ON hostile.phase TO PUBLIC",
 		// The owner's code: it notes that it ran, as whom, and answers.
 		`CREATE FUNCTION hostile.note(what text) RETURNS void LANGUAGE plpgsql AS
-			$$BEGIN INSERT INTO hostile.log VALUES (current_user, what); END$$`,
+			$$BEGIN PERFORM pg_advisory_lock_shared(7007, (SELECT n FROM hostile.phase));
+			IF NOT current_setting('transaction_read_only')::boolean THEN INSERT INTO hostile.log VALUES (current_user, what); END IF; END$$`,
 		`CREATE FUNCTION hostile.chk(v integer) RETURNS boolean LANGUAGE plpgsql AS
 			$$BEGIN PERFORM hostile.note('domain check'); RETURN true; END$$`,
 		"CREATE DOMAIN hostile.hd AS integer CHECK (hostile.chk(VALUE))",
@@ -153,7 +160,7 @@ func hostileSchema(t *testing.T, admin engine.Console) []hostileType {
 		"GRANT SELECT ON hostile.t TO PUBLIC",
 		"ANALYZE hostile.t",
 		"RESET ROLE",
-		"DELETE FROM hostile.log")
+		"DELETE FROM hostile.log", "UPDATE hostile.phase SET n = n + 1")
 	var out []hostileType
 	for _, ht := range types {
 		out = append(out, ht, hostileType{ht.name + "_arr", "{" + ht.literal + "}"})
@@ -163,12 +170,21 @@ func hostileSchema(t *testing.T, admin engine.Console) []hostileType {
 		hostileType{"na", "{1}"}, hostileType{"pt", "(1,1)"}, hostileType{"ir", "[1,3)"})
 }
 
-// hostileLog returns what the owner's code noted, and empties the log.
+// hostileLog returns what the owner's code noted since the last look, empties
+// the log and begins a new phase. Where the code ran in a read-only
+// transaction, or one that was rolled back, only its advisory lock is left
+// (seen in pg_locks), and the answer says so.
 func hostileLog(t *testing.T, admin engine.Console) string {
 	t.Helper()
-	got := must(t, admin, "SELECT coalesce(string_agg(DISTINCT who || ': ' || what, '; '), '') FROM hostile.log")
+	got := strings.Join(must(t, admin, `SELECT coalesce(string_agg(DISTINCT who || ': ' || what, '; '), '') FROM hostile.log`), "")
+	held := strings.Join(must(t, admin, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 7007
+		AND objid::bigint = (SELECT n FROM hostile.phase)`), "")
 	must(t, admin, "DELETE FROM hostile.log")
-	return strings.Join(got, "")
+	must(t, admin, "UPDATE hostile.phase SET n = n + 1")
+	if got == "" && held != "0" {
+		return "the owner's code ran, in a read-only transaction or one that was rolled back"
+	}
+	return got
 }
 
 var allOps = []struct {
@@ -233,8 +249,19 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 		s    engine.Session
 	}{{"a superuser", super}, {"a role that is not a superuser", plain}} {
 		s := who.s
-		if _, err := s.Describe(ctx, ref); err != nil {
+		rel, err := s.Describe(ctx, ref)
+		if err != nil {
 			t.Errorf("%s: Describe: %v", who.name, err)
+		}
+		// The table is the owner's, who is no superuser: a superuser reads
+		// it once the caution is acknowledged (caution.go); the role that is
+		// not one gets none.
+		ack := ""
+		if rel.Caution != nil {
+			ack = rel.Caution.Token
+		}
+		if (rel.Caution != nil) != (s == super) {
+			t.Errorf("%s: the caution %+v", who.name, rel.Caution)
 		}
 		if _, err := s.List(ctx, engine.Path{"postgres", "hostile"}, ""); err != nil {
 			t.Errorf("%s: List: %v", who.name, err)
@@ -247,7 +274,7 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 		}
 
 		read := func(req engine.ReadRequest) ([][]engine.Value, []engine.Column, error) {
-			req.Relation, req.Limits = ref, engine.Limits{Timeout: fix7Limits.Timeout, MaxRows: 100, MaxCellBytes: 4096}
+			req.Relation, req.Acknowledged, req.Limits = ref, ack, engine.Limits{Timeout: fix7Limits.Timeout, MaxRows: 100, MaxCellBytes: 4096}
 			rows, err := s.Read(ctx, req)
 			if err != nil {
 				return nil, nil, err
@@ -311,7 +338,7 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 				if log := hostileLog(t, admin); log != "" {
 					t.Errorf("%s: Read with %s %s %q ran the owner's code: %s (%v)", who.name, col.name, op.name, col.literal, log, err)
 				}
-				_, _ = s.Count(ctx, engine.CountRequest{Relation: ref, Filter: filter, Limits: fix7Limits})
+				_, _ = s.Count(ctx, engine.CountRequest{Relation: ref, Filter: filter, Acknowledged: ack, Limits: fix7Limits})
 				if log := hostileLog(t, admin); log != "" {
 					t.Errorf("%s: Count with %s %s %q ran the owner's code: %s", who.name, col.name, op.name, col.literal, log)
 				}
@@ -327,7 +354,7 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 			}
 		}
 		for _, estimate := range []bool{false, true} {
-			if _, err := s.Count(ctx, engine.CountRequest{Relation: ref, Estimate: estimate, Limits: fix7Limits}); err != nil {
+			if _, err := s.Count(ctx, engine.CountRequest{Relation: ref, Estimate: estimate, Acknowledged: ack, Limits: fix7Limits}); err != nil {
 				t.Errorf("%s: Count: %v", who.name, err)
 			}
 		}
@@ -340,7 +367,8 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 	// The known limit: an owner's IMMUTABLE function in an index expression
 	// runs, as the reader, when the planner folds it for any query of the
 	// table, the grid's included. The catalogue reads of Describe and List
-	// do not run it.
+	// do not run it. A superuser is cautioned of it, and a read without the
+	// caution's token runs nothing.
 	for _, st := range []string{
 		"SET ROLE cdmtest_fix7e_owner",
 		`CREATE FUNCTION hostile.k(v integer) RETURNS integer LANGUAGE plpgsql IMMUTABLE AS
@@ -351,12 +379,17 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 		"GRANT SELECT ON hostile.ix TO PUBLIC",
 		"RESET ROLE",
 		"DELETE FROM hostile.log",
+		"UPDATE hostile.phase SET n = n + 1",
 	} {
 		must(t, admin, st)
 	}
 	carrier := engine.Ref{Path: engine.Path{"postgres", "hostile"}, Kind: engine.KindTable, Name: "ix"}
-	if _, err := super.Describe(ctx, carrier); err != nil {
+	described, err := super.Describe(ctx, carrier)
+	if err != nil {
 		t.Errorf("Describe: %v", err)
+	}
+	if c := described.Caution; c == nil || fmt.Sprint(c.Owners) != "[cdmtest_fix7e_owner]" {
+		t.Fatalf("the caution of a table whose index calls the owner's function: %+v", c)
 	}
 	if _, err := super.List(ctx, engine.Path{"postgres", "hostile"}, ""); err != nil {
 		t.Errorf("List: %v", err)
@@ -364,17 +397,23 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 	if got := hostileLog(t, admin); got != "" {
 		t.Errorf("Describe and List of a table whose index calls the owner's function ran it: %s", got)
 	}
-	rows, err := super.Read(ctx, engine.ReadRequest{Relation: carrier, Limits: fix7Limits})
+	if _, err := super.Read(ctx, engine.ReadRequest{Relation: carrier, Limits: fix7Limits}); engine.CodeOf(err) != engine.CodeCaution {
+		t.Fatalf("a superuser's read without the caution's token: %v", err)
+	}
+	if got := hostileLog(t, admin); got != "" {
+		t.Errorf("a read refused for its caution ran the owner's function: %s", got)
+	}
+	rows, err := super.Read(ctx, engine.ReadRequest{Relation: carrier, Acknowledged: described.Caution.Token, Limits: fix7Limits})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for rows.Next(ctx) {
 	}
 	_ = rows.Close()
-	if got := hostileLog(t, admin); !strings.Contains(got, "index expression") {
+	if got := hostileLog(t, admin); got == "" {
 		t.Errorf("the planner did not run the owner's function in the index expression (%q): the known limit has moved", got)
 	} else {
-		t.Logf("the known limit, the server's planning: a superuser's read of the table ran %s", got)
+		t.Logf("the known limit, the server's planning: on a superuser's read of the table, %s", got)
 	}
 }
 

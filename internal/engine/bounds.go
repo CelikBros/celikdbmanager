@@ -28,6 +28,12 @@ const (
 	// ActivityText is the longest statement text, in bytes, an Activity
 	// entry carries (Activity.StatementCut).
 	ActivityText = 2 << 10
+	// MaxCautionOwners is the most owners a Caution names
+	// (Caution.OwnersCut); CautionOwnerBytes the longest name of one, which
+	// is never cut; MaxCautionToken the longest token.
+	MaxCautionOwners  = 32
+	CautionOwnerBytes = 1 << 10
+	MaxCautionToken   = 128
 )
 
 // Listing is one page of the objects inside a container (Session.List).

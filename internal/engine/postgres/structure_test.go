@@ -61,10 +61,23 @@ const canaryDatabase = "cdmtest_canary"
 // a materialized view with an index on an expression, a sequence, functions
 // with defaults and a procedure, user types with casts and an operator, and
 // functions named like the catalogue's in the user's schema; each expression
-// calls a function the plain user made that records the call in a table of
-// the lab user's. The plain user makes it; the lab user, the most privileged
-// account the lab tests have, reads it.
+// calls a function the plain user made that takes a session-level advisory
+// lock in the canary database, and records the call in a table of the lab
+// user's where its transaction may write. The sessions holding the lock are
+// what is counted (pg_locks): no rollback releases it and a read-only
+// transaction may take it ("Advisory Locks"; run on the lab's 17.12), so code
+// run in a read whose transaction is read only or rolled back is counted too.
+// The plain user makes it; the lab user, the most privileged account the lab
+// tests have, reads it.
 func canaryOf(env map[string]string) func(t *testing.T, s engine.Session) conformance.Canary {
+	return canaryBy(env["PLAIN_USER"], func() (engine.Session, error) {
+		return New().Open(context.Background(), network(env, env["PLAIN_USER"], tlsEncrypt), password(env["PLAIN_PASSWORD"]))
+	})
+}
+
+// canaryBy is canaryOf for a plain user of any server: plainUser names it,
+// and openPlain signs it in.
+func canaryBy(plainUser string, openPlain func() (engine.Session, error)) func(t *testing.T, s engine.Session) conformance.Canary {
 	return func(t *testing.T, s engine.Session) conformance.Canary {
 		t.Helper()
 		ctx := context.Background()
@@ -84,8 +97,8 @@ func canaryOf(env map[string]string) func(t *testing.T, s engine.Session) confor
 			"CREATE TABLE canary.calls (who text, tag text)",
 			"GRANT USAGE ON SCHEMA canary TO PUBLIC",
 			"GRANT INSERT ON canary.calls TO PUBLIC",
-			"GRANT CREATE ON DATABASE "+canaryDatabase+" TO "+quote(env["PLAIN_USER"]))
-		plain, err := New().Open(ctx, network(env, env["PLAIN_USER"], tlsEncrypt), password(env["PLAIN_PASSWORD"]))
+			"GRANT CREATE ON DATABASE "+canaryDatabase+" TO "+quote(plainUser))
+		plain, err := openPlain()
 		if err != nil {
 			t.Fatalf("the plain user cannot sign in: %v", err)
 		}
@@ -102,7 +115,8 @@ func canaryOf(env map[string]string) func(t *testing.T, s engine.Session) confor
 					t.Fatal(err)
 				}
 				defer c.Close()
-				st, err := c.Split("SELECT count(*) FROM canary.calls")
+				st, err := c.Split(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = 4243
+					AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -128,7 +142,8 @@ func canaryOf(env map[string]string) func(t *testing.T, s engine.Session) confor
 // grants to roles the lab has not, with the grants the control needs.
 var hostile = []string{
 	`CREATE FUNCTION hostile.rec(tag text) RETURNS void LANGUAGE plpgsql VOLATILE AS $$
-	BEGIN RAISE WARNING 'CANARY tag=% user=%', tag, current_user; INSERT INTO canary.calls(who, tag) VALUES (current_user, tag); END $$`,
+	BEGIN RAISE WARNING 'CANARY tag=% user=%', tag, current_user; PERFORM pg_advisory_lock_shared(4243, 0);
+	IF NOT current_setting('transaction_read_only')::boolean THEN INSERT INTO canary.calls(who, tag) VALUES (current_user, tag); END IF; END $$`,
 	`CREATE FUNCTION hostile.trap(tag text, x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
 	BEGIN PERFORM hostile.rec(tag); RETURN x; END $$`,
 	`CREATE FUNCTION hostile.trapb(tag text) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS $$

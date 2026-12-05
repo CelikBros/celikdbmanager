@@ -715,6 +715,33 @@ func CheckFacts(d Driver, facts []Fact) error {
 	return nil
 }
 
+// CheckCaution reports how a relation's caution breaks the contract; a nil
+// caution breaks nothing.
+func CheckCaution(d Driver, c *Caution) error {
+	if c == nil {
+		return nil
+	}
+	id := d.Info().ID
+	if !strings.HasPrefix(string(c.Reason), id+".") || !shippedKeys(d)[c.Reason] {
+		return fmt.Errorf("the caution's reason %q is not a text the driver ships", c.Reason)
+	}
+	if len(c.Owners) > MaxCautionOwners {
+		return fmt.Errorf("the caution names %d owners", len(c.Owners))
+	}
+	for i, o := range c.Owners {
+		if o == "" || len(o) > CautionOwnerBytes {
+			return fmt.Errorf("the caution's owner %d is empty or longer than %d bytes", i, CautionOwnerBytes)
+		}
+		if i > 0 && !NameLess(c.Owners[i-1], o) {
+			return fmt.Errorf("the caution's owners are not in order, or given twice, at %q", o)
+		}
+	}
+	if c.Token == "" || len(c.Token) > MaxCautionToken || strings.Trim(c.Token, "abcdefghijklmnopqrstuvwxyz0123456789") != "" {
+		return fmt.Errorf("the caution's token %q is not 1 to %d letters and digits", c.Token, MaxCautionToken)
+	}
+	return nil
+}
+
 // CheckKinds reports how the groups of a container break the contract.
 func CheckKinds(d Driver, kinds []KindCount) error {
 	if len(kinds) > MaxKinds {

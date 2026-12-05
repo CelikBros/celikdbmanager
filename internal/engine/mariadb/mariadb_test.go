@@ -145,8 +145,12 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// from the table's rows ("LOCK TABLES": "Only the session that holds
 		// the lock can access the table"). Whether the catalogue's reads wait
 		// for it is what the suite finds out; none must.
-		Lock:   func(table string) []string { return []string{"LOCK TABLES " + quote(table) + " WRITE"} },
-		Canary: canaryOf(env),
+		Lock: func(table string) []string { return []string{"LOCK TABLES " + quote(table) + " WRITE"} },
+		// A read and a count wait for the table's metadata lock as their
+		// SELECT does, within the lock limit (limited).
+		LockedCalls: []string{"read", "count"},
+		Canary:      canaryOf(env),
+		Cautions:    cautionsOf(env),
 	}
 }
 

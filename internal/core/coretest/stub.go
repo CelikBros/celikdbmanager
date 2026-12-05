@@ -83,6 +83,16 @@ const (
 	LongName  = 4096
 )
 
+// The container ["longest names"] holds LongestNames functions whose names are
+// LongestName bytes long, the longest a routine's name can be on one of the
+// engines (63 bytes, and 100 arguments each written schema.type[] with both
+// parts 63 quotes doubled and quoted), nearly all quotes, which JSON writes
+// as two bytes each: about 36 MiB written in all.
+const (
+	LongestName  = 26163
+	LongestNames = 700
+)
+
 var crowdText = strings.Repeat("c", CrowdText)
 
 // crowdDatabase is the database of the crowd's statements: as long as the
@@ -437,7 +447,7 @@ func (Driver) ConnectionForm() []engine.Field {
 func (Driver) Texts() engine.Texts {
 	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
 		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress",
-		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread"}
+		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution"}
 	texts := engine.Texts{}
 	for _, lang := range engine.Languages {
 		texts[lang] = map[engine.Text]string{}
@@ -580,6 +590,14 @@ func (s *Session) List(ctx context.Context, parent engine.Path, after string, ki
 				Comment: comment, CommentCut: cut}
 		}
 		return page(out, after), nil
+	case len(parent) == 1 && parent[0] == "longest names":
+		out := make([]engine.Object, LongestNames)
+		for i := range out {
+			name := fmt.Sprintf("n%05d(", i)
+			out[i] = engine.Object{Ref: engine.Ref{Path: parent, Kind: engine.KindFunction,
+				Name: name + strings.Repeat(`"`, LongestName-len(name))}}
+		}
+		return page(out, after), nil
 	case len(parent) == 1 && parent[0] == "long names":
 		out := make([]engine.Object, engine.ListPage)
 		for i := range out {
@@ -626,6 +644,10 @@ func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	if ref.Name == "locked" {
 		return engine.Relation{}, locked()
 	}
+	if ref.Name == Cautioned {
+		return engine.Relation{Ref: ref, Columns: []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}},
+			Caution: caution()}, nil
+	}
 	if ref.Name != "t" {
 		return engine.Relation{}, notFound("the table")
 	}
@@ -643,6 +665,28 @@ func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	}}, nil
 }
 
+// Cautioned is a relation with a caution: it describes with one, and reads and
+// counts only with its token, CautionToken, which names the owners
+// CautionOwners (more than engine.MaxCautionOwners of them, so that the core
+// must cut them).
+const (
+	Cautioned    = "cautioned"
+	CautionToken = "0123abcd"
+)
+
+// CautionOwners are the owners Cautioned's caution names.
+var CautionOwners = func() []string {
+	out := make([]string, engine.MaxCautionOwners+3)
+	for i := range out {
+		out[i] = fmt.Sprintf("owner%02d", i)
+	}
+	return out
+}()
+
+func caution() *engine.Caution {
+	return &engine.Caution{Owners: slices.Clone(CautionOwners), Reason: "stub.caution", Token: CautionToken}
+}
+
 func (s *Session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
 	s.mu.Lock()
 	s.lastRead = req
@@ -655,6 +699,12 @@ func (s *Session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	case "wait":
 		s.wait(ctx)
 		return nil, stopped()
+	case Cautioned:
+		if req.Acknowledged != CautionToken {
+			return nil, &engine.Error{Code: engine.CodeCaution, Message: "the caution is not acknowledged", Position: -1, Caution: caution()}
+		}
+		cols = []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}}
+		all = [][]engine.Value{{{Text: "1", Size: 1}}}
 	case "wait-rows":
 		s.wait(ctx)
 		fallthrough
@@ -701,6 +751,12 @@ func (s *Session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 	if req.Relation.Name == "wait" {
 		s.wait(ctx)
 		return engine.Count{}, stopped()
+	}
+	if req.Relation.Name == Cautioned {
+		if req.Acknowledged != CautionToken {
+			return engine.Count{}, &engine.Error{Code: engine.CodeCaution, Message: "the caution is not acknowledged", Position: -1, Caution: caution()}
+		}
+		return engine.Count{Rows: 1}, nil
 	}
 	if req.Relation.Name != "t" {
 		return engine.Count{}, notFound("the table")

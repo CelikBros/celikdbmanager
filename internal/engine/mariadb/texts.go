@@ -31,6 +31,8 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.fact.auto_increment": "Next automatic number",
 			"mariadb.fact.definer":        "Definer",
 			"mariadb.fact.security":       "Runs with the rights of",
+
+			"mariadb.caution.invoker_view": "This view runs with the rights of the account that reads it, and another account wrote it: reading its rows runs that account's code with your rights.",
 		},
 		"tr": {
 			"mariadb.level.database":   "Veritabanı",
@@ -59,6 +61,8 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.fact.auto_increment": "Sıradaki otomatik sayı",
 			"mariadb.fact.definer":        "Tanımlayan",
 			"mariadb.fact.security":       "Kimin yetkileriyle çalışır",
+
+			"mariadb.caution.invoker_view": "Bu görünüm onu okuyan hesabın yetkileriyle çalışır ve onu başka bir hesap yazdı: satırlarını okumak o hesabın kodunu sizin yetkilerinizle çalıştırır.",
 		},
 	}
 }

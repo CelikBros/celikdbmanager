@@ -132,6 +132,9 @@ type Harness struct {
 	LockedFacts []string
 	// Canary makes a hostile fixture (Canary), and removes it when t ends.
 	Canary func(t *testing.T, s engine.Session) Canary
+	// Cautions makes relations whose caution, for the harness's Login, the
+	// suite checks (CheckCautions), and removes them when t ends.
+	Cautions func(t *testing.T, s engine.Session) []CautionCase
 }
 
 // Move is one way to change a console's place.

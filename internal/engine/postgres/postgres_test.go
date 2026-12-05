@@ -130,10 +130,12 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// their definitions, the checks their expressions. A foreign key's
 		// definition (pg_get_constraintdef) did not wait on the lab, nor do
 		// the outline, the referencing keys and the groups, which read the
-		// catalogue only.
-		LockedCalls: []string{"describe", string(engine.StructureIndexes), string(engine.StructureChecks)},
+		// catalogue only. A read and a count wait for the lock as their
+		// SELECT does, within the read's lock_timeout (readGuard).
+		LockedCalls: []string{"describe", string(engine.StructureIndexes), string(engine.StructureChecks), "read", "count"},
 		LockedFacts: []string{"table_bytes", "index_bytes", "total_bytes"},
 		Canary:      canaryOf(env),
+		Cautions:    cautionsOf(env),
 	}
 }
 

@@ -323,7 +323,12 @@ func (s *Server) createConnection(c *call) {
 // secretRequired refuses an edit that changes a connection's driver or values
 // without carrying again a secret stored for it: the stored secret is not
 // kept for other settings, so that it can never be sent to another host.
-type secretRequired struct{ field string }
+// required says that the form marks the field required, so that "" would not
+// clear it but be refused (work.CheckConnection).
+type secretRequired struct {
+	field    string
+	required bool
+}
 
 func (e *secretRequired) Error() string { return "a stored secret must be sent again" }
 
@@ -383,9 +388,13 @@ func (s *Server) updateConnection(c *call) {
 	}
 	if !old.SameSettings(body.Driver, body.Values) {
 		secretKeys := work.SecretKeys(d)
+		required := make(map[string]bool)
+		for _, f := range d.ConnectionForm() {
+			required[f.Key] = f.Required
+		}
 		for _, k := range old.SecretsSet {
 			if _, given := body.Secrets[k]; !given && secretKeys[k] {
-				fail(c.w, &secretRequired{field: k})
+				fail(c.w, &secretRequired{field: k, required: required[k]})
 				return
 			}
 		}
@@ -461,6 +470,23 @@ func (s *Server) engineCall(c *call) (*work.Call, func(), bool) {
 // in (see work.CallOpen).
 func (s *Server) openCall(c *call) (*work.Call, func(), bool) {
 	return s.startCall(c, c.ws.CallOpen)
+}
+
+// readCall is the call of a reading route (list, kinds, outline, facts,
+// section, describe, read, count): engineCall, or, when the request says
+// "open_only", openCall, which answers not_open instead of signing in on a
+// connection that is not open. A screen that refreshes by itself asks so, as
+// the activity list does, so that its refresh never signs in. The connection
+// must exist either way: an unknown one is not_found, as with engineCall.
+func (s *Server) readCall(c *call, openOnly bool) (*work.Call, func(), bool) {
+	if !openOnly {
+		return s.engineCall(c)
+	}
+	if _, err := s.auth.Store().Connection(c.r.PathValue("id")); err != nil {
+		fail(c.w, err)
+		return nil, nil, false
+	}
+	return s.openCall(c)
 }
 
 func (s *Server) startCall(c *call, start func(context.Context, string) (*work.Call, error)) (*work.Call, func(), bool) {
@@ -552,10 +578,26 @@ func (s *Server) closeConnection(c *call) {
 // listBody asks for one page of a container: the entries whose names come
 // after After (all of them when it is empty), in the order of their bytes
 // (engine.NameLess).
+//
+// OpenOnly, here and in every reading route's body, asks for an answer only
+// if the connection is open already (readCall).
 type listBody struct {
-	Path  []string `json:"path"`
-	Kinds []string `json:"kinds"`
-	After string   `json:"after"`
+	Path     []string `json:"path"`
+	Kinds    []string `json:"kinds"`
+	After    string   `json:"after"`
+	OpenOnly bool     `json:"open_only"`
+}
+
+// objectBody names one object, for describe, outline and facts.
+type objectBody struct {
+	Path     []string `json:"path"`
+	Kind     string   `json:"kind"`
+	Name     string   `json:"name"`
+	OpenOnly bool     `json:"open_only"`
+}
+
+func (b objectBody) ref() engine.Ref {
+	return refJSON{Path: b.Path, Kind: b.Kind, Name: b.Name}.ref()
 }
 
 // listJSON is one page of a listing, in the order of the entries' bytes. More
@@ -574,7 +616,7 @@ func (s *Server) list(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -604,19 +646,23 @@ func (s *Server) list(c *call) {
 	writeJSON(c.w, http.StatusOK, out)
 }
 
+// describeJSON is a relation's description. Caution is null, or the caution
+// that holds a read or a count of the relation until the person acknowledges
+// it (cautionJSON; engine.Relation.Caution).
 type describeJSON struct {
 	Columns []columnJSON `json:"columns"`
 	Key     []string     `json:"key"`
 	Comment string       `json:"comment"`
+	Caution *cautionJSON `json:"caution"`
 }
 
 func (s *Server) describe(c *call) {
-	var body refJSON
+	var body objectBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -633,20 +679,29 @@ func (s *Server) describe(c *call) {
 	if key == nil {
 		key = []string{}
 	}
+	caution := toCautionJSON(rel.Caution)
 	cost := work.ColumnsCost(rel.Columns) + work.TextCost(rel.Comment)
 	for _, k := range key {
 		cost += work.TextCost(k)
+	}
+	if caution != nil {
+		// At most 32 owners of 1 KiB each and a token: under 70 KiB.
+		cost += work.TextCost(caution.Reason) + work.TextCost(caution.Token)
+		for _, o := range caution.Owners {
+			cost += work.TextCost(o)
+		}
 	}
 	if cost > answerBudget {
 		fail(c.w, &tooLargeError{"the description of this table or view passes 16 MiB, so it is not shown"})
 		return
 	}
-	writeJSON(c.w, http.StatusOK, describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment})
+	writeJSON(c.w, http.StatusOK, describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment, Caution: caution})
 }
 
 // kindsBody asks for the groups of one container.
 type kindsBody struct {
-	Path []string `json:"path"`
+	Path     []string `json:"path"`
+	OpenOnly bool     `json:"open_only"`
 }
 
 // kindsJSON is the groups of a container, in the driver's order: every kind
@@ -665,7 +720,7 @@ func (s *Server) kinds(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -711,12 +766,12 @@ type outlineJSON struct {
 }
 
 func (s *Server) outline(c *call) {
-	var body refJSON
+	var body objectBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -760,12 +815,12 @@ type factsJSON struct {
 }
 
 func (s *Server) facts(c *call) {
-	var body refJSON
+	var body objectBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -800,9 +855,10 @@ func (s *Server) facts(c *call) {
 // sectionBody asks for one page of one section of an object: the rows after
 // the row whose key is After (from the first when it is empty).
 type sectionBody struct {
-	Object  refJSON `json:"object"`
-	Section string  `json:"section"`
-	After   string  `json:"after"`
+	Object   refJSON `json:"object"`
+	Section  string  `json:"section"`
+	After    string  `json:"after"`
+	OpenOnly bool    `json:"open_only"`
 }
 
 // sectionJSON is one page of a section, in the order of the rows' keys. More
@@ -830,7 +886,7 @@ func (s *Server) section(c *call) {
 			` bytes, the longest key of a section's row`, Limit: engine.MaxRowKey})
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
@@ -864,13 +920,29 @@ func (s *Server) section(c *call) {
 	writeJSON(c.w, http.StatusOK, out)
 }
 
+// readRequestBody asks for one page of rows. Acknowledged is the token of the
+// relation's caution the person has accepted (cautionJSON), or "" when they
+// have accepted none: a read the caution holds is refused with caution
+// (status 409) until the request carries its present token. The tool keeps no
+// acknowledgement: every request that needs one carries it.
 type readRequestBody struct {
-	Relation refJSON         `json:"relation"`
-	Columns  []string        `json:"columns"`
-	Filter   []conditionJSON `json:"filter"`
-	Sort     []orderJSON     `json:"sort"`
-	Offset   int64           `json:"offset"`
-	PageSize int             `json:"page_size"`
+	Relation     refJSON         `json:"relation"`
+	Columns      []string        `json:"columns"`
+	Filter       []conditionJSON `json:"filter"`
+	Sort         []orderJSON     `json:"sort"`
+	Offset       int64           `json:"offset"`
+	PageSize     int             `json:"page_size"`
+	Acknowledged string          `json:"acknowledged"`
+	OpenOnly     bool            `json:"open_only"`
+}
+
+// checkAcknowledged refuses an acknowledgement longer than any token.
+func checkAcknowledged(token string) error {
+	if len(token) > engine.MaxCautionToken {
+		return &work.FieldError{Field: "acknowledged", Message: `the field "acknowledged" is longer than ` +
+			strconv.Itoa(engine.MaxCautionToken) + ` bytes, the longest token of a caution`, Limit: engine.MaxCautionToken}
+	}
+	return nil
 }
 
 // readJSON is one page of a read. More says that rows follow the page; the
@@ -908,18 +980,23 @@ func (s *Server) read(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	if err := checkAcknowledged(body.Acknowledged); err != nil {
+		fail(c.w, err)
+		return
+	}
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
 	defer done()
 	rows, err := ec.Session.Read(ec.Ctx, engine.ReadRequest{
-		Relation: body.Relation.ref(),
-		Columns:  body.Columns,
-		Filter:   filter,
-		Sort:     orders(body.Sort),
-		Offset:   body.Offset,
-		Limits:   engine.Limits{Timeout: engineTimeout, MaxRows: size, MaxCellBytes: cellBytes},
+		Relation:     body.Relation.ref(),
+		Columns:      body.Columns,
+		Filter:       filter,
+		Sort:         orders(body.Sort),
+		Offset:       body.Offset,
+		Acknowledged: body.Acknowledged,
+		Limits:       engine.Limits{Timeout: engineTimeout, MaxRows: size, MaxCellBytes: cellBytes},
 	})
 	if err != nil {
 		callFail(c.w, ec, err)
@@ -956,10 +1033,13 @@ func (s *Server) read(c *call) {
 		More: sizeLimited || rows.More(), NextOffset: body.Offset + int64(len(values)), SizeLimited: sizeLimited})
 }
 
+// countBody asks for the number of rows; Acknowledged is as readRequestBody's.
 type countBody struct {
-	Relation refJSON         `json:"relation"`
-	Filter   []conditionJSON `json:"filter"`
-	Estimate bool            `json:"estimate"`
+	Relation     refJSON         `json:"relation"`
+	Filter       []conditionJSON `json:"filter"`
+	Estimate     bool            `json:"estimate"`
+	Acknowledged string          `json:"acknowledged"`
+	OpenOnly     bool            `json:"open_only"`
 }
 
 type countJSON struct {
@@ -978,16 +1058,21 @@ func (s *Server) count(c *call) {
 		fail(c.w, err)
 		return
 	}
-	ec, done, ok := s.engineCall(c)
+	if err := checkAcknowledged(body.Acknowledged); err != nil {
+		fail(c.w, err)
+		return
+	}
+	ec, done, ok := s.readCall(c, body.OpenOnly)
 	if !ok {
 		return
 	}
 	defer done()
 	n, err := ec.Session.Count(ec.Ctx, engine.CountRequest{
-		Relation: body.Relation.ref(),
-		Filter:   filter,
-		Estimate: body.Estimate,
-		Limits:   engine.Limits{Timeout: engineTimeout, MaxRows: 1, MaxCellBytes: cellBytes},
+		Relation:     body.Relation.ref(),
+		Filter:       filter,
+		Estimate:     body.Estimate,
+		Acknowledged: body.Acknowledged,
+		Limits:       engine.Limits{Timeout: engineTimeout, MaxRows: 1, MaxCellBytes: cellBytes},
 	})
 	if err != nil {
 		callFail(c.w, ec, err)

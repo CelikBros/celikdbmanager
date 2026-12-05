@@ -428,6 +428,8 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		o.Comment, o.CommentCut = cutText(comment, engine.ListComment)
 		out.Objects = append(out.Objects, o)
 	}
+	// Each statement runs as a structure read's does (eachRead): within the
+	// lock limit, and refused with engine.CodeLocked past it.
 	err := s.withConn(ctx, func(p *pinned) error {
 		if len(parent) == 0 {
 			if !wants(kinds, engine.KindDatabase) {
@@ -436,7 +438,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 			// SCHEMATA lists the databases the user has some right in, or
 			// all of them with SHOW DATABASES ("Information Schema
 			// SCHEMATA Table").
-			return p.each(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
+			return p.eachRead(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
 				WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?) AND `+nameKey("SCHEMA_NAME")+` > ?
 				ORDER BY `+nameKey("SCHEMA_NAME")+` LIMIT `+pageCut, append(append([]any(nil), systemSchemas...), afterKey(after)),
 				func(rows *sql.Rows) error {
@@ -462,7 +464,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		if routine != "" {
 			// "Information Schema ROUTINES Table": the routines the user
 			// has some right on.
-			return p.each(ctx, `SELECT ROUTINE_NAME, LEFT(ROUTINE_COMMENT, `+listCut+`) FROM information_schema.ROUTINES
+			return p.eachRead(ctx, `SELECT ROUTINE_NAME, LEFT(ROUTINE_COMMENT, `+listCut+`) FROM information_schema.ROUTINES
 				WHERE `+sameName("ROUTINE_SCHEMA")+` AND ROUTINE_TYPE = ? AND `+nameKey("ROUTINE_NAME")+` > ?
 				ORDER BY `+nameKey("ROUTINE_NAME")+` LIMIT `+pageCut, []any{parent[0], parent[0], routine, afterKey(after)},
 				func(rows *sql.Rows) error {
@@ -478,7 +480,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		if !some {
 			return nil
 		}
-		return p.each(ctx, `SELECT TABLE_NAME, TABLE_TYPE, LEFT(TABLE_COMMENT, `+listCut+`) FROM information_schema.TABLES
+		return p.eachRead(ctx, `SELECT TABLE_NAME, TABLE_TYPE, LEFT(TABLE_COMMENT, `+listCut+`) FROM information_schema.TABLES
 			WHERE `+sameName("TABLE_SCHEMA")+types+` AND `+nameKey("TABLE_NAME")+` > ?
 			ORDER BY `+nameKey("TABLE_NAME")+` LIMIT `+pageCut, []any{parent[0], parent[0], afterKey(after)},
 			func(rows *sql.Rows) error {
@@ -693,7 +695,8 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 		rel.Columns[i].Sortable = err == nil
 	}
 	if kind == engine.KindView {
-		return rel, nil
+		rel.Caution, err = s.viewCaution(ctx, p, db, ref.Name)
+		return rel, err
 	}
 
 	// The key: the primary key, or else the unique index with the fewest

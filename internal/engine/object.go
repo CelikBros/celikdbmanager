@@ -68,6 +68,40 @@ type Relation struct {
 	Key []string
 	// Comment is the engine's stored comment on the relation, if any.
 	Comment string
+	// Caution is set when reading the relation's rows would run, with the
+	// reader's rights, what another account wrote; nil otherwise. A Read or
+	// a Count of the relation is then refused with CodeCaution unless it
+	// carries the caution's Token (ReadRequest.Acknowledged).
+	Caution *Caution
+}
+
+// Caution warns that reading a relation's rows may run code another account
+// wrote, with the rights of the reader: a function in a view, a policy, an
+// index expression, a generated column, a child table of theirs. Which
+// readers and which objects it covers is the engine's matter; each driver
+// says what it looks at, and the conformance suite proves it on the real
+// engine. Where the driver could not find out within its own bounds or its
+// time limit, the caution applies all the same, and Reason says so.
+//
+// The caution is for one moment: the driver computes it again, under the
+// read's own lock where the engine has one, for every Read and Count that
+// carries its Token, and refuses unless it is the same. The core keeps no
+// acknowledgement.
+type Caution struct {
+	// Owners are the accounts whose code a read may run, as the engine
+	// names them, at most MaxCautionOwners, each at most CautionOwnerBytes
+	// and never cut, in the order of NameLess; OwnersCut reports that there
+	// are more. Owners may be empty where the driver could not find them out
+	// (Reason says so).
+	Owners    []string
+	OwnersCut bool
+	// Reason is a text the driver ships (Driver.Texts) that says why the
+	// caution applies.
+	Reason Text
+	// Token names this caution: the relation, the reason and the whole set
+	// of owners, as the driver found them. It is at most MaxCautionToken
+	// bytes of the letters a-z and the digits 0-9.
+	Token string
 }
 
 // TypeClass is how the grid shows and edits a column. The engine's own type name

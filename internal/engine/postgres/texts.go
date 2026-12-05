@@ -41,6 +41,10 @@ func (Driver) Texts() engine.Texts {
 			"postgresql.fact.partitioned":        "Partitioned",
 			"postgresql.fact.partition":          "Partition",
 			"postgresql.note.never_analysed":     "The table has not been analysed yet.",
+
+			"postgresql.caution.owners":     "You are signed in as a superuser. Reading these rows uses functions, types or tables that these accounts own and may change at any time: their code can run with your rights and do anything you can.",
+			"postgresql.caution.bound":      "You are signed in as a superuser. This read reaches too many tables and views, or too deep, to check who owns them all; it may run code of another account with your rights.",
+			"postgresql.caution.time_limit": "You are signed in as a superuser. Who owns what this read reaches could not be checked within the time limit; it may run code of another account with your rights.",
 		},
 		"tr": {
 			"postgresql.level.database":       "Veritabanı",
@@ -79,6 +83,10 @@ func (Driver) Texts() engine.Texts {
 			"postgresql.fact.partitioned":        "Bölümlenmiş",
 			"postgresql.fact.partition":          "Bölüm",
 			"postgresql.note.never_analysed":     "Tablo henüz çözümlenmedi.",
+
+			"postgresql.caution.owners":     "Süper kullanıcı olarak oturum açtınız. Bu satırları okumak, bu hesapların sahibi olduğu ve her an değiştirebileceği işlevleri, türleri ya da tabloları kullanır: kodları sizin yetkilerinizle çalışabilir ve sizin yapabildiğiniz her şeyi yapabilir.",
+			"postgresql.caution.bound":      "Süper kullanıcı olarak oturum açtınız. Bu okuma, hepsinin sahibini denetlemek için çok fazla ya da çok derin tabloya ve görünüme ulaşıyor; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
+			"postgresql.caution.time_limit": "Süper kullanıcı olarak oturum açtınız. Bu okumanın ulaştığı nesnelerin sahipleri süre sınırı içinde denetlenemedi; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
 		},
 	}
 }
