@@ -47,6 +47,8 @@ The owner's word always comes first.
   to helpers, checks what comes back and approves or rejects it. Research may be handed
   to a helper as well; the final evaluation is always the main session's own. Which
   helper does which work is written in the workstation's own notes, not here.
+- 2026-12-05: no tool, person or organisation is named anywhere in the repository: not
+  in a file, a file name or a commit message. Commits carry the GitHub account only.
 - When the owner is away, keep working. Wait only for a question that truly needs him.
 - Leave nothing behind: no stray files, branches or test machines.
 - Before building a common system (update, licence, website, operation guidance, skins and
