@@ -225,8 +225,20 @@ type Server struct {
 	log *requestLog
 }
 
-// New returns the server, run the stand-alone way over o.Auth.
+// New returns the server, run the panel's way over o.Panel when it is given,
+// and the stand-alone way over o.Auth otherwise. It panics, at start, when both
+// are given, and when neither is given to a server with drivers: such a server
+// could answer no sign-in. (A server made without drivers, only to look at its
+// hosts or its request log, as some tests make one, is let through as before.)
 func New(o Options) *Server {
+	switch {
+	case o.Panel != nil && o.Auth != nil:
+		panic("httpapi: both the stand-alone sign-in and the panel's registry were given; give one")
+	case o.Panel != nil:
+		return newServer(o, func(s *Server) signins { return &panelMode{s: s, reg: o.Panel} })
+	case o.Auth == nil && o.Registry != nil:
+		panic("httpapi: neither the stand-alone sign-in nor the panel's registry was given; give one")
+	}
 	return newServer(o, func(s *Server) signins { return &standaloneMode{s: s, auth: o.Auth} })
 }
 
@@ -443,6 +455,16 @@ func (s *Server) Close() { s.log.close() }
 func (s *Server) Sweep() {
 	for _, ws := range s.mode.sweep() {
 		ws.Sweep()
+	}
+}
+
+// EndSignins ends every sign-in of the way the program runs, which closes their
+// engine sessions and consoles and cuts their calls under way (see wayEnd). The
+// program calls it when it stops, before the HTTP server shuts down, so that
+// the requests waiting on running statements can finish.
+func (s *Server) EndSignins() {
+	if w, ok := s.mode.(wayEnd); ok {
+		w.endAll()
 	}
 }
 

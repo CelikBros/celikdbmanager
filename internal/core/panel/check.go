@@ -54,6 +54,12 @@ const (
 	MaxSecretBytes = 4096
 	MaxDriverBytes = 64
 
+	// MaxNameChars bounds the connection's name, in characters, without
+	// its surrounding blanks: the bound of a saved connection's name in the
+	// stand-alone way (the HTTP side's nameLength, whose tests hold the two
+	// equal).
+	MaxNameChars = 200
+
 	// MaxDatabases bounds the list of databases (display only), and
 	// MaxDatabaseBytes each name in it.
 	MaxDatabases     = 256
@@ -354,6 +360,30 @@ func checkLimits(idle, life time.Duration) error {
 	}
 	if life < idle {
 		return fieldError("life", `the field "life" is shorter than the field "idle"`)
+	}
+	return nil
+}
+
+// checkName checks the connection's optional name by the rule the stand-alone
+// way checks a saved connection's name by (the HTTP side's checkName): without
+// its surrounding blanks it holds something and at most MaxNameChars
+// characters. Empty, it is no name at all and passes; blanks alone are
+// refused, as there. One check is added: the name must be UTF-8 text, since
+// it does not always arrive as JSON, whose decoding would have made it so.
+func checkName(name string) error {
+	const field = "name"
+	if name == "" {
+		return nil
+	}
+	if !utf8.ValidString(name) {
+		return fieldError(field, `the field "name" is not UTF-8 text`)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fieldError(field, `the field "name" holds only blanks`)
+	}
+	if utf8.RuneCountInString(name) > MaxNameChars {
+		return &work.FieldError{Field: field, Message: fmt.Sprintf(`the field "name" is longer than %d characters`, MaxNameChars), Limit: MaxNameChars}
 	}
 	return nil
 }

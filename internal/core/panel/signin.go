@@ -39,7 +39,10 @@ type Signin struct {
 // secret, only which secrets hold a value.
 type Connection struct {
 	// ID is the connection's identifier, random for each sign-in.
-	ID     string
+	ID string
+	// Name is the name the registration gave, without its surrounding
+	// blanks; "" when it gave none.
+	Name   string
 	Driver string
 	Values map[string]string
 	// SecretsSet lists the keys of the secrets given with a value, sorted.

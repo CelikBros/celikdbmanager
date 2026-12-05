@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/CelikBros/celikdbmanager/internal/core/panel"
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -16,6 +17,9 @@ type Options struct {
 	// Auth is the stand-alone sign-in: the server runs the stand-alone way
 	// (see standaloneMode).
 	Auth *standalone.Auth
+	// Panel is the registry of the panel's sign-ins: the server runs the
+	// panel's way (see panelMode). Exactly one of Auth and Panel is given.
+	Panel *panel.Registry
 	// Port is the port the program listens on. Only requests that name it
 	// in their Host header are answered (see allowedHost).
 	Port string

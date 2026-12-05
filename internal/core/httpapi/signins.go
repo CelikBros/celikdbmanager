@@ -80,3 +80,19 @@ type signin interface {
 	// (work.ErrUnknownConnection, or the stand-alone store's own).
 	connection(id string) (connectionJSON, error)
 }
+
+// What a way of running may add beside signins; the server asks for each by a
+// type assertion, and a way without it does without.
+
+// wayState is a way that adds something of its own to the state answer: what
+// state returns, for the request's sign-in si (nil when it names none alive),
+// is written under the key "panel"; nil leaves the key out.
+type wayState interface {
+	state(si signin) any
+}
+
+// wayEnd is a way that can end every sign-in at once: Server.EndSignins, which
+// the program calls when it stops.
+type wayEnd interface {
+	endAll()
+}

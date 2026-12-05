@@ -108,6 +108,9 @@ type stateJSON struct {
 	// by this request would need the setup code (see setupCodeNeeded); false
 	// once the password is set.
 	SetupCodeRequired bool `json:"setup_code_required"`
+	// Panel is what a way of running adds of its own (see wayState), left
+	// out when it adds nothing, as the stand-alone way does.
+	Panel any `json:"panel,omitempty"`
 }
 
 // state may be polled by the screens to show the remaining time; that never
@@ -122,9 +125,13 @@ func (s *Server) state(c *call) {
 		Languages:     append([]string{}, engine.Languages...),
 	}
 	out.SetupCodeRequired = codeRequired
-	if si := s.mode.find(c.r); si != nil {
+	si := s.mode.find(c.r)
+	if si != nil {
 		out.SignedIn = true
 		out.IdleRemaining = int(si.remaining() / time.Second)
+	}
+	if w, ok := s.mode.(wayState); ok {
+		out.Panel = w.state(si)
 	}
 	writeJSON(c.w, http.StatusOK, out)
 }

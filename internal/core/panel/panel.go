@@ -28,6 +28,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -141,6 +142,11 @@ type Registration struct {
 	// Idle and Life are the sign-in's idle and life limits.
 	Idle time.Duration
 	Life time.Duration
+	// Name is the connection's name as the screens show it, optional: when
+	// it is empty the screens show the driver's display name. It is checked
+	// by the rule a saved connection's name is checked by (see checkName),
+	// and kept with its surrounding blanks taken away.
+	Name string
 	// Driver, Values and Secrets are the one connection, in the driver's
 	// form keys (see engine.Target and engine.Secrets). Register takes the
 	// secrets: it copies them and clears the bytes of the caller's slices.
@@ -174,6 +180,7 @@ func (r *Registry) check(in *Registration) (Hash, error) {
 		func() error { return checkReturnLink(in.ReturnLink) },
 		func() error { return checkLanguage(in.Language) },
 		func() error { return checkLimits(in.Idle, in.Life) },
+		func() error { return checkName(in.Name) },
 		func() error { return checkConnection(r.drivers, in.Driver, in.Values, in.Secrets) },
 		func() error { return checkDatabases(in.Databases) },
 	} {
@@ -222,6 +229,7 @@ func (r *Registry) Register(in Registration) (*Signin, error) {
 		life:         in.Life,
 		conn: Connection{
 			ID:     newConnectionID(),
+			Name:   strings.TrimSpace(in.Name),
 			Driver: in.Driver,
 			Values: maps.Clone(in.Values),
 		},

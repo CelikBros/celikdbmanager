@@ -72,6 +72,9 @@ func (m *standaloneMode) sweep() []*work.Workspace {
 	return nil
 }
 
+// endAll ends the current sign-in, if any (see Server.EndSignins).
+func (m *standaloneMode) endAll() { m.auth.EndAll() }
+
 func (m *standaloneMode) setupState(r *http.Request) (required, codeRequired bool) {
 	required = !m.auth.Store().IsSetUp()
 	return required, required && m.s.setupCodeNeeded(r)
