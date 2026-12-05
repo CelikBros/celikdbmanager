@@ -68,7 +68,7 @@ var (
 // published, so this bound cannot be proved against it; what Safari does when
 // its own bound is reached is to leave cookies out of the header, which may
 // leave out the program's own and so sign the person out, as overwriting the
-// cookie from another port already can (see httpapi's Server.session).
+// cookie from another port already can (see httpapi's standaloneMode.session).
 //
 // What it costs: each of MaxConnections connections may make the server hold
 // a head of this size while it arrives and while its request runs

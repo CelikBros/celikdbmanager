@@ -1,6 +1,7 @@
 // Package httpapi is the program's HTTP side: the JSON API under /api/v1 and
-// the web screens. It joins the stand-alone sign-in (package standalone) to the
-// person's open work (package work).
+// the web screens. It joins the sign-ins of the way the program runs (see
+// signins; today the stand-alone one, package standalone) to each person's open
+// work (package work).
 //
 // The handlers and their tests are the API's specification: the screens are
 // written against them.
@@ -10,7 +11,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -191,49 +190,9 @@ const bodyTimeout = 10 * time.Second
 const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
 	"connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
-// Options configure the server.
-type Options struct {
-	Registry *engine.Registry
-	Auth     *standalone.Auth
-	// Port is the port the program listens on. Only requests that name it
-	// in their Host header are answered (see allowedHost).
-	Port string
-	// Hosts are the host names the Host header may name (see allowedHost):
-	// the loopback addresses the program holds, written without brackets
-	// ("127.0.0.1", "::1"), and "localhost" only when it holds both. The
-	// first is the address a refusal tells the person to open. When empty,
-	// the program is taken to hold both: 127.0.0.1, ::1 and localhost.
-	Hosts []string
-	// RequestLog receives the request log: one line per request, with its
-	// method, path, status and duration only, bounded in length and in
-	// number (see requestLog). Nil turns the request log off, which is how
-	// the program runs unless it is started to find a problem.
-	RequestLog io.Writer
-	// Now is the clock for idle limits; time.Now when nil.
-	Now func() time.Time
-	// Web holds the built screens; nil or without index.html, a plain page
-	// says they are not part of this build.
-	Web fs.FS
-	// ConsoleIdle overrides work.ConsoleIdle (tests).
-	ConsoleIdle time.Duration
-	// BodyTimeout overrides bodyTimeout (tests).
-	BodyTimeout time.Duration
-	// WriteWait overrides writeWait (tests).
-	WriteWait time.Duration
-	// WriteTotal overrides writeTotal (tests).
-	WriteTotal time.Duration
-	// SameAccount, when set, says whether the connection from peer to local
-	// was made by the program's own account on this computer. It is set only
-	// when the program listens on loopback addresses only and the system can
-	// tell; then a plainly local request may set up without the setup code
-	// (see setupCodeNeeded). Nil, setup always needs the code.
-	SameAccount func(peer, local netip.AddrPort) bool
-}
-
 // Server answers the API and serves the screens.
 type Server struct {
 	reg         *engine.Registry
-	auth        *standalone.Auth
 	port        string
 	hosts       []string
 	now         func() time.Time
@@ -241,6 +200,9 @@ type Server struct {
 	bodyTimeout time.Duration
 	writeWait   time.Duration
 	writeTotal  time.Duration
+	// mode is the way the program runs: who is signed in and what they may
+	// do (see signins).
+	mode signins
 	// sameAccount is Options.SameAccount.
 	sameAccount func(peer, local netip.AddrPort) bool
 	// tokenKey signs confirmation tokens. It is made at start and lives
@@ -263,11 +225,17 @@ type Server struct {
 	log *requestLog
 }
 
-// New returns the server.
+// New returns the server, run the stand-alone way over o.Auth.
 func New(o Options) *Server {
+	return newServer(o, func(s *Server) signins { return &standaloneMode{s: s, auth: o.Auth} })
+}
+
+// newServer returns the server, run the way mode returns: mode is called once,
+// with the server made but before its routes are registered, so that the way
+// can hold the server and register its own routes on it (signins.routes).
+func newServer(o Options, mode func(*Server) signins) *Server {
 	s := &Server{
 		reg:         o.Registry,
-		auth:        o.Auth,
 		port:        o.Port,
 		hosts:       append([]string(nil), o.Hosts...),
 		now:         o.Now,
@@ -300,15 +268,10 @@ func New(o Options) *Server {
 		s.writeTotal = writeTotal
 	}
 	s.web = webHandler(o.Web)
+	s.mode = mode(s)
 	s.routes()
 	return s
 }
-
-// PageKeyHeader is the request header that carries the second value of a
-// sign-in (see standalone.Credentials). The answers to setup and sign-in carry
-// it under the same name; the page keeps it in its own storage and sends it
-// with every request.
-const PageKeyHeader = "X-CDM-Key"
 
 // access says who may call a route and whether the call keeps the sign-in
 // alive.
@@ -347,7 +310,7 @@ type route struct {
 type call struct {
 	w    http.ResponseWriter
 	r    *http.Request
-	sess *standalone.Session
+	sess signin
 	ws   *work.Workspace
 }
 
@@ -367,7 +330,7 @@ func (s *Server) handle(pattern string, a access, h func(*call)) {
 				return
 			}
 			if a == presence {
-				s.auth.Touch(c.sess)
+				c.sess.touch()
 			}
 		}
 		h(c)
@@ -454,71 +417,19 @@ func (s *Server) connectionPlace(w http.ResponseWriter, c *connectionJSON) (func
 
 // signedInCall returns the sign-in a request is made under and its workspace,
 // or why it has none.
-func (s *Server) signedInCall(r *http.Request) (*standalone.Session, *work.Workspace, error) {
-	if !s.auth.Store().IsSetUp() {
-		return nil, nil, standalone.ErrNotSetUp
+func (s *Server) signedInCall(r *http.Request) (signin, *work.Workspace, error) {
+	if err := s.mode.ready(); err != nil {
+		return nil, nil, err
 	}
-	sess := s.session(r)
-	if sess == nil {
+	si := s.mode.find(r)
+	if si == nil {
 		return nil, nil, work.ErrEnded
 	}
-	ws, _ := sess.Attached().(*work.Workspace)
+	ws := si.workspace()
 	if ws == nil {
 		return nil, nil, work.ErrEnded
 	}
-	return sess, ws, nil
-}
-
-// session returns the signed-in session the request's cookie and page key
-// belong to, or nil. It does not count as activity.
-//
-// A browser sends every cookie of the name that applies to the request: the
-// program's own, and any that a page on another port of the same host name set
-// (cookies do not keep ports apart, RFC 6265bis, section 8.5), with another
-// path or before the program's own was set. Every one of them is looked at,
-// never one chosen by its position, and the program sets no cap of its own on
-// how many: a cap would let another port keep the person out by setting that
-// many. The request is signed in when one of them names the live sign-in and
-// the page key header names the same sign-in (both compared in constant time,
-// see standalone.Auth.LookupAny). A cookie that names no sign-in is passed
-// over, not refused.
-//
-// The bounds are the program's head limit (1 MiB, app's maxHeaderBytes, set
-// above the most cookie bytes a browser sends to one host, so that foreign
-// cookies cannot get every request refused with 431) and Go's own: Go's server
-// parses at most 3,000 cookies of a request and gives none at all for a request
-// with more (net/http, cookie.go, defaultCookieMaxNum, as of Go 1.27.1). A
-// browser keeps at most 180 cookies for a host (180 more partitioned in
-// Chromium), so no browser meets Go's bound. Each cookie looked at costs one
-// base64 decoding and one SHA-256 of 32 bytes, with no key derivation and
-// nothing allocated beyond Go's own cookie parsing, so 3,000 of them are cheap
-// (TestAHeadFullOfForeignCookiesIsCheap measures it, well under a millisecond).
-//
-// What remains: a page on another port of the same host name, while it is
-// open in the person's browser, can overwrite or delete the program's cookie
-// (same name, path and host), or crowd it out of the browser's store (a
-// browser that holds its most for the host drops cookies to make room, and
-// Safari leaves cookies out of a Cookie header past a size of its own), and do
-// it again each time the person signs in. That signs the person out, as often
-// as the page likes, and lets nobody in. The page also receives the cookie's
-// value, which is of no use without the page key, kept by the browser for this
-// program's own origin only.
-func (s *Server) session(r *http.Request) *standalone.Session {
-	cookies := r.CookiesNamed(standalone.SessionCookie)
-	if len(cookies) == 0 {
-		return nil
-	}
-	keys := r.Header.Values(PageKeyHeader)
-	if len(keys) != 1 {
-		return nil
-	}
-	return s.auth.LookupAny(func(yield func(string) bool) {
-		for _, c := range cookies {
-			if !yield(c.Value) {
-				return
-			}
-		}
-	}, keys[0])
+	return si, ws, nil
 }
 
 // Close stops what the server runs beside its requests: the request log's
@@ -530,11 +441,8 @@ func (s *Server) Close() { s.log.close() }
 // Sweep ends a sign-in that has been idle past its limit and closes consoles
 // idle past theirs. The program calls it now and then.
 func (s *Server) Sweep() {
-	s.auth.Sweep()
-	if cur := s.auth.Current(); cur != nil {
-		if ws, ok := cur.Attached().(*work.Workspace); ok {
-			ws.Sweep()
-		}
+	for _, ws := range s.mode.sweep() {
+		ws.Sweep()
 	}
 }
 
@@ -744,8 +652,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(rec, err)
 	}
 
-	if !s.allowedHost(r) {
-		refuse(s.wrongHost())
+	if err := s.mode.checkHost(r); err != nil {
+		refuse(err)
 		return
 	}
 	if changes(r.Method) {
@@ -820,7 +728,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case rt.access == public && hasBody:
-		if sess := s.session(r); sess == nil {
+		if s.mode.find(r) == nil {
 			select {
 			case s.anonymous <- struct{}{}:
 				defer func() { <-s.anonymous }()
@@ -908,7 +816,8 @@ func (s *Server) wrongHost() error {
 //     Referrer-Policy does not change that. Chromium 151 was seen to send it
 //     with POST, PUT, PATCH and DELETE from the program's own page, with
 //     keepalive and with sendBeacon. A request without one did not come
-//     from the screens and is refused.
+//     from the screens and is refused. Which origin is the program's own,
+//     the way the program runs says (signins.origin).
 //   - A Sec-Fetch-Site header, where the browser sends one, says
 //     same-origin.
 func (s *Server) checkChange(r *http.Request) string {
@@ -923,11 +832,7 @@ func (s *Server) checkChange(r *http.Request) string {
 	if !ok {
 		return "a request that changes something must carry the Origin header of this program's own page"
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if len(origins) != 1 || !strings.EqualFold(origins[0], scheme+"://"+r.Host) {
+	if len(origins) != 1 || !strings.EqualFold(origins[0], s.mode.origin(r)) {
 		return "the request comes from another site"
 	}
 	if site := r.Header.Values("Sec-Fetch-Site"); len(site) > 0 && (len(site) != 1 || site[0] != "same-origin") {
@@ -936,64 +841,14 @@ func (s *Server) checkChange(r *http.Request) string {
 	return ""
 }
 
-// signedIn hands a new sign-in's two values to the browser.
-func (s *Server) signedIn(c *call, creds standalone.Credentials) {
-	c.w.Header().Set(PageKeyHeader, creds.PageKey)
-	s.setCookie(c, creds.Cookie)
-}
-
-func (s *Server) setCookie(c *call, token string) {
-	// RFC 6265bis: HttpOnly keeps the token from scripts, SameSite=Strict
-	// keeps the browser from sending it with a request another site starts.
-	// Secure is set when the request came over TLS; on a plain loopback
-	// connection a Secure cookie would not be sent back at all.
-	http.SetCookie(c.w, &http.Cookie{
-		Name:     standalone.SessionCookie,
-		Value:    token,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   c.r.TLS != nil,
-	})
-}
-
-func (s *Server) clearCookie(c *call) {
-	http.SetCookie(c.w, &http.Cookie{
-		Name:     standalone.SessionCookie,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   c.r.TLS != nil,
-	})
-}
-
-// newWorkspace gives a new sign-in its own workspace, which ends with it.
-//
-// What the workspace keeps with each open work, beside its session, is the
-// saved connection as it was read for the sign-in (a connectionJSON: no
-// secret, only which secrets are set), from the same reading of the store as
-// the target. The open answer and every confirmation answer show that, not a
-// new reading of the store: what they show is what the work was opened with.
-// What binds a console to it: an edit of the connection closes the
-// connection's open work and its consoles (see updateConnection), a console
-// is reached only through its random identifier, never made again, and a
-// confirmation token is signed for that console alone (see work.Console). So
-// a console made before an edit can run nothing after it, and a confirmation
-// given for it is worth nothing on a console made after.
-func (s *Server) newWorkspace(sess *standalone.Session) {
-	source := func(id string) (engine.Target, engine.Secrets, any, error) {
-		conn, target, secrets, err := sess.ResolveConnection(id)
-		if errors.Is(err, standalone.ErrUnknown) {
-			err = work.ErrUnknownConnection
-		}
-		if err != nil {
-			return engine.Target{}, nil, nil, err
-		}
-		return target, secrets, toConnectionJSON(conn), nil
-	}
-	ws := work.New(work.Options{
+// newWork makes a sign-in's own workspace over source, with the server's
+// registry, clock, console idle limit and confirmation key. The way of running
+// makes one for each sign-in and closes it when the sign-in ends (see
+// standaloneMode.newWorkspace). What source gives as about must be the
+// connection as the API writes it (a connectionJSON), so that the open answer
+// and the confirmation answers can show it (see connectionOf).
+func (s *Server) newWork(source work.Source) *work.Workspace {
+	return work.New(work.Options{
 		Registry:    s.reg,
 		Source:      source,
 		Now:         s.now,
@@ -1001,5 +856,4 @@ func (s *Server) newWorkspace(sess *standalone.Session) {
 		TokenKey:    s.tokenKey,
 		AboutCost:   aboutCost,
 	})
-	sess.Attach(ws)
 }

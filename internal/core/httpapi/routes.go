@@ -6,9 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 	"github.com/CelikBros/celikdbmanager/internal/product"
@@ -40,11 +38,13 @@ var consoleLimits = engine.Limits{Timeout: 60 * time.Second, MaxRows: 1000, MaxC
 func (s *Server) routes() {
 	const v1 = "/api/v1"
 
-	// Signing in. These answer before setup and without a sign-in.
+	// The routes only the way the program runs has: in the stand-alone way,
+	// setup, sign-in, sign-out, and saving, editing, removing and testing
+	// connections (see signins.routes).
+	s.mode.routes(v1)
+
+	// Signing in. This answers before setup and without a sign-in.
 	s.handle("GET "+v1+"/state", public, s.state)
-	s.handleAttempt("POST "+v1+"/setup", s.setUp)
-	s.handleAttempt("POST "+v1+"/sign-in", s.signIn)
-	s.handle("POST "+v1+"/sign-out", public, s.signOut)
 	// The person is at the screen: the only request that extends the
 	// sign-in (see access).
 	s.handle("POST "+v1+"/presence", presence, s.presence)
@@ -59,11 +59,7 @@ func (s *Server) routes() {
 
 	// Saved connections.
 	s.handleLarge("GET "+v1+"/connections", s.listConnections)
-	s.handle("POST "+v1+"/connections", signedIn, s.createConnection)
-	s.handle("POST "+v1+"/connections/test", signedIn, s.testConnection)
 	s.handle("GET "+v1+"/connections/{id}", signedIn, s.getConnection)
-	s.handle("PUT "+v1+"/connections/{id}", signedIn, s.updateConnection)
-	s.handle("DELETE "+v1+"/connections/{id}", signedIn, s.deleteConnection)
 
 	// Work on a saved connection. Listing routes are POST so that paths and
 	// names travel in the body, never in a URL or a log line.
@@ -118,89 +114,19 @@ type stateJSON struct {
 // keeps the sign-in alive. It counts as signed in only with both the cookie
 // and the page key.
 func (s *Server) state(c *call) {
+	required, codeRequired := s.mode.setupState(c.r)
 	out := stateJSON{
 		Product:       product.Name,
 		Version:       product.Version,
-		SetupRequired: !s.auth.Store().IsSetUp(),
+		SetupRequired: required,
 		Languages:     append([]string{}, engine.Languages...),
 	}
-	out.SetupCodeRequired = out.SetupRequired && s.setupCodeNeeded(c.r)
-	if sess := s.session(c.r); sess != nil {
+	out.SetupCodeRequired = codeRequired
+	if si := s.mode.find(c.r); si != nil {
 		out.SignedIn = true
-		out.IdleRemaining = int(s.auth.Remaining(sess) / time.Second)
+		out.IdleRemaining = int(si.remaining() / time.Second)
 	}
 	writeJSON(c.w, http.StatusOK, out)
-}
-
-type passwordBody struct {
-	Password string `json:"password"`
-}
-
-// setupBody is what setup takes: the one-time setup code the program made
-// at start, and the administrator password. A plainly local request may leave
-// the code out or empty (see setupCodeNeeded).
-type setupBody struct {
-	SetupCode string `json:"setup_code"`
-	Password  string `json:"password"`
-}
-
-// setUp sets the administrator password. A code that is sent is always
-// checked, on a plainly local request too: a wrong one is refused, never
-// passed over, so that what a request says is never taken for something else.
-func (s *Server) setUp(c *call) {
-	var body setupBody
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	var (
-		creds standalone.Credentials
-		sess  *standalone.Session
-		err   error
-	)
-	if body.SetupCode == "" && !s.setupCodeNeeded(c.r) {
-		creds, sess, err = s.auth.SetUpWithoutCode(body.Password)
-	} else {
-		creds, sess, err = s.auth.SetUp(body.SetupCode, body.Password)
-	}
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	s.newWorkspace(sess)
-	s.signedIn(c, creds)
-	noContent(c.w)
-}
-
-func (s *Server) signIn(c *call) {
-	var body passwordBody
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	creds, sess, err := s.auth.SignIn(body.Password)
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	s.newWorkspace(sess)
-	s.signedIn(c, creds)
-	noContent(c.w)
-}
-
-// signOut ends the sign-in: its engine sessions and consoles are closed and its
-// data key dropped. Without a sign-in it does nothing and still succeeds.
-func (s *Server) signOut(c *call) {
-	var body struct{}
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	if sess := s.session(c.r); sess != nil {
-		s.auth.SignOut(sess)
-	}
-	s.clearCookie(c)
-	noContent(c.w)
 }
 
 // presence restarts the idle limit. The page sends it when the person moves
@@ -247,11 +173,7 @@ func (s *Server) texts(c *call) {
 // --- saved connections ----------------------------------------------------
 
 func (s *Server) listConnections(c *call) {
-	out := []connectionJSON{}
-	for _, conn := range s.auth.Store().Connections() {
-		out = append(out, toConnectionJSON(conn))
-	}
-	writeJSON(c.w, http.StatusOK, out)
+	writeJSON(c.w, http.StatusOK, c.sess.connections())
 }
 
 // getConnection answers one saved connection as the list gives it (an entry of
@@ -261,197 +183,17 @@ func (s *Server) listConnections(c *call) {
 // a connection an older version stored past the bounds takes a place as a
 // list does (see connectionPlace).
 func (s *Server) getConnection(c *call) {
-	conn, err := s.auth.Store().Connection(c.r.PathValue("id"))
+	out, err := c.sess.connection(c.r.PathValue("id"))
 	if err != nil {
 		fail(c.w, err)
 		return
 	}
-	out := toConnectionJSON(conn)
 	release, ok := s.connectionPlace(c.w, &out)
 	if !ok {
 		return
 	}
 	defer release()
 	writeJSON(c.w, http.StatusOK, out)
-}
-
-func checkName(name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return &work.FieldError{Field: "name", Message: `the field "name" is required`}
-	}
-	if utf8.RuneCountInString(name) > nameLength {
-		return &work.FieldError{Field: "name", Message: `the field "name" is longer than 200 characters`, Limit: nameLength}
-	}
-	return nil
-}
-
-// secretsSent says, for the form check, which secrets a request carries and
-// whether each holds a value ("" holds none); the values stay here.
-func secretsSent(secrets map[string]string) map[string]bool {
-	sent := make(map[string]bool, len(secrets))
-	for k, v := range secrets {
-		sent[k] = v != ""
-	}
-	return sent
-}
-
-func (s *Server) createConnection(c *call) {
-	var body connectionBody
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	if err := checkName(body.Name); err != nil {
-		fail(c.w, err)
-		return
-	}
-	if _, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), nil); err != nil {
-		fail(c.w, err)
-		return
-	}
-	conn, err := c.sess.Create(standalone.Draft{
-		Name: strings.TrimSpace(body.Name), Driver: body.Driver, Values: body.Values, Secrets: wrapSecrets(body.Secrets),
-	})
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	writeJSON(c.w, http.StatusCreated, toConnectionJSON(conn))
-}
-
-// secretRequired refuses an edit that changes a connection's driver or values
-// without carrying again a secret stored for it: the stored secret is not
-// kept for other settings, so that it can never be sent to another host.
-// required says that the form marks the field required, so that "" would not
-// clear it but be refused (work.CheckConnection).
-type secretRequired struct {
-	field    string
-	required bool
-}
-
-func (e *secretRequired) Error() string { return "a stored secret must be sent again" }
-
-// updateConnection replaces a connection. While the driver and the values stay
-// as stored (a new name alone), a secret key that is absent keeps the stored
-// secret. When the driver or any value changes, no stored secret is kept: the
-// request must carry each one again, or "" to clear it, and is otherwise
-// refused with secret_required, changing nothing. Present with "" a secret is
-// cleared, unless the form requires it: a required secret that the form shows
-// may be neither cleared nor missing (invalid_request, `the field "password"
-// is required`), so a connection stored without one (by an older version)
-// cannot be edited, not even renamed, until it is typed. The connection's open
-// engine session, if any, is closed: it was opened with the old settings.
-//
-// The request names the version of the connection the edit was made from; when
-// the stored connection has another version, it was changed since (in another
-// window), and the edit is refused with edited_elsewhere, changing nothing.
-func (s *Server) updateConnection(c *call) {
-	id := c.r.PathValue("id")
-	var body updateBody
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	if body.Version == nil {
-		fail(c.w, invalid(`the field "version" is required: the version of the connection the edit was made from`))
-		return
-	}
-	old, err := s.auth.Store().Connection(id)
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	// Store.Update checks the version again under the store's lock, which is
-	// what keeps two edits apart; this check only tells the person before the
-	// form's own errors that the edit is stale.
-	if old.Version != *body.Version {
-		fail(c.w, standalone.ErrEditedElsewhere)
-		return
-	}
-	if err := checkName(body.Name); err != nil {
-		fail(c.w, err)
-		return
-	}
-	stored := make(map[string]bool)
-	for _, k := range old.SecretsSet {
-		stored[k] = true
-	}
-	keep := func(key string) bool {
-		_, given := body.Secrets[key]
-		return stored[key] && !given
-	}
-	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), keep)
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	if !old.SameSettings(body.Driver, body.Values) {
-		secretKeys := work.SecretKeys(d)
-		required := make(map[string]bool)
-		for _, f := range d.ConnectionForm() {
-			required[f.Key] = f.Required
-		}
-		for _, k := range old.SecretsSet {
-			if _, given := body.Secrets[k]; !given && secretKeys[k] {
-				fail(c.w, &secretRequired{field: k, required: required[k]})
-				return
-			}
-		}
-	}
-	conn, err := c.sess.Update(id, *body.Version, standalone.Draft{
-		Name: strings.TrimSpace(body.Name), Driver: body.Driver, Values: body.Values, Secrets: wrapSecrets(body.Secrets),
-	}, work.SecretKeys(d))
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	c.ws.CloseConnection(id)
-	writeJSON(c.w, http.StatusOK, toConnectionJSON(conn))
-}
-
-func (s *Server) deleteConnection(c *call) {
-	id := c.r.PathValue("id")
-	var body struct{}
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	if err := s.auth.Store().Delete(id); err != nil {
-		fail(c.w, err)
-		return
-	}
-	c.ws.CloseConnection(id)
-	noContent(c.w)
-}
-
-type testJSON struct {
-	Server serverJSON `json:"server"`
-}
-
-// testConnection signs in to the database with what the form holds, says what
-// answered, and signs out. Nothing is saved. At most work.MaxTests tests are
-// under way at once in a sign-in; one more is refused at once with
-// too_many_tests.
-func (s *Server) testConnection(c *call) {
-	var body testBody
-	if err := decode(c.r, &body); err != nil {
-		fail(c.w, err)
-		return
-	}
-	d, err := work.CheckConnection(s.reg, body.Driver, body.Values, secretsSent(body.Secrets), nil)
-	if err != nil {
-		fail(c.w, err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(c.r.Context(), engineTimeout)
-	defer cancel()
-	server, err := c.ws.Test(ctx, d, engine.Target{Driver: body.Driver, Values: body.Values}, wrapSecrets(body.Secrets))
-	if err != nil {
-		engineFail(c.w, err)
-		return
-	}
-	writeJSON(c.w, http.StatusOK, testJSON{Server: toServerJSON(server)})
 }
 
 // --- work on a saved connection -------------------------------------------
@@ -482,7 +224,7 @@ func (s *Server) readCall(c *call, openOnly bool) (*work.Call, func(), bool) {
 	if !openOnly {
 		return s.engineCall(c)
 	}
-	if _, err := s.auth.Store().Connection(c.r.PathValue("id")); err != nil {
+	if _, err := c.sess.connection(c.r.PathValue("id")); err != nil {
 		fail(c.w, err)
 		return nil, nil, false
 	}
@@ -567,7 +309,7 @@ func (s *Server) closeConnection(c *call) {
 		return
 	}
 	id := c.r.PathValue("id")
-	if _, err := s.auth.Store().Connection(id); err != nil {
+	if _, err := c.sess.connection(id); err != nil {
 		fail(c.w, err)
 		return
 	}
@@ -1099,7 +841,7 @@ type activityListJSON struct {
 // connection with the route made for that.
 func (s *Server) activity(c *call) {
 	id := c.r.PathValue("id")
-	if _, err := s.auth.Store().Connection(id); err != nil {
+	if _, err := c.sess.connection(id); err != nil {
 		fail(c.w, err)
 		return
 	}

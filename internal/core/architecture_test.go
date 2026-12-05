@@ -201,6 +201,27 @@ func TestEveryCoreFileImportsOnlyWhatIsAllowed(t *testing.T) {
 	}
 }
 
+// The HTTP side reaches a sign-in only through the way the program runs
+// (httpapi's signins): the server, its shared routes and the seam itself never
+// import the stand-alone sign-in, so that another way of running can take its
+// place without a change to them. The stand-alone way's own files (its routes,
+// its options, the wire format of its store's errors and connections) may.
+func TestTheHTTPSidesSharedFilesNameNoWayOfRunning(t *testing.T) {
+	fset := token.NewFileSet()
+	for _, name := range []string{"server.go", "routes.go", "signins.go"} {
+		file, err := parser.ParseFile(fset, filepath.Join("httpapi", name), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			if path, _ := strconv.Unquote(imp.Path.Value); path == module+"/internal/core/standalone" {
+				t.Errorf("httpapi/%s imports %q: the shared part of the HTTP side reaches a sign-in only through signins",
+					name, path)
+			}
+		}
+	}
+}
+
 // The scan below guards against an engine's name written by accident. It is no
 // guard against an author who hides the name (writes it in parts joined
 // together, or with an escape); review is.

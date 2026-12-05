@@ -189,16 +189,16 @@ func TestAHeadFullOfForeignCookiesIsCheap(t *testing.T) {
 		if len(req.Header.Get("Cookie")) > headLimit {
 			t.Fatalf("%s: a head of %d bytes", name, len(req.Header.Get("Cookie")))
 		}
-		if e.srv.session(req) == nil {
+		if e.srv.mode.(*standaloneMode).session(req) == nil {
 			t.Fatalf("%s: the valid cookie, last, was not found", name)
 		}
 		// What Go's own parsing costs, to tell it apart from the program's.
 		parseAllocs := testing.AllocsPerRun(10, func() { _ = req.CookiesNamed(standalone.SessionCookie) })
-		allocs := testing.AllocsPerRun(10, func() { _ = e.srv.session(req) })
+		allocs := testing.AllocsPerRun(10, func() { _ = e.srv.mode.(*standaloneMode).session(req) })
 		const runs = 20
 		start := time.Now()
 		for range runs {
-			_ = e.srv.session(req)
+			_ = e.srv.mode.(*standaloneMode).session(req)
 		}
 		each := time.Since(start) / runs
 		t.Logf("%s: %d sign-in cookies (%d bytes): %v and %.0f allocations a request, of which %.0f are Go's cookie parsing",
