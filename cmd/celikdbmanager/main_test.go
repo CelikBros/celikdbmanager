@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,6 +181,72 @@ func TestTheRequestLogIsOffUnlessAskedForAndBoundedWhenOn(t *testing.T) {
 	}
 }
 
+// The real program, in a process of its own under this account, takes a setup
+// without the code from this test, another process of the same account, over
+// loopback; with a header a proxy adds it asks for the code. On the systems
+// where the program cannot tell who made a connection, and under an
+// administrator's account, it always asks, and its start-up lines say which.
+func TestTheCommandTakesASetupFromItsOwnAccountWithoutTheCode(t *testing.T) {
+	c := startCommand(t, "-listen 127.0.0.1:0 -data "+filepath.Join(t.TempDir(), "data"))
+	base := "http://" + c.addr(t)
+	local := strings.HasPrefix(c.out[1], "Open that address in a browser on this computer")
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 && !local {
+		t.Fatalf("on Linux as an ordinary user, the program says the code is needed: %q", c.out[1])
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && local {
+		t.Fatalf("a system that cannot tell the account says no code is needed: %q", c.out[1])
+	}
+	state := func(proxied bool) map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest("GET", base+"/api/v1/state", nil)
+		if proxied {
+			req.Header.Set("Forwarded", "for=192.0.2.7")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var st map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	setUp := func(proxied bool) int {
+		t.Helper()
+		req, _ := http.NewRequest("POST", base+"/api/v1/setup", strings.NewReader(`{"password":"a long enough password"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CDM-Request", "1")
+		req.Header.Set("Origin", base)
+		if proxied {
+			req.Header.Set("Forwarded", "for=192.0.2.7")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if st := state(true); st["setup_code_required"] != true {
+		t.Fatalf("through a proxy: %v", st)
+	}
+	if status := setUp(true); status != http.StatusForbidden {
+		t.Fatalf("setup through a proxy without the code: %d", status)
+	}
+	if st := state(false); st["setup_code_required"] != !local {
+		t.Fatalf("from this account: %v", st)
+	}
+	want := http.StatusNoContent
+	if !local {
+		want = http.StatusForbidden
+	}
+	if status := setUp(false); status != want {
+		t.Fatalf("setup from this account without the code: %d", status)
+	}
+}
+
 // The program started with its output collected (pipes, as a service manager
 // or a redirect collects it): where it runs is on standard output, and the
 // setup code in neither standard output nor standard error, only in its file.
@@ -193,8 +262,19 @@ func TestTheCommandKeepsTheSetupCodeOutOfCollectedOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(resolved, "setup-code.txt")
-	if !strings.HasSuffix(out[1], file) {
-		t.Fatalf("second line: %q, want the file %s", out[1], file)
+	// Where a setup from this computer's own account needs no code (on
+	// Windows and Linux), the second line says to open the address and the
+	// third names the file; elsewhere the second names it.
+	if strings.HasPrefix(out[1], "Open that address in a browser on this computer and choose the administrator password.") {
+		select {
+		case l := <-lines:
+			out = append(out, l)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the program said %q", out)
+		}
+	}
+	if last := out[len(out)-1]; !strings.HasSuffix(last, file) {
+		t.Fatalf("line %q, want the file %s", last, file)
 	}
 	raw, err := os.ReadFile(file)
 	if err != nil {

@@ -60,7 +60,9 @@ var (
 // directory (see the app package: a file there, and the terminal), and setup
 // needs it. The code is 4 groups of 5 characters from an alphabet of 32 that
 // leaves out the look-alikes 0, 1, I and O: 100 random bits. Auth keeps it in
-// the process's memory, and drops it once setup has succeeded.
+// the process's memory, and drops it once setup has succeeded. A request that
+// comes from the program's own account on this computer may set up without it
+// (see SetUpWithoutCode); the code is made all the same.
 const (
 	setupAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 	setupGroups   = 4
@@ -240,6 +242,19 @@ func (a *Auth) setupCodeMatches(typed string) bool {
 // ErrWrongSetupCode and does not look at the password. A password longer than
 // MaxPasswordBytes is refused first, with ErrPasswordTooLong.
 func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
+	return a.setUp(true, code, password)
+}
+
+// SetUpWithoutCode is SetUp without the setup code, for a request the caller
+// has found to come from this computer's own account and from nowhere else
+// (see httpapi's setup rule): whoever that is can read the code's file
+// anyway. Everything else is as in SetUp: the password's bounds, the refusal
+// once the password is set, the code dropped and WhenSetUp's function called.
+func (a *Auth) SetUpWithoutCode(password string) (Credentials, *Session, error) {
+	return a.setUp(false, "", password)
+}
+
+func (a *Auth) setUp(withCode bool, code, password string) (Credentials, *Session, error) {
 	if len(password) > MaxPasswordBytes {
 		return Credentials{}, nil, ErrPasswordTooLong
 	}
@@ -248,7 +263,7 @@ func (a *Auth) SetUp(code, password string) (Credentials, *Session, error) {
 	if a.store.IsSetUp() {
 		return Credentials{}, nil, ErrAlreadySetUp
 	}
-	if !a.setupCodeMatches(code) {
+	if withCode && !a.setupCodeMatches(code) {
 		return Credentials{}, nil, ErrWrongSetupCode
 	}
 	if utf8.RuneCountInString(password) < MinPasswordLength {

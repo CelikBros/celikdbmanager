@@ -108,6 +108,10 @@ type stateJSON struct {
 	// IdleRemaining is how many seconds the sign-in lasts without a
 	// request the person causes; 0 when not signed in.
 	IdleRemaining int `json:"idle_remaining_seconds"`
+	// SetupCodeRequired says, while setup is required, whether a setup made
+	// by this request would need the setup code (see setupCodeNeeded); false
+	// once the password is set.
+	SetupCodeRequired bool `json:"setup_code_required"`
 }
 
 // state may be polled by the screens to show the remaining time; that never
@@ -120,6 +124,7 @@ func (s *Server) state(c *call) {
 		SetupRequired: !s.auth.Store().IsSetUp(),
 		Languages:     append([]string{}, engine.Languages...),
 	}
+	out.SetupCodeRequired = out.SetupRequired && s.setupCodeNeeded(c.r)
 	if sess := s.session(c.r); sess != nil {
 		out.SignedIn = true
 		out.IdleRemaining = int(s.auth.Remaining(sess) / time.Second)
@@ -132,19 +137,32 @@ type passwordBody struct {
 }
 
 // setupBody is what setup takes: the one-time setup code the program made
-// at start, and the administrator password.
+// at start, and the administrator password. A plainly local request may leave
+// the code out or empty (see setupCodeNeeded).
 type setupBody struct {
 	SetupCode string `json:"setup_code"`
 	Password  string `json:"password"`
 }
 
+// setUp sets the administrator password. A code that is sent is always
+// checked, on a plainly local request too: a wrong one is refused, never
+// passed over, so that what a request says is never taken for something else.
 func (s *Server) setUp(c *call) {
 	var body setupBody
 	if err := decode(c.r, &body); err != nil {
 		fail(c.w, err)
 		return
 	}
-	creds, sess, err := s.auth.SetUp(body.SetupCode, body.Password)
+	var (
+		creds standalone.Credentials
+		sess  *standalone.Session
+		err   error
+	)
+	if body.SetupCode == "" && !s.setupCodeNeeded(c.r) {
+		creds, sess, err = s.auth.SetUpWithoutCode(body.Password)
+	} else {
+		creds, sess, err = s.auth.SetUp(body.SetupCode, body.Password)
+	}
 	if err != nil {
 		fail(c.w, err)
 		return

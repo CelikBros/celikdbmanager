@@ -22,6 +22,10 @@
 // anything a request or a database sent. Before the administrator password is
 // set, the one-time setup code is kept in the file setup-code.txt in the data
 // directory, and is written to standard output only when that is a terminal.
+// On Windows and Linux a browser of the same account on this computer sets the
+// password without it; a setup from another account, from another computer or
+// through a proxy needs it, and so does every setup while the program runs as
+// root, as one of Windows' service accounts or with an elevated token.
 package main
 
 import (

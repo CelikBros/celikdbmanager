@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -221,6 +222,12 @@ type Options struct {
 	WriteWait time.Duration
 	// WriteTotal overrides writeTotal (tests).
 	WriteTotal time.Duration
+	// SameAccount, when set, says whether the connection from peer to local
+	// was made by the program's own account on this computer. It is set only
+	// when the program listens on loopback addresses only and the system can
+	// tell; then a plainly local request may set up without the setup code
+	// (see setupCodeNeeded). Nil, setup always needs the code.
+	SameAccount func(peer, local netip.AddrPort) bool
 }
 
 // Server answers the API and serves the screens.
@@ -234,6 +241,8 @@ type Server struct {
 	bodyTimeout time.Duration
 	writeWait   time.Duration
 	writeTotal  time.Duration
+	// sameAccount is Options.SameAccount.
+	sameAccount func(peer, local netip.AddrPort) bool
 	// tokenKey signs confirmation tokens. It is made at start and lives
 	// only in this process.
 	tokenKey []byte
@@ -266,6 +275,7 @@ func New(o Options) *Server {
 		bodyTimeout: o.BodyTimeout,
 		writeWait:   o.WriteWait,
 		writeTotal:  o.WriteTotal,
+		sameAccount: o.SameAccount,
 		tokenKey:    work.NewTokenKey(),
 		mux:         http.NewServeMux(),
 		log:         newRequestLog(o.RequestLog, time.Now),

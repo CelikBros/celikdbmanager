@@ -83,12 +83,15 @@ func TestTheProgramStartsAndKeepsItsDataPrivate(t *testing.T) {
 	if len(code) != 23 {
 		t.Fatalf("the setup code %q", code)
 	}
-	setUp := func(body string) int {
+	setUp := func(body string, proxied bool) int {
 		t.Helper()
 		req, _ := http.NewRequest("POST", base+"/api/v1/setup", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-CDM-Request", "1")
 		req.Header.Set("Origin", base)
+		if proxied {
+			req.Header.Set("X-Forwarded-For", "192.0.2.7")
+		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -96,10 +99,12 @@ func TestTheProgramStartsAndKeepsItsDataPrivate(t *testing.T) {
 		resp.Body.Close()
 		return resp.StatusCode
 	}
-	if status := setUp(`{"password":"a long enough password"}`); status != http.StatusForbidden {
-		t.Fatalf("setup without the code: %d", status)
+	// Through a proxy the code is needed (a request from this account
+	// without one: TestASetupFromThisAccountNeedsNoCode).
+	if status := setUp(`{"password":"a long enough password"}`, true); status != http.StatusForbidden {
+		t.Fatalf("setup without the code through a proxy: %d", status)
 	}
-	if status := setUp(`{"setup_code":"` + code + `","password":"a long enough password"}`); status != http.StatusNoContent {
+	if status := setUp(`{"setup_code":"`+code+`","password":"a long enough password"}`, true); status != http.StatusNoContent {
 		t.Fatalf("setup: %d", status)
 	}
 	if a.SetupCode() != "" {

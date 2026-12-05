@@ -405,6 +405,47 @@ func TestSetupNeedsTheCodeMadeAtStart(t *testing.T) {
 	}
 }
 
+// SetUpWithoutCode keeps every rule of SetUp but the code: the password's
+// bounds, the code dropped and its file's function called, and the refusal of
+// a second setup by either way.
+func TestSetupWithoutTheCodeKeepsEveryOtherRule(t *testing.T) {
+	a, _ := newAuth(t)
+	code := a.SetupCode()
+	done := 0
+	a.WhenSetUp(func() { done++ })
+	if _, _, err := a.SetUpWithoutCode(strings.Repeat("x", MaxPasswordBytes+1)); !errors.Is(err, ErrPasswordTooLong) {
+		t.Fatalf("a password too long: %v", err)
+	}
+	if _, _, err := a.SetUpWithoutCode("elevenchars"); !errors.Is(err, ErrPasswordTooShort) {
+		t.Fatalf("a password too short: %v", err)
+	}
+	if a.Store().IsSetUp() || done != 0 || a.SetupCode() != code {
+		t.Fatal("a refused setup without the code changed something")
+	}
+	creds, sess, err := a.SetUpWithoutCode(adminPassword)
+	if err != nil || sess == nil || len(creds.Cookie) != 43 || len(creds.PageKey) != 43 {
+		t.Fatalf("setup without the code: %v", err)
+	}
+	if !a.Store().IsSetUp() || done != 1 || a.SetupCode() != "" {
+		t.Fatalf("after setup: set up %v, function called %d times, code %q", a.Store().IsSetUp(), done, a.SetupCode())
+	}
+	if a.Lookup(creds.Cookie, creds.PageKey) != sess {
+		t.Fatal("setup without the code did not sign in")
+	}
+	if _, _, err := a.SetUpWithoutCode("another long password"); !errors.Is(err, ErrAlreadySetUp) {
+		t.Fatalf("a second setup without the code: %v", err)
+	}
+	if _, _, err := a.SetUp(code, "another long password"); !errors.Is(err, ErrAlreadySetUp) {
+		t.Fatalf("a second setup with the old code: %v", err)
+	}
+	if done != 1 {
+		t.Fatalf("the function was called %d times", done)
+	}
+	if _, _, err := a.SignIn(adminPassword); err != nil {
+		t.Fatalf("the password set without the code does not sign in: %v", err)
+	}
+}
+
 func TestSetupCodesAreEvenlyDrawn(t *testing.T) {
 	s, _ := newStore(t)
 	a := NewAuth(s, nil)

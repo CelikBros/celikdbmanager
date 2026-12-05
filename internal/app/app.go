@@ -106,6 +106,9 @@ type App struct {
 	api       *httpapi.Server
 	auth      *standalone.Auth
 	data      string
+	// localSetup says that setup may be made without the code by a request
+	// from this computer's own account (see localSetupCheck).
+	localSetup bool
 	// lock holds the data directory for this process (see lockDataDir) and
 	// in its place (see openDataDir); closing it lets both go.
 	lock io.Closer
@@ -234,10 +237,11 @@ func New(cfg Config) (a *App, err error) {
 	auth := standalone.NewAuth(store, nil)
 
 	// Before setup anybody who reaches the port could set the password: the
-	// code made here (see SetupCode) is needed for it. It is written to a
-	// file in the data directory, which only this account can read, and the
-	// file is removed once setup has succeeded; at a start where the password
-	// is set already, a file left from before is removed.
+	// code made here (see SetupCode) is needed for it, except by a request
+	// from this computer's own account (see localSetupCheck). It is written
+	// to a file in the data directory, which only this account can read, and
+	// the file is removed once setup has succeeded; at a start where the
+	// password is set already, a file left from before is removed.
 	if code := auth.NewSetupCode(); code != "" {
 		if err := writeOwnFile(cfg.Data, setupCodeFile, []byte(code+"\n")); err != nil {
 			return nil, fmt.Errorf("the setup code cannot be written to %s: %w", filepath.Join(cfg.Data, setupCodeFile), err)
@@ -249,22 +253,29 @@ func New(cfg Config) (a *App, err error) {
 	}
 
 	port := strconv.Itoa(raw[0].Addr().(*net.TCPAddr).Port)
+	// The code is made and written above in every case, so that a setup
+	// from another computer or through a proxy can still be finished; a
+	// request from this computer's own account may leave it out (see
+	// localSetupCheck and httpapi's setupCodeNeeded).
+	sameAccount := localSetupCheck(raw)
 
 	api := httpapi.New(httpapi.Options{
-		Registry:   reg,
-		Auth:       auth,
-		Port:       port,
-		Hosts:      hostsFor(raw),
-		RequestLog: cfg.RequestLog,
-		Web:        webui.FS(),
-		WriteWait:  writeWait,
+		Registry:    reg,
+		Auth:        auth,
+		Port:        port,
+		Hosts:       hostsFor(raw),
+		RequestLog:  cfg.RequestLog,
+		Web:         webui.FS(),
+		WriteWait:   writeWait,
+		SameAccount: sameAccount,
 	})
 	return &App{
-		listeners: listeners,
-		api:       api,
-		auth:      auth,
-		data:      cfg.Data,
-		lock:      closers{lock, data},
+		listeners:  listeners,
+		api:        api,
+		auth:       auth,
+		data:       cfg.Data,
+		localSetup: sameAccount != nil,
+		lock:       closers{lock, data},
 		server: &http.Server{
 			Handler:           api,
 			ReadHeaderTimeout: headerTimeout,
@@ -328,17 +339,26 @@ func (a *App) URL() string {
 }
 
 // Announce writes what the person who started the program needs: where it
-// runs and, before setup, where the setup code is. The code itself is written
-// only when terminal says that w is a terminal: output that is collected (a
-// service manager, a redirect into a file) would keep it in a log. Announce
-// never writes to the request log.
+// runs and, before setup, how to set the administrator password. Where a
+// request from this computer's own account may set up without the code (see
+// localSetupCheck), it says to open the address and choose the password, and
+// names the code's file as what a setup from anywhere else needs; otherwise it
+// names the file as what setup needs. The code itself is written only when
+// terminal says that w is a terminal: output that is collected (a service
+// manager, a redirect into a file) would keep it in a log. Announce never
+// writes to the request log.
 func (a *App) Announce(w io.Writer, terminal bool) {
 	fmt.Fprintf(w, "%s %s is running at %s (data in %s)\n", product.Name, product.Version, a.URL(), a.DataDir())
 	code := a.SetupCode()
 	if code == "" {
 		return
 	}
-	fmt.Fprintf(w, "Set the administrator password at that address with the one-time setup code in the file %s\n", a.SetupCodeFile())
+	if a.localSetup {
+		fmt.Fprintf(w, "Open that address in a browser on this computer and choose the administrator password.\n")
+		fmt.Fprintf(w, "A setup from another account, from another computer or through a proxy needs the one-time setup code in the file %s\n", a.SetupCodeFile())
+	} else {
+		fmt.Fprintf(w, "Set the administrator password at that address with the one-time setup code in the file %s\n", a.SetupCodeFile())
+	}
 	if terminal {
 		fmt.Fprintf(w, "Setup code: %s\n", code)
 	}
