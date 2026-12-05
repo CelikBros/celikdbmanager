@@ -198,6 +198,9 @@ the driver splits and classes the statements, and the same confirmation rule app
 
 ### Structure
 
+Reading an object's structure is written (see the known limits of the reading stage:
+"An object's structure is read in parts"). Changing it is planned:
+
 The driver supplies its catalogue of column types (name, class, parameters) and its options
 as fields. The core owns the screen for tables, columns, indexes, keys, views and routines.
 Operations an engine lacks (for example changing a column's place) are features answered
@@ -568,10 +571,10 @@ engines) is *planned*.
   running first, each text cut to 2 KiB. Every cut has a flag of its own. A relation is
   found by its name whatever page it is on. The engines bound the columns themselves
   (PostgreSQL 1,600, MariaDB 4,096 and InnoDB 1,017). Run on the lab with 5,001 objects in
-  one container, on both engines. Known and left: a PostgreSQL table of 1,600 enum columns
-  with 1,000 labels each still makes a description of about 100 MB, which the core refuses
-  as too large after the driver has made it; a bound on the choices of a whole relation is
-  owed. PostgreSQL itself keeps only `track_activity_query_size` bytes of a running
+  one container, on both engines. The labels of all enum columns of one PostgreSQL relation
+  are bounded together at 20,000, with the same flag on the columns that lost some; before,
+  a table of 1,600 enum columns with 1,000 labels each made a description of about 100 MB
+  before the core refused it. PostgreSQL itself keeps only `track_activity_query_size` bytes of a running
   statement (1,024 by default), so the 2 KiB cut does not show there.
 - What a column can be filtered and sorted by. PostgreSQL: a comparison is offered where
   the server's catalogue has the operator for the column's type (or for its array element,
@@ -591,9 +594,62 @@ engines) is *planned*.
   transaction it was an empty query, which is a statement: it armed the person's own
   `statement_timeout`, and with a limit of a millisecond the timer could fire after it and
   fail the person's next statement before it ran (seen once on the lab as a test that
-  failed by chance). It is now a lone protocol `Sync`, which starts no statement. Known and
-  left: outside a transaction the round trip sets the engine's time limit, which is a
-  statement too; under a session-level limit of a millisecond the same could happen there.
+  failed by chance). It is now a lone protocol `Sync`, which starts no statement. Outside a
+  transaction the round trip sets the engine's time limit, which is a statement too: under
+  a session-level limit of a millisecond it failed once in 3,000 runs on the lab, by its own
+  timer. It now has a `Sync` before and after it and is tried once more when the server
+  cancels it; 12,000 runs then passed.
+- When a cancel lands while the console's `Sync` is being taken, the server answers with
+  one error and one ReadyForQuery, not two. The console waited for the second for ever (a
+  test binary hung for two hours on it). After any error answer it now sends a marker (a
+  `Close` of a statement name of its own) with a `Sync` and reads up to the answer that
+  follows the marker, under a time limit of 10 seconds; if that fails the connection is
+  given up. `lab/conformance.sh` gives each test binary a time limit, so a wait of this
+  kind ends with the stacks.
+- An object's structure is read in parts (`internal/engine/structure.go`): the groups of a
+  container with their counts (`Kinds`), the sections one object has with their counts
+  (`Outline`; no count where counting is not cheap, as MariaDB's referencing keys), what
+  is known of the object as a whole (`Facts`: owner, row estimate, sizes, comment, and the
+  engine's own facts under the driver's prefix with the driver's texts), and one page of
+  one section (`Section`). A section is a feature the driver declares with its columns;
+  the shared sections (indexes, foreign keys, the foreign keys of other tables that point
+  at this one, checks) have column keys, words and kinds fixed in the contract, checked
+  when the driver registers; a driver adds columns under its prefix. What an engine lacks
+  is absent from the outline and refused when asked (MySQL: checks). A page holds at most
+  500 rows and 8 MiB, a cell's text 2 KiB, a list of names 32 names, each cut flagged; the
+  next page is asked for with the last row's key, which the driver writes and the core
+  never reads. The core counts every row against the answer's budget and ends the page
+  earlier with the same flag.
+- A described column also says its identity, its generation expression (cut and flagged),
+  whether it is stored, its collation and character set, and the keys it takes part in (at
+  most eight, flagged). Sequences, functions and procedures are shared kinds; PostgreSQL
+  lists a function by its name with its argument types, which is unique in its schema. A
+  partition is not in its schema's list of tables or in the group's count; it opens by its
+  name. Known and left: no test says so yet (a mutation that listed partitions again
+  passed the suite).
+- Every structure read, and `Describe`, has a lock limit and a statement limit on the
+  server (PostgreSQL: a read-only transaction with `lock_timeout` 2 s and
+  `statement_timeout` 15 s; MariaDB: `SET STATEMENT lock_wait_timeout = 1,
+  max_statement_time = 15 FOR`; MySQL: an execution-time hint, never run). Waiting behind
+  another session's lock answers the code `locked`, 409 on the wire, where `Describe`
+  before waited until its request ended. Run on the lab: under ACCESS EXCLUSIVE on
+  PostgreSQL, `pg_get_expr` and `pg_get_indexdef` wait and answer `locked` after two
+  seconds, `pg_get_constraintdef` does not wait, and the facts give the sizes as unknown
+  with the note `locked`. MariaDB's `information_schema` does not fail under another
+  session's exclusive metadata lock: it answers without the table, or with empty values,
+  and a warning 1205; the driver reads the warnings after each structure read and answers
+  `locked`. Its `COLUMNS` and `STATISTICS` tables wait twice the limit, so the limit there
+  is one second. Counting the groups does not read the warning: a locked table is still
+  counted. Known and left: MariaDB's listing and reading of rows have no lock limit and
+  wait up to the request's own time.
+- PostgreSQL's structure reads use `pg_catalog` only, under the pool's pinned search path,
+  find an object by joining on its names (never by a cast to `regclass`), and never call
+  `pg_get_partition_constraintdef`, which ran an owner's function when the design was
+  tried. The suite reads a hostile set of objects (defaults, checks, index expressions and
+  the like that call a recording function) through every structure call and finds nothing
+  recorded, then shows that the recorder does fire when called. Known and left: the reader
+  in that test is the lab's owner account, not a superuser; the warning for a privileged
+  reader is not written.
 - MariaDB's refusal to send the password in clear text now carries the tool's own message
   and the TLS code, where it carried the library's advice to change a setting the person
   cannot reach.
