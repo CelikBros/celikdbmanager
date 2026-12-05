@@ -37,6 +37,9 @@ The owner's word always comes first.
 - 2026-12-05: the one-time setup code of the first run is asked only when the program can
   be reached from another computer. Reached only from its own computer, the first screen
   asks for the password to be chosen and for no code.
+- 2026-12-05: the tool is to be ready in time for CelikPanel's first beta, as fast as
+  possible. What the panel needs of the tool first comes before everything else. The
+  rule above stands: nothing of it enters the panel before that beta.
 
 ## How to work with the owner
 
