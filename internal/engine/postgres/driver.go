@@ -55,6 +55,7 @@ func (Driver) Declaration() engine.Declaration {
 		engine.StructureReferencing: {Support: engine.Differs,
 			Note: "A foreign key that points at a partitioned table is shown on that table, not again on each of its partitions."},
 		engine.StructureChecks: yes,
+		engine.DataChange:      yes,
 	}
 }
 

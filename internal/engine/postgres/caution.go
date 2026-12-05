@@ -92,6 +92,31 @@ import (
 //
 // When the reach passes its bounds, or its query its time limit, the caution
 // applies all the same (fail closed), with a reason that says so.
+//
+// A change of rows (change.go) runs more than a read, and its reach ($5 of
+// reachQuery) follows more: the triggers of every relation it writes
+// (pg_trigger, whose pg_depend entries name the trigger's function and the
+// functions of its WHEN condition, "CREATE TRIGGER"), a trigger firing for a
+// row changed in a partition or child as for one of the table itself
+// ("Triggers on Partitioned Tables" in "CREATE TRIGGER": a row trigger of a
+// partitioned table is cloned to its partitions, which are reached through
+// pg_inherits); the defaults of the domains it reaches (pg_type, whose
+// pg_depend entries name what a domain's DEFAULT calls, "CREATE DOMAIN"), and
+// with them the input and output functions of each type, which a value
+// written as text runs; the CHECK constraints, defaults, generated columns and
+// index expressions a read's reach looks at already; and the tables a foreign
+// key ties to it ("CREATE TABLE", REFERENCES: "ON DELETE CASCADE", "SET
+// NULL", "SET DEFAULT"): a table whose foreign key points at it with an action
+// that changes rows (confdeltype or confupdtype c, n or d, "pg_constraint") is
+// written by the change and followed as the relation is; a table whose key
+// only checks it (NO ACTION, RESTRICT), and a table it points at itself, are
+// read by the server's check and followed as a read's reach would follow them
+// (leaf), not through their triggers or their own foreign keys. The server
+// runs a foreign key's check and action as the owner of the table it reads or
+// writes (ri_triggers.c, src/backend/utils/adt, PostgreSQL 17:
+// SetUserIdAndSecContext to the relation's owner), so their owners are in the
+// caution with whatever that runs. A change's caution has its own reasons,
+// so a read's token never acknowledges a change's, nor the other way round.
 
 // The bounds of the reach; variables so that a lab test can lower them.
 var (
@@ -100,12 +125,24 @@ var (
 	cautionTimeout   = engine.StructureTimeout
 )
 
-// The reasons of a caution, texts the driver ships.
+// The reasons of a caution, texts the driver ships: those of a read, and
+// those of a change (change.go), which differ in their words and so in the
+// token (caution).
 const (
 	reasonOwners    engine.Text = "postgresql.caution.owners"
 	reasonBound     engine.Text = "postgresql.caution.bound"
 	reasonTimeLimit engine.Text = "postgresql.caution.time_limit"
+
+	reasonWriteOwners    engine.Text = "postgresql.caution.write_owners"
+	reasonWriteBound     engine.Text = "postgresql.caution.write_bound"
+	reasonWriteTimeLimit engine.Text = "postgresql.caution.write_time_limit"
 )
+
+// reasons are the reasons of a read's caution (false) and a change's (true).
+var reasons = map[bool]struct{ owners, bound, timeLimit engine.Text }{
+	false: {reasonOwners, reasonBound, reasonTimeLimit},
+	true:  {reasonWriteOwners, reasonWriteBound, reasonWriteTimeLimit},
+}
 
 // reachQuery computes what a read of the relation $1 reaches, to a depth of
 // $2 and at most $3 relations and one more, and answers: the number of
@@ -118,18 +155,23 @@ const (
 // Operators"; the text digested is digits and letters only, so it is the same
 // in every encoding.
 var reachQuery = `
-WITH RECURSIVE reach(oid, depth) AS (
-  SELECT $1::oid, 0
+WITH RECURSIVE reach(oid, depth, leaf) AS (
+  SELECT $1::oid, 0, false
   UNION
-  SELECT x.oid, r.depth + 1 FROM reach r, LATERAL (
-    SELECT d.refobjid AS oid FROM pg_rewrite w
+  SELECT x.oid, r.depth + 1, x.leaf FROM reach r, LATERAL (
+    SELECT d.refobjid AS oid, r.leaf FROM pg_rewrite w
       JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid AND d.refclassid = 'pg_class'::regclass
      WHERE w.ev_class = r.oid AND d.refobjid <> r.oid
     UNION ALL
-    SELECT h.inhrelid FROM pg_inherits h WHERE h.inhparent = r.oid) x
+    SELECT h.inhrelid, r.leaf FROM pg_inherits h WHERE h.inhparent = r.oid
+    UNION ALL
+    SELECT f.conrelid, NOT (f.confdeltype IN ('c', 'n', 'd') OR f.confupdtype IN ('c', 'n', 'd'))
+      FROM pg_constraint f WHERE $5 AND NOT r.leaf AND f.contype = 'f' AND f.confrelid = r.oid
+    UNION ALL
+    SELECT f.confrelid, true FROM pg_constraint f WHERE $5 AND NOT r.leaf AND f.contype = 'f' AND f.conrelid = r.oid) x
   WHERE r.depth < $2
 ),
-rels AS (SELECT DISTINCT oid FROM reach LIMIT $3 + 1),
+rels AS (SELECT oid, bool_and(leaf) AS leaf FROM reach GROUP BY oid LIMIT $3 + 1),
 direct(classid, objid) AS (
   SELECT 'pg_class'::regclass, oid FROM rels
   UNION ALL SELECT 'pg_class'::regclass, i.indexrelid FROM pg_index i JOIN rels ON rels.oid = i.indrelid
@@ -138,6 +180,7 @@ direct(classid, objid) AS (
   UNION ALL SELECT 'pg_rewrite'::regclass, w.oid FROM pg_rewrite w JOIN rels ON rels.oid = w.ev_class
   UNION ALL SELECT 'pg_attrdef'::regclass, a.oid FROM pg_attrdef a JOIN rels ON rels.oid = a.adrelid
   UNION ALL SELECT 'pg_policy'::regclass, p.oid FROM pg_policy p JOIN rels ON rels.oid = p.polrelid
+  UNION ALL SELECT 'pg_trigger'::regclass, g.oid FROM pg_trigger g JOIN rels ON rels.oid = g.tgrelid WHERE $5 AND NOT rels.leaf
 ),
 named(oid) AS (
   SELECT d.refobjid FROM direct a
@@ -179,6 +222,7 @@ types(oid, depth) AS (
 attached(classid, objid) AS (
   SELECT classid, objid FROM direct
   UNION ALL SELECT 'pg_constraint'::regclass, c.oid FROM pg_constraint c JOIN (SELECT DISTINCT oid FROM types) t ON t.oid = c.contypid
+  UNION ALL SELECT 'pg_type'::regclass, t.oid FROM (SELECT DISTINCT oid FROM types) t WHERE $5
 ),
 called(oid) AS (
   SELECT d.refobjid FROM attached a
@@ -233,7 +277,7 @@ func (s *session) cautionIn(ctx context.Context, tx pgx.Tx, rel relation) (*engi
 	if err != nil || !super {
 		return nil, err
 	}
-	return s.reachIn(ctx, tx, rel)
+	return s.reachIn(ctx, tx, rel, false)
 }
 
 // reachIn computes the caution of a relation for a superuser. The query runs
@@ -251,7 +295,7 @@ func (s *session) cautionIn(ctx context.Context, tx pgx.Tx, rel relation) (*engi
 // lab's 17.12: the
 // query's estimate passes the default, and its compilation took about 125 ms
 // where the query itself ran in about 1 ms.
-func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine.Caution, error) {
+func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation, write bool) (*engine.Caution, error) {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -266,7 +310,7 @@ func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine
 		_, err = sp.Exec(ctx, "SET LOCAL jit = off")
 	}
 	if err == nil {
-		err = sp.QueryRow(ctx, reachQuery, rel.oid, cautionDepth, cautionRelations, engine.MaxCautionOwners).
+		err = sp.QueryRow(ctx, reachQuery, rel.oid, cautionDepth, cautionRelations, engine.MaxCautionOwners, write).
 			Scan(&found, &depth, &owners, &many, &digest)
 	}
 	var pgErr *pgconn.PgError
@@ -274,7 +318,7 @@ func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine
 		if rerr := sp.Rollback(ctx); rerr != nil {
 			return nil, rerr
 		}
-		return s.caution(rel, reasonTimeLimit, nil, false, ""), nil
+		return s.caution(rel, reasons[write].timeLimit, nil, false, ""), nil
 	}
 	if err != nil {
 		_ = sp.Rollback(ctx)
@@ -295,9 +339,9 @@ func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine
 	}
 	switch {
 	case found > int64(cautionRelations) || depth >= int64(cautionDepth):
-		return s.caution(rel, reasonBound, owners, cut, digest), nil
+		return s.caution(rel, reasons[write].bound, owners, cut, digest), nil
 	case many > 0:
-		return s.caution(rel, reasonOwners, owners, cut, digest), nil
+		return s.caution(rel, reasons[write].owners, owners, cut, digest), nil
 	}
 	return nil, nil
 }
@@ -369,7 +413,7 @@ func (s *session) guarded(ctx context.Context, tx pgx.Tx, ref engine.Ref, ack st
 		return rel, err
 	}
 	if super {
-		c, err := s.reachIn(ctx, tx, rel)
+		c, err := s.reachIn(ctx, tx, rel, false)
 		if err != nil {
 			return rel, err
 		}

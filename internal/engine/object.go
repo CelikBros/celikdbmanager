@@ -73,6 +73,10 @@ type Relation struct {
 	// a Count of the relation is then refused with CodeCaution unless it
 	// carries the caution's Token (ReadRequest.Acknowledged).
 	Caution *Caution
+	// Edit says whether the relation's rows can be inserted, changed and
+	// deleted one by one (Session.Plan), and if not, why. It is given by
+	// Describe where the session offers DataChange, and is zero otherwise.
+	Edit Editing
 }
 
 // Caution warns that reading a relation's rows may run code another account
@@ -200,6 +204,9 @@ type Column struct {
 	// in, at most MaxColumnKeys of them; KeysCut reports that there are more.
 	Keys    []ColumnKey
 	KeysCut bool
+	// Settable says what a change may give the column. It is given by
+	// Describe where the session offers DataChange, and is zero otherwise.
+	Settable Settable
 }
 
 // The values of Column.Identity.

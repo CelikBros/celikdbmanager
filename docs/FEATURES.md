@@ -24,3 +24,4 @@ the drivers have been proven on is written in `docs/DRIVER-MODEL.md`.
 | Show a table's foreign keys | yes | yes |
 | Show the foreign keys of other tables that point at a table | differs: Only the foreign keys of tables in the same database are shown. | differs: A foreign key that points at a partitioned table is shown on that table, not again on each of its partitions. |
 | Show a table's check constraints | differs: Shown on MariaDB only, not on MySQL. | yes |
+| Insert, change and delete rows, each shown as SQL before it runs | differs: On MariaDB only, not on MySQL; a table whose storage engine cannot roll back is changed one row at a time, and what a failed change did there stays. | yes |

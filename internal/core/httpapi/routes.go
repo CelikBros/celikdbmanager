@@ -77,6 +77,9 @@ func (s *Server) routes() {
 	s.handle("POST "+v1+"/connections/{id}/count", signedIn, s.count)
 	s.handleLarge("GET "+v1+"/connections/{id}/activity", s.activity)
 	s.handle("POST "+v1+"/connections/{id}/activity/stop", signedIn, s.stopActivity)
+	// Changes of rows: a plan, shown, then run by its identifier.
+	s.handleLarge("POST "+v1+"/connections/{id}/changes/plan", s.planChange)
+	s.handleLarge("POST "+v1+"/connections/{id}/changes/run", s.runChange)
 
 	// Consoles.
 	s.handle("POST "+v1+"/connections/{id}/consoles", signedIn, s.newConsole)
@@ -403,6 +406,10 @@ type describeJSON struct {
 	Key     []string     `json:"key"`
 	Comment string       `json:"comment"`
 	Caution *cautionJSON `json:"caution"`
+	// Editing is whether the rows can be changed, where the connection
+	// offers changes (engine.DataChange), and null where it does not; each
+	// column then says what a change may give it (columnJSON.Settable).
+	Editing *editingJSON `json:"editing"`
 }
 
 func (s *Server) describe(c *call) {
@@ -433,6 +440,10 @@ func (s *Server) describe(c *call) {
 	for _, k := range key {
 		cost += work.TextCost(k)
 	}
+	cost += 256 + work.TextCost(string(rel.Edit.Reason))
+	for _, n := range rel.Edit.Notes {
+		cost += work.TextCost(string(n))
+	}
 	if caution != nil {
 		// At most 32 owners of 1 KiB each and a token: under 70 KiB.
 		cost += work.TextCost(caution.Reason) + work.TextCost(caution.Token)
@@ -444,7 +455,15 @@ func (s *Server) describe(c *call) {
 		fail(c.w, &tooLargeError{"the description of this table or view passes 16 MiB, so it is not shown"})
 		return
 	}
-	writeJSON(c.w, http.StatusOK, describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment, Caution: caution})
+	out := describeJSON{Columns: columnsJSON(rel.Columns), Key: key, Comment: rel.Comment, Caution: caution}
+	if ec.Session.Features().Has(engine.DataChange) {
+		out.Editing = &editingJSON{Insert: rel.Edit.Insert, Update: rel.Edit.Update, Delete: rel.Edit.Delete,
+			Reason: string(rel.Edit.Reason), Notes: texts(rel.Edit.Notes)}
+		for i, col := range rel.Columns {
+			out.Columns[i].Settable = &settableJSON{Insert: col.Settable.Insert, Update: col.Settable.Update, Text: col.Settable.Text}
+		}
+	}
+	writeJSON(c.w, http.StatusOK, out)
 }
 
 // kindsBody asks for the groups of one container.

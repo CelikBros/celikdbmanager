@@ -26,7 +26,8 @@ const (
 	CrowdRows = 2000
 	// NarrowUser signs in to a session that does not offer the checks
 	// section, though the driver declares it; its Outline still names it,
-	// as a driver that forgets the session's answer would.
+	// as a driver that forgets the session's answer would. Nor does it offer
+	// changes of rows.
 	NarrowUser = "narrow"
 )
 

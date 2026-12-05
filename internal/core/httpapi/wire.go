@@ -25,9 +25,12 @@ import (
 // the engine cannot answer at this moment, and nothing was changed) and
 // engine.CodeLocked ("locked": another session holds a lock on the object
 // past the tool's lock time limit, and nothing was changed) and
-// engine.CodeCaution ("caution": a read or count that needs the person's
-// acknowledgement of the relation's caution, nothing read; the answer carries
-// the caution) with status 409.
+// engine.CodeCaution ("caution": a read, a count or a change that needs the
+// person's acknowledgement of the relation's caution, nothing read or planned;
+// the answer carries the caution) and engine.CodeRowChanged ("row_changed": a
+// change's row is no longer what the page showed, and nothing was changed)
+// with status 409. A change's request that does not fit the relation as
+// described is invalid_request (400), with its field and index.
 const (
 	codeSetupRequired = "setup_required"
 	// codeWrongSetupCode: setup without the code made at start (403).
@@ -158,9 +161,13 @@ type apiError struct {
 	Bound string `json:"bound,omitempty"`
 	// RetryAfter is set only with too_many_attempts.
 	RetryAfter *int `json:"retry_after_seconds,omitempty"`
-	// Caution is set only with caution: the caution that refused the read
-	// or count, as it stands now (see cautionJSON).
+	// Caution is set only with caution: the caution that refused the read,
+	// the count or the change, as it stands now (see cautionJSON).
 	Caution *cautionJSON `json:"caution,omitempty"`
+	// Index is set only with an invalid_request about one entry of a list
+	// of a change's plan (Field "rows" or "set"): its place in the list,
+	// from 0.
+	Index *int `json:"index,omitempty"`
 }
 
 // cautionJSON is an engine.Caution: reading the relation's rows may run, with
@@ -330,6 +337,7 @@ func fail(w http.ResponseWriter, err error) {
 		tooLarge *tooLargeError
 		host     *hostError
 		long     *standalone.TooLongError
+		input    *engine.InputError
 	)
 	switch {
 	case errors.As(err, &host):
@@ -363,7 +371,20 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, e)
 	case errors.As(err, &confirm):
 		writeJSON(w, http.StatusConflict, toConfirmationBody(confirm))
-	case errors.As(err, &ee) && (ee.Code == engine.CodeNotNow || ee.Code == engine.CodeLocked):
+	case errors.As(err, &input):
+		// A change's request that does not fit the relation as described,
+		// refused before anything was sent: its message is the contract's
+		// own, which never repeats what was sent.
+		e := coreError(codeInvalidRequest, input.Error())
+		if plainName.MatchString(input.Field) {
+			e.Field = input.Field
+		}
+		if input.Index >= 0 {
+			index := input.Index
+			e.Index = &index
+		}
+		writeError(w, http.StatusBadRequest, e)
+	case errors.As(err, &ee) && (ee.Code == engine.CodeNotNow || ee.Code == engine.CodeLocked || ee.Code == engine.CodeRowChanged):
 		// The engine cannot answer at this moment, though it may later and
 		// nothing was changed: a conflict with the present state, as busy
 		// is, under the engine's own code.
@@ -434,6 +455,9 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, coreError(codeNotFound, "there is no such connection"))
 	case errors.Is(err, work.ErrUnknownConsole):
 		writeError(w, http.StatusNotFound, coreError(codeNotFound, "there is no such console; it may have been closed after 10 minutes without use"))
+	case errors.Is(err, work.ErrUnknownPlan):
+		writeError(w, http.StatusNotFound, coreError(codeNotFound, "there is no such plan: it has run already, it was made "+
+			"more than 2 minutes ago, or it belongs to another connection or sign-in; plan the change again"))
 	case errors.Is(err, work.ErrUnknownDriver):
 		writeError(w, http.StatusBadRequest, coreError(codeInvalidRequest, "the connection names a driver this program does not have"))
 	case errors.Is(err, work.ErrBusy):
@@ -496,7 +520,7 @@ func engineFail(w http.ResponseWriter, err error) {
 		confirm *work.ConfirmationRequired
 	)
 	switch {
-	case errors.As(err, &ee), errors.As(err, &confirm):
+	case errors.As(err, &ee), errors.As(err, &confirm), errors.As(err, new(*engine.InputError)):
 		fail(w, err)
 	case errors.Is(err, work.ErrUnknownConnection), errors.Is(err, work.ErrUnknownConsole),
 		errors.Is(err, work.ErrUnknownDriver), errors.Is(err, work.ErrBusy),
@@ -505,7 +529,7 @@ func engineFail(w http.ResponseWriter, err error) {
 		errors.Is(err, work.ErrNotOpen), errors.Is(err, work.ErrScriptTooLarge),
 		errors.Is(err, work.ErrTooManyConnections), errors.Is(err, work.ErrTooManyTests),
 		errors.Is(err, standalone.ErrUnknown), errors.Is(err, standalone.ErrKeyDropped),
-		errors.Is(err, standalone.ErrDamaged):
+		errors.Is(err, standalone.ErrDamaged), errors.Is(err, work.ErrUnknownPlan):
 		fail(w, err)
 	default:
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(engine.CodeEngine),
@@ -1016,6 +1040,10 @@ type columnJSON struct {
 	Charset       string          `json:"charset"`
 	Keys          []columnKeyJSON `json:"keys"`
 	KeysCut       bool            `json:"keys_cut"`
+	// Settable is what a change may give the column, in a description of a
+	// connection that offers changes; null otherwise, and in a read's and a
+	// console's columns.
+	Settable *settableJSON `json:"settable"`
 }
 
 // columnKeyJSON is one key a column takes part in: "primary", "unique" or

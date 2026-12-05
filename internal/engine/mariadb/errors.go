@@ -43,6 +43,15 @@ func codeOfNumber(number uint16, state string) engine.Code {
 		return engine.CodeNotFound
 	case 1064, 1149: // syntax error
 		return engine.CodeStatement
+	case 1366, 1265:
+		// ER_TRUNCATED_WRONG_VALUE_FOR_FIELD ("Incorrect integer value ...
+		// for column"), WARN_DATA_TRUNCATED ("Data truncated for column"),
+		// errors under strict mode: a value given that the column's type
+		// refuses. Their SQLSTATEs (HY000, 01000) are of no class, while
+		// the same refusal on other engines is a data exception (class 22,
+		// as 1264 out of range and 1406 too long are here), so they are
+		// answered as such.
+		return engine.CodeStatement
 	case 1062, 1451, 1452, 1048, 1216, 1217, 1586, 3819, 4025: // duplicate key, foreign keys, NULL not allowed, check constraints
 		return engine.CodeConstraint
 	case errQueryInterrupted:

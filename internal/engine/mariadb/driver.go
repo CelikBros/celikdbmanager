@@ -68,6 +68,8 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "Only the foreign keys of tables in the same database are shown."},
 		engine.StructureChecks: {Support: engine.Differs,
 			Note: "Shown on MariaDB only, not on MySQL."},
+		engine.DataChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; a table whose storage engine cannot roll back is changed one row at a time, and what a failed change did there stays."},
 	}
 }
 
@@ -365,6 +367,10 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 		// MySQL server was run, so the section is not offered there.
 		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported,
 			Note: "This driver reads check constraints on MariaDB only."}
+		// A change uses SET STATEMENT and INSERT ... RETURNING, which are
+		// MariaDB's (change.go), and no MySQL server was run.
+		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported,
+			Note: "This driver changes rows on MariaDB only."}
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil

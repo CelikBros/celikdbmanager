@@ -54,6 +54,14 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		return map[string]any{"path": []string{"app"}, "kind": "table", "name": name}
 	}
 
+	// A change that sets a text of about 900 KB of characters the API
+	// writes as six bytes, sent as they are: its plan, and the row its run
+	// answers (the stub gives the text back), each pass largeAnswer.
+	wideInsert := `{"relation":{"path":["app"],"kind":"table","name":"t"},"kind":"insert",` +
+		`"set":[{"column":"name","text":"` + strings.Repeat("<", 900<<10) + `"}]}`
+	var planned planJSON
+	e.want(e.do("POST", conn+"/changes/plan", wideInsert), http.StatusOK, "", &planned)
+
 	type recipe struct {
 		method, path string
 		body         any
@@ -98,6 +106,8 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		"POST " + v1 + "/connections/{id}/consoles/{cid}/run": {"POST", console + "/run",
 			map[string]string{"script": "wide 1000 4096"}, 0},
 		"POST " + v1 + "/connections/{id}/consoles/{cid}/stop": {"POST", console + "/stop", nil, 0},
+		"POST " + v1 + "/connections/{id}/changes/plan":        {"POST", conn + "/changes/plan", wideInsert, 0},
+		"POST " + v1 + "/connections/{id}/changes/run":         {"POST", conn + "/changes/run", map[string]string{"plan": planned.Plan}, 0},
 	}
 	var patterns []string
 	for pattern := range e.srv.routeOf {

@@ -361,36 +361,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 		maxCell = 1 << 20
 	}
 	var args []any
-	// Each column is asked for as text, cut on the server, together with its
-	// full length and whether the cut took anything: a long value never
-	// travels whole. A binary column sends its length only.
-	//
-	// The text travels as the bytes of its UTF-8 form (convert_to, "Other
-	// Binary String Functions"), and in a SQL_ASCII database as the bytes it
-	// holds: the connection reads UTF8 (fill), and the server refuses to send
-	// a text of a SQL_ASCII database that is not UTF-8 ("invalid byte
-	// sequence", 22021; "Character Set Support": no conversion from SQL_ASCII
-	// is possible, and the result is checked), also when its own cut split a
-	// character. As bytes it arrives, and utf8Text decides whether it is text.
-	// convert_to to SQL_ASCII returns the bytes unchanged.
-	var selects []string
-	for _, c := range columns {
-		col := quote(c.Name)
-		if c.Class == engine.ClassBinary {
-			// bytea, or a domain over it (classOf names only the server's
-			// own types), whose octet_length is pg_catalog's.
-			selects = append(selects, "NULL::bytea", "octet_length("+col+")::bigint", "false")
-		} else {
-			// The text the server writes for the value (textOf), its
-			// length where the value is not NULL (nullOf).
-			text := textOf(rel, c.Name)
-			selects = append(selects,
-				fmt.Sprintf("convert_to(left(%s, %d), %s)", text, maxCell, readEncoding),
-				fmt.Sprintf("CASE WHEN NOT %s THEN octet_length(%s)::bigint END", nullOf(c.Name), text),
-				fmt.Sprintf("coalesce(char_length(%s) > %d, false)", text, maxCell))
-		}
-	}
-	sql := "SELECT " + strings.Join(selects, ", ") + " FROM " + qualified(rel.Ref)
+	sql := "SELECT " + strings.Join(selectList(rel, columns, maxCell), ", ") + " FROM " + qualified(rel.Ref)
 
 	cond, err := where(rel, req.Filter, &args)
 	if err != nil {
@@ -479,21 +450,65 @@ func (r *tableRows) Next(context.Context) bool {
 		return false
 	}
 	r.count++
-	targets := make([]any, 0, 3*len(r.columns))
-	texts := make([][]byte, len(r.columns))
-	sizes := make([]*int64, len(r.columns))
-	cuts := make([]bool, len(r.columns))
-	for i := range r.columns {
-		targets = append(targets, &texts[i], &sizes[i], &cuts[i])
-	}
-	if err := r.rows.Scan(targets...); err != nil {
+	values, err := scanValues(r.rows.Scan, r.columns, r.maxCell)
+	if err != nil {
 		r.err = r.s.wrap(r.ctx, err)
 		return false
 	}
-	r.current = make([]engine.Value, len(r.columns))
-	for i, c := range r.columns {
+	r.current = values
+	return true
+}
+
+// selectList asks for each of columns as text, cut on the server, together
+// with its full length and whether the cut took anything: a long value never
+// travels whole. A binary column sends its length only. Read and a change's
+// RETURNING (change.go) use it, and scanValues reads what it asks for.
+//
+// The text travels as the bytes of its UTF-8 form (convert_to, "Other
+// Binary String Functions"), and in a SQL_ASCII database as the bytes it
+// holds: the connection reads UTF8 (fill), and the server refuses to send
+// a text of a SQL_ASCII database that is not UTF-8 ("invalid byte
+// sequence", 22021; "Character Set Support": no conversion from SQL_ASCII
+// is possible, and the result is checked), also when its own cut split a
+// character. As bytes it arrives, and utf8Text decides whether it is text.
+// convert_to to SQL_ASCII returns the bytes unchanged.
+func selectList(rel relation, columns []engine.Column, maxCell int) []string {
+	var selects []string
+	for _, c := range columns {
+		col := quote(c.Name)
+		if c.Class == engine.ClassBinary {
+			// bytea, or a domain over it (classOf names only the server's
+			// own types), whose octet_length is pg_catalog's.
+			selects = append(selects, "NULL::bytea", "octet_length("+col+")::bigint", "false")
+		} else {
+			// The text the server writes for the value (textOf), its
+			// length where the value is not NULL (nullOf).
+			text := textOf(rel, c.Name)
+			selects = append(selects,
+				fmt.Sprintf("convert_to(left(%s, %d), %s)", text, maxCell, readEncoding),
+				fmt.Sprintf("CASE WHEN NOT %s THEN octet_length(%s)::bigint END", nullOf(c.Name), text),
+				fmt.Sprintf("coalesce(char_length(%s) > %d, false)", text, maxCell))
+		}
+	}
+	return selects
+}
+
+// scanValues reads one row of what selectList asked for.
+func scanValues(scan func(...any) error, columns []engine.Column, maxCell int) ([]engine.Value, error) {
+	targets := make([]any, 0, 3*len(columns))
+	texts := make([][]byte, len(columns))
+	sizes := make([]*int64, len(columns))
+	cuts := make([]bool, len(columns))
+	for i := range columns {
+		targets = append(targets, &texts[i], &sizes[i], &cuts[i])
+	}
+	if err := scan(targets...); err != nil {
+		return nil, err
+	}
+	out := make([]engine.Value, len(columns))
+	for i, c := range columns {
 		if sizes[i] == nil {
-			r.current[i] = engine.Value{Null: true}
+			out[i] = engine.Value{Null: true}
 			continue
 		}
 		v := engine.Value{Size: *sizes[i]}
@@ -504,15 +519,15 @@ func (r *tableRows) Next(context.Context) bool {
 			// says so; the text is cut again here to maxCell bytes.
 			text, ok := utf8Text(string(texts[i]), cuts[i])
 			if ok {
-				v.Text = cut(text, r.maxCell)
+				v.Text = cut(text, maxCell)
 				v.Truncated = cuts[i] || len(v.Text) < len(text)
 			} else {
 				v.Binary = true
 			}
 		}
-		r.current[i] = v
+		out[i] = v
 	}
-	return true
+	return out, nil
 }
 
 // readEncoding is the encoding a Read asks the text of a cell in: UTF8, and in

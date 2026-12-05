@@ -230,6 +230,7 @@ func TestTheStructureOverheadsCoverTheirJSON(t *testing.T) {
 		Expression: &expr, Keys: []engine.ColumnKey{{Kind: engine.KeyPrimary, Target: &engine.Ref{}}}}})[0]
 	key := col.Keys[0]
 	col.Keys = []columnKeyJSON{}
+	col.Settable = &settableJSON{}
 	measure := func(v any) int {
 		b, err := json.Marshal(v)
 		if err != nil {
@@ -239,7 +240,7 @@ func TestTheStructureOverheadsCoverTheirJSON(t *testing.T) {
 	}
 	cell := sectionCellJSON{Null: true, Cut: true, Flag: true, Names: []string{}, NamesCut: true, Ref: &refJSON{Path: []string{}}}
 	for name, c := range map[string]struct{ got, counted int }{
-		"column": {measure(col), engine.ColumnText*0 + 448},
+		"column": {measure(col), engine.ColumnText*0 + 512},
 		"key":    {measure(key), 96},
 		"cell":   {measure(map[string]sectionCellJSON{"": cell}) + 2, 112},
 		"row":    {measure(sectionRowJSON{Cells: map[string]sectionCellJSON{}}), 24},

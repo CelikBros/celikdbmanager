@@ -540,7 +540,10 @@ func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	var rel relation
 	err := s.withConn(ctx, func(p *pinned) error {
 		var err error
-		rel, err = s.describe(ctx, p, ref)
+		if rel, err = s.describe(ctx, p, ref); err != nil || !s.features.Has(engine.DataChange) {
+			return err
+		}
+		_, err = s.editIn(ctx, p, &rel)
 		return err
 	})
 	return rel.Relation, err

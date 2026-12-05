@@ -204,6 +204,17 @@ type Session interface {
 	// with a note instead (Fact.Note).
 	Section(ctx context.Context, obj Ref, section Feature, after string) (SectionPage, error)
 
+	// Plan plans a change of rows (see Change and ChangeRequest). It
+	// describes the relation, holds the request to the description
+	// (CheckChange), and answers the plan without changing anything. A
+	// session that does not offer DataChange refuses with CodeNotSupported.
+	// Where a change of the relation may run another account's code with the
+	// session user's rights, the plan is refused with CodeCaution
+	// (Error.Caution set) unless the request's Acknowledged is the caution's
+	// token; the plan then carries the caution. A wait for a lock another
+	// session holds past StructureLockWait answers CodeLocked.
+	Plan(ctx context.Context, req ChangeRequest) (Change, error)
+
 	// Close ends the sign-in and every connection and console it holds. It
 	// may be called while other calls run (see Session): it stops their work
 	// as the end of their contexts would.

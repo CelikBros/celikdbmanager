@@ -147,6 +147,8 @@ type State struct {
 	// HoldPlace); heldPlaces counts the calls waiting on it.
 	placeGate  chan struct{}
 	heldPlaces int
+	// changeRuns counts the runs of planned changes (see ChangeRuns).
+	changeRuns int
 }
 
 // HoldPlace makes every Console.Place wait until release is called or its
@@ -447,7 +449,8 @@ func (Driver) ConnectionForm() []engine.Field {
 func (Driver) Texts() engine.Texts {
 	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
 		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress",
-		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution"}
+		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution",
+		"stub.edit.no_key", "stub.change.note"}
 	texts := engine.Texts{}
 	for _, lang := range engine.Languages {
 		texts[lang] = map[engine.Text]string{}
@@ -550,6 +553,7 @@ func (s *Session) Features() engine.Set {
 	answers[ID+":pages"] = engine.Answer{Support: engine.Supported}
 	if s.user == NarrowUser {
 		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
+		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 	}
 	return engine.NewSet(answers)
 }
@@ -645,23 +649,26 @@ func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 		return engine.Relation{}, locked()
 	}
 	if ref.Name == Cautioned {
-		return engine.Relation{Ref: ref, Columns: []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger}},
-			Caution: caution()}, nil
+		return engine.Relation{Ref: ref, Columns: []engine.Column{{Name: "id", Type: "int", Class: engine.ClassInteger,
+			Settable: engine.Settable{Insert: true, Update: true, Text: true}}},
+			Caution: caution(), Edit: engine.Editing{Insert: true, Reason: "stub.edit.no_key"}}, nil
 	}
 	if ref.Name != "t" {
 		return engine.Relation{}, notFound("the table")
 	}
 	def := "0"
-	return engine.Relation{Ref: ref, Key: []string{"id"}, Columns: []engine.Column{
+	return engine.Relation{Ref: ref, Key: []string{"id"}, Edit: engine.Editing{Insert: true, Update: true, Delete: true,
+		Notes: []engine.Text{"stub.change.note"}}, Columns: []engine.Column{
 		{Name: "id", Type: "int", Class: engine.ClassInteger, Default: &def, Filters: engine.Operators(), Sortable: true,
 			Identity: engine.IdentityByDefault, Collation: "binary", Charset: "bytes", Keys: []engine.ColumnKey{
 				{Kind: engine.KeyPrimary, Constraint: "t_pkey"},
 				{Kind: engine.KeyForeign, Constraint: "t_parent", Target: &engine.Ref{Path: engine.Path{"app"}, Kind: engine.KindTable, Name: "t"}, TargetColumn: "id"},
-			}, KeysCut: true},
+			}, KeysCut: true, Settable: engine.Settable{Insert: true, Update: true, Text: true}},
 		// The stub's name compares by its text and by whether it is empty
 		// only, and does not sort: a column with a narrower answer.
 		{Name: "name", Type: "text", Class: engine.ClassText, Nullable: true,
-			Filters: []engine.Operator{engine.OpContains, engine.OpStartsWith, engine.OpIsNull, engine.OpIsNotNull}},
+			Filters:  []engine.Operator{engine.OpContains, engine.OpStartsWith, engine.OpIsNull, engine.OpIsNotNull},
+			Settable: engine.Settable{Insert: true, Update: true, Text: true}},
 	}}, nil
 }
 

@@ -275,6 +275,7 @@ func TestTableIsBuiltFromTheDriversAnswers(t *testing.T) {
 		`| Show a table's foreign keys | yes | yes |`,
 		`| Show the foreign keys of other tables that point at a table | yes | yes |`,
 		`| Show a table's check constraints | yes | yes |`,
+		`| Insert, change and delete rows, each shown as SQL before it runs | yes | yes |`,
 		`| Integrity check | yes | no |`,
 		`| Extensions | no | yes: Listed and switched on. |`,
 		``,

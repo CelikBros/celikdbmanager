@@ -514,8 +514,9 @@ var sortableType = `(` + defaultClass("b", "403") + ` AND (NOT ` + trueArray("b"
 // setting compiled into PostgreSQL; in standard builds this means at most 63
 // bytes"), and is never cut.
 
-// Describe describes the relation, and gives its caution for the session's
-// user (cautionIn) from the same transaction.
+// Describe describes the relation, whether and how its rows can be changed
+// (editIn), and its caution for the session's user (cautionIn), from the same
+// transaction.
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
@@ -526,6 +527,9 @@ func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	err := s.inRead(ctx, ref.Path[0], func(tx pgx.Tx) error {
 		var err error
 		if rel, err = s.describeIn(ctx, tx, ref); err != nil {
+			return err
+		}
+		if err = s.editIn(ctx, tx, &rel); err != nil {
 			return err
 		}
 		rel.Caution, err = s.cautionIn(ctx, tx, rel)

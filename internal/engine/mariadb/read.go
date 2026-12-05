@@ -320,24 +320,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	if maxCell <= 0 {
 		maxCell = 1 << 20
 	}
-	// Each column is asked for as text, cut on the server, together with the
-	// full length of that text in bytes: a long value never travels whole.
-	// LEFT counts characters, so a cut text may still hold more than maxCell
-	// bytes and is cut again here. OCTET_LENGTH counts bytes in both
-	// products; LENGTH counts characters in MariaDB's Oracle mode ("LENGTH",
-	// "OCTET_LENGTH"). A binary column sends its length only.
-	renders := make([]render, len(columns))
-	var selects []string
-	for i, c := range columns {
-		r, expr := renderOf(c, rel.dataTypes[c.Name])
-		renders[i] = r
-		if r == renderBinary {
-			selects = append(selects, "NULL", "OCTET_LENGTH("+quote(c.Name)+")")
-		} else {
-			text := "CAST(" + expr + " AS CHAR)"
-			selects = append(selects, fmt.Sprintf("LEFT(%s, %d)", text, maxCell), "OCTET_LENGTH("+text+")")
-		}
-	}
+	renders, selects := selectList(rel, columns, maxCell)
 	text := "SELECT " + strings.Join(selects, ", ") + " FROM " + qualified(rel.Ref)
 
 	var args []any
@@ -406,6 +389,65 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 		columns: columns, renders: renders, maxRows: maxRows, maxCell: maxCell}, nil
 }
 
+// selectList asks for each of columns as text, cut on the server, together
+// with the full length of that text in bytes: a long value never travels
+// whole. LEFT counts characters, so a cut text may still hold more than
+// maxCell bytes and is cut again here. OCTET_LENGTH counts bytes in both
+// products; LENGTH counts characters in MariaDB's Oracle mode ("LENGTH",
+// "OCTET_LENGTH"). A binary column sends its length only. Read and a
+// change's answer (change.go) use it, and scanValues reads what it asks for.
+func selectList(rel relation, columns []engine.Column, maxCell int) ([]render, []string) {
+	renders := make([]render, len(columns))
+	var selects []string
+	for i, c := range columns {
+		r, expr := renderOf(c, rel.dataTypes[c.Name])
+		renders[i] = r
+		if r == renderBinary {
+			selects = append(selects, "NULL", "OCTET_LENGTH("+quote(c.Name)+")")
+		} else {
+			text := "CAST(" + expr + " AS CHAR)"
+			selects = append(selects, fmt.Sprintf("LEFT(%s, %d)", text, maxCell), "OCTET_LENGTH("+text+")")
+		}
+	}
+	return renders, selects
+}
+
+// scanValues reads one row of what selectList asked for.
+func scanValues(scan func(...any) error, renders []render, maxCell int) ([]engine.Value, error) {
+	targets := make([]any, 0, 2*len(renders))
+	texts := make([]sql.NullString, len(renders))
+	sizes := make([]sql.NullInt64, len(renders))
+	for i := range renders {
+		targets = append(targets, &texts[i], &sizes[i])
+	}
+	if err := scan(targets...); err != nil {
+		return nil, err
+	}
+	out := make([]engine.Value, len(renders))
+	for i := range renders {
+		if !sizes[i].Valid {
+			out[i] = engine.Value{Null: true}
+			continue
+		}
+		v := engine.Value{Size: sizes[i].Int64}
+		if renders[i] == renderBinary {
+			v.Binary = true
+		} else if texts[i].Valid {
+			// LEFT cuts by characters of the connection's character set;
+			// a value whose bytes are not UTF-8 goes as binary.
+			text, ok := utf8Text(texts[i].String, int64(len(texts[i].String)) < v.Size)
+			if ok {
+				v.Text = cut(text, maxCell)
+				v.Truncated = int64(len(v.Text)) < v.Size
+			} else {
+				v.Binary = true
+			}
+		}
+		out[i] = v
+	}
+	return out, nil
+}
+
 // tableRows are the rows of a Read.
 type tableRows struct {
 	s       *session
@@ -448,38 +490,12 @@ func (r *tableRows) Next(context.Context) bool {
 		return false
 	}
 	r.count++
-	targets := make([]any, 0, 2*len(r.columns))
-	texts := make([]sql.NullString, len(r.columns))
-	sizes := make([]sql.NullInt64, len(r.columns))
-	for i := range r.columns {
-		targets = append(targets, &texts[i], &sizes[i])
-	}
-	if err := r.rows.Scan(targets...); err != nil {
+	values, err := scanValues(r.rows.Scan, r.renders, r.maxCell)
+	if err != nil {
 		r.err = r.p.wrap(r.ctx, err)
 		return false
 	}
-	r.current = make([]engine.Value, len(r.columns))
-	for i := range r.columns {
-		if !sizes[i].Valid {
-			r.current[i] = engine.Value{Null: true}
-			continue
-		}
-		v := engine.Value{Size: sizes[i].Int64}
-		if r.renders[i] == renderBinary {
-			v.Binary = true
-		} else if texts[i].Valid {
-			// LEFT cuts by characters of the connection's character set;
-			// a value whose bytes are not UTF-8 goes as binary.
-			text, ok := utf8Text(texts[i].String, int64(len(texts[i].String)) < v.Size)
-			if ok {
-				v.Text = cut(text, r.maxCell)
-				v.Truncated = int64(len(v.Text)) < v.Size
-			} else {
-				v.Binary = true
-			}
-		}
-		r.current[i] = v
-	}
+	r.current = values
 	return true
 }
 

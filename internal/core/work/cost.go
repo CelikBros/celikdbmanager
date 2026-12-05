@@ -30,8 +30,9 @@ const (
 	// "ne","lt","le","gt","ge","contains","starts_with","is_null","is_not_null"],
 	// "sortable":false,"identity":"by_default","expression":null,
 	// "expression_cut":false,"stored":false,"collation":"","charset":"",
-	// "keys":[],"keys_cut":false}, (443 bytes)
-	columnOverhead = 448
+	// "keys":[],"keys_cut":false,"settable":{"insert":false,"update":false,
+	// "text":false}}, (499 bytes)
+	columnOverhead = 512
 	// keyOverhead: one key of a column, its texts aside:
 	// {"kind":"primary","constraint":"","target":{"path":[],"kind":"","name":""},
 	// "target_column":""}, (89 bytes)

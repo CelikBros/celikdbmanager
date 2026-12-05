@@ -51,6 +51,11 @@ const (
 	StructureForeignKeys Feature = "structure.foreign_keys"
 	StructureReferencing Feature = "structure.referencing"
 	StructureChecks      Feature = "structure.checks"
+
+	// DataChange: rows of a table can be inserted, changed and deleted one
+	// by one, each change planned, shown as SQL with its parameters and run
+	// by its plan (Session.Plan).
+	DataChange Feature = "data.change"
 )
 
 // Class says who owns a shared feature.
@@ -96,6 +101,7 @@ var sharedFeatures = []FeatureInfo{
 	{StructureForeignKeys, Varying, "Show a table's foreign keys"},
 	{StructureReferencing, Varying, "Show the foreign keys of other tables that point at a table"},
 	{StructureChecks, Varying, "Show a table's check constraints"},
+	{DataChange, Varying, "Insert, change and delete rows, each shown as SQL before it runs"},
 }
 
 // Support is a driver's answer for one feature.

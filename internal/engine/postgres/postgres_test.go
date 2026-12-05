@@ -136,6 +136,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		LockedFacts: []string{"table_bytes", "index_bytes", "total_bytes"},
 		Canary:      canaryOf(env),
 		Cautions:    cautionsOf(env),
+		Changes:     changeFixture,
 	}
 }
 

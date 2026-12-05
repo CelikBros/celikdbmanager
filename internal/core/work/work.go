@@ -194,6 +194,8 @@ type conn struct {
 	gone     bool
 	// pending counts the consoles being opened on this connection.
 	pending int
+	// plans are the planned changes kept for their run (change.go).
+	plans map[string]*heldPlan
 }
 
 // New returns an empty workspace.

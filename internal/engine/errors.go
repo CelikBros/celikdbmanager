@@ -62,6 +62,17 @@ const (
 	// stands now; sent again with its token, the request is answered, unless
 	// the caution has changed meanwhile.
 	CodeCaution Code = "caution"
+	// CodeRowChanged: a change or a delete did not act on exactly the rows it
+	// named (Change.Run): a row was changed or deleted elsewhere since the
+	// page read it, so that the key and the values read no longer find it.
+	// The change was rolled back; nothing was changed. Read again, the page
+	// shows the row as it is.
+	CodeRowChanged Code = "row_changed"
+	// CodeWarning: the engine warned about a change (a value cut or
+	// converted, a trigger's warning). The change was rolled back, and the
+	// message holds the engine's warnings. Where the table cannot roll back,
+	// the plan said so before it ran.
+	CodeWarning Code = "warning"
 	// CodeEngine: the engine reported an error that fits none of the above.
 	CodeEngine Code = "engine_error"
 )

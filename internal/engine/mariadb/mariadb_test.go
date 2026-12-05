@@ -140,6 +140,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		},
 		Moves:       moves,
 		Structure:   structureFixture,
+		Changes:     changeFixture,
 		SectionPage: lowerPage,
 		// LOCK TABLES ... WRITE takes the lock that keeps every other session
 		// from the table's rows ("LOCK TABLES": "Only the session that holds

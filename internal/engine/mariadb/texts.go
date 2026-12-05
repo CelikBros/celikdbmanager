@@ -32,7 +32,17 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.fact.definer":        "Definer",
 			"mariadb.fact.security":       "Runs with the rights of",
 
-			"mariadb.caution.invoker_view": "This view runs with the rights of the account that reads it, and another account wrote it: reading its rows runs that account's code with your rights.",
+			"mariadb.caution.invoker_view":    "This view runs with the rights of the account that reads it, and another account wrote it: reading its rows runs that account's code with your rights.",
+			"mariadb.edit.system":             "This is a table of the server's own schemas; its rows are not changed here.",
+			"mariadb.edit.view":               "The rows of a view are its tables' rows; change them in those tables.",
+			"mariadb.edit.sequence":           "A sequence is changed by its own functions, not row by row.",
+			"mariadb.edit.no_key":             "The table has no primary key and no unique key without empty values, so one row cannot be named.",
+			"mariadb.edit.key_type":           "A column of the table's key holds bytes, a floating-point number or a value the tool shows only as the server renders it, so one row cannot be named safely.",
+			"mariadb.change.triggers":         "The table has triggers. They run with the change and may change other tables.",
+			"mariadb.change.cascade":          "Foreign keys of other tables change or delete their own rows when a row here is deleted or its key is changed.",
+			"mariadb.change.versioned":        "The table keeps the history of its rows: a change or a delete keeps the old row in that history.",
+			"mariadb.change.no_rollback":      "The table's storage engine cannot roll back: what a change did before it failed stays, and rows are deleted one at a time.",
+			"mariadb.change.compared_in_part": "A value the page showed cut, or a value of bytes, is compared by its beginning and its length only: a change made elsewhere that keeps both is not seen.",
 		},
 		"tr": {
 			"mariadb.level.database":   "Veritabanı",
@@ -62,7 +72,17 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.fact.definer":        "Tanımlayan",
 			"mariadb.fact.security":       "Kimin yetkileriyle çalışır",
 
-			"mariadb.caution.invoker_view": "Bu görünüm onu okuyan hesabın yetkileriyle çalışır ve onu başka bir hesap yazdı: satırlarını okumak o hesabın kodunu sizin yetkilerinizle çalıştırır.",
+			"mariadb.caution.invoker_view":    "Bu görünüm onu okuyan hesabın yetkileriyle çalışır ve onu başka bir hesap yazdı: satırlarını okumak o hesabın kodunu sizin yetkilerinizle çalıştırır.",
+			"mariadb.edit.system":             "Bu, sunucunun kendi şemalarına ait bir tablodur; satırları burada değiştirilmez.",
+			"mariadb.edit.view":               "Bir görünümün satırları, okuduğu tabloların satırlarıdır; onları o tablolarda değiştirin.",
+			"mariadb.edit.sequence":           "Bir dizi satır satır değil, kendi işlevleriyle değiştirilir.",
+			"mariadb.edit.no_key":             "Tablonun birincil anahtarı ve boş değer almayan benzersiz bir anahtarı yok; bu yüzden tek bir satır belirtilemez.",
+			"mariadb.edit.key_type":           "Tablonun anahtarındaki bir sütun baytlar, kayan noktalı bir sayı ya da aracın yalnızca sunucunun gösterdiği biçimde gösterdiği bir değer tutuyor; bu yüzden tek bir satır güvenle belirtilemez.",
+			"mariadb.change.triggers":         "Tablonun tetikleyicileri var. Değişiklikle birlikte çalışırlar ve başka tabloları değiştirebilirler.",
+			"mariadb.change.cascade":          "Buradaki bir satır silindiğinde ya da anahtarı değiştiğinde, başka tabloların yabancı anahtarları kendi satırlarını değiştirir ya da siler.",
+			"mariadb.change.versioned":        "Tablo satırlarının geçmişini tutar: bir değişiklik ya da silme, eski satırı o geçmişte bırakır.",
+			"mariadb.change.no_rollback":      "Tablonun depolama motoru geri alamaz: bir değişikliğin başarısız olmadan önce yaptığı kalır ve satırlar birer birer silinir.",
+			"mariadb.change.compared_in_part": "Sayfanın kesik gösterdiği bir değer ya da bir bayt değeri yalnızca başı ve uzunluğuyla karşılaştırılır: başka yerde yapılan ve ikisini de koruyan bir değişiklik görülmez.",
 		},
 	}
 }

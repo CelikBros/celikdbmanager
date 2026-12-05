@@ -135,6 +135,9 @@ type Harness struct {
 	// Cautions makes relations whose caution, for the harness's Login, the
 	// suite checks (CheckCautions), and removes them when t ends.
 	Cautions func(t *testing.T, s engine.Session) []CautionCase
+	// Changes returns the fixture of the changes of rows (ChangeFixture),
+	// for an engine whose sessions offer them.
+	Changes func(t *testing.T) ChangeFixture
 }
 
 // Move is one way to change a console's place.
@@ -197,6 +200,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Filters", func(t *testing.T) { filters(t, h, s, scope) })
 	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
 	t.Run("Structure", func(t *testing.T) { structure(t, h, s, scope) })
+	t.Run("Changes", func(t *testing.T) { changes(t, h, s, scope) })
 }
 
 func signIn(t *testing.T, h Harness, s engine.Session) {

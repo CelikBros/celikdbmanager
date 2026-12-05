@@ -59,6 +59,12 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if errors.As(err, &own) {
 		return own
 	}
+	// A change's request refused by the contract (engine.CheckChange)
+	// stays what it is: its field and place are the answer.
+	var input *engine.InputError
+	if errors.As(err, &input) {
+		return input
+	}
 	var large *pgproto3.ExceededMaxBodyLenErr
 	if errors.As(err, &large) {
 		return errRowTooLarge
