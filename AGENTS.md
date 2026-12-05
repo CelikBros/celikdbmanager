@@ -32,6 +32,8 @@ The owner's word always comes first.
   right, a dense data grid. The dense layout is the default; a roomier layout of the same
   structure can be chosen in the settings. This replaces the earlier rule "simple screens:
   no extra filters, tabs or views".
+- 2026-12-05: in stand-alone mode the program's own password stays. It guards the saved
+  connections and is the key their stored passwords are encrypted with.
 
 ## How to work with the owner
 
