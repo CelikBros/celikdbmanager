@@ -9,6 +9,13 @@ export interface State {
   languages: string[];
   /** Seconds the sign-in lasts without a presence report; 0 when not signed in. */
   idle_remaining_seconds: number;
+  /**
+   * While setup is required: whether a setup made from this page needs the
+   * one-time setup code (decided by the program for each request:
+   * internal/core/httpapi/setup.go). An older program does not say: the code
+   * is asked.
+   */
+  setup_code_required?: boolean;
 }
 
 export type FieldKind = 'text' | 'number' | 'secret' | 'choice' | 'toggle' | 'path';
@@ -52,6 +59,108 @@ export interface Driver {
   form: Field[];
   features: Feature[];
   own_features: { id: string; title: string; note: string }[];
+  /** The sections the driver declares (an older program sends none). */
+  sections?: SectionInfo[];
+  /** The driver's own kinds of object, with the keys of their texts. */
+  own_kinds?: OwnKind[];
+}
+
+/** One of a driver's own words of a word column, with the key of its text. */
+export interface Word {
+  word: string;
+  title: string;
+}
+
+/** The kind of a section's cell or a fact's value (internal/engine/structure.go, CellKind). */
+export type CellKind = 'text' | 'code' | 'number' | 'bytes' | 'flag' | 'names' | 'ref' | 'word' | 'time';
+
+/**
+ * One column of a section: its key in every row's cells, the kind of its
+ * cells, the key of its title for a column of the driver's own ("" for a
+ * shared column, whose title is the screens' own), and the driver's own words
+ * of a word column.
+ */
+export interface SectionColumn {
+  key: string;
+  kind: CellKind;
+  title: string;
+  words: Word[];
+}
+
+/** One section a driver declares: its feature, its title's key ("" for a shared one), its kinds, its columns in order. */
+export interface SectionInfo {
+  id: string;
+  title: string;
+  kinds: string[];
+  columns: SectionColumn[];
+}
+
+/** A driver's own kind: the keys of the texts for one object of it and for the tree's group of them. */
+export interface OwnKind {
+  kind: string;
+  title: string;
+  group: string;
+}
+
+/** POST .../kinds: the groups of one container, in the driver's order, with their counts (0 included). */
+export interface KindsAnswer {
+  kinds: { kind: string; count: number }[];
+  cut: boolean;
+}
+
+/** One section an object has; count null: not counted (shown without a number, never as 0). */
+export interface OutlinePart {
+  section: string;
+  count: number | null;
+}
+
+/** POST .../outline: the sections one object has, in the driver's order. */
+export interface OutlineAnswer {
+  parts: OutlinePart[];
+  cut: boolean;
+}
+
+/** One value of a section or of a fact; fields that are absent are empty, false or null. */
+export interface SectionCell {
+  null?: boolean;
+  text?: string;
+  cut?: boolean;
+  flag?: boolean;
+  names?: string[];
+  names_cut?: boolean;
+  ref?: Ref;
+}
+
+/**
+ * One fact of an object: its key, the kind of its value, the key of its title
+ * for a fact of the driver's own ("" for a shared one), whether the heading
+ * shows it, and why the value is null when the engine has one it could not
+ * give (locked, time_limit, denied, or the key of a text of the driver's).
+ */
+export interface Fact {
+  key: string;
+  kind: CellKind;
+  title: string;
+  value: SectionCell;
+  heading: boolean;
+  note: string;
+}
+
+export interface FactsAnswer {
+  facts: Fact[];
+  cut: boolean;
+}
+
+/** One row of a section: its key (the next page starts after it) and its cells by column key. */
+export interface SectionRow {
+  key: string;
+  cells: Record<string, SectionCell>;
+}
+
+/** POST .../section: one page; more: rows follow the last one. */
+export interface SectionAnswer {
+  rows: SectionRow[];
+  more: boolean;
 }
 
 export interface Connection {
@@ -164,6 +273,30 @@ export interface Column {
    */
   filters?: Operator[];
   sortable?: boolean;
+  /**
+   * What a description adds (a read's and a console's columns leave them
+   * empty): how the engine numbers the column ("", always, by_default, auto);
+   * a generated column's expression (null otherwise), cut and flagged, and
+   * whether its values are stored; its collation and character set ("" where
+   * it has none); the keys it takes part in, at most 8, and whether there are
+   * more.
+   */
+  identity?: string;
+  expression?: string | null;
+  expression_cut?: boolean;
+  stored?: boolean;
+  collation?: string;
+  charset?: string;
+  keys?: ColumnKey[];
+  keys_cut?: boolean;
+}
+
+/** One key a column takes part in; for a foreign key the table it points at and the column of it this one matches. */
+export interface ColumnKey {
+  kind: 'primary' | 'unique' | 'foreign' | string;
+  constraint: string;
+  target: Ref | null;
+  target_column: string;
 }
 
 export interface Cell {

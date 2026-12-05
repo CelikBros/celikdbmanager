@@ -87,7 +87,11 @@ after(async () => {
 // A failed test leaves a new window of the same sign-in at the start, so the
 // next test's setup begins from a known place (harness.ts, renewPage).
 afterEach(async (t) => {
-  if (!t.passed) page = await renewPage(g);
+  if (!t.passed) {
+    page = await renewPage(g);
+    // The console ids are learnt from the requests of the window in use.
+    watchConsoles(page);
+  }
 });
 
 /** A part of the page by its test id, outside the documents that are not shown. */
@@ -254,13 +258,118 @@ const focused = () => page.evaluate(() => ({ tag: document.activeElement?.tagNam
 /** The connection's own console id, from the run requests the page made. */
 const consoleIds: string[] = [];
 
-test('first run: the setup screen says where the setup code is, in both languages; after setup the focus is on the heading', async () => {
-  page.on('request', (r) => {
+/** Learns the console ids from a window's run requests. */
+function watchConsoles(p: Page) {
+  p.on('request', (r) => {
     const m = /\/consoles\/([^/]+)\/run$/.exec(new URL(r.url()).pathname);
     if (m) consoleIds.push(decodeURIComponent(m[1]!));
   });
+}
+
+// --- where each test starts ---------------------------------------------------
+// Each test after the setup brings the page to what it needs by itself. When
+// the test before it passed and left that, these do nothing; when it failed,
+// the page is a new window of the same sign-in with nothing open (harness.ts,
+// renewPage), and these open, or make, what is needed.
+
+/** Signs in again when the page asks for it: a failed test may have ended the sign-in. */
+async function ensureSignedIn() {
+  await visible(page.locator('[data-testid="open-connections"], [data-testid="signin"]'));
+  if ((await byId('signin').count()) === 0) return;
+  await page.locator('#pw').fill(ADMIN_PASSWORD);
+  await page.locator('form button[type="submit"]').click();
+  await visible(byId('start'));
+}
+
+/**
+ * Puts back English, the light look and the dense layout when a failed test
+ * left another choice: the browser keeps the choices for every window, so a
+ * new window does not undo them.
+ */
+async function ensureDefaults() {
+  const now = await page.evaluate(() => {
+    const h = document.documentElement;
+    return { lang: h.getAttribute('lang'), look: h.getAttribute('data-look'), density: h.getAttribute('data-density') };
+  });
+  const want: { lang?: 'en'; look?: 'device'; density?: 'dense' } = {};
+  if (now.lang !== 'en') want.lang = 'en';
+  if (now.look !== 'light') want.look = 'device';
+  if (now.density !== 'dense') want.density = 'dense';
+  if (Object.keys(want).length > 0) await prefs(page, want);
+}
+
+/** What every test after the setup starts from: signed in, in English, the light look and the dense layout. */
+async function arrive() {
+  await ensureSignedIn();
+  await ensureDefaults();
+}
+
+/** Shows the Connections document, opening it if it is not open, and waits for its list. */
+async function ensureConnectionsDoc() {
+  if ((await byId('connections').count()) === 0) await openConnectionsDoc(page);
+  await visible(byId('connections').locator('[data-testid="conn-row"], [data-testid="conn-empty"]'));
+}
+
+/** The row of the saved connection to the fixture's own database, in the Connections document. */
+const mineRow = () => byId('conn-row').filter({ hasText: `First database: ${fixture!.name}` }).first();
+
+/**
+ * Shows the Connections document with the saved connection to the fixture's
+ * own database in it: the buttons test makes it; when that test failed before
+ * it saved, it is made here.
+ */
+async function ensureMine() {
+  await ensureConnectionsDoc();
+  if ((await mineRow().count()) > 0) return;
+  await addPg(SAME, fixture!.name);
+  await byId('conn-save').click();
+  await visible(byId('conn-note'));
+}
+
+/** Opens the saved connection to the fixture's own database unless this page shows it open already. */
+async function ensureOpen() {
+  if ((await page.locator(`[data-testid="tree-conn"][data-name=${css(SAME)}] [data-testid="ws-close"]`).count()) > 0) return;
+  await ensureMine();
+  await mineRow().click();
+  await byId('conn-open').click();
+  await visible(byId('server'), 40_000);
+}
+
+/**
+ * Expands the tree's containers along a path where they are not expanded yet.
+ * Unlike openTreePath it clicks nothing that is open already, so a page left
+ * as needed is not touched; a twisty it clicks picks its container, the place
+ * a new console opens in.
+ */
+async function ensurePath(path: string[]) {
+  for (const name of path) {
+    const node = page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`).first();
+    await node.waitFor({ state: 'visible' });
+    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.getByTestId('tree-twisty').click();
+  }
+}
+
+/** The connection to the fixture's database open, its public schema expanded and picked when it was not. */
+async function ensurePublic() {
+  await ensureOpen();
+  await ensurePath([fixture!.name, 'public']);
+}
+
+/** Shows the SQL tab unless it is the document shown now. */
+async function ensureConsole() {
+  if ((await current(page).locator('[data-testid="sql-area"]').count()) === 0) await toConsole(page);
+}
+
+test('first run when the program asks for the setup code: the setup screen says where the code is, in both languages; after setup the focus is on the heading', async () => {
+  watchConsoles(page);
+  // Every request carries a header a proxy adds: the program does not take
+  // this page for plainly local and asks it for the code (setup.go), for real.
+  await page.setExtraHTTPHeaders({ Via: '1.1 harness' });
   await page.goto('/');
   await visible(byId('setup'));
+  await visible(byId('setup-code'));
+  assert.equal(await byId('setup-no-code').count(), 0, 'the sentence for a setup without the code is not shown');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'setup-code', 'the focus is on the code field');
   assert.ok(/Setup code: /.test(program.output()) === false, 'the program printed no code: its output is not a terminal');
   await textMatches(page.locator('#setup-code-help'), /setup-code\.txt in CelikDBManager's data directory/);
   await textMatches(page.locator('#setup-code-help'), /started in a terminal window, it writes the code itself too/);
@@ -280,6 +389,7 @@ test('first run: the setup screen says where the setup code is, in both language
   await byId('setup-code').fill(code);
   await page.locator('form button[type="submit"]').click();
   await visible(byId('start'));
+  await page.setExtraHTTPHeaders({});
   await page.waitForTimeout(300);
   const f = await focused();
   assert.equal(f.tag, 'H1', `the focus is on the heading, not ${f.tag}`);
@@ -288,6 +398,7 @@ test('first run: the setup screen says where the setup code is, in both language
 });
 
 test('buttons keep a readable label at rest, under the pointer, with focus and pressed, in both looks', async () => {
+  await arrive();
   await addPg(SAME, fixture!.name);
   await byId('conn-save').click();
   await visible(byId('conn-note'));
@@ -314,6 +425,9 @@ test('buttons keep a readable label at rest, under the pointer, with focus and p
 
 test('two connections with the same name are told apart in the list and in the delete window; a field says when its value has a space at an end or a marked character', async () => {
   assert.ok(fixture);
+  // The Connections document, holding the one saved connection the buttons test makes.
+  await arrive();
+  await ensureMine();
   await addPg(SAME, 'postgres');
   await page.locator('#f-user').fill(` ${fixture.name}`);
   await visible(page.locator('[data-testid="field-user"] [data-testid="field-note-space"]'));
@@ -377,6 +491,8 @@ test('two connections with the same name are told apart in the list and in the d
 
 test('look-alike names in the tree: every one drawn differently, the spaces and the foreign letter shown; a comment’s override in the title is a mark', async () => {
   assert.ok(fixture);
+  await arrive();
+  await ensureMine();
   const mine = byId('conn-row').filter({ hasText: `First database: ${fixture.name}` }).first();
   await mine.click();
   await byId('conn-open').click();
@@ -399,6 +515,8 @@ test('look-alike names in the tree: every one drawn differently, the spaces and 
 });
 
 test('drawing stays in its box: stacked marks do not draw over the heading, tabs or tree', async () => {
+  await arrive();
+  await ensurePublic();
   await openRelation(ZALGO);
   const boxes = await page.locator('.shown').evaluateAll((els) =>
     els.map((el) => {
@@ -423,6 +541,8 @@ test('drawing stays in its box: stacked marks do not draw over the heading, tabs
 });
 
 test('values: spaces at the ends and in runs are shown; the empty text, the text "empty", NULL and the text "NULL" all differ', async () => {
+  await arrive();
+  await ensurePublic();
   await openRelation('report');
   const cells = current(page).locator('[data-testid="grid"] tbody td.cell');
   await textMatches(byId('page-range'), /Rows 1–10\b/);
@@ -478,6 +598,8 @@ test('values: spaces at the ends and in runs are shown; the empty text, the text
 
 test('the tree lists again by itself: at once when a container is opened again, every 30 seconds otherwise, and says when the picked table is gone', async () => {
   assert.ok(fixture);
+  await arrive();
+  await ensurePublic();
   pgAs(fixture, 'CREATE TABLE public.made_elsewhere (id int);');
   const pub = page.locator('[data-testid="tree-container"][data-name="public"]');
   await reopen(pub);
@@ -501,6 +623,8 @@ test('the tree lists again by itself: at once when a container is opened again, 
 });
 
 test('a view’s tab says View; a description that fails is shown as an error in the database’s words', async () => {
+  await arrive();
+  await ensurePublic();
   pgAs(fixture!, 'CREATE VIEW public.report_view AS SELECT v FROM public."report";');
   const pub = page.locator('[data-testid="tree-container"][data-name="public"]');
   await reopen(pub);
@@ -522,6 +646,8 @@ test('a view’s tab says View; a description that fails is shown as an error in
 });
 
 test('results: a statement that returns rows says how many it returned; numbers line up with their headers', async () => {
+  await arrive();
+  await ensurePublic();
   await toConsole(page);
   await byId('sql-area').fill("INSERT INTO public.users VALUES (1, 'a'), (2, 'b'), (3, 'c') RETURNING id, name");
   await byId('sql-run').click();
@@ -554,6 +680,10 @@ test('results: a statement that returns rows says how many it returned; numbers 
 test('the confirmation window names the connection and places each statement; Confirm sends byte for byte what it shows', async () => {
   assert.ok(fixture);
   const many = Array.from({ length: 449 }, (_, i) => `SELECT ${i + 1}`).join(';\n') + ';\nDELETE FROM public.scratch';
+  // A console opened in the fixture's public schema (the results test opens it).
+  await arrive();
+  await ensurePublic();
+  await ensureConsole();
   await byId('sql-area').fill(many);
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
@@ -645,6 +775,9 @@ test('the SQL window closes behind the confirmation: Confirm says nothing ran an
       return 0;
     }, consoleIds.at(-1)!);
 
+  await arrive();
+  await ensurePublic();
+  await ensureConsole();
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
@@ -672,6 +805,9 @@ test('a script over 1 MiB is not sent; the screen says to split it', async () =>
   const seen = (r: { url: () => string }) => {
     if (r.url().endsWith('/run')) runs.push(r.url());
   };
+  await arrive();
+  await ensurePublic();
+  await ensureConsole();
   page.on('request', seen);
   await byId('sql-area').fill(`SELECT 1 -- ${'x'.repeat(1_100_000)}`);
   await byId('sql-run').click();
@@ -686,6 +822,9 @@ test('a script over 1 MiB is not sent; the screen says to split it', async () =>
 
 test('the Stop window names who runs it, in which database, since when', async () => {
   assert.ok(fixture);
+  await arrive();
+  await ensurePublic();
+  await ensureConsole();
   await byId('sql-area').fill('SELECT pg_sleep(20)');
   await byId('sql-run').click();
   await visible(byId('sql-running'));
@@ -704,6 +843,8 @@ test('the Stop window names who runs it, in which database, since when', async (
 });
 
 test('the program not answering covers the page; it comes back as it was when the program answers again', async () => {
+  await arrive();
+  await ensurePublic();
   await openRelation('report');
   await page.route('**/api/v1/state', (route) => route.abort());
   await visible(byId('not-answering'), 30_000);
@@ -718,6 +859,8 @@ test('the program not answering covers the page; it comes back as it was when th
 });
 
 test('any 401 ends the page at once; after signing in again the focus is on the heading', async () => {
+  await arrive();
+  await ensurePublic();
   await page.route('**/api/v1/connections/*/list', (route) =>
     route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { code: 'something_else', message: '', state: '', position: -1 } }) }),
   );
@@ -737,6 +880,7 @@ test('any 401 ends the page at once; after signing in again the focus is on the 
 
 test('MariaDB: numbers in a result line up with their headers', async () => {
   assert.ok(fixture);
+  await arrive();
   await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-mariadb').check();

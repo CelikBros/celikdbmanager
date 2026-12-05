@@ -258,6 +258,49 @@ export function mariadbIn(f: Fixture, sql: string): void {
   mariadb(`USE \`${f.name}\`;\n${sql}\n`);
 }
 
+/** What a query answers in the lab, one value a line: in the fixture's PostgreSQL database as its own user, or in MariaDB as the lab's administrator. */
+export function labValue(engine: 'postgresql' | 'mariadb', f: Fixture, sql: string): string {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
+  if (engine === 'postgresql') {
+    return lab(['/usr/sbin/runuser', '-u', 'postgres', '--', 'psql', '-X', '-p', PG_PORT, '-v', 'ON_ERROR_STOP=1', '-q', '-At', '-d', f.name], `SET ROLE ${f.name};\n${sql}\n`).trim();
+  }
+  return lab(['/usr/bin/mariadb', '--default-character-set=utf8mb4', '--batch', '--skip-column-names'], `${sql}\n`).trim();
+}
+
+/**
+ * Runs SQL in the lab in the background, in a session of its own (the
+ * fixture's PostgreSQL database as its own user, or its MariaDB database): a
+ * lock held while the page reads. It ends when its statements end; ended
+ * says so.
+ */
+export function inBackground(engine: 'postgresql' | 'mariadb', f: Fixture, sql: string): { ended: Promise<string> } {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
+  const args =
+    engine === 'postgresql'
+      ? ['/usr/sbin/runuser', '-u', 'postgres', '--', 'psql', '-X', '-p', PG_PORT, '-v', 'ON_ERROR_STOP=1', '-q', '-d', f.name]
+      : ['/usr/bin/mariadb', '--default-character-set=utf8mb4', f.name];
+  const input = engine === 'postgresql' ? `SET ROLE ${f.name};\n${sql}\n` : `${sql}\n`;
+  const child = spawn('wsl', ['-d', LAB, '-u', 'root', '--exec', ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout?.on('data', (b: Buffer) => (out += b.toString('utf8')));
+  child.stderr?.on('data', (b: Buffer) => (out += b.toString('utf8')));
+  child.stdin?.end(input);
+  const ended = new Promise<string>((resolve) => child.once('exit', (code) => resolve(`exit ${code}: ${out}`)));
+  return { ended };
+}
+
+/** Waits until a lab query's answer matches. */
+export async function labUntil(engine: 'postgresql' | 'mariadb', f: Fixture, sql: string, want: RegExp, timeout = 20_000): Promise<void> {
+  const deadline = Date.now() + timeout;
+  let last = '';
+  while (Date.now() < deadline) {
+    last = labValue(engine, f, sql);
+    if (want.test(last)) return;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`the lab answered ${JSON.stringify(last)}, never ${want}`);
+}
+
 /** Drops what makeFixture made, and only that; safe to call twice. */
 export function dropFixture(f: Fixture | null): string[] {
   const problems: string[] = [];
@@ -395,6 +438,19 @@ export async function renewPage(g: Guarded): Promise<Page> {
     .catch(() => undefined);
   g.problems.length = 0;
   return page;
+}
+
+/**
+ * The first screen's setup code, typed only when the screen asks for it. The
+ * program asks for it only when a request is not plainly local
+ * (internal/core/httpapi/setup.go); the harness's browser reaches it on
+ * loopback from the same account, so it is normally not asked.
+ */
+export async function typeSetupCodeIfAsked(page: Page, program: Program): Promise<void> {
+  if ((await page.locator('#setup-code').count()) === 0) return;
+  const code = program.setupCode();
+  if (!code) throw new Error('the setup code is asked and the program wrote none');
+  await page.locator('#setup-code').fill(code);
 }
 
 /** The violations the page saw itself; call before the page goes away. */

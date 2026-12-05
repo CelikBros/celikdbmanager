@@ -163,7 +163,7 @@ test('an edit names the version of the connection it was made from', () => {
   assert.equal(buildUpdateBody(body, { version: 0 }).version, 0, 'version 0 is sent too');
 });
 
-// Since a509160 every driver's password field is required, and the program
+// Every driver's password field is required, and the program
 // refuses a required secret that is missing or sent as "" (invalid_request,
 // `the field "password" is required`), for a new connection, a test and an
 // edit (internal/core/work/form.go, CheckConnection).

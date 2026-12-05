@@ -1,15 +1,23 @@
 // The explorer's tree, built from what the program answered: the saved
 // connections at the top; below an open one, what the driver lists level by
 // level (databases; schemas where the engine has them); below a level, its
-// objects grouped by kind with a count; below a table or a view, its columns.
-// A group or a part exists only where the connected engine listed one: there
-// is no empty or greyed-out place for what an engine does not have. The parts
-// below an object are a list (today only its columns), so that the parts a
-// later program names per object can join it.
+// objects grouped by kind, the groups and their counts as the driver answers
+// them (POST .../kinds: every kind the engine has at that place, in its order,
+// 0 included; lib/structure.ts, groupsOf); below a table or a view, its parts:
+// its columns, then the sections its outline names with their counts (POST
+// .../outline). A group or a part exists only where the connected engine
+// answered one: there is no greyed-out place for what an engine does not have.
+// A group the engine has with no object in it is shown, dimmed, with 0.
+//
+// A container's listing holds the kinds that share its namespace; a kind
+// listed apart (functions and procedures, whose names are kept apart from the
+// tables') is not in it. A group the kinds answer counts and the listing holds
+// nothing of is listed on its own (POST .../list with that kind), page by page.
 
 import type { ConnPhase } from './openConn.ts';
+import { groupsOf } from './structure.ts';
 import type { TreeNode } from './treeModel.ts';
-import type { Column, Connection, DbObject, Described, Level, Ref } from './wire.ts';
+import type { Column, Connection, DbObject, Described, KindsAnswer, Level, OutlineAnswer, Ref } from './wire.ts';
 
 /** A listing as loaded: its pages so far (lib/paging.ts), and the next page while it is asked for or after it failed. */
 export type ListState =
@@ -17,20 +25,25 @@ export type ListState =
   | { status: 'loaded'; objects: DbObject[]; more: boolean; pages?: number; loadingMore?: boolean; moreError?: unknown }
   | { status: 'failed'; error: unknown };
 export type DescState = { status: 'loading' } | { status: 'loaded'; described: Described } | { status: 'failed'; error: unknown };
+/** A kinds or an outline answer as loaded; a failed one leaves the tree as the listing or the description shows it. */
+export type Answered<T> = { status: 'loading' } | { status: 'loaded'; answer: T } | { status: 'failed'; error: unknown };
 
 /** The kinds the core itself knows as relations: a table or a view opens as a document. */
 export const RELATION_KINDS: ReadonlySet<string> = new Set(['table', 'view']);
 
-export type StatusWhat = 'opening' | 'closing' | 'problem' | 'loading' | 'failed' | 'empty' | 'more';
+export type StatusWhat = 'opening' | 'closing' | 'problem' | 'loading' | 'failed' | 'empty' | 'more' | 'kinds_cut';
 
 export type Item =
   | { t: 'conn'; connId: string }
-  | { t: 'status'; connId: string; what: StatusWhat; path?: string[]; ref?: Ref; error?: unknown }
+  /** kind: the group whose own listing this is about. */
+  | { t: 'status'; connId: string; what: StatusWhat; path?: string[]; ref?: Ref; kind?: string; error?: unknown }
   /** path: the container's own path, its name last. */
   | { t: 'container'; connId: string; path: string[]; obj: DbObject; level: Level | null }
-  | { t: 'group'; connId: string; path: string[]; kind: string; count: number; more: boolean }
+  /** count: as the driver counted (null: only the listing says, more: the listing has more). */
+  | { t: 'group'; connId: string; path: string[]; kind: string; count: number | null; listed: number; more: boolean }
   | { t: 'object'; connId: string; ref: Ref; obj: DbObject; opens: boolean }
-  | { t: 'part'; connId: string; ref: Ref; part: 'columns'; count: number }
+  /** part: 'columns', or a section's feature; count null: not counted. */
+  | { t: 'part'; connId: string; ref: Ref; part: string; count: number | null }
   | { t: 'column'; connId: string; ref: Ref; column: Column; key: boolean };
 
 export type Node = TreeNode<Item>;
@@ -51,9 +64,16 @@ export interface TreeInput {
   conns: ConnInput[];
   lists: Record<string, ListState>;
   descs: Record<string, DescState>;
-  /** The title of a group of objects of a kind (a plural: "Tables"). */
-  groupTitle: (kind: string) => string;
-  partTitle: (part: 'columns') => string;
+  /** The listings of single groups (a kind listed apart), by the group's key. */
+  groupLists?: Record<string, ListState>;
+  /** The kinds answers, by the container's list key. */
+  kinds?: Record<string, Answered<KindsAnswer>>;
+  /** The outline answers, by the object's key. */
+  outlines?: Record<string, Answered<OutlineAnswer>>;
+  /** The title of a group of objects of a kind (a plural: "Tables"), for a connection's driver. */
+  groupTitle: (kind: string, connId: string) => string;
+  /** The title of a part: Columns, or a section's; null for a section the connection's driver does not declare (no part). */
+  partTitle: (part: string, connId: string) => string | null;
 }
 
 /** The order of groups: the driver's levels first, then tables, views, then the driver's own kinds by name. */
@@ -115,17 +135,32 @@ function listChildren(input: TreeInput, connId: string, path: string[], levels: 
   if (state.objects.length === 0) return [status(at, connId, 'empty', { path })];
   const more = state.more ? [status(at, connId, 'more', { path })] : [];
   if (path.length === 0) return [...state.objects.map((o) => objectNode(input, connId, path, o, levels)), ...more];
-  const kinds = [...new Set(state.objects.map((o) => o.kind))].sort(byRank(levels));
-  const groups = kinds.map((kind): Node => {
-    const objects = state.objects.filter((o) => o.kind === kind);
+  const k = input.kinds?.[at];
+  const kinds = k?.status === 'loaded' ? k.answer : null;
+  const groups = groupsOf(kinds, state.objects, byRank(levels)).map((g): Node => {
+    const gk = groupKey(connId, path, g.kind);
+    const own = input.groupLists?.[gk];
+    const base = { key: gk, label: input.groupTitle(g.kind, connId) };
+    if (own) {
+      // Listed on its own: its objects, its pages, its own loading and failure.
+      const children =
+        own.status === 'loading'
+          ? [status(gk, connId, 'loading', { path, kind: g.kind })]
+          : own.status === 'failed'
+            ? [status(gk, connId, 'failed', { path, kind: g.kind, error: own.error })]
+            : [...own.objects.map((o) => objectNode(input, connId, path, o, levels)), ...(own.more ? [status(gk, connId, 'more', { path, kind: g.kind })] : [])];
+      const listed = own.status === 'loaded' ? own.objects.length : 0;
+      return { ...base, children, data: { t: 'group', connId, path, kind: g.kind, count: g.count, listed, more: own.status === 'loaded' && own.more } };
+    }
     return {
-      key: groupKey(connId, path, kind),
-      label: input.groupTitle(kind),
-      children: objects.map((o) => objectNode(input, connId, path, o, levels)),
-      data: { t: 'group', connId, path, kind, count: objects.length, more: state.more },
+      ...base,
+      // A group with nothing in it opens to nothing.
+      children: g.count === 0 && g.objects.length === 0 ? null : g.objects.map((o) => objectNode(input, connId, path, o, levels)),
+      data: { t: 'group', connId, path, kind: g.kind, count: g.count, listed: g.objects.length, more: state.more },
     };
   });
-  return [...groups, ...more];
+  const cut = kinds?.cut ? [status(at, connId, 'kinds_cut', { path })] : [];
+  return [...groups, ...cut, ...more];
 }
 
 function objectNode(input: TreeInput, connId: string, path: string[], o: DbObject, levels: Level[]): Node {
@@ -147,28 +182,51 @@ function objectNode(input: TreeInput, connId: string, path: string[], o: DbObjec
   return { key, label: o.name, children: partsOf(input, connId, ref), data: { t: 'object', connId, ref, obj: o, opens } };
 }
 
-/** The parts below a table or a view: its columns, once described. */
+/**
+ * The parts below a table or a view: its columns, once described, then the
+ * sections its outline names (a section the driver does not declare has no
+ * part). An outline that failed leaves the columns; its tab says why.
+ */
 function partsOf(input: TreeInput, connId: string, ref: Ref): Node[] {
   const key = refKey(connId, ref);
   const d = input.descs[key];
+  const o = input.outlines?.[key];
   if (!d) return [];
-  if (d.status === 'loading') return [status(key, connId, 'loading', { ref })];
+  if (d.status === 'loading' || o?.status === 'loading') return [status(key, connId, 'loading', { ref })];
   if (d.status === 'failed') return [status(key, connId, 'failed', { ref, error: d.error })];
   const keys = new Set(d.described.key);
   const columns = d.described.columns;
   const pk = partKey(connId, ref, 'columns');
-  return [
+  const parts: Node[] = [
     {
       key: pk,
-      label: input.partTitle('columns'),
+      label: input.partTitle('columns', connId) ?? '',
       children: columns.map((c) => ({ key: `${pk}${SEP}${c.name}`, label: c.name, children: null, data: { t: 'column', connId, ref, column: c, key: keys.has(c.name) } })),
       data: { t: 'part', connId, ref, part: 'columns', count: columns.length },
     },
   ];
+  if (o?.status === 'loaded') {
+    for (const p of o.answer.parts) {
+      const label = input.partTitle(p.section, connId);
+      if (label === null) continue;
+      parts.push({ key: partKey(connId, ref, `s${SEP}${p.section}`), label, children: null, data: { t: 'part', connId, ref, part: p.section, count: p.count } });
+    }
+  }
+  return parts;
 }
 
 /** A driver's own kind ("engine:materialized_view") said in words when the program gives no title for it. */
 export function kindWords(kind: string): string {
   const own = kind.includes(':') ? kind.slice(kind.indexOf(':') + 1) : kind;
   return own.replace(/_/g, ' ');
+}
+
+/**
+ * The kinds of a container that are listed on their own: those the kinds
+ * answer counts and its listing holds nothing of (a kind listed apart).
+ */
+export function listedApart(kinds: KindsAnswer | null, list: ListState | undefined): string[] {
+  if (!kinds || list?.status !== 'loaded') return [];
+  const held = new Set(list.objects.map((o) => o.kind));
+  return kinds.kinds.filter((k) => k.count > 0 && !held.has(k.kind)).map((k) => k.kind);
 }

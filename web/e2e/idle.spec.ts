@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 
-import { cspViolations, openBrowser, shot, startProgram, visible, type Guarded, type Program } from './harness.ts';
+import { cspViolations, openBrowser, shot, startProgram, typeSetupCodeIfAsked, visible, type Guarded, type Program } from './harness.ts';
 
 const ADMIN_PASSWORD = `idle-${Math.random().toString(36).slice(2)}-admin-password`;
 let program: Program;
@@ -29,9 +29,7 @@ test('an unattended window signs itself out at the limit and says why', { timeou
   const page = g.page;
   await page.goto('/');
   await visible(page.getByTestId('setup'));
-  const code = program.setupCode();
-  assert.ok(code, 'the program printed a setup code');
-  await page.getByTestId('setup-code').fill(code);
+  await typeSetupCodeIfAsked(page, program);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();

@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
 import { ApiError, type Client } from '../lib/api.ts';
+import type { State } from '../lib/wire.ts';
 import { MAX_PASSWORD_BYTES, MIN_PASSWORD, refusedTooLong, tooLong } from '../lib/password.ts';
 import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 
@@ -17,14 +18,32 @@ function characters(s: string): number {
 }
 
 
-export function SignIn({ client, mode, product, endNote, onSignedIn }: {
+/**
+ * The first screen (setup) and the sign-in. Setup asks for the one-time setup
+ * code only when the program says this page needs it (State.setup_code_required:
+ * the program can be reached from another computer, or cannot tell that this
+ * page runs on its own computer); otherwise it asks only for the password to be
+ * chosen, and says why no code is asked. A setup sent without the code that the
+ * program answers wrong_setup_code was not plainly local after all: the state
+ * is read again and the code is asked, with why; it is not the person's mistake.
+ */
+export function SignIn({ client, mode, product, codeRequired = true, endNote, onSignedIn }: {
   client: Client;
   mode: 'setup' | 'signin';
   product: string;
+  /** Setup: whether the program asks this page for the setup code. */
+  codeRequired?: boolean;
   endNote: EndNote | null;
   onSignedIn: () => void;
 }) {
   const { t } = useI18n();
+  /** Whether the code field is shown: as the program said, or asked after a setup without it was refused. */
+  const [needCode, setNeedCode] = useState(codeRequired);
+  /** The program asked for the code after a setup without it: said beside the field, not as a mistake. */
+  const [askedAfter, setAskedAfter] = useState(false);
+  useEffect(() => {
+    if (codeRequired) setNeedCode(true);
+  }, [codeRequired]);
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [repeat, setRepeat] = useState('');
@@ -44,8 +63,18 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
   const lockId = useId();
 
   useEffect(() => {
-    (mode === 'setup' ? codeRef : passwordRef).current?.focus();
+    (mode === 'setup' && needCode ? codeRef : passwordRef).current?.focus();
+    // The first focus only: a field shown later is focused where it is asked.
   }, [mode]);
+
+  // The code field asked for after a refusal takes the focus once it is
+  // there and can be typed in (the form waits while the request runs).
+  const focusCode = useRef(false);
+  useEffect(() => {
+    if (!focusCode.current || busy || !codeRef.current) return;
+    focusCode.current = false;
+    codeRef.current.focus();
+  }, [needCode, busy]);
 
   // The wait's countdown is a display only.
   useEffect(() => {
@@ -69,7 +98,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
     if (busy || locked) return;
     setError(null);
     if (mode === 'setup') {
-      if (code.trim() === '') {
+      if (needCode && code.trim() === '') {
         setProblem('no_code');
         codeRef.current?.focus();
         return;
@@ -103,7 +132,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
     setProblem(null);
     setBusy(true);
     try {
-      if (mode === 'setup') await client.post('/api/v1/setup', { password, setup_code: code.trim() });
+      if (mode === 'setup') await client.post('/api/v1/setup', needCode ? { password, setup_code: code.trim() } : { password });
       else await client.post('/api/v1/sign-in', { password });
       setPassword('');
       setRepeat('');
@@ -123,6 +152,20 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       if (err instanceof ApiError && err.code === 'too_many_attempts' && err.retryAfter !== null) {
         setNow(Date.now());
         setLockedUntil(Date.now() + err.retryAfter * 1000);
+      }
+      if (mode === 'setup' && !needCode && err instanceof ApiError && err.code === 'wrong_setup_code') {
+        // Sent without the code and refused for it: this request was not
+        // plainly local. The state is read again (it says the same for
+        // this page now); the code is asked, with why. What was typed stays.
+        try {
+          await client.get<State>('/api/v1/state');
+        } catch {
+          // Not read: the refusal says enough to ask for the code.
+        }
+        focusCode.current = true;
+        setNeedCode(true);
+        setAskedAfter(true);
+        return;
       }
       setError(err);
       if (err instanceof ApiError && err.code === 'wrong_setup_code') codeRef.current?.focus();
@@ -161,9 +204,17 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       )}
 
       {mode === 'setup' && <p className="lead">{t('setup.lead')}</p>}
+      {mode === 'setup' && !needCode && (
+        <p className="help setup-why" data-testid="setup-no-code">
+          {t('setup.no_code', { product })}
+        </p>
+      )}
 
       <form className="form" onSubmit={(e) => void submit(e)} noValidate>
-        {mode === 'setup' && (
+        {mode === 'setup' && askedAfter && (
+          <Guidance tone="neutral" testId="setup-code-asked" title={t('setup.code_asked.title')} why={t('setup.code_asked.why')} next={t('setup.code_asked.next')} live="status" />
+        )}
+        {mode === 'setup' && needCode && (
           <div className="field">
             <label htmlFor="setup-code">{t('setup.code')}</label>
             <p id="setup-code-help" className="help">

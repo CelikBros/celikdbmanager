@@ -264,6 +264,39 @@ test('the answer of an open that a close replaced is dropped', async () => {
   assert.equal(c.state.phase.kind, 'idle');
 });
 
+test('a reading that a close here or a later open replaced is not said', async () => {
+  // The order: a regular reading leaves; the person closes the connection
+  // here (or opens it again); then the reading answers that the connection
+  // changed. What it found belongs to what was shown before: nothing is said.
+  for (const then of ['close', 'open again'] as const) {
+    const t = fakeTimers();
+    let version = 3;
+    let hold = false;
+    let release: () => void = () => undefined;
+    const { client } = fake(async (m, url) => {
+      if (m === 'GET') {
+        if (hold) {
+          hold = false;
+          await new Promise<void>((r) => (release = r));
+          return json(200, conn(4, 'moved'));
+        }
+        return json(200, conn(version));
+      }
+      return url.endsWith('/open') ? json(200, opened(conn(version))) : new Response(null, { status: 204 });
+    });
+    const c = new OpenConnection(client, conn(3), t.timers);
+    await c.open();
+    hold = true;
+    const checking = c.check().catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 0));
+    if (then === 'close') await c.close();
+    else await c.open();
+    release();
+    await checking;
+    assert.equal(c.state.phase.kind, then === 'close' ? 'idle' : 'open', `${then}: the earlier reading is not said`);
+  }
+});
+
 test('the listed record is what an open expects, only while nothing is open', async () => {
   const { client, seen } = fake((m) => (m === 'GET' ? json(200, conn(7, 'renamed')) : json(200, opened(conn(7, 'renamed')))));
   const c = new OpenConnection(client, conn(3));

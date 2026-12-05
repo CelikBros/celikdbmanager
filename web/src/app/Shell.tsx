@@ -6,7 +6,7 @@ import type { Client } from '../lib/api.ts';
 import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
 import { ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
-import { closeDocs, docKey, docsOf, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { closeDocs, docKey, docsOf, findDoc, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
 import { engineMark } from '../lib/engines.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import { CONSOLE_ROWS, CONSOLE_SECONDS, PAGE_SIZE, READ_SECONDS } from '../lib/limits.ts';
@@ -17,7 +17,7 @@ import type { Connection, Driver, Ref } from '../lib/wire.ts';
 import { Activity } from '../screens/Activity.tsx';
 import { ConnectionDialog } from '../screens/ConnectionForm.tsx';
 import { Connections } from '../screens/Connections.tsx';
-import { Explorer, type Picked } from '../screens/Explorer.tsx';
+import { Explorer, kindIcon, type Picked } from '../screens/Explorer.tsx';
 import { ObjectDoc } from '../screens/ObjectDoc.tsx';
 import { SqlConsole } from '../screens/SqlConsole.tsx';
 import { StartPage } from '../screens/StartPage.tsx';
@@ -165,6 +165,22 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     });
   }, [bumpVersion]);
 
+  // A part picked in the tree (a column, a section) opens its object on that
+  // part's tab: the object's document takes the request when it is its own.
+  // An open without a part forgets the last request, so that a document
+  // opened again later starts on its own tab.
+  const [tabAsk, setTabAsk] = useState<{ connId: string; ref: Ref; tab: string; n: number } | null>(null);
+  const asks = useRef(0);
+  const openObject = useCallback(
+    (connId: string, ref: Ref, tab?: string) => {
+      open({ kind: 'object', connId, ref });
+      setTabAsk(tab ? { connId, ref, tab, n: ++asks.current } : null);
+    },
+    [open],
+  );
+  const askFor = (doc: Extract<Doc, { kind: 'object' }>) =>
+    tabAsk && findDoc({ list: [doc], active: null, made: 0 }, { kind: 'object', connId: tabAsk.connId, ref: tabAsk.ref }) ? { n: tabAsk.n, tab: tabAsk.tab } : null;
+
   const dropDocs = useCallback((ids: string[]) => {
     for (const id of ids) {
       sessions.current.get(id)?.close();
@@ -216,10 +232,17 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   // What the window works on: the explorer's pick, or the connection opened last.
   const [picked, setPicked] = useState<Picked | null>(null);
+  // Open from a row (the list, the tree) opens the record that row showed at
+  // the moment of the click, checked against the program first
+  // (lib/openConn.ts): never an older record the controller kept (one it
+  // stopped taking from the list once it failed, was closed elsewhere or was
+  // said changed), so Open on a row that names the connection as it is now
+  // opens it, and Open on a row the list has not refreshed yet says what the
+  // connection now points at.
   const openConnection = useCallback(
     (c: Connection) => {
       setPicked((p) => (p && p.connId === c.id ? p : { connId: c.id, place: [] }));
-      void ensureCtl(c).open();
+      void ensureCtl(c).open(c);
     },
     [ensureCtl],
   );
@@ -327,7 +350,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     if (doc.kind === 'connections') return { icon: 'plug', name: t('conn.title'), where: [] };
     if (doc.kind === 'activity') return { icon: 'activity', name: t('activity.title'), where: [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'sql') return { icon: 'sql', name: t('doc.sql', { n: doc.n }), where: doc.place.length > 0 ? doc.place : [identityOf(doc.connId)?.name ?? ''] };
-    return { icon: doc.ref.kind === 'view' ? 'view' : 'table', name: doc.ref.name, where: doc.ref.path };
+    return { icon: kindIcon(doc.ref.kind), name: doc.ref.name, where: doc.ref.path };
   };
 
   const ctlOf = (connId: string) => ctls.current.get(connId);
@@ -390,7 +413,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           onEdit={editConnection}
           onAdd={() => setForm({ kind: 'new' })}
           onReloadList={() => void loadList()}
-          onOpenObject={(connId: string, ref: Ref) => open({ kind: 'object', connId, ref })}
+          onOpenObject={openObject}
           onPicked={setPicked}
           shownRef={activeDoc?.kind === 'object' ? { connId: activeDoc.connId, ref: activeDoc.ref } : null}
           note={note?.where === 'side' ? noteShown : null}
@@ -502,7 +525,18 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
                   )}
                   {away}
                   {!away && ctl && phase?.kind === 'open' && doc.kind === 'object' && (
-                    <ObjectDoc key={doc.id} work={ctl.work} connId={doc.connId} identity={ctl.state.identity} relation={doc.ref} features={phase.opened.features} active={on} />
+                    <ObjectDoc
+                      key={doc.id}
+                      work={ctl.work}
+                      connId={doc.connId}
+                      identity={ctl.state.identity}
+                      relation={doc.ref}
+                      features={phase.opened.features}
+                      driver={driverOf(ctl.state.identity)}
+                      active={on}
+                      ask={askFor(doc)}
+                      onOpen={(ref) => openObject(doc.connId, ref)}
+                    />
                   )}
                   {doc.kind === 'sql' && ctl && sessions.current.get(doc.id) && (
                     <div hidden={away !== null} className="doc-fill">

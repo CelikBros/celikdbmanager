@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 
-import type { Locator, Page, Request } from 'playwright-core';
+import type { Locator, Page, Request, Route } from 'playwright-core';
 
 import {
   connAct,
@@ -42,6 +42,7 @@ import {
   type Guarded,
   type Program,
   renewPage,
+  typeSetupCodeIfAsked,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `third-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -110,11 +111,29 @@ after(async () => {
   }
 });
 
-// A failed test leaves a new window of the same sign-in at the start, so the
-// next test's setup begins from a known place (harness.ts, renewPage).
+// A failed test leaves a new window of the same sign-in at the start, signed
+// in, in English and the light look, with no second window, so the next
+// test's setup begins from a known place (harness.ts, renewPage). Every test
+// after the setup also brings the page to what it needs by itself (openConn,
+// pgConsole, otherWindow): none relies on what an earlier test left.
 afterEach(async (t) => {
-  if (!t.passed) page = await renewPage(g);
+  if (t.passed) return;
+  page = await renewPage(g);
+  if (other && !other.isClosed()) await other.close().catch(() => undefined);
+  await arrive();
 });
+
+/** Signed in (a failed test may have signed out), in English and the light look (the browser keeps them for every window). */
+async function arrive() {
+  await visible(page.locator('[data-testid="start"], [data-testid="signin"]'));
+  if ((await page.getByTestId('signin').count()) > 0) {
+    await page.locator('#pw').fill(ADMIN_PASSWORD);
+    await page.locator('form button[type="submit"]').click();
+    await visible(page.getByTestId('start'));
+  }
+  const now = await page.evaluate(() => ({ lang: document.documentElement.getAttribute('lang'), look: document.documentElement.getAttribute('data-look') }));
+  if (now.lang !== 'en' || now.look !== 'light') await prefs(page, { lang: 'en', look: 'light' });
+}
 
 /** A part of the page by its test id, outside the documents that are not shown. */
 const byId = (id: string) => shownId(page, id);
@@ -156,9 +175,32 @@ async function addPg(p: Page, name: string, database: string, password?: string)
   await visible(p.getByTestId('conn-note'));
 }
 
+/** Opens a saved connection from its row, unless it is open (or opening) in this page already. */
 async function openConn(p: Page, name: string) {
-  await onRow(p, name, 'open');
+  await connectionsOf(p);
+  await row(p, name).click();
+  const open = shownId(p, 'conn-open');
+  if (await open.isEnabled()) await open.click();
   await visible(p.getByTestId('server'), 40_000);
+}
+
+/** Closes every connection open in a page, confirming where a console asks. */
+async function closeAll(p: Page) {
+  for (let n = await p.getByTestId('ws-close').count(); n > 0; n = await p.getByTestId('ws-close').count()) {
+    await p.getByTestId('ws-close').first().click();
+    const asked = await shownId(p, 'confirm').waitFor({ state: 'visible', timeout: 1_000 }).then(() => true, () => false);
+    if (asked) await shownId(p, 'confirm').getByTestId('confirm-yes').click();
+    await p.waitForFunction((was) => document.querySelectorAll('[data-testid="ws-close"]').length < was, n);
+  }
+}
+
+/** A console on PG lab in the fixture's database: the one shown, or one opened. */
+async function pgConsole() {
+  assert.ok(fixture);
+  if ((await current(page).locator('[data-testid="sql-area"]').count()) > 0) return;
+  await openConn(page, 'PG lab');
+  await openTreePath(page, [fixture.name, 'public']);
+  await toConsole(page);
 }
 
 /** Closes the open connection from its row in the tree; its documents close with it. */
@@ -206,6 +248,12 @@ async function drawsDifferently(a: Locator, b: Locator, what: string) {
   assert.ok(ba && bb, `${what}: both are drawn`);
   assert.ok(Math.abs(ba.width - bb.width) < 1.5, `${what}: the same characters take the same room (${ba.width} and ${bb.width})`);
   assert.notEqual(Buffer.compare(await picture(a), await picture(b)), 0, `${what}: drawn the same`);
+}
+
+/** The second window: the one open, or a new one. */
+async function otherWindow(): Promise<Page> {
+  if (other && !other.isClosed()) return other;
+  return secondWindow();
 }
 
 /** A page that shares this page's sign-in: another window of the same browser. */
@@ -264,9 +312,7 @@ async function editConnection(p: Page, from: string, to: { name: string; databas
 test('setup, and the connections the checks use', async () => {
   await page.goto('/');
   await visible(byId('setup'));
-  const code = program.setupCode();
-  assert.ok(code);
-  await byId('setup-code').fill(code);
+  await typeSetupCodeIfAsked(page, program);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
@@ -340,7 +386,7 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
     await openConn(page, name);
     if (!pg) await openTreePath(page, [fixture.name]);
     await toConsole(page);
-    if (!other) other = await secondWindow();
+    other = await otherWindow();
 
     for (const change of changes) {
       // A window open on the connection as it is.
@@ -411,25 +457,67 @@ for (const engine of ['PostgreSQL', 'MariaDB'] as const) {
   });
 }
 
-test('finding 1: Open on a list row that is no longer current opens nothing and says what the connection now points at', async () => {
+/**
+ * Holds a page's own reads of the connection list until released: what the
+ * list shows stays as it is for a step, whatever the timing of its 30-second
+ * refresh. A read the page made meanwhile is answered on release.
+ */
+async function holdList(p: Page) {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => (release = r));
+  const list = /\/api\/v1\/connections(\?[^/]*)?$/;
+  const handler = async (route: Route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await gate;
+    await route.continue().catch(() => undefined);
+  };
+  await p.route(list, handler);
+  return async () => {
+    release();
+    await p.unroute(list, handler);
+  };
+}
+
+test('finding 1: Open on a list row that is no longer current opens nothing and says what the connection now points at; Open on the row as it is now opens it', async () => {
   assert.ok(fixture);
+  other = await otherWindow();
+  await closeAll(page);
   await openConn(page, 'PG lab');
   await closeConn(page);
   // The focus does not stay on the body when Close takes the button away: it stays on the connection's row.
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('role')), 'treeitem');
+  // A connection of this test's own, so that no earlier test's edits matter.
+  await addPg(page, 'Stale row', fixture.name);
   await connectionsOf(page);
-  await visible(row(page, 'Edited'));
-  await editConnection(other, 'Edited', { name: 'Edited (back)', database: fixture.name });
+  await visible(row(page, 'Stale row'));
+  // The list must not refresh by itself between the edit and the click: the
+  // row shown must be the stale one when Open is pressed.
+  const release = await holdList(page);
+  // The other window reads the list again, so that it holds the new connection.
+  await other.goto('/');
+  await visible(other.getByTestId('start'));
+  await editConnection(other, 'Stale row', { name: 'Stale row (back)', database: 'postgres' });
+  await visible(row(page, 'Stale row'));
+  assert.equal(await row(page, 'Stale row (back)').count(), 0, 'the row shown is the stale one');
   const sent = watchRequests(page);
-  await onRow(page, 'Edited', 'open');
+  await onRow(page, 'Stale row', 'open');
   await visible(byId('ws-changed'));
-  await textMatches(byId('ws-changed-now'), new RegExp(`It now points at: Edited \\(back\\) · PostgreSQL .*First database: ${fixture.name}`));
+  await textMatches(byId('ws-changed-now'), /It now points at: Stale row \(back\) · PostgreSQL .*First database: postgres/);
   assert.deepEqual(sent.seen.filter((r) => r.method === 'POST'), [], 'the page read the connection first and opened nothing');
   sent.stop();
   await shot(page, 'stale-row-not-opened');
-  await byId('ws-open-now').click();
+  // Once the list names the connection as it is now, Open on that row opens
+  // what the row says (and not the record the page held before).
+  await release();
+  await visible(row(page, 'Stale row (back)'), 40_000);
+  const opens = watchRequests(page);
+  await onRow(page, 'Stale row (back)', 'open');
   await visible(byId('server'), 40_000);
-  await textMatches(byId('ws-identity'), new RegExp(`First database: ${fixture.name}$`));
+  await textMatches(byId('ws-identity'), /First database: postgres$/);
+  opens.stop();
+  assert.equal(opens.seen.filter((r) => r.method === 'POST' && r.path.endsWith('/open')).length, 1, 'opened once, from the row');
+  assert.equal(await byId('ws-changed').count(), 0, 'not said changed again');
+  await closeConn(page);
   await clean('stale row', [/status of 4\d\d/]);
 });
 
@@ -441,10 +529,12 @@ test('finding 1: Open on a list row that is no longer current opens nothing and 
 const ACTIVITY_REFRESH_MS = 3_000;
 
 test('finding 1: a connection closed from another window says so and opens again only when asked', async () => {
+  other = await otherWindow();
+  await openConn(page, 'PG lab');
   await toActivity(page);
   await visible(byId('activity-view'));
   await other.goto('/');
-  await openConn(other, 'Edited (back)');
+  await openConn(other, 'PG lab');
   const sent = watchRequests(page);
   await closeConn(other);
   // Several refresh periods: one read may already be on its way when the
@@ -509,6 +599,7 @@ test('finding 2: right-to-left letters next to digits draw differently in the tr
 });
 
 test('finding 3: the position after non-ASCII text is the column the program’s byte offset points at, counted in characters a person sees', async () => {
+  await pgConsole();
   const answer = page.waitForResponse((r) => r.url().endsWith('/run') && r.request().method() === 'POST');
   const script = "SELECT 'ğüşıöç', '中文', '\u{1F600}' FORM x";
   await runSql(script);
@@ -526,6 +617,7 @@ test('finding 3: the position after non-ASCII text is the column the program’s
 });
 
 test('finding 3, the driver’s part: PostgreSQL’s position after non-ASCII text points at the right character', async () => {
+  await pgConsole();
   const script = "SELECT 'ğüşıöç', '中文', '\u{1F600}' FORM x";
   await runSql(script);
   await waitRunEnd();
@@ -554,6 +646,9 @@ test('finding 4: a copy gives the real text: names, values, the whole-value wind
   };
 
   // A name in the tree, drawn in runs.
+  assert.ok(fixture);
+  await openConn(page, 'PG lab');
+  await openTreePath(page, [fixture.name, 'public']);
   assert.equal(await copyOf(relationItem(HE_B).locator('.name')), HE_B, 'a right-to-left name copies in stored order');
   await openRelation('copy_me');
   const cell = (r: number, c: number) => current(page).locator('[data-testid="grid"] tbody tr').nth(r).locator('td.cell').nth(c);
@@ -713,7 +808,7 @@ test('finding 6: NULL, the empty text and binary data are read aloud with names 
 });
 
 test('finding 7: while SQL runs, the live sentence stays still and the clock is outside it', async () => {
-  await toConsole(page);
+  await pgConsole();
   await runSql('SELECT pg_sleep(4)');
   const live = byId('sql-running').locator('[role="status"]');
   await visible(live);
@@ -737,6 +832,7 @@ async function described(dialog: Locator, must: RegExp[]) {
 }
 
 test('finding 8: each window is described by where it acts and its lead sentence', async () => {
+  await pgConsole();
   await runSql('DROP TABLE public.scratch');
   await visible(byId('sql-confirm'));
   await described(byId('sql-confirm'), [/Connection: [A-Z]{2,5}PG lab/, /Runs in:/, /As user:/, /These statements remove data/]);
@@ -836,7 +932,7 @@ test('finding 11: the time of a stale list is in the chosen language’s format,
 });
 
 test('finding 9: an open window gives way to the cover; Language, Colours and Sign out work under it', async () => {
-  await toConsole(page);
+  await pgConsole();
   await runSql('DROP TABLE public.scratch');
   await visible(byId('sql-confirm'));
   await page.route('**/api/v1/state', (route) => route.abort());
@@ -928,7 +1024,7 @@ const cuts = (): Cut[] => {
     await visible(relationItem('items'));
   };
   return [
-    { place: 'open', route: '**/open', method: 'POST', ready: async () => undefined, act: () => onRow(page, 'PG lab', 'open') },
+    { place: 'open', route: '**/open', method: 'POST', ready: () => closeAll(page), act: () => onRow(page, 'PG lab', 'open') },
     { place: 'list', route: '**/list', method: 'POST', ready: toWorkspace, act: async () => (await visible(page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`))).getByTestId('tree-twisty').click() },
     { place: 'describe', route: '**/describe', method: 'POST', ready: toTable, act: () => relationItem('items').dblclick() },
     { place: 'read', route: '**/read', method: 'POST', ready: toTable, act: () => relationItem('items').dblclick() },

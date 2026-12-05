@@ -754,6 +754,11 @@ kbd,
   margin: 10px 14px 0;
 }
 
+/* Why no setup code is asked: one plain sentence under the lead. */
+.signin > .setup-why {
+  margin: 6px 14px 0;
+}
+
 .signin .form {
   display: flex;
   flex-direction: column;
@@ -1574,6 +1579,19 @@ kbd,
   margin-left: 8px;
 }
 
+/* The heading's facts: each on one line, a gap between them. */
+.objhead .facts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+  min-width: 0;
+}
+
+.objhead .fact {
+  white-space: nowrap;
+  color: var(--text);
+}
+
 .tabs {
   display: flex;
   align-items: stretch;
@@ -1627,6 +1645,110 @@ html[data-density='roomy'] .tab {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+/* A tab shows a small busy mark while the outline is read. */
+.tab-wait {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+}
+
+.obj-problem {
+  flex: none;
+  margin: 4px 8px;
+}
+
+/* A section of an object: a thin toolbar, the dense grid, the picked row below. */
+.section-tab {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.section-tab > .gridwrap {
+  flex: 1;
+  min-height: 0;
+}
+
+.grid.sec {
+  min-width: 100%;
+}
+
+.grid.sec td.n {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail .dl .cell-text .shown {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A reference opens the object it names: drawn as a link, a button to the keyboard. */
+.linkish {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.linkish:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.grid tr.sel td .linkish {
+  color: var(--selected-text);
+}
+
+/* The keys a column takes part in: short marks, each said whole in its title. */
+.keymarks {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.keymark {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 3px;
+  font-size: var(--fs-s);
+  font-weight: 600;
+  line-height: 1.3;
+  border: 1px solid currentColor;
+}
+
+.keymark.key-primary { color: var(--warn); }
+.keymark.key-unique { color: var(--ok); }
+.keymark.key-foreign { color: var(--accent); }
+
+.grid tr.sel td .keymark {
+  color: var(--selected-text);
+}
+
+/* The properties of an object. */
+.props {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.props-list {
+  grid-template-columns: 180px minmax(0, 1fr);
+}
+
+/* A group the engine has, holding nothing: there, and quiet. */
+.tr .lb.dim,
+.tr .ct.dim,
+.prow.dim {
+  color: var(--text-faint);
 }
 
 /* The filter strip */

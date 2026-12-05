@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 
-import type { Page } from 'playwright-core';
+import type { Page, Request } from 'playwright-core';
 
 import {
   connAct,
@@ -175,30 +175,144 @@ async function closeConnection() {
   await page.locator('[data-testid="server"]').waitFor({ state: 'detached' });
 }
 
-test('first run: setup asks for the code the program printed, and the password rule', async () => {
+// --- where each test starts ---------------------------------------------------
+// Each test after the setup brings the page to what it needs by itself. When
+// the test before it passed and left that, these do nothing; when it failed,
+// the page is a new window of the same sign-in with nothing open (harness.ts,
+// renewPage), and these open, or make, what is needed.
+
+/**
+ * Signs in again when the page asks for it: a failed test may have ended the
+ * sign-in. A failed sign-in test may also have left the program refusing
+ * tries for a while: a refused try waits for the page's own countdown.
+ */
+async function ensureSignedIn() {
+  await visible(page.locator('[data-testid="open-connections"], [data-testid="signin"]'));
+  for (let i = 0; i < 3 && (await byId('signin').count()) > 0; i++) {
+    await page.locator('form button[type="submit"]:enabled').waitFor({ timeout: 60_000 });
+    const answer = page.waitForResponse((r) => r.url().endsWith('/api/v1/sign-in'));
+    await signIn(ADMIN_PASSWORD);
+    if ((await answer).status() === 429) {
+      await visible(byId('locked'));
+      continue;
+    }
+    await visible(byId('start'));
+  }
+}
+
+/**
+ * Puts back English, the light look and the dense layout when a failed test
+ * left another choice: the browser keeps the choices for every window, so a
+ * new window does not undo them.
+ */
+async function ensureDefaults() {
+  const now = await page.evaluate(() => {
+    const h = document.documentElement;
+    return { lang: h.getAttribute('lang'), look: h.getAttribute('data-look'), density: h.getAttribute('data-density') };
+  });
+  const want: { lang?: 'en'; look?: 'device'; density?: 'dense' } = {};
+  if (now.lang !== 'en') want.lang = 'en';
+  if (now.look !== 'light') want.look = 'device';
+  if (now.density !== 'dense') want.density = 'dense';
+  if (Object.keys(want).length > 0) await prefs(page, want);
+}
+
+/** What every test after the setup starts from: signed in, in English, the light look and the dense layout. */
+async function arrive() {
+  await ensureSignedIn();
+  await ensureDefaults();
+}
+
+/** The names of the saved connections, as the program lists them (asked from inside the page, with its key). */
+async function savedNames(): Promise<string[]> {
+  return page.evaluate(async () => {
+    const key = sessionStorage.getItem('cdm.key') ?? '';
+    const list = (await (await fetch('/api/v1/connections', { headers: { 'X-CDM-Key': key } })).json()) as Array<{ name: string }>;
+    return list.map((c) => c.name);
+  });
+}
+
+/**
+ * Brings the saved connections to the two of ENGINES, each under its own name
+ * (the connections test makes them): what a failed test added or left renamed
+ * is deleted, and what is missing is added again.
+ */
+async function ensureSaved() {
+  assert.ok(fixture);
+  const want = ENGINES.map((e) => e.conn);
+  const names = await savedNames();
+  for (const name of names.filter((n) => !want.includes(n))) {
+    await connAct(page, name, 'delete');
+    await byId('confirm').getByTestId('confirm-yes').click();
+    await byId('confirm').waitFor({ state: 'detached' });
+  }
+  for (const e of ENGINES.filter((x) => !names.includes(x.conn))) {
+    await addConnection(e, fixture, fixture.password);
+    await byId('conn-save').click();
+    await visible(byId('conn-note'));
+  }
+}
+
+/** Shows the Connections document unless it is shown already. */
+async function ensureConnectionsDoc() {
+  if ((await byId('connections').count()) === 0) await openConnectionsDoc(page);
+}
+
+test('first run from the program’s own computer: setup asks only for the password, says why no code is asked, and asks for the code when the program refuses without it', async () => {
   await page.goto('/');
   await visible(byId('setup'));
+  // The harness's browser reaches the program on loopback from the same
+  // account: the program asks this page for no code (setup.go).
+  await textMatches(byId('setup-no-code'), /^No setup code is asked: CelikDBManager is being set up from the computer it runs on\.$/);
+  assert.equal(await page.locator('#setup-code').count(), 0, 'no code field');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'pw', 'the focus is on the password');
   await shot(page, '01-setup');
-  const code = program.setupCode();
-  assert.ok(code, 'the program printed a setup code');
-  await byId('setup-code').fill('not-the-code-0000');
+  await prefs(page, { lang: 'tr' });
+  await textMatches(byId('setup-no-code'), /^Kurulum kodu sorulmuyor: CelikDBManager, üzerinde çalıştığı bilgisayardan kuruluyor\.$/);
+  await shot(page, '01-setup-tr');
+  await prefs(page, { lang: 'en' });
   await page.locator('#pw').fill('short');
   await page.locator('#pw2').fill('short');
   await page.locator('form button[type="submit"]').click();
   await visible(page.locator('.field-problem'));
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
+  // From here every request carries a header a proxy adds: the program
+  // no longer takes this page for plainly local, and refuses the setup
+  // without the code (wrong_setup_code, 403), for real.
+  await page.setExtraHTTPHeaders({ Via: '1.1 harness' });
+  const sent: string[] = [];
+  const onRequest = (r: Request) => {
+    const path = new URL(r.url()).pathname;
+    if (path.startsWith('/api/v1/setup') || path === '/api/v1/state') sent.push(`${r.method()} ${path}`);
+  };
+  page.on('request', onRequest);
+  await page.locator('form button[type="submit"]').click();
+  await textMatches(byId('setup-code-asked'), /^The program asks for the setup code\./);
+  await textMatches(byId('setup-code-asked'), /a program in between passed the request on/);
+  assert.equal(await byId('setup-code-problem').count(), 0, 'not said as the person’s mistake');
+  assert.equal(await byId('error').count(), 0, 'no raw error');
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'setup-code', 'the focus is on the code field');
+  assert.equal(await page.locator('#pw').inputValue(), ADMIN_PASSWORD, 'what was typed stays');
+  assert.deepEqual(sent, ['POST /api/v1/setup', 'GET /api/v1/state'], 'refused, then the state read again');
+  page.off('request', onRequest);
+  await shot(page, '02-setup-code-asked');
+  await byId('setup-code').fill('not-the-code-0000');
   await page.locator('form button[type="submit"]').click();
   await visible(byId('setup-code-problem'));
   await shot(page, '02-setup-wrong-code');
+  const code = program.setupCode();
+  assert.ok(code, 'the program wrote a setup code');
   await byId('setup-code').fill(code);
   await page.locator('form button[type="submit"]').click();
   await visible(byId('start'));
+  await page.setExtraHTTPHeaders({});
   await visible(byId('conn-empty'));
   await clean('setup');
 });
 
 test('sign out, a wrong password said plainly, sign in', async () => {
+  await arrive();
   await byId('sign-out').click();
   await visible(byId('ended-self'));
   await signIn('this is not the password');
@@ -226,6 +340,8 @@ test('sign out, a wrong password said plainly, sign in', async () => {
 
 test('connections for both engines: the form from the driver’s fields, a failed test, a good test, save', async () => {
   assert.ok(fixture);
+  // No connection is saved before this test: it makes the two the later tests use.
+  await arrive();
   for (const [i, e] of ENGINES.entries()) {
     await addConnection(e, fixture, 'wrong-password-for-the-test', `0${4 + i}-form-${e.shotPrefix}`);
     await byId('conn-test').click();
@@ -248,6 +364,8 @@ test('connections for both engines: the form from the driver’s fields, a faile
 });
 
 test('editing: a stored password is never shown, and changing where it goes asks for it again before Save', async () => {
+  await arrive();
+  await ensureSaved();
   await connAct(page, ENGINES[0]!.conn, 'edit');
   await visible(byId('secret-password-set'));
   assert.equal(await page.locator('#f-password[type="password"]').count(), 0, 'no password box while the stored one is kept');
@@ -287,6 +405,9 @@ for (const e of ENGINES) {
     const f = fixture;
     // Screenshot numbers: 10–15 for the first engine, 20–25 for the second.
     const n = e === ENGINES[0] ? 10 : 20;
+    // The connection is saved and not open in this page: the test before closed it, and a new window opens nothing.
+    await arrive();
+    await ensureSaved();
     await openConnection(e.conn);
 
     // The tree, level by level, with names exactly as stored.
@@ -444,6 +565,9 @@ async function mainScreens(prefix: string, opts: { sql: boolean }) {
 }
 
 test('language: every screen in Turkish, the drivers’ own texts too, kept after a reload', async () => {
+  await arrive();
+  await ensureSaved();
+  await ensureConnectionsDoc();
   await prefs(page, { lang: 'tr' });
   await textMatches(byId('connections').locator('h1'), /Bağlantılar/);
   await page.reload();
@@ -468,6 +592,8 @@ test('language: every screen in Turkish, the drivers’ own texts too, kept afte
 });
 
 test('look: the dark look by the switch, kept after a reload, and following the device by default', async () => {
+  await arrive();
+  await ensureSaved();
   await prefs(page, { look: 'dark' });
   assert.equal(await page.locator('html').getAttribute('data-look'), 'dark');
   await page.reload();
@@ -484,6 +610,8 @@ test('look: the dark look by the switch, kept after a reload, and following the 
 });
 
 test('phone width', async () => {
+  await arrive();
+  await ensureSaved();
   await page.setViewportSize({ width: 390, height: 844 });
   await mainScreens('50-phone', { sql: false });
   await page.setViewportSize({ width: 1366, height: 768 });
@@ -491,6 +619,8 @@ test('phone width', async () => {
 });
 
 test('keyboard: the confirmation window starts on Cancel and Escape cancels', async () => {
+  await arrive();
+  await ensureSaved();
   await openConnection(ENGINES[1]!.conn);
   await toConsole(page);
   await runSql('DROP TABLE IF EXISTS nothing_here');
@@ -523,6 +653,8 @@ const docTab = (kind: string, name: string) => page.locator(`[data-testid="doc-t
 test('documents: several open at once, each keeping its state; the strip and the tree by keyboard', async () => {
   assert.ok(fixture);
   const pg = ENGINES[0]!;
+  await arrive();
+  await ensureSaved();
   await openConnection(pg.conn);
   await openTreePath(pg.home(fixture));
   await openRelation('items');
@@ -594,6 +726,9 @@ test('documents: several open at once, each keeping its state; the strip and the
 });
 
 test('density: the roomy layout from the settings, set before the first paint after a reload', async () => {
+  // A saved connection gives the tree a row to measure; the layout starts dense.
+  await arrive();
+  await ensureSaved();
   const rowHeight = () => page.getByTestId('tree-conn').first().evaluate((el) => el.getBoundingClientRect().height);
   const dense = await rowHeight();
   await prefs(page, { density: 'roomy' });
@@ -609,10 +744,12 @@ test('density: the roomy layout from the settings, set before the first paint af
   await clean('density');
 });
 
-test('a listing cut into pages (the answer reshaped: the lab holds far fewer than 5,000 names): "more" in the tree, the count with a plus, the search says what it covers, and a table opens by its name', async () => {
+test('a listing cut into pages (the answer reshaped: the lab holds far fewer than 5,000 names): "more" in the tree, the count with a plus where the engine gave none, the search says what it covers, and a table opens by its name', async () => {
   assert.ok(fixture);
   const db = fixture.name;
   const pg = ENGINES[0]!;
+  await arrive();
+  await ensureSaved();
   const afters: string[] = [];
   await page.route('**/list', async (route) => {
     const body = route.request().postDataJSON() as { path: string[]; after?: string };
@@ -623,11 +760,20 @@ test('a listing cut into pages (the answer reshaped: the lab holds far fewer tha
     afters.push(body.after);
     return route.fulfill({ response: res, json: { objects: [{ name: 'zz_past_the_first_page', kind: 'table', container: false, comment: '' }], more: false } });
   });
+  // The groups' counts reshaped too: an answer cut short that names no
+  // kind, so that the groups come from the listing and say what is listed.
+  await page.route('**/kinds', async (route) => {
+    const body = route.request().postDataJSON() as { path: string[] };
+    if (JSON.stringify(body.path) !== JSON.stringify([db, 'public'])) return route.fallback();
+    const res = await route.fetch();
+    return route.fulfill({ response: res, json: { kinds: [], cut: true } });
+  });
   await openConnection(pg.conn);
   await openTreePath(pg.home(fixture));
   const more = await visible(byId('tree-more'));
   const tables = page.locator('[data-testid="tree-group"][data-kind="table"] .ct').first();
   await textMatches(tables, /^\d+\+$/);
+  await visible(byId('tree-kinds-cut'));
   await shot(page, '62-listing-cut');
 
   // The search covers what is loaded, and says so.
@@ -650,6 +796,7 @@ test('a listing cut into pages (the answer reshaped: the lab holds far fewer tha
   await textMatches(tables, /^\d+$/);
   assert.equal(afters.length, 1, 'one request for the next page');
   await page.unroute('**/list');
+  await page.unroute('**/kinds');
   await closeConnection();
   await clean('listing cut');
 });
@@ -660,6 +807,9 @@ test('presence is reported only after the person’s own input, at most once a m
   const minutes = (Date.now() - started) / 60_000;
   assert.ok(p.length <= Math.ceil(minutes) + 1, `${p.length} reports in ${minutes.toFixed(1)} minutes`);
   if (minutes > 2) assert.ok(p.length >= 1, 'the person’s input was reported');
+  // Exactly the two connections of ENGINES are saved, so that one is left after the delete.
+  await arrive();
+  await ensureSaved();
   // A delete of a connection asks in the tool's own window too.
   await connAct(page, ENGINES[1]!.conn, 'delete');
   await visible(byId('confirm'));

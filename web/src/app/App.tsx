@@ -199,7 +199,7 @@ export function App() {
                   />
                 </div>
               )}
-              {(phase === 'setup' || phase === 'signin') && <SignIn client={client} mode={phase} product={product} endNote={endNote} onSignedIn={signedIn} />}
+              {(phase === 'setup' || phase === 'signin') && <SignIn client={client} mode={phase} product={product} codeRequired={state?.setup_code_required !== false} endNote={endNote} onSignedIn={signedIn} />}
               {phase === 'app' && setupError !== null && (
                 <div className="narrow">
                   <ErrorGuide error={setupError} />

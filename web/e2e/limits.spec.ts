@@ -37,6 +37,7 @@ import {
   type Guarded,
   type Program,
   renewPage,
+  typeSetupCodeIfAsked,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `limits-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -184,12 +185,81 @@ async function api(p: Page, method: string, path: string, body?: unknown): Promi
   );
 }
 
+// --- where each test starts ---------------------------------------------------
+// Each test after the setup brings the page to what it needs by itself. When
+// the test before it passed and left that, these do nothing; when it failed,
+// the page is a new window of the same sign-in with nothing open (harness.ts,
+// renewPage), and these put away what the failed test left running.
+
+/** Signs in again when the page asks for it: a failed test may have ended the sign-in. */
+async function ensureSignedIn() {
+  await visible(page.locator('[data-testid="open-connections"], [data-testid="signin"]'));
+  if ((await byId('signin').count()) === 0) return;
+  await page.locator('#pw').fill(ADMIN_PASSWORD);
+  await page.locator('form button[type="submit"]').click();
+  await visible(byId('start'));
+}
+
+/**
+ * Puts back English, the light look and the dense layout when a failed test
+ * left another choice: the browser keeps the choices for every window, so a
+ * new window does not undo them.
+ */
+async function ensureDefaults() {
+  const now = await page.evaluate(() => {
+    const h = document.documentElement;
+    return { lang: h.getAttribute('lang'), look: h.getAttribute('data-look'), density: h.getAttribute('data-density') };
+  });
+  const want: { lang?: 'en'; look?: 'device'; density?: 'dense' } = {};
+  if (now.lang !== 'en') want.lang = 'en';
+  if (now.look !== 'light') want.look = 'device';
+  if (now.density !== 'dense') want.density = 'dense';
+  if (Object.keys(want).length > 0) await prefs(page, want);
+}
+
+/** What every test after the setup starts from: signed in, in English, the light look and the dense layout. */
+async function arrive() {
+  await ensureSignedIn();
+  await ensureDefaults();
+}
+
+/** The consoles the busy test's scripts run on, until that test has stopped them. */
+let running: { connId: string; consoles: string[] } | null = null;
+
+/**
+ * Puts away what a failed busy test left: its other windows, its helper
+ * browsers, and the scripts that hold the program's large answers, which are
+ * stopped (stopping is never refused); then waits until the program answers
+ * again. Nothing is left when that test passed.
+ */
+async function ensureQuiet() {
+  for (const p of g.context.pages()) if (p !== page) await p.close().catch(() => undefined);
+  if (helpers.length === 0 && running === null) return;
+  // The helper browsers first: their pages send a refused script again until it runs.
+  for (const b of helpers.splice(0)) await b.close().catch(() => undefined);
+  const left = running;
+  running = null;
+  for (const cid of left?.consoles ?? []) await api(page, 'POST', `/api/v1/connections/${left!.connId}/consoles/${cid}/stop`);
+  const deadline = Date.now() + 60_000;
+  while ((await api(page, 'GET', '/api/v1/connections')).status === 429) {
+    assert.ok(Date.now() < deadline, 'the program answers again after the scripts were stopped');
+    await new Promise((r) => setTimeout(r, 300));
+  }
+}
+
+/** Deletes what a failed store_full test left of its bulk connections, so that the store is not full. */
+async function ensureNoBulk() {
+  const list = (await api(page, 'GET', '/api/v1/connections')).json as Array<{ id: string; name: string }>;
+  for (const c of list.filter((x) => /^bulk \d{3}$/.test(x.name))) {
+    const r = await api(page, 'DELETE', `/api/v1/connections/${c.id}`);
+    assert.ok(r.status === 200 || r.status === 204, `deleted a bulk connection left behind: ${r.status}`);
+  }
+}
+
 test('setup, and the connections the checks use', async () => {
   await page.goto('/');
   await visible(byId('setup'));
-  const code = program.setupCode();
-  assert.ok(code);
-  await byId('setup-code').fill(code);
+  await typeSetupCodeIfAsked(page, program);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   // The administrator password refused as too long (reshaped: the page itself
@@ -223,6 +293,9 @@ async function sleepers(connId: string, database: string, script: string): Promi
   const key = await page.evaluate(() => sessionStorage.getItem('cdm.key') ?? '');
   const pages: Page[] = [];
   const consoles: string[][] = [];
+  // Kept as they are made: a test that fails on the way still has them stopped (ensureQuiet).
+  const kept: { connId: string; consoles: string[] } = { connId, consoles: [] };
+  running = kept;
   for (let i = 0; i < 2; i++) {
     const b = await chromium.launch({ channel: process.env.CDM_WEB_BROWSER ?? 'msedge', headless: true });
     helpers.push(b);
@@ -238,6 +311,7 @@ async function sleepers(connId: string, database: string, script: string): Promi
       const made = await api(p, 'POST', `/api/v1/connections/${connId}/consoles`, { path: [database] });
       assert.equal(made.status, 201, `a console: ${JSON.stringify(made.json)}`);
       mine.push((made.json as { console: string }).console);
+      kept.consoles.push((made.json as { console: string }).console);
     }
     await p.evaluate(
       ({ connId, mine, script }) => {
@@ -279,6 +353,9 @@ async function sleepers(connId: string, database: string, script: string): Promi
 test('too_many_answers, for real: what the person asked is answered with the refusal at that place; the lists keep what they show and say it after three', async () => {
   assert.ok(fixture);
   const db = fixture.name;
+  // The connections are the setup's.
+  await arrive();
+  await ensureQuiet();
   const list = (await api(page, 'GET', '/api/v1/connections')).json as Array<{ id: string; name: string }>;
   const busyId = list.find((c) => c.name === 'PG busy')!.id;
 
@@ -419,6 +496,7 @@ test('too_many_answers, for real: what the person asked is answered with the ref
     }
   }
   for (const b of helpers.splice(0)) await b.close();
+  running = null;
 
   // The token of the refused confirmed run, sent again now: what the program does with it.
   const again = await api(page, 'POST', runPath, { script: 'DELETE FROM public.scratch', confirmation: token });
@@ -450,6 +528,8 @@ const STOPPED = { status: 422, contentType: 'application/json', body: JSON.strin
 test('stopped before anything ran (the answer reshaped: the moment cannot be reached on purpose): said plainly, neither a failure nor a run with results; a confirmed run so stopped spends what was confirmed', async () => {
   // The program answers this only when a run is stopped while it asks the
   // server where the statements would run, a question of milliseconds.
+  await arrive();
+  await ensureQuiet();
   await page.goto('/');
   await openConn(page, 'PG lab');
   await page.route('**/run', (route) => route.fulfill(STOPPED));
@@ -502,7 +582,10 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
 // --- a full store, for real --------------------------------------------------
 
 test('store_full, for real: the 201st connection is refused beside Save, with the bound and the number the answer names and what to do; what was typed stays', async () => {
+  // The template is the setup's.
   assert.ok(fixture && template);
+  await arrive();
+  await ensureQuiet();
   await page.goto('/');
   await connectionsOf(page);
   await visible(byId('conn-row'));
@@ -566,6 +649,9 @@ const refuse = (status: number, error: object) => (route: Route) =>
 
 test('a value too long, for real: said at the field the answer names, with the bound the answer carries', async () => {
   assert.ok(fixture);
+  await arrive();
+  await ensureQuiet();
+  await ensureNoBulk();
   await page.goto('/');
   await connectionsOf(page);
   await visible(byId('conn-row'));
@@ -617,6 +703,9 @@ test('a value too long, for real: said at the field the answer names, with the b
 
 test('a saved password longer than this version saves (the answer reshaped: an older version’s store cannot be made here): the field asks for it again with the bound, and Save with it typed goes through for real', async () => {
   assert.ok(fixture);
+  // 'PG lab' is the setup's; only this test renames it, and it sets the name back.
+  await arrive();
+  await ensureQuiet();
   await page.goto('/');
   await onRow(page, 'PG lab', 'edit');
   await visible(byId('secret-password-set'));

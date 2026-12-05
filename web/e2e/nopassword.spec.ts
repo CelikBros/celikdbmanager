@@ -4,7 +4,7 @@
 // Both drivers mark their password field required, and the program refuses a
 // required secret that is missing or sent as "" (400 invalid_request, field
 // "password", `the field "password" is required`) for a new connection, a test
-// and an edit (internal/core/work/form.go, CheckConnection; since a509160). So
+// and an edit (internal/core/work/form.go, CheckConnection). So
 // the form asks for the password at its field before it sends anything, and
 // never offers to remove a saved one.
 //
@@ -41,6 +41,7 @@ import {
   type Guarded,
   type Program,
   renewPage,
+  typeSetupCodeIfAsked,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `nopw-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -144,6 +145,58 @@ async function fill(engine: 'postgresql' | 'mariadb', name: string, password: st
   if (password !== '') await page.locator('#f-password').fill(password);
 }
 
+// --- where each test starts ---------------------------------------------------
+// Each test after the setup brings the page to what it needs by itself. When
+// the test before it passed and left that, these do nothing; when it failed,
+// the page is a new window of the same sign-in (harness.ts, renewPage), and
+// these make what is needed.
+
+/** Signs in again when the page asks for it: a failed test may have ended the sign-in. */
+async function ensureSignedIn() {
+  await visible(page.locator('[data-testid="open-connections"], [data-testid="signin"]'));
+  if ((await byId('signin').count()) === 0) return;
+  await page.locator('#pw').fill(ADMIN_PASSWORD);
+  await page.locator('form button[type="submit"]').click();
+  await visible(byId('start'));
+}
+
+/**
+ * Puts back English, the light look and the dense layout when a failed test
+ * left another choice: the browser keeps the choices for every window, so a
+ * new window does not undo them.
+ */
+async function ensureDefaults() {
+  const now = await page.evaluate(() => {
+    const h = document.documentElement;
+    return { lang: h.getAttribute('lang'), look: h.getAttribute('data-look'), density: h.getAttribute('data-density') };
+  });
+  const want: { lang?: 'en'; look?: 'device'; density?: 'dense' } = {};
+  if (now.lang !== 'en') want.lang = 'en';
+  if (now.look !== 'light') want.look = 'device';
+  if (now.density !== 'dense') want.density = 'dense';
+  if (Object.keys(want).length > 0) await prefs(page, want);
+}
+
+/** What every test after the setup starts from: signed in, in English, the light look and the dense layout. */
+async function arrive() {
+  await ensureSignedIn();
+  await ensureDefaults();
+}
+
+/**
+ * Saves the connection an engine's test makes ("Lab postgresql", "Lab
+ * mariadb"), with its password, when a failed test left none under its name.
+ */
+async function ensureSaved(engine: 'postgresql' | 'mariadb') {
+  assert.ok(fixture);
+  const name = `Lab ${engine}`;
+  const list = (await api('GET', '/api/v1/connections')).json as Array<{ name: string }>;
+  if (list.some((c) => c.name === name)) return;
+  await fill(engine, name, fixture.password);
+  await byId('conn-save').click();
+  await visible(byId('conn-note'));
+}
+
 /** The program's answer to a required secret that is missing or "". */
 function assertRequired(answer: { status: number; json: unknown }, what: string) {
   const e = (answer.json as { error?: { code?: string; field?: string; message?: string; limit?: number } }).error;
@@ -154,9 +207,7 @@ function assertRequired(answer: { status: number; json: unknown }, what: string)
 test('setup', async () => {
   await page.goto('/');
   await visible(byId('setup'));
-  const code = program.setupCode();
-  assert.ok(code);
-  await byId('setup-code').fill(code);
+  await typeSetupCodeIfAsked(page, program);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   await page.locator('form button[type="submit"]').click();
@@ -168,6 +219,7 @@ for (const engine of ['postgresql', 'mariadb'] as const) {
   test(`${engine}, for real: the password is required; the form asks for it before sending anything, the program refuses it missing or empty, and with it the connection opens`, async () => {
     assert.ok(fixture);
     const name = `Lab ${engine}`;
+    await arrive();
     await page.goto('/');
     await visible(byId('start'));
     // The driver says the field is required: it is not marked optional.
@@ -251,6 +303,8 @@ async function withoutPassword(name: string): Promise<() => Promise<void>> {
 test('a connection an older version saved without a password (reshaped: it can no longer be made): its sign-in says a password is needed, and its edit asks for one from the start, a rename alone included', async () => {
   assert.ok(fixture);
   const name = 'Lab postgresql';
+  await arrive();
+  await ensureSaved('postgresql');
   await page.goto('/');
   await connections();
   await visible(row(name));
@@ -312,6 +366,8 @@ test('a connection an older version saved without a password (reshaped: it can n
 
 test('the server let the sign-in through without checking the password (reshaped: the lab’s servers are not changed): the administrator’s, and no Edit', async () => {
   const name = 'Lab postgresql';
+  await arrive();
+  await ensureSaved('postgresql');
   await page.goto('/');
   await connections();
   await visible(byId('conn-row'));

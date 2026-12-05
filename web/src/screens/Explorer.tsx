@@ -4,15 +4,17 @@ import type { ConnList } from '../app/Shell.tsx';
 import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
-import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
+import { nextRefusals, saysBusy } from '../lib/busy.ts';
 import { engineMark } from '../lib/engines.ts';
-import { FEATURE, has } from '../lib/features.ts';
-import { buildTree, connKey, kindWords, listKey, refKey, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
+import { has } from '../lib/features.ts';
+import { buildTree, connKey, groupKey, listedApart, listKey, refKey, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { afterOf, firstPage, nextPage } from '../lib/paging.ts';
+import { mayRefresh } from '../lib/probe.ts';
+import { groupTitle as kindGroupTitle, kindTitle, sectionInfo, sectionTitle, STRUCTURE_READ, type Texts } from '../lib/structure.ts';
 import type { OpenConnection } from '../lib/openConn.ts';
 import { treeKey, typeAhead, visibleRows, type Row } from '../lib/treeModel.ts';
-import type { Connection, DbObject, Described, Driver, ListAnswer, Ref } from '../lib/wire.ts';
+import type { Connection, DbObject, Described, Driver, KindsAnswer, ListAnswer, OutlineAnswer, Ref } from '../lib/wire.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
@@ -52,13 +54,21 @@ export function stillListed(objects: { name: string; kind: string }[], ref: { na
   return objects.some((o) => o.name === ref.name && o.kind === ref.kind);
 }
 
+/** The icon of a kind the core knows; a driver's own kind has the plain one. */
+/** The colour class of a kind's icon. */
+export function kindClass(kind: string): string {
+  if (kind === 'view' || kind === 'schema') return `k-${kind}`;
+  if (kind === 'function' || kind === 'procedure') return 'k-func';
+  return 'k-table';
+}
+
 export function kindIcon(kind: string): IconName {
   if (kind === 'database') return 'db';
   if (kind === 'schema') return 'schema';
-  if (kind === 'table') return 'table';
+  if (kind === 'table' || kind === '') return 'table';
   if (kind === 'view') return 'view';
-  if (kind.includes('materialized')) return 'matview';
-  if (kind.includes('sequence')) return 'seq';
+  if (kind === 'sequence') return 'seq';
+  if (kind === 'function' || kind === 'procedure') return 'func';
   return 'folder';
 }
 
@@ -78,7 +88,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   onEdit: (c: Connection) => void;
   onAdd: () => void;
   onReloadList: () => void;
-  onOpenObject: (connId: string, ref: Ref) => void;
+  /** Opens an object as a document, on the tab of a part when one is named ('columns' or a section's feature). */
+  onOpenObject: (connId: string, ref: Ref, tab?: string) => void;
   onPicked: (p: Picked | null) => void;
   /** The table or view the document shown is about. */
   shownRef: { connId: string; ref: Ref } | null;
@@ -88,6 +99,9 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   const { t, dt, lang, locale } = useI18n();
   const [lists, setLists] = useState<Record<string, ListState>>({});
   const [descs, setDescs] = useState<Record<string, DescState>>({});
+  const [kinds, setKinds] = useState<Record<string, Answered<KindsAnswer>>>({});
+  const [groupLists, setGroupLists] = useState<Record<string, ListState>>({});
+  const [outlines, setOutlines] = useState<Record<string, Answered<OutlineAnswer>>>({});
   const [toggled, setToggled] = useState<Set<string>>(() => new Set());
   const [selected, setSelected] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -103,10 +117,40 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   const ctlStates = shownConns.map((c) => ctlOf(c.id)?.state);
 
   // --- loading ---------------------------------------------------------------
+  /** Whether a connection's session offers the structure reads (the groups' counts, an object's parts). */
+  const structured = useCallback((connId: string) => {
+    const phase = ctlOf(connId)?.state.phase;
+    return phase?.kind === 'open' && has(phase.opened.features, STRUCTURE_READ);
+  }, [ctlOf]);
+
+  /** The groups of a container with their counts; a refresh that fails keeps what is shown. */
+  const loadKinds = useCallback(
+    async (connId: string, path: string[], quiet: boolean) => {
+      const ctl = ctlOf(connId);
+      if (!ctl || !structured(connId)) return;
+      const k = `${listKey(connId, path)}\u0001kinds`;
+      const n = (asked.current.get(k) ?? 0) + 1;
+      asked.current.set(k, n);
+      const at = listKey(connId, path);
+      if (!quiet) setKinds((all) => ({ ...all, [at]: { status: 'loading' } }));
+      try {
+        const answer = await ctl.work.post<KindsAnswer>(connectionPath(connId, '/kinds'), { path });
+        if (asked.current.get(k) !== n) return;
+        setKinds((all) => ({ ...all, [at]: { status: 'loaded', answer } }));
+      } catch (error) {
+        if (asked.current.get(k) !== n) return;
+        // Without the counts the groups come from the listing, as they did.
+        setKinds((all) => (quiet && all[at]?.status === 'loaded' ? all : { ...all, [at]: { status: 'failed', error } }));
+      }
+    },
+    [ctlOf, structured],
+  );
+
   const load = useCallback(
     async (connId: string, path: string[], quiet = false) => {
       const ctl = ctlOf(connId);
       if (!ctl) return;
+      if (path.length > 0) void loadKinds(connId, path, quiet);
       const k = listKey(connId, path);
       const n = (asked.current.get(k) ?? 0) + 1;
       asked.current.set(k, n);
@@ -127,7 +171,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setLists((all) => (quiet && all[k]?.status === 'loaded' ? all : { ...all, [k]: { status: 'failed', error } }));
       }
     },
-    [ctlOf],
+    [ctlOf, loadKinds],
   );
 
   /** The next page of a listing that has more: asked after the last name loaded. */
@@ -153,10 +197,79 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     [ctlOf, lists],
   );
 
+  /** A group listed on its own (a kind listed apart from its container's listing): its first page, or its next. */
+  const loadGroup = useCallback(
+    async (connId: string, path: string[], kind: string, how: 'first' | 'quiet' | 'more' = 'first') => {
+      const ctl = ctlOf(connId);
+      if (!ctl) return;
+      const k = groupKey(connId, path, kind);
+      const prev = groupLists[k];
+      if (how === 'more' && (prev?.status !== 'loaded' || prev.loadingMore)) return;
+      const n = (asked.current.get(k) ?? 0) + 1;
+      asked.current.set(k, n);
+      if (how === 'first') setGroupLists((all) => ({ ...all, [k]: { status: 'loading' } }));
+      if (how === 'more' && prev?.status === 'loaded') setGroupLists((all) => ({ ...all, [k]: { ...prev, loadingMore: true, moreError: undefined } }));
+      const held = prev?.status === 'loaded' ? { objects: prev.objects, more: prev.more, pages: prev.pages ?? 1 } : null;
+      try {
+        const out = await ctl.work.post<ListAnswer>(connectionPath(connId, '/list'), how === 'more' && held ? { path, kinds: [kind], after: afterOf(held) } : { path, kinds: [kind] });
+        if (asked.current.get(k) !== n) return;
+        setGroupLists((all) => {
+          const was = all[k];
+          const keep = was?.status === 'loaded' ? { objects: was.objects, more: was.more, pages: was.pages ?? 1 } : null;
+          return { ...all, [k]: { status: 'loaded', ...(how === 'more' && held ? nextPage(held, out) : firstPage(keep, out)) } };
+        });
+      } catch (error) {
+        if (asked.current.get(k) !== n) return;
+        setGroupLists((all) => {
+          const was = all[k];
+          if (how === 'more' && was?.status === 'loaded') return { ...all, [k]: { ...was, loadingMore: false, moreError: error } };
+          return how === 'quiet' && was?.status === 'loaded' ? all : { ...all, [k]: { status: 'failed', error } };
+        });
+      }
+    },
+    [ctlOf, groupLists],
+  );
+
+  // A kind the kinds answer counts and the listing holds nothing of is listed on its own.
+  useEffect(() => {
+    for (const [at, k] of Object.entries(kinds)) {
+      if (k.status !== 'loaded') continue;
+      const [, connId, , pathJson] = at.split('\u0001');
+      if (!connId || pathJson === undefined) continue;
+      const path = JSON.parse(pathJson) as string[];
+      for (const kind of listedApart(k.answer, lists[at])) {
+        if (!groupLists[groupKey(connId, path, kind)]) void loadGroup(connId, path, kind);
+      }
+    }
+  }, [kinds, lists, groupLists, loadGroup]);
+
+  /** The sections an object has, with their counts: its parts after the columns. */
+  const loadOutline = useCallback(
+    async (connId: string, ref: Ref) => {
+      const ctl = ctlOf(connId);
+      if (!ctl || !structured(connId)) return;
+      const k = refKey(connId, ref);
+      const ask = `${k}\u0001outline`;
+      const n = (asked.current.get(ask) ?? 0) + 1;
+      asked.current.set(ask, n);
+      setOutlines((all) => ({ ...all, [k]: all[k]?.status === 'loaded' ? all[k] : { status: 'loading' } }));
+      try {
+        const answer = await ctl.work.post<OutlineAnswer>(connectionPath(connId, '/outline'), ref);
+        if (asked.current.get(ask) !== n) return;
+        setOutlines((all) => ({ ...all, [k]: { status: 'loaded', answer } }));
+      } catch (error) {
+        if (asked.current.get(ask) !== n) return;
+        setOutlines((all) => ({ ...all, [k]: { status: 'failed', error } }));
+      }
+    },
+    [ctlOf, structured],
+  );
+
   const describe = useCallback(
     async (connId: string, ref: Ref) => {
       const ctl = ctlOf(connId);
       if (!ctl) return;
+      void loadOutline(connId, ref);
       const k = refKey(connId, ref);
       const n = (asked.current.get(k) ?? 0) + 1;
       asked.current.set(k, n);
@@ -170,7 +283,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setDescs((all) => ({ ...all, [k]: { status: 'failed', error } }));
       }
     },
-    [ctlOf],
+    [ctlOf, loadOutline],
   );
 
   // A connection that opened lists its top level and shows it open; one
@@ -191,6 +304,9 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         const keep = <T,>(all: Record<string, T>) => Object.fromEntries(Object.entries(all).filter(([k]) => !k.startsWith(prefix)));
         setLists((all) => keep(all));
         setDescs((all) => keep(all));
+        setKinds((all) => keep(all));
+        setGroupLists((all) => keep(all));
+        setOutlines((all) => keep(all));
         setToggled((s) => new Set([...s].filter((k) => !k.startsWith(prefix))));
       }
       if (now !== 'idle' && now !== 'open') setToggled((s) => new Set(s).add(connKey(c.id)));
@@ -209,19 +325,23 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         const open = path.length === 0 || toggled.has(k);
         if (open) void load(connId, path, true);
       }
+      // The groups listed on their own, where their container is open.
+      for (const k of Object.keys(groupLists)) {
+        const [, connId, , pathJson, , kind] = k.split('\u0001');
+        if (!connId || pathJson === undefined || kind === undefined || (only && connId !== only)) continue;
+        if (ctlOf(connId)?.state.phase.kind !== 'open') continue;
+        const path = JSON.parse(pathJson) as string[];
+        if (toggled.has(listKey(connId, path))) void loadGroup(connId, path, kind, 'quiet');
+      }
     },
-    [lists, toggled, ctlOf, load],
+    [lists, groupLists, toggled, ctlOf, load, loadGroup],
   );
   const refreshRef = useRef(refreshOpen);
   refreshRef.current = refreshOpen;
 
   // The refresh the tree makes on its own must not open a connection by
-  // itself. A listing signs in on first use (the program's work.Call), so
-  // after a close from another window it would open the connection again.
-  // Where the driver has the activity list, which the program answers only
-  // for a connection that is open (work.CallOpen), the tree asks it first:
-  // not open, the connection says it was closed (lib/guard.ts) and nothing
-  // is listed. A driver without it is listed as before.
+  // itself: the activity list is asked first where the driver has it
+  // (lib/probe.ts).
   const autoRefresh = useCallback(async () => {
     const ids = new Set<string>();
     for (const k of Object.keys(lists)) {
@@ -232,19 +352,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       const ctl = ctlOf(connId);
       const phase = ctl?.state.phase;
       if (!ctl || phase?.kind !== 'open') continue;
-      if (has(phase.opened.features, FEATURE.activityList)) {
-        try {
-          await ctl.work.get(connectionPath(connId, '/activity'));
-        } catch (err) {
-          // Refused because the program makes as many large answers as it
-          // makes at once: the lists are asked as before, so that they are
-          // refused at their own place and the tree counts it (lib/busy.ts);
-          // a busy program refuses a listing before it does anything. Not
-          // open (the connection says so itself) or failed: nothing is listed.
-          if (!tooManyAnswers(err)) continue;
-        }
-        if (ctl.state.phase.kind !== 'open') continue;
-      }
+      if (!(await mayRefresh(ctl.work, connId, phase.opened.features))) continue;
+      if (ctl.state.phase.kind !== 'open') continue;
       refreshRef.current(connId);
     }
   }, [lists, ctlOf]);
@@ -266,18 +375,22 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   }, [versions]);
 
   // --- the rows -------------------------------------------------------------
-  const groupTitle = useCallback(
-    (kind: string) => {
-      if (kind === 'database') return t('group.database');
-      if (kind === 'schema') return t('group.schema');
-      if (kind === 'table') return t('group.table');
-      if (kind === 'view') return t('group.view');
-      const own = dt(kind);
-      if (own !== kind) return own;
-      const words = kindWords(kind);
-      return words.charAt(0).toLocaleUpperCase(locale) + words.slice(1);
+  const texts = useMemo<Texts>(() => ({ t, dt, lang, locale }), [t, dt, lang, locale]);
+  const driverOf = useCallback(
+    (connId: string) => {
+      const id = ctlOf(connId)?.state.identity.driver;
+      return drivers.find((x) => x.id === id) ?? null;
     },
-    [t, dt, locale],
+    [ctlOf, drivers],
+  );
+  const groupTitle = useCallback((kind: string, connId: string) => kindGroupTitle(kind, driverOf(connId), texts), [driverOf, texts]);
+  const partTitle = useCallback(
+    (part: string, connId: string) => {
+      if (part === 'columns') return t('part.columns');
+      const info = sectionInfo(driverOf(connId), part);
+      return info ? sectionTitle(info, texts) : null;
+    },
+    [driverOf, texts, t],
   );
   const roots = useMemo(
     () =>
@@ -285,11 +398,14 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         conns: shownConns.map((c) => ({ connection: ctlOf(c.id)?.state.phase.kind === 'idle' ? c : (ctlOf(c.id)?.state.identity ?? c), phase: ctlOf(c.id)?.state.phase ?? { kind: 'idle' } })),
         lists,
         descs,
+        kinds,
+        groupLists,
+        outlines,
         groupTitle,
-        partTitle: () => t('part.columns'),
+        partTitle,
       }),
     // The controllers' states are read through phaseKey and the identities they hold.
-    [connections, phaseKey, lists, descs, groupTitle, t, ctlStates.map((s) => s?.identity.version).join(',')],
+    [connections, phaseKey, lists, descs, kinds, groupLists, outlines, groupTitle, partTitle, ctlStates.map((s) => s?.identity.version).join(',')],
   );
   const isOpen = useCallback((n: Node) => (DEFAULT_OPEN.has(n.data.t) ? !toggled.has(n.key) : toggled.has(n.key)), [toggled]);
   const rows = useMemo(() => visibleRows(roots, isOpen, query, lang === 'tr' ? 'tr' : 'en'), [roots, isOpen, query, lang]);
@@ -327,8 +443,12 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   const activate = (row: Row<Item>) => {
     const d = row.node.data;
     if (d.t === 'object' && d.opens) onOpenObject(d.connId, d.ref);
-    else if (d.t === 'column') onOpenObject(d.connId, d.ref);
+    // Any other object opens as a document of its properties and sections where the session reads them.
+    else if (d.t === 'object' && structured(d.connId)) onOpenObject(d.connId, d.ref);
+    else if (d.t === 'column') onOpenObject(d.connId, d.ref, 'columns');
+    else if (d.t === 'part' && d.part !== 'columns') onOpenObject(d.connId, d.ref, d.part);
     else if (row.node.children !== null) toggle(row);
+    else if (d.t === 'part') onOpenObject(d.connId, d.ref, d.part);
   };
 
   const focusRow = (key: string) => {
@@ -370,7 +490,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     return listed?.status === 'loaded' && !listed.more && !stillListed(listed.objects, shownRef.ref);
   })();
 
-  const kindName = (kind: string) => (kind === 'table' ? t('kind.table') : kind === 'view' ? t('kind.view') : groupTitle(kind));
+  const kindName = (kind: string, connId: string) => kindTitle(kind, driverOf(connId), texts);
 
   return (
     <div className="explorer">
@@ -400,7 +520,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       {note}
       {pickedGone && shownRef && (
         <p className="tree-note warn" role="status" data-testid="tree-gone">
-          <Say k="tree.gone" data={{ name: shownRef.ref.name }} vars={{ kind: kindName(shownRef.ref.kind) }} />
+          <Say k="tree.gone" data={{ name: shownRef.ref.name }} vars={{ kind: kindName(shownRef.ref.kind, shownRef.connId) }} />
         </p>
       )}
       {conns.error !== null && conns.list === null && (
@@ -448,9 +568,9 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
               kindName={kindName}
               onClose={onClose}
               onEdit={onEdit}
-              onRetry={(d) => (d.path ? void load(d.connId, d.path) : d.ref ? void describe(d.connId, d.ref) : undefined)}
-              listOf={(connId, path) => lists[listKey(connId, path)]}
-              onMore={(connId, path) => void loadMore(connId, path)}
+              onRetry={(d) => (d.path && d.kind ? void loadGroup(d.connId, d.path, d.kind) : d.path ? void load(d.connId, d.path) : d.ref ? void describe(d.connId, d.ref) : undefined)}
+              listOf={(connId, path, kind) => (kind ? groupLists[groupKey(connId, path, kind)] : lists[listKey(connId, path)])}
+              onMore={(connId, path, kind) => void (kind ? loadGroup(connId, path, kind, 'more') : loadMore(connId, path))}
               onOpenByName={(connId, path, name) => onOpenObject(connId, { path, kind: '', name })}
             />
           </TreeRow>
@@ -462,7 +582,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
           {t('tree.busy')}
         </p>
       )}
-      <Parts row={selRow} lists={lists} descs={descs} ctlOf={ctlOf} groupTitle={groupTitle} lang={lang} />
+      <Parts row={selRow} lists={lists} descs={descs} kinds={kinds} ctlOf={ctlOf} groupTitle={groupTitle} lang={lang} />
     </div>
   );
 }
@@ -509,6 +629,7 @@ function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate
       data-testid={testId}
       data-name={name}
       data-kind={d.t === 'group' ? d.kind : d.t === 'object' ? d.ref.kind : undefined}
+      data-part={d.t === 'part' ? d.part : undefined}
     >
       {guides}
       {opens ? (
@@ -536,12 +657,12 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
   row: Row<Item>;
   drivers: Driver[];
   ctlOf: (id: string) => OpenConnection | undefined;
-  kindName: (kind: string) => string;
+  kindName: (kind: string, connId: string) => string;
   onClose: (connId: string) => void;
   onEdit: (c: Connection) => void;
   onRetry: (d: Extract<Item, { t: 'status' }>) => void;
-  listOf: (connId: string, path: string[]) => ListState | undefined;
-  onMore: (connId: string, path: string[]) => void;
+  listOf: (connId: string, path: string[], kind?: string) => ListState | undefined;
+  onMore: (connId: string, path: string[], kind?: string) => void;
   onOpenByName: (connId: string, path: string[], name: string) => void;
 }) {
   const { t, lang } = useI18n();
@@ -597,32 +718,33 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
         </>
       );
     case 'group':
+      // The count is the driver's where it answered one; otherwise what is listed, with a + when more follow.
       return (
         <>
-          <Icon name={kindIcon(d.kind)} className={`k-${d.kind === 'view' ? 'view' : d.kind === 'schema' ? 'schema' : 'table'}`} />
-          <span className="lb">{row.node.label}</span>
-          <span className="ct">
-            {numberText(d.count, lang)}
-            {d.more ? '+' : ''}
+          <Icon name={kindIcon(d.kind)} className={kindClass(d.kind)} />
+          <span className={`lb${d.count === 0 ? ' dim' : ''}`}>{row.node.label}</span>
+          <span className={`ct${d.count === 0 ? ' dim' : ''}`} data-testid="tree-group-count">
+            {d.count !== null ? numberText(d.count, lang) : `${numberText(d.listed, lang)}${d.more ? '+' : ''}`}
           </span>
         </>
       );
     case 'object':
       return (
         <>
-          <Icon name={kindIcon(d.ref.kind)} className={`k-${d.ref.kind === 'view' ? 'view' : 'table'}`} />
+          <Icon name={kindIcon(d.ref.kind)} className={kindClass(d.ref.kind)} />
           <span className="lb" title={itemTitle(d.obj)}>
             <Shown text={d.obj.name} oneLine className="name" />
-            {!d.opens && <small>{kindName(d.ref.kind)}</small>}
+            {!d.opens && <small>{kindName(d.ref.kind, d.connId)}</small>}
           </span>
         </>
       );
     case 'part':
+      // A section the engine does not count cheaply has no number, never a 0.
       return (
         <>
-          <Icon name="column" className="k-column" />
+          <Icon name={d.part === 'columns' ? 'column' : 'props'} className="k-column" />
           <span className="lb">{row.node.label}</span>
-          <span className="ct">{numberText(d.count, lang)}</span>
+          {d.count !== null && <span className="ct">{numberText(d.count, lang)}</span>}
         </>
       );
     case 'column':
@@ -640,15 +762,16 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
     case 'status': {
       if (d.what === 'loading') return <Busy testId="tree-loading">{t('tree.loading')}</Busy>;
       if (d.what === 'empty') return <span className="muted" data-testid="tree-empty">{t('tree.empty')}</span>;
+      if (d.what === 'kinds_cut') return <span className="muted" data-testid="tree-kinds-cut">{t('tree.kinds_cut')}</span>;
       if (d.what === 'more') {
         const path = d.path ?? [];
-        const state = listOf(d.connId, path);
+        const state = listOf(d.connId, path, d.kind);
         const loaded = state?.status === 'loaded' ? state : null;
         // A table or view past the loaded pages still opens by its name.
-        const byName = loaded !== null && path.length > 0 && loaded.objects.some((o) => !o.container);
+        const byName = d.kind === undefined && loaded !== null && path.length > 0 && loaded.objects.some((o) => !o.container);
         return (
           <div className="more-row" data-testid="tree-more">
-            <button type="button" className="btn btn-line" disabled={loaded?.loadingMore === true} onClick={() => onMore(d.connId, path)} data-testid="tree-more-load">
+            <button type="button" className="btn btn-line" disabled={loaded?.loadingMore === true} onClick={() => onMore(d.connId, path, d.kind)} data-testid="tree-more-load">
               <Icon name="chev-d" size="s" />
               {loaded?.loadingMore ? t('tree.loading') : t('tree.more_load', { n: numberText(loaded?.objects.length ?? 0, lang) })}
             </button>
@@ -705,12 +828,13 @@ function OpenByName({ onOpen }: { onOpen: (name: string) => void }) {
 }
 
 /** Under the tree: the picked object's columns, or what the picked container holds. */
-function Parts({ row, lists, descs, ctlOf, groupTitle, lang }: {
+function Parts({ row, lists, descs, kinds, ctlOf, groupTitle, lang }: {
   row: Row<Item> | null;
   lists: Record<string, ListState>;
   descs: Record<string, DescState>;
+  kinds: Record<string, Answered<KindsAnswer>>;
   ctlOf: (id: string) => OpenConnection | undefined;
-  groupTitle: (kind: string) => string;
+  groupTitle: (kind: string, connId: string) => string;
   lang: 'en' | 'tr';
 }) {
   const { t } = useI18n();
@@ -742,14 +866,27 @@ function Parts({ row, lists, descs, ctlOf, groupTitle, lang }: {
     const path = d.t === 'container' ? d.path : [];
     title = d.t === 'container' ? <ScopeName path={d.path} /> : <Shown text={ctlOf(d.connId)?.state.identity.name ?? ''} oneLine />;
     const state = lists[listKey(d.connId, path)];
-    if (state?.status === 'loaded') {
-      const kinds = [...new Set(state.objects.map((o) => o.kind))];
+    const counted = kinds[listKey(d.connId, path)];
+    if (counted?.status === 'loaded' && path.length > 0) {
       body = (
         <ul className="plist" data-testid="parts-kinds">
-          {kinds.map((k) => (
+          {counted.answer.kinds.map((k) => (
+            <li key={k.kind} className={`prow${k.count === 0 ? ' dim' : ''}`}>
+              <Icon name={kindIcon(k.kind)} size="s" />
+              <span className="n">{groupTitle(k.kind, d.connId)}</span>
+              <span className="t">{numberText(k.count, lang)}</span>
+            </li>
+          ))}
+        </ul>
+      );
+    } else if (state?.status === 'loaded') {
+      const listedKinds = [...new Set(state.objects.map((o) => o.kind))];
+      body = (
+        <ul className="plist" data-testid="parts-kinds">
+          {listedKinds.map((k) => (
             <li key={k} className="prow">
               <Icon name={kindIcon(k)} size="s" />
-              <span className="n">{groupTitle(k)}</span>
+              <span className="n">{groupTitle(k, d.connId)}</span>
               <span className="t">
                 {numberText(state.objects.filter((o) => o.kind === k).length, lang)}
                 {state.more ? '+' : ''}
@@ -760,8 +897,8 @@ function Parts({ row, lists, descs, ctlOf, groupTitle, lang }: {
       );
     } else if (state?.status === 'loading') body = <Busy>{t('tree.loading')}</Busy>;
   } else if (d && d.t === 'group') {
-    title = groupTitle(d.kind);
-    count = `${numberText(d.count, lang)}${d.more ? '+' : ''}`;
+    title = groupTitle(d.kind, d.connId);
+    count = d.count !== null ? numberText(d.count, lang) : `${numberText(d.listed, lang)}${d.more ? '+' : ''}`;
     body = (
       <ul className="plist">
         {(row?.node.children ?? []).slice(0, 50).map((c) => (

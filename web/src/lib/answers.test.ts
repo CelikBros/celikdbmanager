@@ -7,12 +7,11 @@ import { explain, needsPassword } from './explain.ts';
 import { anySecretGiven, saveProblem, STORE_FALLBACK_BYTES, STORE_FALLBACK_SAVED, storeFull } from './form.ts';
 import { MAX_PASSWORD_BYTES, refusedTooLong } from './password.ts';
 
-// How the screens word the program's answers since its seventh fix round
-// (internal/core, 9adcc9f) and the drivers' refusal of a sign-in the server
-// did not check: which text each answer gets, what is read from its body, and
-// when a list says that the program is busy. Since the core's eighth fix round
-// (ac3235b): the bound a too-long answer carries (limit), and which bound a
-// full store passed (bound, limit).
+// How the screens word the program's answers (internal/core/httpapi/wire.go)
+// and the drivers' refusal of a sign-in the server did not check: which text
+// each answer gets, what is read from its body, and when a list says that the
+// program is busy; the bound a too-long answer carries (limit), and which bound
+// a full store passed (bound, limit).
 
 const busy = () => new ApiError(429, { code: 'too_many_answers', message: 'busy' });
 

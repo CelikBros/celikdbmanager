@@ -363,7 +363,7 @@ test('an engine error with another code is still shown as an error', async () =>
 });
 
 // A confirmation is spent by the run it is sent with, whatever becomes of the
-// run (internal/core/work/console.go, begin, since ac3235b): the page never
+// run (internal/core/work/console.go, begin): the page never
 // sends a token twice, and after a confirmed run that ends without an answer
 // of its statements it says that the next Run is asked about again.
 

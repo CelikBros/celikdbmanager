@@ -37,6 +37,7 @@ import {
   type Guarded,
   type Program,
   renewPage,
+  typeSetupCodeIfAsked,
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `review-${Math.random().toString(36).slice(2)}-admin-password`;
@@ -189,13 +190,72 @@ async function waitRunEnd() {
 const activeTestId = () => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.tagName ?? null);
 const gridRows = () => current(page).locator('[data-testid="grid"] tbody tr');
 
+// --- where each test starts ---------------------------------------------------
+// Each test after the setup brings the page to what it needs by itself. When
+// the test before it passed and left that, these do nothing; when it failed,
+// the page is a new window of the same sign-in with nothing open (harness.ts,
+// renewPage), and these open what is needed.
+
+/** Signs in again when the page asks for it: a failed test may have ended the sign-in. */
+async function ensureSignedIn() {
+  await visible(page.locator('[data-testid="open-connections"], [data-testid="signin"]'));
+  if ((await byId('signin').count()) === 0) return;
+  await signIn(ADMIN_PASSWORD);
+  await visible(byId('start'));
+}
+
+/**
+ * Puts back English, the light look and the dense layout when a failed test
+ * left another choice: the browser keeps the choices for every window, so a
+ * new window does not undo them.
+ */
+async function ensureDefaults() {
+  const now = await page.evaluate(() => {
+    const h = document.documentElement;
+    return { lang: h.getAttribute('lang'), look: h.getAttribute('data-look'), density: h.getAttribute('data-density') };
+  });
+  const want: { lang?: 'en'; look?: 'device'; density?: 'dense' } = {};
+  if (now.lang !== 'en') want.lang = 'en';
+  if (now.look !== 'light') want.look = 'device';
+  if (now.density !== 'dense') want.density = 'dense';
+  if (Object.keys(want).length > 0) await prefs(page, want);
+}
+
+/** What every test after the setup starts from: signed in, in English, the light look and the dense layout. */
+async function arrive() {
+  await ensureSignedIn();
+  await ensureDefaults();
+}
+
+/** Opens the saved connection unless this page shows it open already (its row in the tree has Close). */
+async function ensureOpen() {
+  if ((await page.getByTestId('ws-close').count()) > 0) return;
+  await openConnection();
+}
+
+/**
+ * Expands the tree's containers along a path where they are not expanded yet.
+ * Unlike openTreePath it clicks nothing that is open already, so a page left
+ * as needed is not touched; a twisty it clicks picks its container.
+ */
+async function ensurePath(path: string[]) {
+  for (const name of path) {
+    const node = page.locator(`[data-testid="tree-container"][data-name=${css(name)}]`).first();
+    await node.waitFor({ state: 'visible' });
+    if ((await node.getAttribute('aria-expanded')) !== 'true') await node.getByTestId('tree-twisty').click();
+  }
+}
+
+/** Shows the SQL tab unless it is the document shown now. */
+async function ensureConsole() {
+  if ((await current(page).locator('[data-testid="sql-area"]').count()) === 0) await toConsole(page);
+}
+
 test('setup, and a connection whose name holds a right-to-left override', async () => {
   assert.ok(fixture);
   await page.goto('/');
   await visible(byId('setup'));
-  const code = program.setupCode();
-  assert.ok(code);
-  await byId('setup-code').fill(code);
+  await typeSetupCodeIfAsked(page, program);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
   assert.equal(await page.locator('#pw').getAttribute('autocomplete'), 'new-password', 'setup asks for a new password');
@@ -226,6 +286,8 @@ test('setup, and a connection whose name holds a right-to-left override', async 
 
 test('the tree and the grid: hidden characters in names and values are marks; a long name is whole in the title and the heading', async () => {
   assert.ok(fixture);
+  // The saved connection is the setup's.
+  await arrive();
   await openConnection();
   await noUnmarked('the workspace title');
   await openTreePath([fixture.name, 'public']);
@@ -296,6 +358,9 @@ test('the tree and the grid: hidden characters in names and values are marks; a 
 
 test('the grid drops an answer that comes after a later question, and a failed read shows no rows', async () => {
   assert.ok(fixture);
+  await arrive();
+  await ensureOpen();
+  await ensurePath([fixture.name, 'public']);
   await openRelation('items');
   await textMatches(byId('page-range'), /Rows 1–100/);
 
@@ -369,6 +434,10 @@ test('the grid drops an answer that comes after a later question, and a failed r
 });
 
 test('the confirmation window: the reviewer’s script is shown in reading order with its marks, and Confirm sends that script', async () => {
+  assert.ok(fixture);
+  await arrive();
+  await ensureOpen();
+  await ensurePath([fixture.name, 'public']);
   await toConsole(page);
   await byId('sql-area').fill(HIDDEN.script);
   await visible(byId('sql-marked-notice'));
@@ -415,6 +484,11 @@ test('the confirmation window: the reviewer’s script is shown in reading order
 });
 
 test('activity: the Stop window closes when its statement ends, and the next statement of the same session is not stopped', async () => {
+  assert.ok(fixture);
+  await arrive();
+  await ensureOpen();
+  await ensurePath([fixture.name, 'public']);
+  await ensureConsole();
   await byId('sql-area').fill('SELECT pg_sleep(6);\nSELECT pg_sleep(30)');
   await byId('sql-run').click();
   await visible(byId('sql-running'));
@@ -444,6 +518,7 @@ test('activity: the Stop window closes when its statement ends, and the next sta
 
 test('the connection test: an answer that comes after a field changed is not shown', async () => {
   assert.ok(fixture);
+  await arrive();
   await byId('tree-add').click();
   await visible(byId('conn-form'));
   await byId('driver-postgresql').check();
@@ -478,6 +553,8 @@ test('the connection test: an answer that comes after a field changed is not sho
 });
 
 test('an edit made from an older version is refused, said plainly, and offered again from the stored connection', async () => {
+  // The saved connection is the setup's; its name does not matter here.
+  await arrive();
   await openConnectionsDoc(page);
   await byId('conn-row').first().click();
   await byId('conn-edit').click();
@@ -511,6 +588,7 @@ test('an edit made from an older version is refused, said plainly, and offered a
 });
 
 test('sign-out that gets no answer says so, and the page still forgets its sign-in', async () => {
+  await arrive();
   await page.route('**/api/v1/sign-out', (route) => route.abort());
   await byId('sign-out').click();
   await visible(byId('ended-self-unconfirmed'));
@@ -524,6 +602,8 @@ test('sign-out that gets no answer says so, and the page still forgets its sign-
 
 test('the confirmation window in Turkish and in the dark look', async () => {
   assert.ok(fixture);
+  // The start page is shown: after a sign-in, and in a new window, no document is open.
+  await arrive();
   await prefs(page, { lang: 'tr' });
   await textMatches(byId('start-manage'), /Bağlantıları yönet/);
   await openConnection();
@@ -557,6 +637,7 @@ test('the confirmation window in Turkish and in the dark look', async () => {
 });
 
 test('the program stops answering: past the limit the page ends the sign-in by its own clock and says what to do', async () => {
+  await arrive();
   await page.clock.install();
   await page.reload();
   await visible(byId('start'));

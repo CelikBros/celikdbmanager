@@ -62,6 +62,10 @@ const TOOL: Record<string, Who> = {
   // shorter than the question's inside a transaction; the texts name none as
   // the only one.
   not_now: 'you',
+  // A structure read waited past its lock limit behind another session's
+  // lock on the object (engine.CodeLocked, 409): nothing was changed, and a
+  // later try may be answered.
+  locked: 'you',
   // The page's own: a request stopped because the connection was changed elsewhere (lib/guard.ts).
   changed_elsewhere: 'you',
   busy: 'you',
