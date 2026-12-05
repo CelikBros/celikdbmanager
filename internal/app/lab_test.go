@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
 // This file drives the whole program through real HTTP against the real
@@ -228,6 +230,10 @@ type engineCase struct {
 	// sleepView makes the view "sleepy", whose every read sleeps 20 seconds
 	// on the server.
 	sleepView string
+	// making makes the table "slow" from a query that sleeps on the server,
+	// holding while it runs what the engine holds on a table being made; on
+	// MariaDB longer than the reads of aTableBeingMadeAnswersInTime take.
+	making string
 	// places makes a table "gone" in two places of the scope's database
 	// server; away moves a console opened in the scope to the second, where
 	// awayPath is the place, and back moves it to the first again.
@@ -250,6 +256,7 @@ func engines(env map[string]string) []engineCase {
 			sleep:     "SELECT pg_sleep(30)",
 			table:     "CREATE TABLE items (id integer PRIMARY KEY, name text NOT NULL, note text)",
 			sleepView: "CREATE VIEW sleepy AS SELECT 1 AS slept FROM pg_sleep(20)",
+			making:    "CREATE TABLE slow AS SELECT 1 AS id FROM pg_sleep(5)",
 			places:    []string{"CREATE SCHEMA s2", "CREATE TABLE s2.gone (id integer)", "CREATE TABLE public.gone (id integer)"},
 			away:      "SET search_path TO s2", back: "SET search_path TO public",
 			awayPath:       []string{"cdmtest_app", "s2"},
@@ -265,6 +272,7 @@ func engines(env map[string]string) []engineCase {
 			sleep:     "SELECT SLEEP(30)",
 			table:     "CREATE TABLE items (id integer PRIMARY KEY, name varchar(50) NOT NULL, note varchar(50) NULL)",
 			sleepView: "CREATE VIEW sleepy AS SELECT SLEEP(20) AS slept",
+			making:    "CREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, SLEEP(25) AS x",
 			places: []string{"CREATE DATABASE cdmtest_other", "CREATE TABLE cdmtest_other.gone (id integer)",
 				"CREATE TABLE cdmtest_app.gone (id integer)"},
 			away: "USE cdmtest_other", back: "USE cdmtest_app",
@@ -556,7 +564,65 @@ func engineFlow(t *testing.T, b *browser, env map[string]string, e engineCase) {
 
 	aConfirmationNamesWhereItRuns(t, b, e, saved.ID)
 	endingTheWorkStopsAReadUnderWay(t, b, env, e, saved.ID)
+	aTableBeingMadeAnswersInTime(t, b, e, saved.ID)
 	t.Logf("%s %s passed through the API", opened.Server.Product, opened.Server.Version)
+}
+
+// The browser run of 6 December 2026: another session makes a table from a
+// query that sleeps (on MariaDB that holds the new table's exclusive metadata
+// lock until it ends), and the page reads the table. Each reading route the
+// page calls for it answers within the contract's lock limit and slack, with
+// an answer, locked (409) or not_found (422; on PostgreSQL the table is not
+// seen before the other session commits), and so do the calls after it on the
+// same connection.
+func aTableBeingMadeAnswersInTime(t *testing.T, b *browser, e engineCase, id string) {
+	conn := "/api/v1/connections/" + id
+	maker := b.console(id, e.scope)
+	type answer struct {
+		status int
+		data   []byte
+	}
+	made := make(chan answer, 1)
+	go func() {
+		status, data := b.call("POST", maker+"/run", map[string]string{"script": e.making})
+		if status == http.StatusConflict {
+			var c confirmAnswer
+			_ = json.Unmarshal(data, &c)
+			status, data = b.call("POST", maker+"/run", map[string]string{"script": e.making, "confirmation": c.Confirmation})
+		}
+		made <- answer{status, data}
+	}()
+	defer func() {
+		if a := <-made; a.status != http.StatusOK {
+			t.Errorf("making the table: status %d: %s", a.status, a.data)
+		}
+		b.run(maker, "DROP TABLE slow")
+		b.must("DELETE", maker, nil, http.StatusNoContent, nil)
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	rel := map[string]any{"path": e.scope, "kind": "table", "name": "slow"}
+	limit := engine.StructureLockWait + 3*time.Second
+	for _, call := range []struct {
+		path string
+		body any
+	}{
+		{"/describe", rel}, {"/outline", rel}, {"/facts", rel}, {"/list", map[string]any{"path": e.scope}},
+		{"/kinds", map[string]any{"path": e.scope}}, {"/read", map[string]any{"relation": rel}},
+		{"/count", map[string]any{"relation": rel, "estimate": true}}, {"/describe", rel},
+	} {
+		start := time.Now()
+		status, data := b.call("POST", conn+call.path, call.body)
+		took := time.Since(start)
+		var answer struct{ Error apiErr }
+		_ = json.Unmarshal(data, &answer)
+		t.Logf("%s while the table is made: %d %s after %v", call.path, status, answer.Error.Code, took.Round(time.Millisecond))
+		answered := status == http.StatusOK || (status == http.StatusConflict && answer.Error.Code == "locked") ||
+			(status == http.StatusUnprocessableEntity && answer.Error.Code == "not_found")
+		if !answered || took > limit {
+			t.Errorf("%s while the table is made: %d %s after %v; want an answer, locked or not_found within %v",
+				call.path, status, data, took, limit)
+		}
+	}
 }
 
 // The bounds the run below holds the program to, when the engine stops a

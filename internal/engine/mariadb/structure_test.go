@@ -2,6 +2,7 @@ package mariadb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
@@ -165,11 +166,13 @@ var hostile = []string{
 
 // While another session holds a table's exclusive metadata lock (CREATE
 // TABLE ... SELECT holds the new table's until it ends, "Metadata Locking"),
-// every structure read of the table, its description and the listing of its
-// database answer
-// engine.CodeLocked within the lock time limit and slack, though the server
-// answers the catalogue's statements with a warning only (eachRead); the
-// groups of the database answer, the locked table counted.
+// every structure read of the table, its description, a read and a count of
+// its rows (the engine's estimate too) and the listing of its database answer
+// engine.CodeLocked within the lock time limit and slack, in the engine's own
+// words, though the server answers the catalogue's statements with a warning
+// only (eachRead); the groups of the database answer, the locked table
+// counted. The statement is the browser run's of 6 December 2026, held long
+// enough for every call.
 func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 	const db = "cdmtest_struct_locked"
 	s := throwaway(t, db)
@@ -181,7 +184,7 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	st, err := c.Split("CREATE TABLE slow ENGINE=InnoDB SELECT SLEEP(20) AS x")
+	st, err := c.Split("CREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, SLEEP(25) AS x")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,6 +198,10 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	obj := engine.Ref{Path: scope, Kind: engine.KindTable, Name: "slow"}
 	limit := engine.StructureLockWait + 3*time.Second
+	// The engine's own words for the wait, as the server gives them in a
+	// console: the warning 1205 of the same read under the same lock limit.
+	words := lockWords(t, s, scope, "SET STATEMENT lock_wait_timeout = 1 FOR SELECT TABLE_TYPE FROM information_schema.TABLES"+
+		" WHERE TABLE_SCHEMA = '"+db+"' AND TABLE_NAME = 'slow'")
 	for _, call := range []struct {
 		name string
 		fn   func() error
@@ -207,6 +214,21 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 		// The listing reads the table's comment, which waits for its
 		// definition; it runs as a structure read does (List).
 		{"list", func() error { _, err := s.List(ctx, scope, ""); return err }},
+		{"read", func() error {
+			rows, err := s.Read(ctx, engine.ReadRequest{Relation: obj, Limits: conformance.Limits})
+			if err == nil {
+				_ = rows.Close()
+			}
+			return err
+		}},
+		{"count", func() error {
+			_, err := s.Count(ctx, engine.CountRequest{Relation: obj, Limits: conformance.Limits})
+			return err
+		}},
+		{"count estimate", func() error {
+			_, err := s.Count(ctx, engine.CountRequest{Relation: obj, Estimate: true, Limits: conformance.Limits})
+			return err
+		}},
 	} {
 		start := time.Now()
 		err := call.fn()
@@ -215,9 +237,55 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 		if engine.CodeOf(err) != engine.CodeLocked || took > limit {
 			t.Errorf("%s under the lock: %v after %v, want code %q within %v", call.name, err, took, engine.CodeLocked, limit)
 		}
+		// The error's message is the engine's own, as the contract says
+		// (engine.Error.Message), never a sentence of the driver's.
+		var e *engine.Error
+		if errors.As(err, &e) && (e.Message != words || e.State != "1205") {
+			t.Errorf("%s under the lock: message %q, state %q; want the engine's own %q, 1205", call.name, e.Message, e.State, words)
+		}
 	}
 	kinds, err := s.Kinds(ctx, scope)
 	if err != nil || len(kinds) == 0 || kinds[0].Kind != engine.KindTable || kinds[0].Count != 2 {
 		t.Errorf("the groups of the database under the lock: %+v %v, want 2 tables", kinds, err)
 	}
+}
+
+// lockWords runs text, a read that waits for a lock past its limit, in a
+// console, and returns the text of the warning 1205 the server gives for it:
+// the engine's own words for the wait.
+func lockWords(t *testing.T, s engine.Session, scope engine.Path, text string) string {
+	t.Helper()
+	ctx := context.Background()
+	c, err := s.Console(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	st, err := c.Split(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.Run(ctx, st[0], conformance.Limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	for {
+		res, err := out.Next(ctx)
+		if err != nil {
+			break
+		}
+		if res.Rows != nil {
+			for res.Rows.Next(ctx) {
+			}
+			_ = res.Rows.Close()
+		}
+		for _, m := range res.Messages {
+			if words, ok := strings.CutPrefix(m, "Warning 1205: "); ok {
+				return words
+			}
+		}
+	}
+	t.Fatalf("the server gave no warning 1205 for %s", text)
+	return ""
 }

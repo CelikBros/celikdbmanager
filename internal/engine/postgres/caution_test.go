@@ -33,8 +33,9 @@ func cautionsOf(env map[string]string) func(t *testing.T, s engine.Session) []co
 			defer c.Close()
 			conformance.Exec(t, c, statements...)
 		}
-		exec(s, nil, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)", "CREATE DATABASE "+db)
-		t.Cleanup(func() { exec(s, nil, "DROP DATABASE IF EXISTS "+db+" WITH (FORCE)") })
+		dropDatabaseIn(t, s, db)
+		exec(s, nil, "CREATE DATABASE "+db)
+		t.Cleanup(func() { dropDatabaseIn(t, s, db) })
 		exec(s, engine.Path{db}, "GRANT CREATE ON DATABASE "+db+" TO "+quote(env["PLAIN_USER"]))
 		plain, err := New().Open(ctx, network(env, env["PLAIN_USER"], tlsEncrypt), password(env["PLAIN_PASSWORD"]))
 		if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -139,6 +140,15 @@ const nameEncoding = `CASE WHEN pg_catalog.current_setting('server_encoding') OP
 //     runs under it. Stopped, it fails the person's transaction: under the
 //     shortest limit there is, 1 ms, that happens rarely (the count is
 //     logged by TestHTinyTimeLimitsInATransaction), and it is a known limit.
+//     Place then answers CodeTimeLimit, with the server's own words and
+//     SQLSTATE 57014, never CodeNotNow: the place is not known, and the
+//     transaction is failed, which not-now would deny (placeWrap). The
+//     limit's timer can also fire after the SHOWs have answered and before
+//     the server disarms it; the server then raises the cancel at its next
+//     read (syncRoundTrip). So before it answers not-now for a short limit,
+//     Place takes one more lone Sync, on which such a cancel is raised: it
+//     answers not-now only when the transaction is still whole after it,
+//     and CodeTimeLimit otherwise.
 //     Run's own round trip in a transaction, a lone Sync, starts no
 //     statement and runs under no limit (syncRoundTrip). lock_timeout holds
 //     only for waits on a lock, which neither takes. idle_in_transaction_session_timeout
@@ -181,14 +191,14 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 		// server's next read is raised on it, and not on the question, whose
 		// answer would then be read out of step.
 		if err := syncRoundTrip(ctx, c.conn); err != nil {
-			return engine.Place{}, c.s.wrap(ctx, err)
+			return engine.Place{}, c.placeWrap(ctx, err)
 		}
 		if c.conn.TxStatus() != 'T' {
 			return engine.Place{}, notNow("the console's transaction has failed; the server answers nothing but its end (ROLLBACK)")
 		}
 		results, err := c.conn.Exec(ctx, isolationText).ReadAll()
 		if err != nil {
-			return engine.Place{}, c.s.wrap(ctx, err)
+			return engine.Place{}, c.placeWrap(ctx, err)
 		}
 		if len(results) != 2 || len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 1 ||
 			len(results[1].Rows) != 1 || len(results[1].Rows[0]) != 1 {
@@ -201,6 +211,15 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 				", asking would fix the transaction's snapshot before the person's own statement")
 		}
 		if limit, ok := duration(string(results[1].Rows[0][0])); !ok || (limit > 0 && limit < engine.PlaceTimeout) {
+			// A cancel the SHOWs' timer left for the server's next read is
+			// raised here, so that not-now is answered only for a
+			// transaction the question left whole.
+			if err := syncRoundTrip(ctx, c.conn); err != nil {
+				return engine.Place{}, c.placeWrap(ctx, err)
+			}
+			if c.conn.TxStatus() != 'T' {
+				return engine.Place{}, &engine.Error{Code: engine.CodeTimeLimit, Position: -1}
+			}
 			return engine.Place{}, notNow("the statements of this transaction have a time limit of " + bound(string(results[1].Rows[0][0])) +
 				"; a question stopped by it would end the person's transaction")
 		}
@@ -208,7 +227,7 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 
 	results, err := c.conn.Exec(ctx, placeQuery).ReadAll()
 	if err != nil {
-		return engine.Place{}, c.s.wrap(ctx, err)
+		return engine.Place{}, c.placeWrap(ctx, err)
 	}
 	if len(results) != 1 || len(results[0].Rows) != 1 || len(results[0].Rows[0]) != 4 {
 		return engine.Place{}, &engine.Error{Code: engine.CodeEngine, Message: "the server's answer about the place has an unexpected form", Position: -1}
@@ -282,6 +301,22 @@ func validName(s string) string {
 		return s
 	}
 	return strings.ToValidUTF8(s, "�")
+}
+
+// placeWrap is wrap for Place's own questions: the server's query_canceled
+// (57014, "PostgreSQL Error Codes") while Place's context is still alive was
+// raised by the person's statement_timeout, not by a request to stop, and is
+// engine.CodeTimeLimit, in the server's own words. Inside a transaction the
+// transaction is failed then (Place says why).
+func (c *console) placeWrap(ctx context.Context, err error) error {
+	err = c.s.wrap(ctx, err)
+	var e *engine.Error
+	if errors.As(err, &e) && e.State == "57014" && ctx.Err() == nil {
+		out := *e
+		out.Code = engine.CodeTimeLimit
+		return &out
+	}
+	return err
 }
 
 func notNow(message string) error {

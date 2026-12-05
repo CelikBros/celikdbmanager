@@ -133,8 +133,8 @@ func TestAPoolIsMadeOutsideTheLock(t *testing.T) {
 	must(t, c, "CREATE DATABASE cdmtest_fix9_pg_slow_b")
 	must(t, c, "CREATE DATABASE cdmtest_fix9_pg_slow_c")
 	t.Cleanup(func() {
-		must(t, c, "DROP DATABASE IF EXISTS cdmtest_fix9_pg_slow_b WITH (FORCE)")
-		must(t, c, "DROP DATABASE IF EXISTS cdmtest_fix9_pg_slow_c WITH (FORCE)")
+		dropDatabase(t, c, "cdmtest_fix9_pg_slow_b")
+		dropDatabase(t, c, "cdmtest_fix9_pg_slow_c")
 	})
 
 	proxy := newStallingProxy(t, net.JoinHostPort(env["PG_HOST"], env["PG_PORT"]))

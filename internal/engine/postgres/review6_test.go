@@ -727,9 +727,16 @@ func TestHSettingsDoNotChangeTheDriversAnswers(t *testing.T) {
 // must then never fail. Place's question, isolationText, is a statement and
 // runs under the limit; the server cannot be asked the limit any other way.
 // How often it failed is logged, not held: that is the known limit
-// documented at Place. Place must answer not-now whenever the limit is in
-// force. lock_timeout holds only for waits on a lock, which nothing here
-// takes: under it alone nothing may fail.
+// documented at Place. What Place answers is held exactly: whenever the limit
+// is in force it never answers a place, and it answers either not-now with
+// the transaction whole, or the code time_limit (SQLSTATE 57014) with the
+// transaction failed by its question; the transaction is then whole after
+// every not-now and failed after every time_limit, also once the next round
+// trip has taken any cancel left behind. (On 2026-12-05, under the manager's
+// full run, a question stopped by the limit answered stopped, and the test
+// read it as a question asked past the limit.) lock_timeout holds only for
+// waits on a lock, which nothing here takes: under it alone nothing may
+// fail, and Place answers the place.
 func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 	_, c := throwaway(t, "cdmtest_fix6e_pg_tiny")
 	must(t, c, "CREATE TABLE t (n int)")
@@ -738,9 +745,24 @@ func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	const tries = 500
+	// rollback ends a try. The person's ROLLBACK is a statement of the
+	// person's and runs under the person's own limit, which lasts until the
+	// rollback is done (SET LOCAL), so under load the limit may stop it too
+	// (seen on the lab beside a loop of builds); it is then sent again.
+	rollback := func() {
+		t.Helper()
+		var err error
+		for range 10 {
+			if err = try(c, "ROLLBACK"); err == nil && !c.InTransaction() {
+				return
+			}
+		}
+		t.Fatalf("ROLLBACK: %v, in a transaction %v", err, c.InTransaction())
+	}
 	for _, set := range []string{"SET LOCAL lock_timeout = 1", "SET LOCAL statement_timeout = 1",
 		"SET LOCAL lock_timeout = 1; SET LOCAL statement_timeout = 1"} {
-		roundTripFailed, placeFailed, notNow, asked := 0, 0, 0, 0
+		limited := strings.Contains(set, "statement_timeout")
+		roundTripFailed, placeFailed, notNow, stopped, asked := 0, 0, 0, 0, 0
 		for range tries {
 			must(t, c, "BEGIN")
 			must(t, c, "INSERT INTO t VALUES (1)")
@@ -764,32 +786,71 @@ func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 			status = c.conn.TxStatus()
 			c.run.Unlock()
 			if status != 'T' {
-				must(t, c, "ROLLBACK")
+				rollback()
 				continue
 			}
 			asked++
 			_, err := c.Place(ctx)
-			if engine.CodeOf(err) == engine.CodeNotNow {
-				notNow++
-			}
+			code := engine.CodeOf(err)
 			c.run.Lock()
+			// The status Place's last answer left, then after one more
+			// round trip, which takes a cancel left for the next read.
+			whole := c.conn.TxStatus() == 'T'
 			if err := syncRoundTrip(ctx, c.conn); err != nil || c.conn.TxStatus() != 'T' {
 				placeFailed++
+				whole = false
 			}
 			c.run.Unlock()
-			must(t, c, "ROLLBACK")
+			var e *engine.Error
+			errors.As(err, &e)
+			switch {
+			case !limited:
+				if err != nil || !whole {
+					t.Errorf("%s: Place under no time limit: %v, the transaction whole %v", set, err, whole)
+				}
+			case code == engine.CodeNotNow && whole:
+				notNow++
+			case code == engine.CodeTimeLimit && !whole && (e.State == "57014" || e.State == ""):
+				stopped++
+			default:
+				t.Errorf("%s: Place under the time limit answered %v with the transaction whole %v; want not-now with it whole, or %q with it failed",
+					set, err, whole, engine.CodeTimeLimit)
+			}
+			rollback()
 		}
-		t.Logf("%s, %d tries: the round trip failed the transaction %d times; with the setting in force Place answered not-now %d of %d times, and its question failed the transaction %d times (a known limit under statement_timeout)",
-			set, tries, roundTripFailed, notNow, asked, placeFailed)
+		t.Logf("%s, %d tries: the round trip failed the transaction %d times; with the setting in force Place answered not-now %d of %d times, and its question failed the transaction %d times, of which it answered %d with %q (a known limit under statement_timeout)",
+			set, tries, roundTripFailed, notNow, asked, placeFailed, stopped, engine.CodeTimeLimit)
 		if roundTripFailed > 0 {
 			t.Errorf("%s: Run's round trip failed the person's transaction %d times", set, roundTripFailed)
 		}
-		if !strings.Contains(set, "statement_timeout") && placeFailed > 0 {
-			t.Errorf("%s: Place failed the person's transaction %d times without a time limit", set, placeFailed)
+		if limited && (notNow+stopped != asked || stopped != placeFailed) {
+			t.Errorf("%s: of %d tries Place answered not-now %d times and %q %d times, and the transaction failed %d times",
+				set, asked, notNow, engine.CodeTimeLimit, stopped, placeFailed)
 		}
-		if strings.Contains(set, "statement_timeout") && notNow != asked {
-			t.Errorf("%s: Place asked more than the time limit in %d of %d tries", set, asked-notNow, asked)
-		}
+	}
+}
+
+// TestAPlaceStoppedByTheLimitAnswersTimeLimit holds placeWrap, which the lab
+// test above meets only by chance: the server's query_canceled while Place's
+// context is alive is the person's statement_timeout, answered as the code
+// time_limit in the server's own words; once the context has ended it is the
+// context's code, and any other error is wrap's.
+func TestAPlaceStoppedByTheLimitAnswersTimeLimit(t *testing.T) {
+	c := &console{s: &session{}}
+	canceled := &pgconn.PgError{Severity: "ERROR", Code: "57014", Message: "canceling statement due to statement timeout"}
+	err := c.placeWrap(context.Background(), canceled)
+	var e *engine.Error
+	if !errors.As(err, &e) || e.Code != engine.CodeTimeLimit || e.State != "57014" || e.Message != canceled.Message {
+		t.Errorf("a question stopped by the person's limit: %#v, want code %q with the server's words", err, engine.CodeTimeLimit)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code := engine.CodeOf(c.placeWrap(ended, canceled)); code != engine.CodeStopped {
+		t.Errorf("a question stopped as its context ended: %q, want %q", code, engine.CodeStopped)
+	}
+	other := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied"}
+	if code := engine.CodeOf(c.placeWrap(context.Background(), other)); code != engine.CodeDenied {
+		t.Errorf("another error: %q, want %q", code, engine.CodeDenied)
 	}
 }
 

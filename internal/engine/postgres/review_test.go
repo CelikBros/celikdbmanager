@@ -320,10 +320,10 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 		defer a.Close()
 		conformance.Exec(t, a, statements...)
 	}
-	admin("DROP DATABASE IF EXISTS "+name+" WITH (FORCE)",
-		"CREATE DATABASE "+name+" TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'")
+	dropDatabaseIn(t, s, name)
+	admin("CREATE DATABASE " + name + " TEMPLATE template0 ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C'")
 	t.Cleanup(func() {
-		admin("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)")
+		dropDatabaseIn(t, s, name)
 		_ = s.Close()
 	})
 	c, err := s.Console(ctx, engine.Path{name})

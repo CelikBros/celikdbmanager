@@ -48,7 +48,7 @@ func requestsLeftOut(text string) int {
 func TestAnOutputThatBlocksDelaysNoRequest(t *testing.T) {
 	out := newStuckWriter()
 	defer out.unblock()
-	s := New(Options{Port: port, RequestLog: out})
+	s := New(Options{Port: port, Auth: aloneAuth(t), RequestLog: out})
 	start := time.Now()
 	var slowest time.Duration
 	for range 1000 {
@@ -197,8 +197,9 @@ func TestClosingTheLogLeavesNothingRunning(t *testing.T) {
 		t.Fatalf("%d goroutines once the blocked write returned, %d before", n, before)
 	}
 	// A server's Close closes its log; one without a log closes too.
-	New(Options{Port: port}).Close()
-	s := New(Options{Port: port, RequestLog: &buf})
+	auth := aloneAuth(t)
+	New(Options{Port: port, Auth: auth}).Close()
+	s := New(Options{Port: port, Auth: auth, RequestLog: &buf})
 	s.Close()
 	s.Close()
 	if n := goroutines(before); n > before {

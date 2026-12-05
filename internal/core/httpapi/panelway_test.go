@@ -936,7 +936,7 @@ func TestEverySharedRouteWorksInThePanelWay(t *testing.T) {
 }
 
 // New runs the way it is given, and refuses at start to be given both ways,
-// or none with drivers.
+// or none, with drivers or without.
 func TestNewTakesExactlyOneWay(t *testing.T) {
 	drvs := new(engine.Registry)
 	reg, err := panel.New(panel.Options{Drivers: drvs})
@@ -956,6 +956,7 @@ func TestNewTakesExactlyOneWay(t *testing.T) {
 	panics("both ways", Options{Registry: drvs, Auth: alone.auth, Panel: reg, Port: port})
 	panics("both ways, without drivers", Options{Auth: alone.auth, Panel: reg, Port: port})
 	panics("no way", Options{Registry: drvs, Port: port})
+	panics("no way, without drivers", Options{Port: port})
 	if _, ok := New(Options{Registry: drvs, Panel: reg, Port: port}).mode.(*panelMode); !ok {
 		t.Error("the panel's registry did not give the panel's way")
 	}

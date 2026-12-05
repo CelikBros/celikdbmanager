@@ -507,6 +507,12 @@ func structure(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			_, err := s.Count(ctx, engine.CountRequest{Relation: obj, Limits: Limits})
 			return err
 		})
+		// The engine's estimate reads the catalogue, not the rows, and is
+		// held to the same bound.
+		timed("count estimate", func() error {
+			_, err := s.Count(ctx, engine.CountRequest{Relation: obj, Estimate: true, Limits: Limits})
+			return err
+		})
 	})
 
 	t.Run("a hostile fixture is read without running its code", func(t *testing.T) { HostileRead(t, h, s) })

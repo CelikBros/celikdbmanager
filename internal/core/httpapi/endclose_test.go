@@ -75,8 +75,14 @@ func TestABlockedCloseKeepsNobodyWaiting(t *testing.T) {
 	if e.auth.Current() != nil {
 		t.Fatal("the idle sign-in was not ended")
 	}
-	if e.drv.HeldCloses() == 0 {
-		t.Fatal("no close was held; the test proves nothing")
+	// The closes run in the background (standalone.Auth's end, the
+	// workspace's shut), so they are waited for, not assumed: the two
+	// sign-ins that ended with work open, by the sign-in and by the sweep,
+	// each hold their console's close (their session's waits behind it).
+	for deadline := time.Now().Add(5 * time.Second); e.drv.HeldCloses() < 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d closes held within 5 seconds, want 2; the test proves nothing", e.drv.HeldCloses())
+		}
 	}
 
 	release()

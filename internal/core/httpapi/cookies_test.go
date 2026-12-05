@@ -273,7 +273,7 @@ func TestWithOneAddressHeldOnlyThatAddressIsAccepted(t *testing.T) {
 		e := newEnv(t, nil)
 		e.srv.hosts = c.hosts
 		if len(c.hosts) == 0 {
-			e.srv.hosts = New(Options{}).hosts
+			e.srv.hosts = New(Options{Auth: e.auth}).hosts
 		}
 		for _, h := range c.accepted {
 			req := e.request("GET", "/api/v1/state", nil)

@@ -90,8 +90,9 @@ func canaryBy(plainUser string, openPlain func() (engine.Session, error)) func(t
 			defer c.Close()
 			conformance.Exec(t, c, statements...)
 		}
-		exec(s, nil, "DROP DATABASE IF EXISTS "+canaryDatabase+" WITH (FORCE)", "CREATE DATABASE "+canaryDatabase)
-		t.Cleanup(func() { exec(s, nil, "DROP DATABASE IF EXISTS "+canaryDatabase+" WITH (FORCE)") })
+		dropDatabaseIn(t, s, canaryDatabase)
+		exec(s, nil, "CREATE DATABASE "+canaryDatabase)
+		t.Cleanup(func() { dropDatabaseIn(t, s, canaryDatabase) })
 		exec(s, engine.Path{canaryDatabase},
 			"CREATE SCHEMA canary",
 			"CREATE TABLE canary.calls (who text, tag text)",

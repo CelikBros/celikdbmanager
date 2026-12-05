@@ -71,12 +71,15 @@ func (s *session) readWrap(err error) error {
 // TABLE ... SELECT holding the new table's exclusive lock: TABLES, COLUMNS
 // and STATISTICS each so). So after each statement the warnings are read
 // (SHOW WARNINGS, which takes no lock), and that warning is engine.CodeLocked:
-// a section or a description is never silently empty for a lock.
+// a section or a description is never silently empty for a lock. The error's
+// message is the warning's own text, the engine's words as the contract asks
+// (engine.Error.Message); what it means for the person, another session's lock
+// past the tool's limit, is the code's to say.
 func (p *pinned) eachRead(ctx context.Context, text string, args []any, fn func(*sql.Rows) error) error {
 	if err := p.each(ctx, p.s.structured(text), args, fn); err != nil {
 		return p.s.readWrap(err)
 	}
-	locked := false
+	var locked *engine.Error
 	err := p.each(ctx, "SHOW WARNINGS", nil, func(rows *sql.Rows) error {
 		var (
 			level, message string
@@ -85,15 +88,17 @@ func (p *pinned) eachRead(ctx context.Context, text string, args []any, fn func(
 		if err := rows.Scan(&level, &code, &message); err != nil {
 			return err
 		}
-		locked = locked || code == errLockWait
+		if code == errLockWait && locked == nil {
+			locked = &engine.Error{Code: engine.CodeLocked, State: strconv.Itoa(errLockWait), Position: -1,
+				Message: bound(p.s.scrub(message))}
+		}
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if locked {
-		return &engine.Error{Code: engine.CodeLocked, State: strconv.Itoa(errLockWait), Position: -1,
-			Message: "another session holds a lock on the object; the catalogue could not be read within the time limit"}
+	if locked != nil {
+		return locked
 	}
 	return nil
 }

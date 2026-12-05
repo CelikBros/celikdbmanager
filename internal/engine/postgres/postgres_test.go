@@ -60,8 +60,8 @@ func prepare(t *testing.T, s engine.Session) engine.Path {
 		defer c.Close()
 		conformance.Exec(t, c, statements...)
 	}
+	dropDatabaseIn(t, s, fixtureDatabase)
 	exec(nil,
-		"DROP DATABASE IF EXISTS "+fixtureDatabase+" WITH (FORCE)",
 		"CREATE DATABASE "+fixtureDatabase,
 	)
 	exec(engine.Path{fixtureDatabase}, "CREATE SCHEMA "+quote(fixtureSchema))
@@ -171,8 +171,9 @@ func crowd(t *testing.T, s engine.Session, tables, views []string) engine.Path {
 		defer c.Close()
 		conformance.Exec(t, c, statements...)
 	}
-	exec(nil, "DROP DATABASE IF EXISTS "+crowdDatabase+" WITH (FORCE)", "CREATE DATABASE "+crowdDatabase)
-	t.Cleanup(func() { exec(nil, "DROP DATABASE IF EXISTS "+crowdDatabase+" WITH (FORCE)") })
+	dropDatabaseIn(t, s, crowdDatabase)
+	exec(nil, "CREATE DATABASE "+crowdDatabase)
+	t.Cleanup(func() { dropDatabaseIn(t, s, crowdDatabase) })
 	exec(engine.Path{crowdDatabase}, "CREATE SCHEMA crowd")
 	block := func(names []string, make string) []string {
 		var out []string
@@ -448,9 +449,10 @@ func throwaway(t *testing.T, name string) (engine.Session, *console) {
 		defer c.Close()
 		conformance.Exec(t, c, statements...)
 	}
-	admin("DROP DATABASE IF EXISTS "+name+" WITH (FORCE)", "CREATE DATABASE "+name)
+	dropDatabaseIn(t, s, name)
+	admin("CREATE DATABASE " + name)
 	t.Cleanup(func() {
-		admin("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)")
+		dropDatabaseIn(t, s, name)
 		_ = s.Close()
 	})
 	c, err := s.Console(ctx, engine.Path{name})

@@ -227,16 +227,15 @@ type Server struct {
 
 // New returns the server, run the panel's way over o.Panel when it is given,
 // and the stand-alone way over o.Auth otherwise. It panics, at start, when both
-// are given, and when neither is given to a server with drivers: such a server
-// could answer no sign-in. (A server made without drivers, only to look at its
-// hosts or its request log, as some tests make one, is let through as before.)
+// are given, and when neither is given, with drivers or without: such a server
+// could answer no sign-in.
 func New(o Options) *Server {
 	switch {
 	case o.Panel != nil && o.Auth != nil:
 		panic("httpapi: both the stand-alone sign-in and the panel's registry were given; give one")
 	case o.Panel != nil:
 		return newServer(o, func(s *Server) signins { return &panelMode{s: s, reg: o.Panel} })
-	case o.Auth == nil && o.Registry != nil:
+	case o.Auth == nil:
 		panic("httpapi: neither the stand-alone sign-in nor the panel's registry was given; give one")
 	}
 	return newServer(o, func(s *Server) signins { return &standaloneMode{s: s, auth: o.Auth} })

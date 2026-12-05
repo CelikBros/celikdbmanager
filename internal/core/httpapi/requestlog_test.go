@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 )
 
 // maxLogLine is the longest request line the log can hold: the time (20
@@ -222,13 +224,25 @@ func TestAPathWithLineBreaksAndEscapesMakesOneLine(t *testing.T) {
 // program starts that way unless -log-requests is given; cmd/celikdbmanager
 // tests that nothing is written then).
 func TestTheServerRunsWithoutARequestLog(t *testing.T) {
-	s := New(Options{Port: port})
+	s := New(Options{Port: port, Auth: aloneAuth(t)})
 	if s.log != nil {
 		t.Fatal("a server without RequestLog has a log")
 	}
 	rec := &discardRecorder{header: http.Header{}}
 	r, _ := http.NewRequest("GET", "http://evil.example/"+strings.Repeat("x", 1000), nil)
 	s.ServeHTTP(rec, r)
+}
+
+// aloneAuth is a stand-alone sign-in over a store of its own, for a server
+// that a test makes only to look at its hosts or its request log: New refuses
+// a server given no way of running.
+func aloneAuth(t *testing.T) *standalone.Auth {
+	t.Helper()
+	store, err := standalone.OpenStore(t.TempDir(), standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return standalone.NewAuth(store, time.Now)
 }
 
 type discardRecorder struct{ header http.Header }

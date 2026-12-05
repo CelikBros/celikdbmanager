@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/tls"
 	"net/http"
 	"regexp"
 	"strings"
@@ -321,6 +322,16 @@ func TestARequestThatChangesSomethingMustComeFromTheScreens(t *testing.T) {
 		{"another origin", func(r *http.Request) { r.Header.Set("Origin", "http://evil.example") }, false},
 		{"another port", func(r *http.Request) { r.Header.Set("Origin", "http://127.0.0.1:9999") }, false},
 		{"another scheme", func(r *http.Request) { r.Header.Set("Origin", "https://"+host) }, false},
+		// A request that came over TLS: the program's own origin is then
+		// https, and the plain one is another site's.
+		{"over TLS from its own origin", func(r *http.Request) {
+			r.TLS = &tls.ConnectionState{}
+			r.Header.Set("Origin", "https://"+host)
+		}, true},
+		{"over TLS from the plain scheme", func(r *http.Request) {
+			r.TLS = &tls.ConnectionState{}
+			r.Header.Set("Origin", "http://"+host)
+		}, false},
 		{"the null origin", func(r *http.Request) { r.Header.Set("Origin", "null") }, false},
 		{"an empty origin", func(r *http.Request) { r.Header.Set("Origin", "") }, false},
 		{"another loopback name as origin", func(r *http.Request) { r.Header.Set("Origin", "http://localhost:"+port) }, false},
