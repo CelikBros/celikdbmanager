@@ -689,13 +689,40 @@ waiting). The third review of the screens found that the confirmation window cou
 another database than the one the SQL ran in. The fifth fix round is described below, and a
 review of that round is owed.
 
-- First run: the administrator password can be set only with a one-time setup code. The
-  program writes the code to `setup-code.txt` in the data directory and prints it only where
-  the system itself says that the output is a console or a terminal
-  (`internal/app/terminal*.go`); the file is removed when the password is set. Listening on
-  a loopback address is not a boundary, so without the code any account of the machine could
-  set the password first. Known and left: a terminal whose output something else records (a
-  container's log, a session recorder) still receives the code.
+- First run: the program makes a one-time setup code, writes it to `setup-code.txt` in the
+  data directory and prints it only where the system itself says that the output is a
+  console or a terminal (`internal/app/terminal*.go`); the file is removed when the password
+  is set. Known and left: a terminal whose output something else records (a container's
+  log, a session recorder) still receives the code.
+- When the code is asked (the owner's decision of 5 December 2026: only when the program
+  can be reached from another computer). Listening on a loopback address is not a boundary,
+  so the rule does not rest on it. A setup without the code is taken only from a request
+  that is plainly local (`internal/core/httpapi/setup.go`): the program listens on loopback
+  only; the request came in on a loopback address at the program's port from a loopback
+  peer; its Host names `localhost`, `127.0.0.1` or `[::1]` with the port written out; it
+  carries no header that a proxy or a tunnel adds; and the peer's end of the connection
+  belongs to the account the program runs as (`internal/app/account*.go`: on Windows the
+  connection table's process and its token's user, on Linux the socket's user in
+  `/proc/net/tcp` and `tcp6`; on other systems the program cannot tell, and the code is
+  always asked). The account is what carries the rule: a reverse proxy in its plainest
+  configuration writes the program's own address into Host and adds no header, so nothing
+  a request carries tells it from the person's browser; it runs under an account of its
+  own and is asked for the code. Whoever runs as the program's account can read the code's
+  file already, so the rule gives that account nothing new, and another account of the
+  same machine can no longer set the password first. Under an administrator's or the
+  system's own account (root; on Windows the system and service accounts and an elevated
+  token) the code is always asked, because a server's forwarders and tunnels run there. A
+  code that is sent is always checked, also on a local request. The state answer says for
+  this request whether a code is needed (`setup_code_required`); a caller that is not
+  plainly local is always told it is. A page of another site cannot use the path: its
+  requests are refused earlier by the origin, host and content-type checks. Run on Windows
+  and, in the lab machine, on Linux as root and as an ordinary user. Known and left: a
+  forwarder that runs under the program's own ordinary account and adds no header (a plain
+  port forward of that account's remote shell) looks plainly local; any program the person
+  runs under their own account can set the password first, as it could read the code
+  before. If someone else did set the password first, the first screen asks to sign in
+  instead of asking for a password; the way back is to stop the program, remove the store
+  file from the data directory (at first run nothing is lost with it) and start again.
 - Request log: off unless the program is started with `-log-requests`, which is for finding
   a problem. It writes to standard error the method, path, status and duration of each
   request and nothing else of it; a path is cut at 200 bytes and a method at 16, at most 20
