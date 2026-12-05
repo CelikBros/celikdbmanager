@@ -8,18 +8,20 @@ import {
   buildBody,
   buildTestBody,
   buildUpdateBody,
+  canClear,
   changed,
   check,
   damagedSecrets,
   initialSecrets,
   initialValues,
   isShown,
+  keptSecrets,
   NAME_LENGTH,
+  retypeStored,
   saveProblem,
+  secretsMissing,
   secretsToRetype,
-  STORE_MAX_MIB,
-  STORE_MAX_SAVED,
-  storeFullCase,
+  storeFull,
   testNeedsRetype,
   type FieldProblem,
   type Secrets,
@@ -76,9 +78,11 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
   /** A save refused because no more can be stored: the store is full, or the connection's values together are too long. */
-  const [saveRefused, setSaveRefused] = useState<{ kind: 'store_full'; which: 'count' | 'size' | null } | { kind: 'record'; limit: number | null } | null>(null);
-  /** The bound in bytes a field's value passed, when the program said it. */
+  const [saveRefused, setSaveRefused] = useState<{ kind: 'store_full'; which: 'count' | 'size' | 'either'; count: number; mib: number } | { kind: 'record'; limit: number } | null>(null);
+  /** The bound a field's value passed, as the program said it: in bytes, the name's in characters. */
   const [limits, setLimits] = useState<Record<string, number | null>>({});
+  /** Secret fields whose stored secret the program will not take back: no longer offered to keep. */
+  const [noKeep, setNoKeep] = useState<string[]>([]);
   const [askDiscard, setAskDiscard] = useState(false);
   const [reloading, setReloading] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
@@ -122,6 +126,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
 
   const retype = testNeedsRetype(fields, values, secrets);
   const mustRetype = secretsToRetype(fields, stored, driverId, values, secrets);
+  const missing = secretsMissing(fields, stored, values);
 
   const test = async () => {
     if (!driver) return;
@@ -151,6 +156,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
     if (!driver || saving) return;
     const found = check(fields, name, values, secrets, mustRetype);
     setProblems(found);
+    setLimits({});
     if (Object.keys(found).length > 0) {
       focusFirstProblem(found);
       return;
@@ -169,6 +175,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
         // The stored record no longer opens: its password is asked for
         // again, at its own field, with the reason.
         const d = damagedSecrets(fields, secrets);
+        setNoKeep(Object.keys(d.problems));
         setSecrets(d.secrets);
         setProblems(d.problems);
         setSaveError(null);
@@ -178,9 +185,16 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
       // A value too long to be stored is said at its field, as the form's
       // own checks are; a full store, or values too long together, beside
       // Save. What was typed stays in the form (lib/form.ts, saveProblem).
-      const refused = saveProblem(err, fields.map((f) => f.key));
-      if (refused?.kind === 'field') {
-        const found: Record<string, FieldProblem> = { [refused.field]: refused.limit === null ? 'form.problem.too_long' : 'form.problem.too_long_at_most' };
+      const refused = saveProblem(err, fields.map((f) => f.key), keptSecrets(fields, secrets));
+      if (refused?.kind === 'field' || refused?.kind === 'stored_secret') {
+        // A stored secret too long for this version is typed again: its
+        // field asks for it, with the bound.
+        if (refused.kind === 'stored_secret') {
+          setSecrets((s) => retypeStored(s, refused.field));
+          setNoKeep((k) => [...k, refused.field]);
+        }
+        const problem: FieldProblem = refused.kind === 'stored_secret' ? 'form.problem.stored_too_long' : refused.field === 'name' ? 'form.problem.name_long' : 'form.problem.too_long_at_most';
+        const found: Record<string, FieldProblem> = { [refused.field]: problem };
         setProblems(found);
         setLimits({ [refused.field]: refused.limit });
         focusFirstProblem(found);
@@ -191,17 +205,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
         return;
       }
       if (refused?.kind === 'store_full') {
-        // The answer does not say which bound was passed: for a new
-        // connection the saved ones are counted now to say it truthfully.
-        let count: number | null = null;
-        if (!stored) {
-          try {
-            count = (await client.get<Connection[]>('/api/v1/connections')).length;
-          } catch {
-            count = null;
-          }
-        }
-        setSaveRefused({ kind: 'store_full', which: storeFullCase(count, !stored) });
+        setSaveRefused({ kind: 'store_full', ...storeFull(refused, !stored) });
         return;
       }
       // The program names the field it refused, when it is about one: a
@@ -276,7 +280,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           <FieldNote id="conn-name-note" value={name} />
           {problems.name && (
             <p id="conn-name-problem" className="field-problem">
-              {t(problems.name, { max: NAME_LENGTH, limit: numberText(limits.name ?? 0, lang) })}
+              {t(problems.name, { max: limits.name ?? NAME_LENGTH, limit: numberText(limits.name ?? 0, lang) })}
             </p>
           )}
         </div>
@@ -293,6 +297,8 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
               onValue={(v) => setValue(f.key, v)}
               onSecret={(s) => setSecret(f.key, s)}
               retypeNotice={mustRetype.includes(f.key)}
+              canKeep={!noKeep.includes(f.key)}
+              missingNotice={missing.includes(f.key)}
               label={dt(f.label)}
               help={f.help ? dt(f.help) : ''}
               choiceLabel={dt}
@@ -360,10 +366,10 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
             testId="conn-store-full"
             title={
               saveRefused.which === 'count'
-                ? t('form.store_full.count', { max: numberText(STORE_MAX_SAVED, lang) })
+                ? t('form.store_full.count', { max: numberText(saveRefused.count, lang) })
                 : saveRefused.which === 'size'
-                  ? t('form.store_full.size', { max: numberText(STORE_MAX_MIB, lang) })
-                  : t('form.store_full.either', { count: numberText(STORE_MAX_SAVED, lang), size: numberText(STORE_MAX_MIB, lang) })
+                  ? t('form.store_full.size', { max: numberText(saveRefused.mib, lang) })
+                  : t('form.store_full.either', { count: numberText(saveRefused.count, lang), size: numberText(saveRefused.mib, lang) })
             }
             next={t('form.store_full.next')}
           />
@@ -372,7 +378,7 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
           <Guidance
             tone="failed"
             testId="conn-record-too-long"
-            title={saveRefused.limit === null ? t('form.record_too_long.title') : t('form.record_too_long.title_at_most', { limit: numberText(saveRefused.limit, lang) })}
+            title={t('form.record_too_long.title_at_most', { limit: numberText(saveRefused.limit, lang) })}
             next={t('form.record_too_long.next')}
           />
         )}
@@ -400,12 +406,16 @@ export function ConnectionForm({ client, drivers, stored, onDone, onReload }: {
   );
 }
 
-function FieldInput({ field, value, secret, problem, limit, retypeNotice, onValue, onSecret, label, help, choiceLabel }: {
+function FieldInput({ field, value, secret, problem, limit, retypeNotice, missingNotice, canKeep, onValue, onSecret, label, help, choiceLabel }: {
   field: Field;
   /** The bound in bytes the value passed, when the program said it. */
   limit: number | null;
   /** The stored secret will not be kept because another field changed. */
   retypeNotice: boolean;
+  /** A required secret the edited connection does not hold (lib/form.ts, secretsMissing). */
+  missingNotice: boolean;
+  /** Whether the stored secret may still be kept (not after the program refused it). */
+  canKeep: boolean;
   value: string;
   secret: Secrets[string] | undefined;
   problem: FieldProblem | undefined;
@@ -486,15 +496,22 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, onValu
             {t('form.secret_not_kept')}
           </p>
         )}
+        {s.mode === 'new' && missingNotice && (
+          <p className="field-warning" data-testid={`secret-${field.key}-missing`}>
+            {t('form.secret_missing')}
+          </p>
+        )}
         {s.mode === 'keep' && (
           <div className="secret-state" data-testid={`secret-${field.key}-set`}>
             <span>{t('form.secret_set')}</span>
             <button type="button" className="btn btn-small" id={id} data-field={field.key} onClick={() => onSecret({ mode: 'replace', value: '' })}>
               {t('form.secret_replace')}
             </button>
-            <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'clear', value: '' })}>
-              {t('form.secret_clear')}
-            </button>
+            {canClear(field) && (
+              <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'clear', value: '' })}>
+                {t('form.secret_clear')}
+              </button>
+            )}
           </div>
         )}
         {s.mode === 'clear' && (
@@ -518,7 +535,7 @@ function FieldInput({ field, value, secret, problem, limit, retypeNotice, onValu
               aria-describedby={described}
               onChange={(e) => onSecret({ mode: s.mode, value: e.target.value })}
             />
-            {s.mode === 'replace' && (
+            {s.mode === 'replace' && canKeep && (
               <button type="button" className="btn btn-small" onClick={() => onSecret({ mode: 'keep', value: '' })}>
                 {t('form.secret_keep')}
               </button>

@@ -4,12 +4,15 @@ import { test } from 'node:test';
 import { ApiError } from './api.ts';
 import { BUSY_AFTER, nextRefusals, saysBusy, tooManyAnswers } from './busy.ts';
 import { explain, needsPassword } from './explain.ts';
-import { anySecretGiven, saveProblem, STORE_MAX_SAVED, storeFullCase } from './form.ts';
+import { anySecretGiven, saveProblem, STORE_FALLBACK_BYTES, STORE_FALLBACK_SAVED, storeFull } from './form.ts';
+import { MAX_PASSWORD_BYTES, refusedTooLong } from './password.ts';
 
 // How the screens word the program's answers since its seventh fix round
 // (internal/core, 9adcc9f) and the drivers' refusal of a sign-in the server
 // did not check: which text each answer gets, what is read from its body, and
-// when a list says that the program is busy.
+// when a list says that the program is busy. Since the core's eighth fix round
+// (ac3235b): the bound a too-long answer carries (limit), and which bound a
+// full store passed (bound, limit).
 
 const busy = () => new ApiError(429, { code: 'too_many_answers', message: 'busy' });
 
@@ -61,27 +64,54 @@ test('the optional limit is read from the error body only when it is a positive 
   assert.equal(at(Number.MAX_SAFE_INTEGER + 2), null);
 });
 
-test('a refused save is said at the field the answer names, beside Save for the whole record, or as a full store', () => {
+test('a too-long answer is said with the bound it carries: at the field it names, at a stored secret the edit keeps, or beside Save for the whole record', () => {
   const keys = ['host', 'user', 'password'];
   const invalid = (field: string | undefined, limit?: number) =>
     new ApiError(400, { code: 'invalid_request', message: 'the value is longer than 1024 bytes', ...(field === undefined ? {} : { field }), ...(limit === undefined ? {} : { limit }) } as never);
-  assert.deepEqual(saveProblem(invalid('host', 1024), keys), { kind: 'field', field: 'host', limit: 1024 });
-  assert.deepEqual(saveProblem(invalid('password'), keys), { kind: 'field', field: 'password', limit: null }, 'without a limit, none is said');
-  assert.deepEqual(saveProblem(invalid('name', 1024), keys), { kind: 'field', field: 'name', limit: 1024 });
-  assert.deepEqual(saveProblem(invalid(undefined, 65536), keys), { kind: 'record', limit: 65536 });
-  assert.deepEqual(saveProblem(invalid(undefined), keys), { kind: 'record', limit: null });
-  assert.equal(saveProblem(invalid('unknown_field'), keys), null, 'a field the form does not have is explained below the form');
-  assert.deepEqual(saveProblem(new ApiError(409, { code: 'store_full', message: '' }), keys), { kind: 'store_full' });
+  // The program's own answers (internal/core/httpapi/wire.go, fail).
+  assert.deepEqual(saveProblem(invalid('host', 1024), keys), { kind: 'field', field: 'host', limit: 1024 }, 'a value: 1024 bytes');
+  assert.deepEqual(saveProblem(invalid('password', 4096), keys), { kind: 'field', field: 'password', limit: 4096 }, 'a typed secret: 4096 bytes');
+  assert.deepEqual(saveProblem(invalid('name', 200), keys), { kind: 'field', field: 'name', limit: 200 }, 'the name: 200 characters');
+  assert.deepEqual(saveProblem(invalid(undefined, 65536), keys), { kind: 'record', limit: 65536 }, 'the whole connection: 64 KiB');
+  // A stored secret the edit keeps (nothing sent for it) that an older version saved past today's bound.
+  assert.deepEqual(saveProblem(invalid('password', 4096), keys, ['password']), { kind: 'stored_secret', field: 'password', limit: 4096 });
+  assert.deepEqual(saveProblem(invalid('host', 1024), keys, ['password']), { kind: 'field', field: 'host', limit: 1024 }, 'a value is still a value');
+  // No other invalid_request carries a limit: without one it is not about a length.
+  assert.equal(saveProblem(invalid('password'), keys), null, 'the required password the form missed is explained below the form');
+  assert.equal(saveProblem(invalid(undefined), keys), null, 'more values than a connection holds is not "too long"');
+  assert.equal(saveProblem(invalid('unknown_field', 1024), keys), null, 'a field the form does not have is explained below the form');
   assert.equal(saveProblem(new ApiError(409, { code: 'edited_elsewhere', message: '' }), keys), null);
+  assert.equal(saveProblem(new ApiError(422, { code: 'secret_required', message: '', field: 'password', limit: 4096 } as never), keys), null, 'only invalid_request is a length');
   assert.equal(saveProblem(new Error('x'), keys), null);
 });
 
-test('a full store is worded by the bound it passed: the count only for a new connection', () => {
-  assert.equal(storeFullCase(STORE_MAX_SAVED, true), 'count');
-  assert.equal(storeFullCase(STORE_MAX_SAVED - 1, true), 'size');
-  assert.equal(storeFullCase(null, true), null, 'not counted: both bounds are said');
-  assert.equal(storeFullCase(STORE_MAX_SAVED, false), 'size', 'an edit passes only the size');
-  assert.equal(storeFullCase(null, false), 'size');
+test('store_full says its bound and number, read from the answer; the fallbacks only where the answer says none', () => {
+  const full = (body: object) => new ApiError(409, { code: 'store_full', message: '', ...body } as never);
+  const count = saveProblem(full({ bound: 'count', limit: 200 }), []);
+  assert.deepEqual(count, { kind: 'store_full', bound: 'count', limit: 200 });
+  const size = saveProblem(full({ bound: 'size', limit: 16777216 }), []);
+  assert.deepEqual(size, { kind: 'store_full', bound: 'size', limit: 16777216 });
+  assert.deepEqual(saveProblem(full({}), []), { kind: 'store_full', bound: null, limit: null }, 'an older answer says neither');
+  assert.deepEqual(saveProblem(full({ bound: 'colour', limit: 3 }), []), { kind: 'store_full', bound: null, limit: null }, 'a bound this page does not know says nothing');
+  assert.equal(new ApiError(409, { code: 'store_full', message: '', bound: 7 } as never).bound, '');
+
+  assert.ok(count?.kind === 'store_full' && size?.kind === 'store_full');
+  assert.deepEqual(storeFull(count, true), { which: 'count', count: 200, mib: 16 });
+  assert.deepEqual(storeFull(size, false), { which: 'size', count: STORE_FALLBACK_SAVED, mib: 16 });
+  assert.deepEqual(storeFull({ kind: 'store_full', bound: 'count', limit: 150 }, true).count, 150, 'the number is the answer’s, not the page’s');
+  assert.equal(storeFull({ kind: 'store_full', bound: 'size', limit: 12 << 20 }, true).mib, 12);
+  assert.equal(storeFull({ kind: 'store_full', bound: 'size', limit: 12.5 * (1 << 20) }, true).mib, 12.5, 'a bound not in whole MiB keeps one decimal');
+  assert.deepEqual(storeFull({ kind: 'store_full', bound: null, limit: null }, true), { which: 'either', count: STORE_FALLBACK_SAVED, mib: STORE_FALLBACK_BYTES / (1 << 20) }, 'a new connection, not said: both bounds');
+  assert.equal(storeFull({ kind: 'store_full', bound: null, limit: null }, false).which, 'size', 'an edit, not said: only the size refuses an edit');
+});
+
+test('the administrator password refused as too long is said at its field with the program’s bound', () => {
+  const long = (limit?: number) => new ApiError(422, { code: 'password_too_long', message: 'the password must be at most 1024 bytes long', field: 'password', ...(limit === undefined ? {} : { limit }) } as never);
+  assert.equal(refusedTooLong(long(1024)), 1024);
+  assert.equal(refusedTooLong(long(512)), 512, 'the number is the answer’s');
+  assert.equal(refusedTooLong(long()), MAX_PASSWORD_BYTES, 'without one, the page’s own');
+  assert.equal(refusedTooLong(new ApiError(401, { code: 'wrong_password', message: '' })), null);
+  assert.equal(refusedTooLong(new Error('password_too_long')), null);
 });
 
 test('no_password_check is the administrator’s; with no password at all it says only that one is needed', () => {

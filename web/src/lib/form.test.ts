@@ -5,11 +5,15 @@ import {
   buildBody,
   buildTestBody,
   buildUpdateBody,
+  canClear,
   changed,
   check,
   initialSecrets,
   initialValues,
   isShown,
+  keptSecrets,
+  retypeStored,
+  secretsMissing,
   secretsToRetype,
   summary,
   testNeedsRetype,
@@ -157,4 +161,44 @@ test('an edit names the version of the connection it was made from', () => {
   const body = { name: 'Lab', driver: 'x', values: {}, secrets: {} };
   assert.deepEqual(buildUpdateBody(body, stored), { ...body, version: 7 });
   assert.equal(buildUpdateBody(body, { version: 0 }).version, 0, 'version 0 is sent too');
+});
+
+// Since a509160 every driver's password field is required, and the program
+// refuses a required secret that is missing or sent as "" (invalid_request,
+// `the field "password" is required`), for a new connection, a test and an
+// edit (internal/core/work/form.go, CheckConnection).
+const REQUIRED = FORM.map((x) => (x.kind === 'secret' ? { ...x, required: true } : x));
+
+test('a required secret is never offered for removal; one that is not required is', () => {
+  assert.equal(canClear(REQUIRED.find((x) => x.key === 'password')!), false);
+  assert.equal(canClear(FORM.find((x) => x.key === 'password')!), true);
+  assert.equal(canClear(FORM.find((x) => x.key === 'host')!), false, 'only a secret is removed');
+});
+
+test('an edit of a connection saved without its required password asks for it from the start, a rename alone included', () => {
+  const none: Connection = { ...stored, secrets_set: [] };
+  const values = initialValues(REQUIRED, none);
+  const secrets = initialSecrets(REQUIRED, none);
+  assert.deepEqual(secretsMissing(REQUIRED, none, values), ['password']);
+  assert.deepEqual(secretsMissing(REQUIRED, stored, values), [], 'a saved password is not missing');
+  assert.deepEqual(secretsMissing(REQUIRED, undefined, values), [], 'a new connection is not an edit');
+  assert.deepEqual(secretsMissing(FORM, none, values), [], 'a secret that is not required may be absent');
+  // The rename alone is refused at the field before anything is sent, as the program would refuse it.
+  assert.deepEqual(check(REQUIRED, 'Lab renamed', values, secrets), { password: 'form.problem.required' });
+  assert.deepEqual(check(REQUIRED, 'Lab renamed', values, { password: { mode: 'new', value: 'p' } }), {});
+  // Nothing is ever sent as "" for it: an empty field sends no secret.
+  assert.deepEqual(buildBody(REQUIRED, 'x', 'Lab renamed', values, secrets).secrets, {});
+  // A required secret hidden by its condition is not missing.
+  const hidden = [...REQUIRED, f({ key: 'host_key', kind: 'secret', required: true, shown_when: { key: 'via', values: ['socket'] } })];
+  assert.deepEqual(secretsMissing(hidden, none, values), ['password']);
+});
+
+test('a stored secret too long for this version: the edit keeps it, so the refusal is its, and the field asks for it again', () => {
+  const kept = initialSecrets(REQUIRED, stored);
+  assert.deepEqual(keptSecrets(REQUIRED, kept), ['password']);
+  assert.deepEqual(keptSecrets(REQUIRED, { password: { mode: 'replace', value: 'p' } }), [], 'a typed one is sent, not kept');
+  assert.deepEqual(keptSecrets(REQUIRED, initialSecrets(REQUIRED)), [], 'a new connection keeps nothing');
+  const next = retypeStored(kept, 'password');
+  assert.deepEqual(next, { password: { mode: 'replace', value: '' } });
+  assert.deepEqual(check(REQUIRED, 'Lab', initialValues(REQUIRED, stored), next), { password: 'form.problem.required' }, 'until it is typed');
 });

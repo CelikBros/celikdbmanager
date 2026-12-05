@@ -24,6 +24,17 @@
 // the confirmation; nothing ran): the window shows the new answer and says
 // so, and only a new press confirms it. Nothing loops by itself.
 //
+// A confirmation is spent by the run it is sent with: once the console takes
+// that run, the token confirms nothing more, whatever becomes of the run
+// (stopped, the place changed, refused, an engine error;
+// internal/core/work/console.go, begin). Only a request refused before the
+// console takes it (too_many_answers, the console busy, a malformed request)
+// leaves it usable, and the page does not use it again either: the window
+// closes when Confirm is pressed, the token goes with that one run, and after
+// any outcome but a new question the next Run is sent without one, so the
+// program asks again. When a confirmed run ends without an answer of its
+// statements, the screen says so (confirmSpent).
+//
 // When the console ends behind an open window (its 10 minutes without use,
 // its connection closed, edited or deleted; found by a status reading or by
 // the run itself), the window closes and the screen says that the SQL tab's
@@ -104,6 +115,12 @@ export interface ConsoleView {
   /** The size of a script refused before sending because it is too large; null otherwise. */
   tooLarge: number | null;
   stopping: boolean;
+  /**
+   * A confirmed run ended without an answer of its statements (stopped before
+   * anything ran, or refused with an error): what the person confirmed is
+   * spent, and the next Run is asked about again. The screen says so.
+   */
+  confirmSpent: boolean;
 }
 
 export const EMPTY_CONSOLE: ConsoleView = {
@@ -120,6 +137,7 @@ export const EMPTY_CONSOLE: ConsoleView = {
   note: null,
   tooLarge: null,
   stopping: false,
+  confirmSpent: false,
 };
 
 function samePath(a: string[] | null, b: string[]): boolean {
@@ -251,15 +269,15 @@ export class ConsoleSession {
         // In place of a run's answer, "stopped" means the run was stopped
         // before any statement ran; a statement stopped while it ran is
         // said inside the answer instead.
-        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: 'stopped_before' });
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false, note: 'stopped_before', confirmSpent: token !== '' });
         return;
       }
-      this.fail(err);
+      this.fail(err, token !== '');
     }
   }
 
-  private fail(err: unknown): void {
-    this.set({ running: false, startedAt: null, stopping: false, error: err, confirm: null, confirmBusy: false });
+  private fail(err: unknown, confirmed = false): void {
+    this.set({ running: false, startedAt: null, stopping: false, error: err, confirm: null, confirmBusy: false, confirmSpent: confirmed });
   }
 
   /** Runs the script in the text area, in scope. */
@@ -272,7 +290,7 @@ export class ConsoleSession {
       this.set({ error: null, note: null, answer: null, tooLarge: bytes });
       return;
     }
-    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false });
+    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false });
     void this.go(script, scope, '');
   }
 
@@ -290,7 +308,9 @@ export class ConsoleSession {
       this.set({ confirm: null, tooLarge: runRequestBytes(c.script, c.token) });
       return;
     }
-    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null });
+    // The window closes before the run is sent: its token goes with this run
+    // alone and is never sent again, whatever the answer.
+    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, confirmSpent: false });
     void this.go(c.script, scope, c.token);
   }
 

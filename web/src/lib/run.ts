@@ -2,9 +2,11 @@
 // destructive statement, or one the driver could not class, is not run: the
 // program answers 409 confirmation_required with those statements (and the
 // session statements before them, confirmGroups) and a token that confirms
-// exactly this script on this console for its next run. The page
+// exactly this script on this console for the next run it takes with a
+// confirmation; that run spends it, whatever becomes of the run. The page
 // shows its own confirmation window and repeats the request, with the same
-// script and the token, only when the person confirms.
+// script and the token, only when the person confirms, and never sends a
+// token twice.
 
 import { ApiError, consolePath, type Client } from './api.ts';
 import type { ConfirmTarget, RunAnswer, Statement } from './wire.ts';

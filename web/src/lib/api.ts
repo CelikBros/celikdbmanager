@@ -8,7 +8,8 @@
 //   - Every request that may change something carries
 //     Content-Type: application/json and X-CDM-Request: 1.
 //   - Errors are {"error": {code, message, state, position}}, with "field"
-//     when the error is about one input and "retry_after_seconds" with
+//     when the error is about one input, "limit" when a value is too long (and
+//     with store_full, beside "bound") and "retry_after_seconds" with
 //     too_many_attempts; a script that needs confirmation adds "statements"
 //     and "confirmation".
 //
@@ -36,8 +37,14 @@ export class ApiError extends Error {
   readonly field: string;
   /** Seconds to wait, with too_many_attempts and too_many_answers. */
   readonly retryAfter: number | null;
-  /** The bound in bytes a value passed, when the program says it; null otherwise. */
+  /**
+   * The bound a value passed, when the program says it; null otherwise. In
+   * bytes, except for a connection's name (characters); with store_full, the
+   * bound that bound names (a number of connections, or bytes).
+   */
   readonly limit: number | null;
+  /** With store_full: which bound was passed, 'count' or 'size'; '' when not said. */
+  readonly bound: string;
   /** With confirmation_required: the statements that need it. */
   readonly statements: Statement[];
   /** With confirmation_required: the token that confirms the script. */
@@ -62,6 +69,7 @@ export class ApiError extends Error {
     this.field = typeof body.field === 'string' ? body.field : '';
     this.retryAfter = typeof body.retry_after_seconds === 'number' ? body.retry_after_seconds : null;
     this.limit = typeof body.limit === 'number' && Number.isSafeInteger(body.limit) && body.limit > 0 ? body.limit : null;
+    this.bound = body.bound === 'count' || body.bound === 'size' ? body.bound : '';
     this.statements = extra.statements ?? [];
     this.confirmation = extra.confirmation ?? '';
     this.statementsTotal = typeof extra.statementsTotal === 'number' ? extra.statementsTotal : null;

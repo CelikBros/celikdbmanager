@@ -1,19 +1,23 @@
 // The program's bounds, as the screens say them, checked in an installed
 // browser against the real program and the lab's real PostgreSQL: eight large
 // answers at once (429 too_many_answers), a full store of saved connections
-// (409 store_full), a value too long to be stored (400 invalid_request with the
-// field), and a run stopped before anything ran (422 stopped). Each test says
-// whether the answer is the program's own or reshaped on its way to the page.
+// (409 store_full, with its bound and number), a value too long to be stored
+// (400 invalid_request with the field and the bound), the administrator
+// password too long (422 password_too_long with the bound), and a run stopped
+// before anything ran (422 stopped), which spends a confirmation. Each test
+// says whether the answer is the program's own or reshaped on its way to the
+// page.
 // Run with `npm run e2e`.
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 
-import { chromium, type Browser, type Page, type Request, type Response } from 'playwright-core';
+import { chromium, type Browser, type Page, type Request, type Response, type Route } from 'playwright-core';
 
 import {
   cspViolations,
   dropFixture,
+  fourWays,
   leftovers,
   makeFixture,
   openBrowser,
@@ -167,6 +171,17 @@ test('setup, and the connections the checks use', async () => {
   await byId('setup-code').fill(code);
   await page.locator('#pw').fill(ADMIN_PASSWORD);
   await page.locator('#pw2').fill(ADMIN_PASSWORD);
+  // The administrator password refused as too long (reshaped: the page itself
+  // refuses one past 1024 bytes before sending it): said at the field with the
+  // number the answer carries, here one the page does not know.
+  await page.route('**/api/v1/setup', (route) =>
+    route.fulfill({ status: 422, contentType: 'application/json', body: JSON.stringify({ error: { code: 'password_too_long', message: 'the password must be at most 1000 bytes long', position: -1, field: 'password', limit: 1000 } }) }),
+  );
+  await page.locator('form button[type="submit"]').click();
+  await textMatches(byId('pw-long'), /^The password may be at most 1000 bytes long: that is 1000 letters of the English alphabet/);
+  assert.equal(await page.locator('#pw').getAttribute('aria-invalid'), 'true');
+  assert.equal(await page.getByTestId('error').count(), 0, 'said at the field, not below the form');
+  await page.unroute('**/api/v1/setup');
   await page.locator('form button[type="submit"]').click();
   await visible(byId('connections'));
   await addPg(page, 'PG lab');
@@ -252,8 +267,14 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   await visible(page.locator(`[data-testid="tree-relation"][data-name="scratch"]`));
   let token = '';
   let runPath = '';
+  /** The answers to the page's own runs that carried a confirmation (not this spec's own). */
+  const confirmedRuns: number[] = [];
   const onResponse = async (r: Response) => {
-    if (!/\/consoles\/[^/]+\/run$/.test(new URL(r.url()).pathname) || r.status() !== 409) return;
+    if (!/\/consoles\/[^/]+\/run$/.test(new URL(r.url()).pathname)) return;
+    // The page's own client asks for JSON; this spec's own requests (api) do not.
+    const own = r.request().headers()['accept'] === 'application/json';
+    if (own && (r.request().postDataJSON() as { confirmation?: string } | null)?.confirmation) confirmedRuns.push(r.status());
+    if (r.status() !== 409) return;
     const body = (await r.json().catch(() => null)) as { confirmation?: string } | null;
     if (body?.confirmation) token = body.confirmation;
   };
@@ -289,9 +310,12 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   assert.match(await byId('sql-refused').innerText(), /the program asks you again before anything that removes data/);
   await bothLanguages(page, 'busy-confirm-refused', () => textMatches(byId('sql-refused'), /^Hiçbir şey çalışmadı: onayladığınız SQL reddedildi/));
 
-  // What the program does with the token of a confirmed run it refuses: the
-  // page's own Confirm was refused at the check before it, so the run itself
-  // is sent here with the token, as the page would have sent it.
+  // The page's check before the run reads the one connection, which is not
+  // among the eight large answers, so the confirmed run itself was sent, once,
+  // and the program refused it.
+  assert.deepEqual(confirmedRuns, [429], 'the confirmed run reached the program once and was refused there');
+  // What the program does with the token of a confirmed run it refuses: sent
+  // again here while the program is still busy, as the page never does.
   const refusedRun = await api(page, 'POST', runPath, { script: 'DELETE FROM public.scratch', confirmation: token });
   assert.equal(refusedRun.status, 429, `the confirmed run itself is refused too: ${JSON.stringify(refusedRun.json)}`);
   assert.equal((refusedRun.json as { error: { code: string } }).error.code, 'too_many_answers');
@@ -314,7 +338,10 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   await page.locator('[data-testid="grid-loading"]').waitFor({ state: 'detached' });
   assert.equal(await byId('grid-failed').count(), 0, 'the page refused alike is not said twice');
   assert.equal(await byId('count-failed').count(), 0, 'the estimate the page asked by itself says nothing');
-  await visible(byId('count-exact-button'));
+  // A count is not among the large answers, and the check before it reads the
+  // one connection, which is not either: it may be answered while the program
+  // is busy, or its button stays.
+  await visible(page.locator('[data-testid="count-exact-button"], [data-testid="count-exact"], [data-testid="count-estimate"]'));
   await bothLanguages(page, 'busy-table-refused', () => textMatches(byId('describe-failed'), /^Program zaten sekiz büyük yanıt hazırlıyor\./));
 
   // The connections screen opened: the refusal, with Try again.
@@ -378,6 +405,7 @@ test('too_many_answers, for real: what the person asked is answered with the ref
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
   await visible(byId('sql-confirm'));
+  assert.deepEqual(confirmedRuns, [429], 'the page sent no token again');
   await page.keyboard.press('Escape');
   await byId('sql-confirm').waitFor({ state: 'detached' });
 
@@ -392,14 +420,14 @@ test('too_many_answers, for real: what the person asked is answered with the ref
 
 // --- a run stopped before anything ran (reshaped) ----------------------------
 
-test('stopped before anything ran (the answer reshaped: the moment cannot be reached on purpose): said plainly, neither a failure nor a run with results', async () => {
+const STOPPED = { status: 422, contentType: 'application/json', body: JSON.stringify({ error: { code: 'stopped', message: 'the script was stopped before it ran', position: -1 } }) };
+
+test('stopped before anything ran (the answer reshaped: the moment cannot be reached on purpose): said plainly, neither a failure nor a run with results; a confirmed run so stopped spends what was confirmed', async () => {
   // The program answers this only when a run is stopped while it asks the
   // server where the statements would run, a question of milliseconds.
   await page.goto('/');
   await openConn(page, 'PG lab');
-  await page.route('**/run', (route) =>
-    route.fulfill({ status: 422, contentType: 'application/json', body: JSON.stringify({ error: { code: 'stopped', message: 'the script was stopped before it ran', position: -1 } }) }),
-  );
+  await page.route('**/run', (route) => route.fulfill(STOPPED));
   await byId('view-sql').click();
   await byId('sql-area').fill('DELETE FROM public.scratch');
   await byId('sql-run').click();
@@ -407,8 +435,40 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
   assert.equal(await byId('sql-failed').count(), 0, 'not a failure');
   assert.equal(await byId('sql-results').count(), 0, 'no results');
   assert.equal(await byId('sql-stopped-before').getAttribute('data-guidance'), 'neutral');
+  assert.equal(await byId('sql-confirm-spent').count(), 0, 'nothing was confirmed, so nothing is said of a confirmation');
   await bothLanguages(page, 'stopped-before', () => textMatches(byId('sql-stopped-before'), /^Hiçbir şey çalışmadan durduruldu/));
   await page.unroute('**/run');
+
+  // A confirmed run: the program asks for real; only the answer to the run
+  // that carries the confirmation is reshaped. The program spends the token
+  // once its console takes that run, whatever becomes of it
+  // (internal/core/work/console.go, begin), and the page never sends it again.
+  const tokens: string[] = [];
+  const onRun = (r: Request) => {
+    if (r.method() !== 'POST' || !r.url().endsWith('/run')) return;
+    const c = (r.postDataJSON() as { confirmation?: string } | null)?.confirmation;
+    if (c) tokens.push(c);
+  };
+  page.on('request', onRun);
+  await byId('sql-run').click();
+  await visible(byId('sql-confirm'));
+  await page.route('**/run', (route) => ((route.request().postDataJSON() as { confirmation?: string } | null)?.confirmation ? route.fulfill(STOPPED) : route.fallback()));
+  await byId('sql-confirm').getByTestId('confirm-yes').click();
+  await textMatches(byId('sql-stopped-before'), /^Stopped before anything ran: none of your SQL ran\./);
+  await textMatches(byId('sql-confirm-spent'), /^What you confirmed is not used again\. When you press Run again, the program asks you again before anything that removes data\.$/);
+  assert.equal(tokens.length, 1);
+  await fourWays(page, 'confirm-spent', () => textMatches(byId('sql-confirm-spent'), /^Onayladığınız SQL yeniden kullanılmaz\. Yeniden Çalıştır’a bastığınızda program, veri silen bir şeyden önce size yeniden sorar\.$/));
+  await page.unroute('**/run');
+  // Run again: sent without the token; the program itself asks again.
+  const next = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/run'));
+  await byId('sql-run').click();
+  assert.equal(((await next).postDataJSON() as { confirmation?: string }).confirmation, undefined, 'the next Run carries no token');
+  await visible(byId('sql-confirm'));
+  assert.equal(await byId('sql-confirm-spent').count(), 0, 'the note goes with the new run');
+  assert.equal(tokens.length, 1, 'the spent token was sent once, never again');
+  await page.keyboard.press('Escape');
+  await byId('sql-confirm').waitFor({ state: 'detached' });
+  page.off('request', onRun);
   await page.getByTestId('ws-close').click();
   await visible(byId('connections'));
   await clean('stopped');
@@ -416,20 +476,23 @@ test('stopped before anything ran (the answer reshaped: the moment cannot be rea
 
 // --- a full store, for real --------------------------------------------------
 
-test('store_full, for real: the 201st connection is refused beside Save, with the count and what to do; what was typed stays', async () => {
+test('store_full, for real: the 201st connection is refused beside Save, with the bound and the number the answer names and what to do; what was typed stays', async () => {
   assert.ok(fixture && template);
   await page.goto('/');
   await visible(byId('conn-row'));
   const have = ((await api(page, 'GET', '/api/v1/connections')).json as unknown[]).length;
   const made: string[] = [];
+  // Each with its password: the program refuses a connection without one.
+  const secrets = { password: fixture.password };
   for (let i = have; i < 200; i++) {
-    const r = await api(page, 'POST', '/api/v1/connections', { name: `bulk ${String(i).padStart(3, '0')}`, driver: template.driver, values: template.values, secrets: {} });
+    const r = await api(page, 'POST', '/api/v1/connections', { name: `bulk ${String(i).padStart(3, '0')}`, driver: template.driver, values: template.values, secrets });
     assert.ok(r.status === 200 || r.status === 201, `saved ${i}: ${r.status} ${JSON.stringify(r.json)}`);
     made.push((r.json as { id: string }).id);
   }
-  const refused = await api(page, 'POST', '/api/v1/connections', { name: 'one too many', driver: template.driver, values: template.values, secrets: {} });
+  const refused = await api(page, 'POST', '/api/v1/connections', { name: 'one too many', driver: template.driver, values: template.values, secrets });
   assert.equal(refused.status, 409);
-  assert.equal((refused.json as { error: { code: string } }).error.code, 'store_full');
+  const e = (refused.json as { error: { code: string; bound?: string; limit?: number } }).error;
+  assert.deepEqual([e.code, e.bound, e.limit], ['store_full', 'count', 200], 'the answer names its bound and number');
 
   await page.reload();
   await visible(byId('conn-row'));
@@ -441,7 +504,22 @@ test('store_full, for real: the 201st connection is refused beside Save, with th
   assert.equal(await page.locator('#f-host').inputValue(), '127.0.0.1');
   assert.equal(await byId('conn-save-failed').count(), 0, 'said once, beside Save');
   await byId('conn-store-full').locator('.guide-action, .guide-rows').last().scrollIntoViewIfNeeded();
-  await bothLanguages(page, 'store-full-count', () => textMatches(byId('conn-store-full'), /^Bu bağlantı kaydedilemiyor: zaten 200 bağlantı kayıtlı/));
+  await fourWays(page, 'store-full-count', () => textMatches(byId('conn-store-full'), /^Bu bağlantı kaydedilemiyor: zaten 200 bağlantı kayıtlı/));
+
+  // The size, as the program words it (reshaped: the store's 16 MiB cannot be
+  // filled from a form): the number said is the answer's, not the page's.
+  const full = (error: object) => (route: Route) =>
+    route.request().method() === 'POST' ? route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { message: 'x', position: -1, ...error } }) }) : route.fallback();
+  await page.route('**/api/v1/connections', full({ code: 'store_full', bound: 'size', limit: 12 << 20 }));
+  await byId('conn-save').click();
+  await textMatches(byId('conn-store-full'), /^This connection cannot be saved: with it, the saved connections together would take more than 12 MiB, the most the program keeps\./);
+  await fourWays(page, 'store-full-size', () => textMatches(byId('conn-store-full'), /toplam 12 MiB’ı aşar/));
+  await page.unroute('**/api/v1/connections');
+  // An answer that names no bound (an older program's): both bounds, as the page knows them.
+  await page.route('**/api/v1/connections', full({ code: 'store_full' }));
+  await byId('conn-save').click();
+  await textMatches(byId('conn-store-full'), /^This connection cannot be saved: the program keeps at most 200 connections, and at most 16 MiB of them together/);
+  await page.unroute('**/api/v1/connections');
 
   for (const id of made) {
     const r = await api(page, 'DELETE', `/api/v1/connections/${id}`);
@@ -455,52 +533,95 @@ test('store_full, for real: the 201st connection is refused beside Save, with th
 
 // --- a value too long ----------------------------------------------------------
 
-test('a value too long, for real: said at the field the answer names; with a bound in the answer (reshaped), the bound in bytes', async () => {
+const refuse = (status: number, error: object) => (route: Route) =>
+  route.request().method() === 'POST' ? route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: { position: -1, ...error } }) }) : route.fallback();
+
+test('a value too long, for real: said at the field the answer names, with the bound the answer carries', async () => {
   assert.ok(fixture);
   await page.goto('/');
   await visible(byId('conn-row'));
   await fillPg(page, 'Too long', fixture.password);
   await page.locator('#f-host').fill('h'.repeat(1025));
+  const sent = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/v1/connections');
   await byId('conn-save').click();
-  await textMatches(page.locator('#f-host-problem'), /^This value is too long to be saved\. Shorten it\.$/);
+  const answer = (await (await sent).json()) as { error: { code: string; field?: string; limit?: number } };
+  assert.deepEqual([answer.error.code, answer.error.field, answer.error.limit], ['invalid_request', 'host', 1024], 'the program’s own answer');
+  await textMatches(page.locator('#f-host-problem'), /^This value is too long to be saved: it may be at most 1,024 bytes, and a letter outside A–Z, such as ş or é, takes 2 bytes or more\. Shorten it\.$/);
   assert.equal(await page.locator('#f-host').getAttribute('aria-invalid'), 'true');
   assert.equal(await page.locator('#f-host').inputValue(), 'h'.repeat(1025), 'what was typed stays');
   assert.equal(await byId('conn-save-failed').count(), 0);
-  await bothLanguages(page, 'too-long-host', () => textMatches(page.locator('#f-host-problem'), /^Bu değer kaydedilemeyecek kadar uzun\. Kısaltın\.$/));
+  await fourWays(page, 'too-long-host', () => textMatches(page.locator('#f-host-problem'), /en fazla 1\.024 bayt olabilir/));
 
   // The password, past its own bound of 4096 bytes.
   await page.locator('#f-host').fill('127.0.0.1');
   await page.locator('#f-password').fill('p'.repeat(4097));
   await byId('conn-save').click();
-  await textMatches(page.locator('#f-password-problem'), /^This value is too long to be saved\. Shorten it\.$/);
+  await textMatches(page.locator('#f-password-problem'), /^This value is too long to be saved: it may be at most 4,096 bytes/);
   assert.equal(await page.locator('#f-host-problem').count(), 0, 'the host is no longer said to be too long');
-
-  // The program says no bound today; when an answer carries one, the field says it.
-  await page.route('**/api/v1/connections', (route) =>
-    route.request().method() === 'POST'
-      ? route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'invalid_request', message: 'x', field: 'user', limit: 1024 } }) })
-      : route.fallback(),
-  );
   await page.locator('#f-password').fill(fixture.password);
-  await byId('conn-save').click();
-  await textMatches(page.locator('#f-user-problem'), /^This value is too long to be saved: it may be at most 1,024 bytes, and a letter outside A–Z, such as ş or é, takes 2 bytes or more\. Shorten it\.$/);
-  await bothLanguages(page, 'too-long-at-most', () => textMatches(page.locator('#f-user-problem'), /en fazla 1\.024 bayt olabilir/));
-  await page.unroute('**/api/v1/connections');
 
-  // The connection too long as a whole (reshaped: the form cannot reach 64 KiB).
-  await page.route('**/api/v1/connections', (route) =>
-    route.request().method() === 'POST'
-      ? route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: { code: 'invalid_request', message: 'x' } }) })
-      : route.fallback(),
-  );
+  // The connection too long as a whole (reshaped: the form cannot reach 64 KiB), with its bound.
+  await page.route('**/api/v1/connections', refuse(400, { code: 'invalid_request', message: 'the connection, as it would be stored, is longer than 64 KiB; shorten its values', limit: 65536 }));
   await byId('conn-save').click();
-  await textMatches(byId('conn-record-too-long'), /^This connection cannot be saved: its values together are too long\.Next step/);
+  await textMatches(byId('conn-record-too-long'), /^This connection cannot be saved: its values together are too long, more than 65,536 bytes\.Next step/);
   assert.equal(await page.locator('.field-problem').count(), 0, 'no field is blamed');
   await byId('conn-record-too-long').locator('.guide-action, .guide-rows').last().scrollIntoViewIfNeeded();
-  await bothLanguages(page, 'record-too-long', () => textMatches(byId('conn-record-too-long'), /^Bu bağlantı kaydedilemiyor: değerleri birlikte çok uzun\./));
+  await fourWays(page, 'record-too-long', () => textMatches(byId('conn-record-too-long'), /^Bu bağlantı kaydedilemiyor: değerleri birlikte çok uzun, 65\.536 bayttan fazla\./));
+  await page.unroute('**/api/v1/connections');
+
+  // An invalid_request without a limit is not about a length (reshaped, in the
+  // program's words for more values than a connection holds): explained below
+  // the form in the program's words; nothing is called too long.
+  await page.route('**/api/v1/connections', refuse(400, { code: 'invalid_request', message: 'the connection holds more than 64 values and secrets' }));
+  await byId('conn-save').click();
+  await textMatches(byId('conn-save-failed'), /^The program did not accept what this page sent\./);
+  assert.match(await byId('conn-save-failed').innerText(), /the connection holds more than 64 values and secrets/);
+  assert.equal(await byId('conn-record-too-long').count(), 0, 'not called too long');
+  assert.equal(await page.locator('.field-problem').count(), 0, 'no field is blamed');
   await page.unroute('**/api/v1/connections');
   await page.goto('/');
   await visible(byId('conn-row'));
   assert.equal(await row(page, 'Too long').count(), 0, 'nothing was saved');
   await clean('too long');
+});
+
+test('a saved password longer than this version saves (the answer reshaped: an older version’s store cannot be made here): the field asks for it again with the bound, and Save with it typed goes through for real', async () => {
+  assert.ok(fixture);
+  await page.goto('/');
+  await row(page, 'PG lab').getByTestId('conn-edit').click();
+  await visible(byId('secret-password-set'));
+  // The password is required: the form offers to replace it, never to remove it.
+  assert.equal(await byId('secret-password-set').getByRole('button').count(), 1, 'Replace only');
+  const keep = (route: Route) => {
+    const r = route.request();
+    if (r.method() !== 'PUT' || (r.postDataJSON() as { secrets?: Record<string, string> }).secrets?.password !== undefined) return route.fallback();
+    return route.fulfill({
+      status: 400,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: { code: 'invalid_request', position: -1, field: 'password', limit: 4096, message: 'the field "password" holds a stored secret longer than 4096 bytes, which this version no longer saves; type it again, at most 4096 bytes' } }),
+    });
+  };
+  await page.route('**/api/v1/connections/*', keep);
+  await page.locator('#conn-name').fill('PG lab (renamed)');
+  await byId('conn-save').click();
+  await textMatches(page.locator('#f-password-problem'), /^The saved password is longer than 4,096 bytes, which this version of the program no longer saves\. Type the password again, at most 4,096 bytes, then save\.$/);
+  assert.equal(await byId('secret-password-set').count(), 0, 'no longer said to be kept');
+  await visible(page.locator('#f-password[type="password"]'));
+  assert.equal(await byId('field-password').getByRole('button').count(), 0, 'the refused stored password is no longer offered to keep');
+  assert.equal(await byId('conn-save-failed').count(), 0, 'said at the field, once');
+  await fourWays(page, 'stored-too-long', () => textMatches(page.locator('#f-password-problem'), /^Kayıtlı parola 4\.096 bayttan uzun/));
+  // Typed again, the edit goes to the program itself.
+  await page.locator('#f-password').fill(fixture.password);
+  const put = page.waitForResponse((r) => r.request().method() === 'PUT');
+  await byId('conn-save').click();
+  assert.equal((await put).status(), 200);
+  await visible(byId('conn-note'));
+  await page.unroute('**/api/v1/connections/*');
+  // The name back, for nothing else depends on it.
+  await row(page, 'PG lab \\(renamed\\)').getByTestId('conn-edit').click();
+  await visible(byId('secret-password-set'));
+  await page.locator('#conn-name').fill('PG lab');
+  await byId('conn-save').click();
+  await visible(byId('conn-note'));
+  await clean('stored secret too long');
 });

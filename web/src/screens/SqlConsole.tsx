@@ -215,6 +215,11 @@ export function SqlConsole({ view, session, scope, selected, scopeFallback, conn
         <Guidance tone="neutral" testId="sql-stopped-before" title={t('sql.stopped_before.title')} next={t('sql.stopped_before.next')} />
       )}
       {view.error !== null && <ErrorGuide error={view.error} testId="sql-failed" />}
+      {view.confirmSpent && (
+        <p className="note" data-testid="sql-confirm-spent">
+          {t('sql.confirm_spent')}
+        </p>
+      )}
       {view.answer && <Results answer={view.answer} />}
 
       {view.confirm && (

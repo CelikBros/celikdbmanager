@@ -361,3 +361,111 @@ test('an engine error with another code is still shown as an error', async () =>
   assert.equal(s.state.note, null);
   assert.ok(s.state.error instanceof ApiError);
 });
+
+// A confirmation is spent by the run it is sent with, whatever becomes of the
+// run (internal/core/work/console.go, begin, since ac3235b): the page never
+// sends a token twice, and after a confirmed run that ends without an answer
+// of its statements it says that the next Run is asked about again.
+
+/** Every token the page sent, in order. */
+const tokensSent = (p: ReturnType<typeof fakeProgram>) => p.runs().map((r) => r.body?.confirmation).filter((t): t is string => t !== undefined);
+
+test('a confirmed run stopped before anything ran spends the confirmation: the screen says so, and the next Run carries no token', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  const token = s.state.confirm?.token;
+  assert.ok(token);
+  p.refuse(new ApiError(422, { code: 'stopped', message: 'the script was stopped before it ran' }));
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.note, 'stopped_before');
+  assert.equal(s.state.confirmSpent, true, 'the screen says what was confirmed is not used again');
+  assert.equal(s.state.confirm, null);
+  s.confirmRun(); // a stray press after it: nothing to confirm
+  await settle();
+  assert.equal(p.runs().length, 2, 'nothing is sent by a press with no window');
+  s.run([]);
+  assert.equal(s.state.confirmSpent, false, 'the note goes with the new run');
+  await settle();
+  assert.deepEqual(p.runs()[2]!.body, { script: 'DELETE FROM t' }, 'the next Run carries no token');
+  const asked = s.state.confirm as Confirmation | null;
+  assert.ok(asked, 'so the program asks again');
+  assert.notEqual(asked.token, token);
+  assert.deepEqual(tokensSent(p), [token], 'the old token was sent once');
+});
+
+test('a confirmed run that ends in an error (an engine error, the console busy, a malformed request, an unknown failure) spends it too', async () => {
+  for (const err of [
+    new ApiError(422, { code: 'permission_denied', message: 'no' }),
+    new ApiError(409, { code: 'busy', message: 'the console is running a script' }),
+    new ApiError(409, { code: 'not_now', message: 'later' }),
+    new ApiError(400, { code: 'invalid_request', message: 'the script holds no statement' }),
+    new ApiError(500, { code: 'internal_error', message: '' }),
+  ]) {
+    const p = fakeProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('DELETE FROM t');
+    s.run([]);
+    await settle();
+    const token = s.state.confirm?.token;
+    assert.ok(token);
+    p.refuse(err);
+    s.confirmRun();
+    await settle();
+    assert.equal(s.state.error, err, `${err.code}: shown as it is`);
+    assert.equal(s.state.confirmSpent, true, `${err.code}: said to be spent`);
+    assert.equal(s.state.confirm, null);
+    s.run([]);
+    await settle();
+    assert.equal(p.runs()[2]!.body?.confirmation, undefined, `${err.code}: the next Run carries no token`);
+    assert.deepEqual(tokensSent(p), [token], `${err.code}: the token was sent once`);
+  }
+});
+
+test('a run sent without a confirmation says nothing of one when it fails, is stopped or is refused; a confirmed run refused as busy keeps its own note', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('SELECT 1');
+  p.refuse(new ApiError(422, { code: 'permission_denied', message: 'no' }));
+  s.run([]);
+  await settle();
+  assert.equal(s.state.confirmSpent, false);
+  p.refuse(new ApiError(422, { code: 'stopped', message: '' }));
+  s.run([]);
+  await settle();
+  assert.equal(s.state.note, 'stopped_before');
+  assert.equal(s.state.confirmSpent, false, 'nothing was confirmed');
+  // The program's refusal of eight large answers leaves a token usable, but
+  // the page does not use it again either; its note already says so.
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  p.refuse(busy());
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.note, 'refused_confirmed');
+  assert.equal(s.state.confirmSpent, false, 'said once, by the refusal’s own text');
+});
+
+test('a confirmed run that ran, failed inside or was stopped while it ran leaves no token behind: the next Run is asked about again', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DELETE FROM t');
+  s.run([]);
+  await settle();
+  const first = s.state.confirm!.token;
+  s.confirmRun();
+  await settle();
+  assert.ok(s.state.answer, 'it ran');
+  assert.equal(s.state.confirmSpent, false, 'an answer of its statements says what happened by itself');
+  s.run([]);
+  await settle();
+  assert.deepEqual(p.runs()[2]!.body, { script: 'DELETE FROM t' });
+  const second = s.state.confirm!.token;
+  s.confirmRun();
+  await settle();
+  assert.deepEqual(tokensSent(p), [first, second], 'each token went once, each with its own run');
+});

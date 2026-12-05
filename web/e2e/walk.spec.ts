@@ -10,6 +10,7 @@ import {
   css,
   cspViolations,
   dropFixture,
+  fourWays,
   leftovers,
   makeFixture,
   MARIADB_PORT,
@@ -231,6 +232,13 @@ test('editing: a stored password is never shown, and changing where it goes asks
   await page.locator('#f-port').fill('55433');
   await visible(byId('secret-password-retype'));
   await shot(page, '09-form-edit-password-not-kept');
+  // The password is required: the notice and the field ask only for it typed again, never for it removed.
+  await textMatches(byId('secret-password-retype'), /^You changed where this connection goes, so the saved password will not be kept\. Type it again\.$/);
+  assert.equal(await byId('secret-password-set').getByRole('button').count(), 1, 'Replace only: a required password is never removed');
+  await fourWays(page, 'password-not-kept', () => textMatches(byId('secret-password-retype'), /^Bu bağlantının gittiği yeri değiştirdiniz; bu yüzden kayıtlı parola korunmayacak\. Parolayı yeniden yazın\.$/));
+  await byId('conn-save').click();
+  await textMatches(page.locator('#f-password-problem'), /^Type the password again: the saved one is not kept when other settings change\.$/);
+  await fourWays(page, 'password-retype', () => textMatches(page.locator('#f-password-problem'), /^Parolayı yeniden yazın: başka ayarlar değişince kayıtlı parola korunmaz\.$/));
   await page.locator('.actions-main button').nth(1).click();
   await visible(byId('confirm'));
   await page.getByTestId('confirm-yes').click();

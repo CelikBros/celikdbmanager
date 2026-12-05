@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { clockText } from '../i18n/i18n.ts';
 import { ApiError, type Client } from '../lib/api.ts';
-import { MAX_PASSWORD_BYTES, MIN_PASSWORD, tooLong } from '../lib/password.ts';
+import { MAX_PASSWORD_BYTES, MIN_PASSWORD, refusedTooLong, tooLong } from '../lib/password.ts';
 import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 
 
@@ -32,6 +32,8 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [problem, setProblem] = useState<'short' | 'long' | 'mismatch' | 'empty' | 'no_code' | null>(null);
+  /** The bound a password too long is said with: the page's own, or the one the program answered. */
+  const [longLimit, setLongLimit] = useState(MAX_PASSWORD_BYTES);
   const [lockedUntil, setLockedUntil] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now());
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -78,6 +80,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
         return;
       }
       if (tooLong(password)) {
+        setLongLimit(MAX_PASSWORD_BYTES);
         setProblem('long');
         passwordRef.current?.focus();
         return;
@@ -92,6 +95,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       passwordRef.current?.focus();
       return;
     } else if (tooLong(password)) {
+      setLongLimit(MAX_PASSWORD_BYTES);
       setProblem('long');
       passwordRef.current?.focus();
       return;
@@ -108,6 +112,14 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
       // A wrong password is typed again from the start; a refused setup
       // keeps what was typed, so that only the setup code needs fixing.
       if (mode === 'signin') setPassword('');
+      // Refused as too long: said at the field, with the program's bound.
+      const bound = refusedTooLong(err);
+      if (bound !== null) {
+        setLongLimit(bound);
+        setProblem('long');
+        passwordRef.current?.focus();
+        return;
+      }
       if (err instanceof ApiError && err.code === 'too_many_attempts' && err.retryAfter !== null) {
         setNow(Date.now());
         setLockedUntil(Date.now() + err.retryAfter * 1000);
@@ -221,7 +233,7 @@ export function SignIn({ client, mode, product, endNote, onSignedIn }: {
           )}
           {problem === 'long' && (
             <p id={problemId} className="field-problem" data-testid="pw-long">
-              {t('signin.problem.long', { max: MAX_PASSWORD_BYTES })}
+              {t('signin.problem.long', { max: longLimit })}
             </p>
           )}
         </div>

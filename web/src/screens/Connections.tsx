@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { connectionPath, type Client } from '../lib/api.ts';
 import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
+import { readConnection } from '../lib/guard.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
@@ -106,9 +107,10 @@ export function Connections({ client, drivers, onOpen, editFirst, onEditStarted 
     if (editing?.kind !== 'edit') return;
     const id = editing.connection.id;
     const round = (editing.round ?? 0) + 1;
-    const l = await client.get<Connection[]>('/api/v1/connections');
-    setList(l);
-    const fresh = l.find((c) => c.id === id);
+    // The one connection is read (not the list): that read is not among the
+    // large answers the program may be busy with (lib/guard.ts).
+    const fresh = await readConnection(client, id);
+    void load(true);
     if (fresh) setEditing({ kind: 'edit', connection: fresh, round });
     else {
       setEditing(null);

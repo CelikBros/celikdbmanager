@@ -6,15 +6,18 @@
 //
 //   - Before anything that may sign in to the database by itself (every POST
 //     under the connection but /open, /close and a console's /stop), the page
-//     reads the connection list again and compares the stored version with the
+//     reads the connection again and compares the stored version with the
 //     version it showed. A different version or a missing connection stops the
 //     request before it is sent: the program would sign in with the new
 //     settings, to what may be another server or database.
 //   - Any answer not_open for the connection says that its session was closed;
 //     the page then says so and opens nothing by itself.
 //
-// The version is read from GET /api/v1/connections (the program has no read
-// of one connection), which extends nothing.
+// The connection is read from GET /api/v1/connections/{id}, which answers it
+// exactly as an entry of the list, or 404 not_found when it is not saved
+// (internal/core/httpapi/routes.go, getConnection). Unlike the list, it is not
+// among the eight large answers the program makes at once, so the check is
+// not refused while the program is busy with them. Reading extends nothing.
 
 import { ApiError, connectionPath, type Client, type Method } from './api.ts';
 import type { Connection } from './wire.ts';
@@ -27,10 +30,19 @@ export type Fresh =
   | { kind: 'changed'; connection: Connection }
   | { kind: 'gone' };
 
+/** Reads one saved connection as it is stored now; null when it is not saved (any more). */
+export async function readConnection(client: Pick<Client, 'get'>, id: string): Promise<Connection | null> {
+  try {
+    return await client.get<Connection>(connectionPath(id));
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') return null;
+    throw err;
+  }
+}
+
 /** Reads the connection as it is stored now and compares it with the version the page shows. */
 export async function readFresh(client: Pick<Client, 'get'>, id: string, version: number): Promise<Fresh> {
-  const list = await client.get<Connection[]>('/api/v1/connections');
-  const now = list.find((c) => c.id === id);
+  const now = await readConnection(client, id);
   if (!now) return { kind: 'gone' };
   return now.version === version ? { kind: 'same', connection: now } : { kind: 'changed', connection: now };
 }

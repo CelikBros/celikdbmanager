@@ -945,17 +945,17 @@ test('a call cut because its connection was closed or edited (not_open) says the
     asked = true;
     return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: '' } }) });
   });
-  await page.route('**/api/v1/connections', async (route) => {
+  // The page reads the one connection again (GET /connections/{id}), which
+  // answers a deleted one with 404 not_found, as the program does.
+  await page.route('**/api/v1/connections/*', async (route) => {
     if (route.request().method() !== 'GET' || !asked) return route.continue();
-    const res = await route.fetch();
-    const list = (await res.json()) as { name: string }[];
-    return route.fulfill({ response: res, json: list.filter((c) => c.name !== 'PG lab') });
+    return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found', message: 'there is no such connection', position: -1 } }) });
   });
   await row(page, 'PG lab').getByTestId('conn-open').click();
   await visible(byId('ws-gone'), 15_000);
   assert.equal(await byId('ws-open-failed').count(), 0, 'a deleted connection is said as deleted');
   await page.unroute('**/open');
-  await page.unroute('**/api/v1/connections');
+  await page.unroute('**/api/v1/connections/*');
   await byId('ws-back').first().click();
   await visible(byId('connections'));
   await clean('open of a deleted connection', [/status of 404/]);
@@ -985,6 +985,8 @@ test('a call cut because the sign-in ended (401) ends the page at once, in every
   await page.locator('#f-port').fill(PG_PORT);
   await page.locator('#f-user').fill(fixture.name);
   await page.locator('#f-database').fill(fixture.name);
+  // The password is required: without it the form sends no test at all.
+  await page.locator('#f-password').fill(fixture.password);
   await page.route('**/api/v1/connections/test', (route) => route.fulfill(SIGN_IN_ENDED));
   await byId('conn-test').click();
   await again('a connection test');

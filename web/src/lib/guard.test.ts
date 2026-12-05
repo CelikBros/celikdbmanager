@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ApiError, Client, connectionPath, consolePath, type Env } from './api.ts';
-import { CHANGED_ELSEWHERE, changedError, differs, guardedClient, needsCheck, readFresh } from './guard.ts';
+import { CHANGED_ELSEWHERE, changedError, differs, guardedClient, needsCheck, readConnection, readFresh } from './guard.ts';
 import { explain } from './explain.ts';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -21,16 +21,30 @@ function fakeClient(answer: (url: string, init: RequestInit) => Response) {
 
 const conn = (version: number) => ({ id: 'c1', name: 'n', version, driver: 'd', values: {}, secrets_set: [] });
 
-test('the connection is read again and compared by its version', async () => {
-  let stored = [conn(3)];
-  const { client } = fakeClient(() => json(200, stored));
+test('the connection is read again, alone, and compared by its version', async () => {
+  // GET /connections/{id} answers the connection as an entry of the list, or
+  // 404 not_found (internal/core/httpapi/routes.go, getConnection).
+  let stored: ReturnType<typeof conn> | null = conn(3);
+  const { client, seen } = fakeClient(() => (stored ? json(200, stored) : json(404, { error: { code: 'not_found', message: 'there is no such connection' } })));
   assert.equal((await readFresh(client, 'c1', 3)).kind, 'same');
-  stored = [conn(4)];
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1'], 'the one connection is read, never the list');
+  stored = conn(4);
   const changed = await readFresh(client, 'c1', 3);
   assert.equal(changed.kind, 'changed');
   assert.equal(changed.kind === 'changed' && changed.connection.version, 4);
-  stored = [];
+  stored = null;
   assert.equal((await readFresh(client, 'c1', 3)).kind, 'gone');
+  assert.equal(await readConnection(client, 'c1'), null);
+});
+
+test('reading one connection escapes its identifier, and any answer but not_found is an error, never "gone"', async () => {
+  const { client, seen } = fakeClient(() => json(200, conn(1)));
+  await readConnection(client, 'a/b?c');
+  assert.deepEqual(seen, ['GET /api/v1/connections/a%2Fb%3Fc']);
+  const busy = fakeClient(() => json(429, { error: { code: 'too_many_answers', message: '' } }));
+  await assert.rejects(readFresh(busy.client, 'c1', 3), (err: unknown) => err instanceof ApiError && err.code === 'too_many_answers');
+  const other404 = fakeClient(() => json(404, { error: { code: 'no_route', message: '' } }));
+  await assert.rejects(readFresh(other404.client, 'c1', 3), 'a 404 with another code is not a deleted connection');
 });
 
 test('every request that may sign in to the database is checked first; reads, open, close and stopping are not', () => {
@@ -48,7 +62,7 @@ test('every request that may sign in to the database is checked first; reads, op
 
 test('a changed connection stops the request before it is sent; the same one lets it go', async () => {
   let version = 3;
-  const { client, seen } = fakeClient((url) => (url === '/api/v1/connections' ? json(200, [conn(version)]) : json(200, { objects: [] })));
+  const { client, seen } = fakeClient((url) => (url === '/api/v1/connections/c1' ? json(200, conn(version)) : json(200, { objects: [] })));
   let checks = 0;
   const guarded = guardedClient(client, 'c1', {
     check: async () => {
@@ -59,11 +73,11 @@ test('a changed connection stops the request before it is sent; the same one let
     onNotOpen: () => assert.fail('not called'),
   });
   await guarded.post(connectionPath('c1', '/list'), { path: [] });
-  assert.deepEqual(seen, ['GET /api/v1/connections', 'POST /api/v1/connections/c1/list']);
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1', 'POST /api/v1/connections/c1/list']);
   version = 4;
   seen.length = 0;
   await assert.rejects(guarded.post(connectionPath('c1', '/list'), { path: [] }), (err: unknown) => err instanceof ApiError && err.code === CHANGED_ELSEWHERE);
-  assert.deepEqual(seen, ['GET /api/v1/connections'], 'the list request was never sent');
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1'], 'the list request was never sent');
   // Reads and the console's status go without a check.
   seen.length = 0;
   await guarded.get(connectionPath('c1', '/activity'));

@@ -33,8 +33,8 @@ export type FieldProblem =
   | 'form.problem.name_long'
   | 'form.problem.retype'
   | 'form.problem.damaged'
-  | 'form.problem.too_long'
-  | 'form.problem.too_long_at_most';
+  | 'form.problem.too_long_at_most'
+  | 'form.problem.stored_too_long';
 
 export const NAME_LENGTH = 200;
 
@@ -172,6 +172,31 @@ export function testNeedsRetype(fields: Field[], values: Values, secrets: Secret
     .map((f) => f.key);
 }
 
+/**
+ * Whether the form offers to remove a stored secret. A required secret cannot
+ * be removed: the program refuses one sent as "" as it refuses a missing one
+ * (invalid_request, `the field "password" is required`;
+ * internal/core/work/form.go, CheckConnection), so the form offers only to
+ * keep it or to type another.
+ */
+export function canClear(field: Field): boolean {
+  return field.kind === 'secret' && !field.required;
+}
+
+/**
+ * The required secret fields an edited connection does not hold: a connection
+ * an older version saved without a password. The program refuses every edit of
+ * it, a change of name alone included, until each is typed
+ * (internal/core/httpapi/routes.go, updateConnection), so the form says so at
+ * the field from the start. [] for a new connection.
+ */
+export function secretsMissing(fields: Field[], stored: Connection | undefined, values: Values): string[] {
+  if (!stored) return [];
+  return fields
+    .filter((f) => f.kind === 'secret' && f.required && isShown(f, values, fields) && !stored.secrets_set.includes(f.key))
+    .map((f) => f.key);
+}
+
 /** The body of POST /connections/test: what the form holds, nothing stored. */
 export function buildTestBody(fields: Field[], driver: string, values: Values, secrets: Secrets) {
   const body = buildBody(fields, driver, '', values, secrets);
@@ -248,52 +273,77 @@ export function buildUpdateBody(body: ConnectionBody, stored: Pick<Connection, '
 
 // What the program keeps of saved connections (internal/core/standalone,
 // store.go): at most MaxSaved connections, and at most MaxStoreBytes for all
-// of them together. A save past either is refused with 409 store_full; the
-// answer does not say which, so the page counts the saved connections.
-export const STORE_MAX_SAVED = 200;
-export const STORE_MAX_MIB = 16;
+// of them together. A save past either is refused with 409 store_full, which
+// says which bound (bound: "count" or "size") and its number (limit;
+// internal/core/httpapi/wire.go, fail). These two are used only when an
+// answer does not say its number.
+export const STORE_FALLBACK_SAVED = 200;
+export const STORE_FALLBACK_BYTES = 16 << 20;
 
 /**
  * What a refused save is about, as the form says it:
- *   - field: a value (or the name, or a secret) too long to be stored, at
- *     that field; limit is the bound in bytes when the program says it.
+ *   - field: a value (or the name, or a secret) typed too long to be stored,
+ *     at that field, with the bound: in bytes, the name's in characters.
+ *   - stored_secret: an edit that keeps a stored secret which an older version
+ *     saved longer than this version saves; it is typed again, at its field.
  *   - record: the connection's values together are too long to be stored.
- *   - store_full: no more connections can be saved.
+ *   - store_full: no more connections can be saved; bound and limit as the
+ *     answer says them (null when it does not).
  * null for any other refusal, which is explained below the form as it is.
  *
- * The program answers a value too long with 400 invalid_request and the
- * field's name (internal/core/httpapi/wire.go, TooLongError), and the
- * connection too long as a whole with the same code and no field. The same
- * code with a field also answers the form's own checks (a required field, a
- * number, a choice, the name's 200 characters), which this form makes itself
- * before it sends anything (check above), so what comes back with a field
- * after them is a value too long. The page never reads the program's English
+ * The program answers a value too long with 400 invalid_request, the field's
+ * name and the bound as a number (limit), and the connection too long as a
+ * whole with the same code, no field and its limit; no other invalid_request
+ * carries a limit (internal/core/httpapi/wire.go, apiError). So an
+ * invalid_request without a limit is not about a length (a field the form
+ * missed, more values than a connection holds) and is explained below the
+ * form. A secret field the edit keeps sends nothing (kept): a length refused
+ * there is the stored secret's. The page never reads the program's English
  * message.
  */
 export type SaveProblem =
-  | { kind: 'field'; field: string; limit: number | null }
-  | { kind: 'record'; limit: number | null }
-  | { kind: 'store_full' };
+  | { kind: 'field'; field: string; limit: number }
+  | { kind: 'stored_secret'; field: string; limit: number }
+  | { kind: 'record'; limit: number }
+  | { kind: 'store_full'; bound: 'count' | 'size' | null; limit: number | null };
 
-export function saveProblem(err: unknown, fieldKeys: string[]): SaveProblem | null {
+export function saveProblem(err: unknown, fieldKeys: string[], kept: string[] = []): SaveProblem | null {
   if (!(err instanceof ApiError)) return null;
-  if (err.status === 409 && err.code === 'store_full') return { kind: 'store_full' };
-  if (err.status !== 400 || err.code !== 'invalid_request') return null;
+  if (err.status === 409 && err.code === 'store_full') {
+    const bound = err.bound === 'count' || err.bound === 'size' ? err.bound : null;
+    return { kind: 'store_full', bound, limit: bound === null ? null : err.limit };
+  }
+  if (err.status !== 400 || err.code !== 'invalid_request' || err.limit === null) return null;
   if (err.field === '') return { kind: 'record', limit: err.limit };
+  if (kept.includes(err.field)) return { kind: 'stored_secret', field: err.field, limit: err.limit };
   if (err.field === 'name' || fieldKeys.includes(err.field)) return { kind: 'field', field: err.field, limit: err.limit };
   return null;
 }
 
+/** The secret fields whose stored secret an edit keeps: nothing is sent for them. */
+export function keptSecrets(fields: Field[], secrets: Secrets): string[] {
+  return fields.filter((f) => f.kind === 'secret' && secrets[f.key]?.mode === 'keep').map((f) => f.key);
+}
+
 /**
- * Which bound a full store passed: the count only refuses a new connection
- * (store.go, Create), so an edit passed the size; a new connection passed the
- * count when as many as the program keeps are saved now, else the size. null
- * when the count is not known.
+ * The edit after a stored secret was refused as too long: the field asks for
+ * the secret to be typed again, and no longer says that one is kept.
  */
-export function storeFullCase(saved: number | null, isNew: boolean): 'count' | 'size' | null {
-  if (!isNew) return 'size';
-  if (saved === null) return null;
-  return saved >= STORE_MAX_SAVED ? 'count' : 'size';
+export function retypeStored(secrets: Secrets, field: string): Secrets {
+  return { ...secrets, [field]: { mode: 'replace', value: '' } };
+}
+
+/**
+ * How a full store is said: which bound, and the numbers to say. The bound is
+ * the answer's; an answer that does not say it is worded by what can be
+ * known: the count refuses only a new connection (store.go, Create), so an
+ * edit passed the size, and a new connection is told both bounds.
+ */
+export function storeFull(problem: Extract<SaveProblem, { kind: 'store_full' }>, isNew: boolean): { which: 'count' | 'size' | 'either'; count: number; mib: number } {
+  const which = problem.bound ?? (isNew ? 'either' : 'size');
+  const count = problem.bound === 'count' && problem.limit !== null ? problem.limit : STORE_FALLBACK_SAVED;
+  const bytes = problem.bound === 'size' && problem.limit !== null ? problem.limit : STORE_FALLBACK_BYTES;
+  return { which, count, mib: Math.round((bytes / (1 << 20)) * 10) / 10 };
 }
 
 /**

@@ -372,6 +372,25 @@ export async function shot(page: Page, name: string): Promise<void> {
   await page.screenshot({ path: join(shots, `${name}.png`) });
 }
 
+/**
+ * Screenshots of what the page shows now in English and Turkish, each in the
+ * light and the dark look (name-en-light, name-en-dark, name-tr-dark,
+ * name-tr-light); turkish waits for the Turkish text. The page goes back to
+ * English and to the device's look.
+ */
+export async function fourWays(page: Page, name: string, turkish: () => Promise<unknown>): Promise<void> {
+  await shot(page, `${name}-en-light`);
+  await page.getByTestId('look').selectOption('dark');
+  await shot(page, `${name}-en-dark`);
+  await page.getByTestId('lang').selectOption('tr');
+  await turkish();
+  await shot(page, `${name}-tr-dark`);
+  await page.getByTestId('look').selectOption('light');
+  await shot(page, `${name}-tr-light`);
+  await page.getByTestId('lang').selectOption('en');
+  await page.getByTestId('look').selectOption('device');
+}
+
 /** A CSS string for an attribute selector, any characters included. */
 export const css = (value: string) => JSON.stringify(value);
 
