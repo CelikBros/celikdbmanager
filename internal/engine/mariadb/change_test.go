@@ -232,6 +232,26 @@ func TestWhichRelationsAreChanged(t *testing.T) {
 		}
 	}
 
+	t.Run("an insert says nothing of the foreign keys a delete or a change cascades through", func(t *testing.T) {
+		ref := r.ref("referenced", engine.KindTable)
+		for _, c := range []struct {
+			req  engine.ChangeRequest
+			want bool
+		}{
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeInsert, Set: []engine.Input{{Column: "id", Text: "1"}}}, false},
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeUpdate, Rows: byIDs("1"), Set: []engine.Input{{Column: "id", Text: "2"}}}, true},
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeDelete, Rows: byIDs("1")}, true},
+		} {
+			change, err := r.plan(c.req)
+			if err != nil {
+				t.Fatalf("kind %d: %v", c.req.Kind, err)
+			}
+			if got := slices.Contains(change.Plan().Notes, noteCascade); got != c.want {
+				t.Errorf("kind %d: the cascade note %v, want %v (notes %v)", c.req.Kind, got, c.want, change.Plan().Notes)
+			}
+		}
+	})
+
 	t.Run("a table of the server's own is not changed", func(t *testing.T) {
 		rel, err := s.Describe(ctx, engine.Ref{Path: engine.Path{"mysql"}, Kind: engine.KindTable, Name: "time_zone_name"})
 		if err != nil {
@@ -526,5 +546,66 @@ func TestTheStatementThatRunsIsTheStatementShown(t *testing.T) {
 	conformance.Exec(t, holder, "ROLLBACK")
 	if got := r.query("SELECT CONCAT(id, x) FROM t ORDER BY id"); !slices.Equal(got, []string{"1a"}) {
 		t.Errorf("the table holds %v", got)
+	}
+}
+
+// A row changed elsewhere in a way the column's collation calls equal is not
+// the row the page read: a value read is compared byte for byte (CAST ... AS
+// BINARY, rowCondition), whole or by the beginning of a value read cut, so a
+// change of letter case only, in a column whose collation ignores case, and
+// of trailing spaces only, in a column whose collation pads them ("Character
+// Sets and Collations": the _ci collations and PAD SPACE), answers
+// row_changed and changes nothing. Untouched, the same plans run: the
+// comparison finds the row as it was read.
+func TestARowTheCollationCallsEqualIsNotTheRowRead(t *testing.T) {
+	const db = "cdmtest_edit_coll"
+	s := throwaway(t, db)
+	r := changeRig{t: t, s: s, scope: engine.Path{db}}
+	ctx := context.Background()
+	execIn(t, s, r.scope, "CREATE TABLE c (id int PRIMARY KEY, v varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, "+
+		"l text CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci, w text) ENGINE=InnoDB")
+	if got := r.query("SELECT CONCAT(STRCMP('abc' COLLATE utf8mb4_general_ci, 'ABC'), ' ', " +
+		"STRCMP('abc' COLLATE utf8mb4_general_ci, 'abc  '))"); !slices.Equal(got, []string{"0 0"}) {
+		t.Fatalf("the collation does not call the values equal (%v), so this test proves nothing", got)
+	}
+	long := strings.Repeat("a", conformance.Limits.MaxCellBytes+10)
+	cut := engine.Value{Text: long[:conformance.Limits.MaxCellBytes], Size: int64(len(long)), Truncated: true}
+	tbl := r.ref("c", engine.KindTable)
+	for i, c := range []struct {
+		name, column, stored, elsewhere string
+		read                            engine.Value
+		// after is the value changed elsewhere, its first five characters.
+		after string
+	}{
+		{"letter case only", "v", "'abc'", "'ABC'", textValue("abc"), "ABC"},
+		{"trailing spaces only", "v", "'abc'", "'abc  '", textValue("abc"), "abc  "},
+		{"letter case only at the beginning of a value read cut", "l", "'" + long + "'", "CONCAT('A', SUBSTRING(l, 2))", cut, "Aaaaa"},
+	} {
+		for _, kind := range []engine.ChangeKind{engine.ChangeUpdate, engine.ChangeDelete} {
+			id := strconv.Itoa(10*i + int(kind))
+			execIn(t, s, r.scope, "INSERT INTO c (id, "+c.column+", w) VALUES ("+id+", "+c.stored+", 'x')")
+			read := engine.RowRef{Values: map[string]engine.Value{"id": textValue(id), c.column: c.read}}
+			req := engine.ChangeRequest{Relation: tbl, Kind: kind, Rows: []engine.RowRef{read}}
+			if kind == engine.ChangeUpdate {
+				req.Rows[0].Values["w"] = textValue("x")
+				req.Set = []engine.Input{{Column: "w", Text: "mine"}}
+			}
+			change, err := r.plan(req)
+			if err != nil {
+				t.Fatalf("%s, kind %d: %v", c.name, kind, err)
+			}
+			execIn(t, s, r.scope, "UPDATE c SET "+c.column+" = "+c.elsewhere+" WHERE id = "+id)
+			if _, err := change.Run(ctx); engine.CodeOf(err) != engine.CodeRowChanged {
+				t.Errorf("%s, kind %d: %v, want %s", c.name, kind, err, engine.CodeRowChanged)
+			}
+			if got := r.query("SELECT CONCAT('[', LEFT(" + c.column + ", 5), '] ', w) FROM c WHERE id = " + id); !slices.Equal(got, []string{"[" + c.after + "] x"}) {
+				t.Errorf("%s, kind %d: the row holds %v", c.name, kind, got)
+			}
+			// The control: the same request, on the row as read, runs.
+			execIn(t, s, r.scope, "UPDATE c SET "+c.column+" = "+c.stored+" WHERE id = "+id)
+			if _, err := r.do(req); err != nil {
+				t.Errorf("%s, kind %d: the row as read: %v", c.name, kind, err)
+			}
+		}
 	}
 }

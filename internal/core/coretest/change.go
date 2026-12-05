@@ -13,6 +13,14 @@ import (
 // answer engine.CodeRowChanged when it runs, as a row changed elsewhere does.
 const Gone = "gone"
 
+// UnknownEffect and StrangeEffect are texts that, given to the column name
+// by a change, make the stub's statement of the plan one of unknown effect
+// (engine.EffectUnknown), or of an effect no name is known for.
+const (
+	UnknownEffect = "unknown effect"
+	StrangeEffect = "strange effect"
+)
+
 // ChangeRuns counts the runs of planned changes that reached the stub.
 func (s *State) ChangeRuns() int {
 	s.mu.Lock()
@@ -84,6 +92,14 @@ func (s *Session) Plan(ctx context.Context, req engine.ChangeRequest) (engine.Ch
 			keys = append(keys, place("id", engine.RoleKey, false, r.Values["id"].Text))
 		}
 		text = "DELETE FROM " + req.Relation.Name + " WHERE id IN (" + strings.Join(keys, ", ") + ")"
+	}
+	for _, in := range req.Set {
+		switch {
+		case in.Column == "name" && in.Text == UnknownEffect:
+			effect = engine.EffectUnknown
+		case in.Column == "name" && in.Text == StrangeEffect:
+			effect = engine.Effect(250)
+		}
 	}
 	plan := engine.Plan{Relation: rel.Ref, Kind: req.Kind, Rows: rows, AllOrNothing: true, Notes: rel.Edit.Notes, Caution: c,
 		Statements: []engine.PlannedStatement{{Text: text, Params: params, Effect: effect}}}

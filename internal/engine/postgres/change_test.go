@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -230,6 +232,150 @@ func TestWhichRelationsAreChanged(t *testing.T) {
 			t.Errorf("plain.%s: %+v, want %+v", c.Name, c.Settable, want[c.Name])
 		}
 	}
+
+	plan := func(t *testing.T, req engine.ChangeRequest) engine.Change {
+		t.Helper()
+		req.Limits = conformance.Limits
+		change, err := s.Plan(ctx, req)
+		if err != nil {
+			t.Fatalf("kind %d: %v", req.Kind, err)
+		}
+		return change
+	}
+	key := func(id string) []engine.RowRef {
+		return []engine.RowRef{{Values: map[string]engine.Value{"id": {Text: id, Size: int64(len(id))}}}}
+	}
+
+	t.Run("an insert says nothing of the foreign keys a delete or a change cascades through", func(t *testing.T) {
+		ref := at("public", "referenced", table)
+		for _, c := range []struct {
+			req  engine.ChangeRequest
+			want bool
+		}{
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeInsert, Set: []engine.Input{{Column: "id", Text: "1"}}}, false},
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeUpdate, Rows: key("1"), Set: []engine.Input{{Column: "id", Text: "2"}}}, true},
+			{engine.ChangeRequest{Relation: ref, Kind: engine.ChangeDelete, Rows: key("1")}, true},
+		} {
+			notes := plan(t, c.req).Plan().Notes
+			if got := slices.Contains(notes, noteCascade); got != c.want {
+				t.Errorf("kind %d: the cascade note %v, want %v (notes %v)", c.req.Kind, got, c.want, notes)
+			}
+		}
+	})
+
+	t.Run("a row the column's collation calls equal is not the row read", func(t *testing.T) {
+		// A nondeterministic collation ("Nondeterministic Collations":
+		// strings that compare equal although their bytes differ) needs
+		// the ICU provider.
+		c, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if icu := must(t, c, "SELECT count(*)::text FROM pg_collation WHERE collprovider = 'i'"); icu[0] == "0" {
+			t.Fatalf("the server has no ICU collation (SELECT count(*) FROM pg_collation WHERE collprovider = 'i' gives 0)")
+		}
+		conformance.Exec(t, c,
+			"CREATE COLLATION nocase (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+			"CREATE TABLE coll (id int PRIMARY KEY, v text COLLATE nocase, w text)")
+		if got := must(t, c, "SELECT ('abc' COLLATE nocase = 'ABC')::text"); got[0] != "true" {
+			t.Fatalf("the collation does not call the values equal (%v), so this proves nothing", got)
+		}
+		long := strings.Repeat("a", conformance.Limits.MaxCellBytes+10)
+		cut := engine.Value{Text: long[:conformance.Limits.MaxCellBytes], Size: int64(len(long)), Truncated: true}
+		whole := engine.Value{Text: "abc", Size: 3}
+		ref := at("public", "coll", table)
+		for i, v := range []struct {
+			name, stored, elsewhere string
+			read                    engine.Value
+			// after is the beginning of the value changed elsewhere.
+			after string
+		}{
+			{"a whole value changed in letter case only", "'abc'", "'ABC'", whole, "ABC"},
+			{"a value read cut, changed in letter case only at its beginning", "'" + long + "'", "'A' || substr(v, 2)", cut, "Aaa"},
+		} {
+			for _, kind := range []engine.ChangeKind{engine.ChangeUpdate, engine.ChangeDelete} {
+				id := strconv.Itoa(10*i + int(kind))
+				conformance.Exec(t, c, "INSERT INTO coll VALUES ("+id+", "+v.stored+", 'x')")
+				req := engine.ChangeRequest{Relation: ref, Kind: kind, Rows: key(id)}
+				req.Rows[0].Values["v"] = v.read
+				if kind == engine.ChangeUpdate {
+					req.Rows[0].Values["w"] = engine.Value{Text: "x", Size: 1}
+					req.Set = []engine.Input{{Column: "w", Text: "mine"}}
+				}
+				change := plan(t, req)
+				conformance.Exec(t, c, "UPDATE coll SET v = "+v.elsewhere+" WHERE id = "+id)
+				if _, err := change.Run(ctx); engine.CodeOf(err) != engine.CodeRowChanged {
+					t.Errorf("%s, kind %d: %v, want %s", v.name, kind, err, engine.CodeRowChanged)
+				}
+				if got := must(t, c, "SELECT left(v, 3) || ' ' || w FROM coll WHERE id = "+id); len(got) != 1 || got[0] != v.after+" x" {
+					t.Errorf("%s, kind %d: the row holds %v", v.name, kind, got)
+				}
+				// The control: on the row as read, the same request runs.
+				conformance.Exec(t, c, "UPDATE coll SET v = "+v.stored+" WHERE id = "+id)
+				if _, err := plan(t, req).Run(ctx); err != nil {
+					t.Errorf("%s, kind %d: the row as read: %v", v.name, kind, err)
+				}
+			}
+		}
+	})
+
+	t.Run("a run takes the table's lock before it looks at the table again", func(t *testing.T) {
+		// While another session holds a lock that conflicts with ROW
+		// EXCLUSIVE but not with a read's ACCESS SHARE ("Explicit
+		// Locking": SHARE), the run waits in its own LOCK TABLE, before
+		// it describes the table again and before the change, and
+		// answers locked within the lock limit; nothing is changed.
+		holder, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer holder.Close()
+		watcher, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer watcher.Close()
+		change := plan(t, engine.ChangeRequest{Relation: at("public", "plain", table), Kind: engine.ChangeInsert,
+			Set: []engine.Input{{Column: "id", Text: "70"}}})
+		conformance.Exec(t, holder, "BEGIN", "LOCK TABLE plain IN SHARE MODE")
+		done := make(chan error, 1)
+		go func() {
+			_, err := change.Run(ctx)
+			done <- err
+		}()
+		var waiting []string
+	watch:
+		for {
+			select {
+			case err := <-done:
+				if engine.CodeOf(err) != engine.CodeLocked {
+					t.Errorf("the run: %v, want %s", err, engine.CodeLocked)
+				}
+				break watch
+			default:
+			}
+			waiting = append(waiting, must(t, watcher, "SELECT coalesce(string_agg(query, ' | '), '') FROM pg_stat_activity "+
+				"WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()")...)
+		}
+		conformance.Exec(t, holder, "ROLLBACK")
+		seen := false
+		for _, q := range waiting {
+			switch {
+			case q == "":
+			case strings.HasPrefix(q, "LOCK TABLE "):
+				seen = true
+			default:
+				t.Errorf("the run waited in %q, not in its lock of the table", q)
+			}
+		}
+		if !seen {
+			t.Error("the run was never seen waiting for the table's lock")
+		}
+		if got := must(t, watcher, "SELECT count(*)::text FROM plain WHERE id = 70"); got[0] != "0" {
+			t.Error("the locked run inserted its row")
+		}
+	})
 
 	t.Run("a partitioned table is changed as one table", func(t *testing.T) {
 		part := at("public", "part", table)

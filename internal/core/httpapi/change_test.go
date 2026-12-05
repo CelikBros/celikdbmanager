@@ -90,6 +90,20 @@ func TestAChangeIsPlannedShownAndRunOnce(t *testing.T) {
 		}
 	})
 
+	t.Run("a statement of unknown effect", func(t *testing.T) {
+		// A statement the driver could not class, and one of an effect the
+		// program has no name for, are shown as "unknown", and the plan's
+		// window is the confirmation, as for a destructive one.
+		for _, text := range []string{coretest.UnknownEffect, coretest.StrangeEffect} {
+			var p planJSON
+			e.want(e.do("POST", base+"/changes/plan", map[string]any{"relation": stubTable("t"), "kind": "update",
+				"rows": []any{row("1", "a")}, "set": []map[string]any{{"column": "name", "text": text}}}), http.StatusOK, "", &p)
+			if !p.Confirms || len(p.Statements) != 1 || p.Statements[0].Effect != "unknown" {
+				t.Errorf("%s: %+v", text, p)
+			}
+		}
+	})
+
 	t.Run("another connection or sign-in", func(t *testing.T) {
 		var p planJSON
 		e.want(e.do("POST", base+"/changes/plan", map[string]any{"relation": stubTable("t"), "kind": "delete",
