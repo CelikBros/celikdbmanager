@@ -1,0 +1,266 @@
+# Making, checking and verifying a release
+
+A release is one version of the program, built reproducibly from one tagged commit, for
+each supported system and architecture: an archive, its checksum, a manifest that
+describes the archive, and the owner's signature over the manifest. A carrier (a hosting
+panel, or anybody who installs the program) pins a version, checks the signature and the
+archive against the owner's public key, and installs only what passed.
+
+The signed manifest follows the owner's catalogue, entry C (fixed lines, a raw detached
+Ed25519 signature, immutable names per version), without its sequence number, its floor
+and its self-update: the program never updates itself, a carrier installs it. The order of
+work and the release notes follow the owner's catalogue, entry E.
+
+Nothing here is published by a service: every step runs on the owner's or a builder's own
+computer, and publishing is copying the finished files to where carriers fetch them.
+
+## Version numbers
+
+Versions follow Semantic Versioning 2.0.0 and are written with a leading `v` in tags, file
+names and the manifest: `vMAJOR.MINOR.PATCH`, with an optional pre-release (`v0.2.0-rc.1`)
+and never build metadata (`+...` is refused). Numbers carry no leading zero.
+
+- Now the versions are `v0.x.y`. While the major number is 0, anything may change from one
+  minor version to the next (`v0.1.x` to `v0.2.0`): settings, the store's format, the API.
+  A patch version (`v0.1.0` to `v0.1.1`) only fixes; it changes no format and no behaviour
+  that works.
+- A version is never built twice with different content and never reused. A mistake in a
+  published release is fixed by a new version.
+- The program reports its version without the `v` (`0.1.0`), on its first output line and
+  in its state answer. A build that is not a release reports `0.0.0-dev`.
+
+## The files of a release
+
+For version `V`, system `OS` and architecture `ARCH` (for example `v0.1.0`, `linux`,
+`amd64`):
+
+| File | What it is |
+|---|---|
+| `celikdbmanager-V-OS-ARCH.tar.gz` | the archive |
+| `celikdbmanager-V-OS-ARCH.tar.gz.sha256` | its checksum, one line in the form `sha256sum -c` reads |
+| `celikdbmanager-V-OS-ARCH.manifest` | the manifest (below) |
+| `celikdbmanager-V-OS-ARCH.manifest.sig` | the owner's signature over the manifest, 64 bytes |
+
+and, once for all releases, the owner's public key, `release/signing-key.pem` in the
+repository. The names are immutable: once a file is published under its name, it is never
+replaced; the build and the signing step refuse to overwrite one.
+
+The archive holds one folder, `celikdbmanager-V-OS-ARCH/`, with:
+
+- `celikdbmanager`, the program (mode 0755);
+- `LICENSE`, the GNU GPL version 3;
+- `RELEASE`, four lines `version=`, `commit=`, `os=`, `arch=`: what the archive is,
+  readable by an installer without starting the program;
+- `systemd/celikdbmanager.service`, the service unit for stand-alone mode (Linux only).
+
+Its bytes depend on the commit and the toolchains only: entries in byte order of their
+names, folders and the program 0755 and every other file 0644, owner and group 0 with no
+names, every time the commit's time, no extended headers, and a gzip header with no name
+and no time (`release/cmd/release-tool pack`).
+
+## The manifest
+
+Exactly eight ASCII lines, each ended by one LF, in this order, with no space, carriage
+return, empty or extra line:
+
+    format=celikdbmanager-release-manifest-1
+    version=v0.1.0
+    commit=40 lower-case hex digits
+    os=linux
+    arch=amd64
+    archive=celikdbmanager-v0.1.0-linux-amd64.tar.gz
+    archive_sha256=64 lower-case hex digits
+    archive_size=a decimal number from 1 to 2147483648, no leading zero
+
+`archive` must be exactly `celikdbmanager-` + version + `-` + os + `-` + arch + `.tar.gz`;
+`os` and `arch` are plain lower-case words (Go's names). The signature is the raw 64-byte
+Ed25519 signature over the manifest's exact bytes. The public key is published as one PEM
+block `PUBLIC KEY` (PKIX), in its canonical form and nothing else.
+
+## How a carrier verifies a release
+
+Before fetching anything, the carrier pins: the owner's public key (fetched once from the
+repository and compared with the SHA-256 the owner publishes), the version it means to
+install, and its system and architecture. Then it fetches the archive, the manifest and
+the signature of exactly that version and runs:
+
+    release-verify -public-key signing-key.pem \
+        -manifest celikdbmanager-v0.1.0-linux-amd64.manifest \
+        -signature celikdbmanager-v0.1.0-linux-amd64.manifest.sig \
+        -archive celikdbmanager-v0.1.0-linux-amd64.tar.gz \
+        -version v0.1.0 -os linux -arch amd64 [-commit 40-HEX]
+
+`release-verify` is built from `release/cmd/release-verify` with the Go standard library
+only (`go build ./release/cmd/release-verify`). It prints one line: `yes: ...` with the
+release's identity and exit status 0, or `no: ...` with the reason and status 1 (2 for a
+usage error). A carrier may port it; the rules, in their order, are:
+
+1. The public key file is one PEM block `PUBLIC KEY` holding an Ed25519 key, in exactly
+   the canonical encoding, with nothing before or after it.
+2. The signature file is exactly 64 bytes; the manifest at most 4096 bytes.
+3. The signature verifies (Ed25519) over the manifest's exact bytes with that key.
+4. The manifest is canonical: the eight lines above, in order, each value in its
+   canonical form (any other text is refused even when it is validly signed).
+5. Its version, system and architecture are the pinned ones (and its commit, when pinned).
+   The version, system and architecture are required: the manifest carries no sequence
+   number, so the pinned version is what keeps an older, validly signed release from
+   being taken for the one asked for.
+6. The archive's file name is the manifest's `archive`.
+7. The archive is exactly `archive_size` bytes and its SHA-256 is `archive_sha256`.
+
+Only after `yes` does the carrier unpack the archive. It reads the version from
+`RELEASE`, never by starting the program.
+
+## The toolchains
+
+- Go: the version of the `go` line of `go.mod`, exactly. The build runs with
+  `GOTOOLCHAIN=local`, so it never downloads another toolchain; it refuses any other.
+  A builder installs that version from the Go project's official release archive.
+- Node and npm: the versions in `release/toolchain`, exactly (npm is the one that comes
+  with that Node version). A builder installs that Node version from the Node.js project's
+  official release archive for the system, after checking the archive against the
+  `SHASUMS256.txt` published with that release (and that file's signature against the
+  release signers' keys the project publishes). Where the system's own packages carry
+  exactly this version, they may be used instead.
+- git, a POSIX shell, `tar`, `mktemp`, `grep`, `sed`, `tr`. On Windows, the shell that
+  comes with git is enough.
+
+The build reads no settings of the builder's Go (`GOENV=off`, no workspace, no cgo,
+`GOAMD64=v1`) and exports the commit with LF line ends whatever the builder's git
+settings say. The screens are built with `npm ci --ignore-scripts` from the lockfile.
+
+## The owner's signing key
+
+Made once, on the owner's own computer, never on a server:
+
+    go run ./release/cmd/release-tool keygen -private PATH-OUTSIDE-THE-REPOSITORY/release-signing.pem \
+        -public release/signing-key.pem
+
+The private file is made readable by the owner's account only (mode 0600 on Linux and
+macOS; on Windows an access list of its own for the account and SYSTEM). It never enters
+the repository, a log, an argument or a server, and is backed up offline. The command
+prints the public file's SHA-256. The public key is committed as
+`release/signing-key.pem`; its SHA-256 is written in every release's notes and on the
+product's page, so that a carrier can check the file it fetched.
+
+The signing step refuses a key file that another account can read (on Unix: a mode that
+grants the group or others anything, another owner, a link, a second name; on Windows: an
+owner other than the account, or an access list naming anybody but the account and
+SYSTEM), a key that does not belong to the published public key, and an archive that
+differs from its manifest.
+
+A new key is announced in the notes of a release signed with the old one; carriers pin
+the new key by hand.
+
+## Making a release, step by step
+
+A release is small: one to three jobs. Unfinished work moves to the next release and is
+written down.
+
+1. **The jobs are in.** The release's work is merged; `go test ./...`, `npm test` (in
+   `web`), `npm run e2e` and the lab's conformance suite (`lab/conformance.sh`) pass on
+   the release's head.
+2. **Review.** Every security-relevant change has had an independent review (the reviewer
+   is given the code, never the author's conclusion), its fix round, and a second review of
+   the fix round.
+3. **Tag.** The commit is tagged `vX.Y.Z`. The tag is not moved afterwards.
+4. **Build.** In a fresh clone of that commit:
+
+       release/build.sh vX.Y.Z ../out
+
+   It refuses a tree that is not exactly the commit (a changed or an untracked file), a
+   tag that does not name the commit, any other toolchain, and existing output files. It
+   exports the commit into a new temporary folder, builds the screens and the program
+   there, packs each target, checks each archive (`release-tool manifest`: the program's
+   build information says this system and architecture, no cgo, trimmed paths, no
+   version-control stamp, the toolchain of the check; the version stamped in the program
+   is this version; `RELEASE` and `LICENSE` are present) and writes the checksum and the
+   manifest.
+5. **Build again.** A second build in another fresh clone, in another folder (on another
+   computer when there is one), must give byte-identical archives: compare the `.sha256`
+   lines. A difference stops the release until its cause is found.
+6. **Lab check.** On the lab machine, with the archive of step 4 (never a build of the same
+   source made otherwise), `release/lab/service-check.sh` verifies the release as a carrier
+   would, installs the program and the archive's unit as the unit's header says, starts
+   it, shows what its sandbox holds, drives the program (first setup with the code, a
+   connection to each engine over the network and over its socket, sign-out, sign-in, the
+   idle end), shows that a unit with the same sandbox cannot start a shell, and removes
+   everything it made. Its folder holds the four files of the target, the public key as
+   `release.pub.pem`, and `release-verify` and `servicecheck` built for the lab:
+
+       GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o DIR/release-verify ./release/cmd/release-verify
+       GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o DIR/servicecheck ./release/lab/servicecheck
+       wsl -d CelikDBManager-Lab -u root -- sh /mnt/c/.../release/lab/service-check.sh /mnt/c/.../DIR vX.Y.Z idle
+
+   (with the lab's lock taken first, as for every lab run). HARD items first: the install
+   and the unit, then what the release changed. Record the systems and the engines'
+   versions it printed. A finding blocks the
+   release only for security or data loss; everything else is listed and moved.
+7. **Release notes** (`docs/RELEASE-NOTES-vX.Y.Z.md`), with these sections, always all:
+   - *Changes*: what the release does, in plain words.
+   - *Checked and passed*: what was checked, on which systems and engine versions, with
+     which archive (its SHA-256).
+   - *Not checked*: always present; what was not checked (other systems, other engine
+     versions, the panel mode, ...).
+   - *Defects found, left for the next release*.
+   - *Evidence*: the commit, the toolchain versions, the archives' SHA-256 from both
+     builds, the public key's SHA-256, the test and lab commands run.
+8. **Sign**, on the owner's computer, with the same toolchain, from the same commit:
+
+       go run ./release/cmd/release-tool sign -key PATH/release-signing.pem \
+           -public-key release/signing-key.pem \
+           ../out/celikdbmanager-vX.Y.Z-linux-amd64.manifest \
+           ../out/celikdbmanager-vX.Y.Z-linux-amd64.tar.gz
+
+   It inspects the archive again, signs the manifest's exact bytes, verifies the
+   signature with the public key as a carrier would, and only then writes the `.sig`.
+9. **Verify as a carrier** with `release-verify` (above), on the files as they will be
+   published.
+10. **Publish** the four files of each target and the notes, under their immutable names.
+    Nothing already published is replaced.
+
+## The service unit (stand-alone mode)
+
+`release/systemd/celikdbmanager.service` runs the program as a service on a server, in
+stand-alone mode. It is a template: the lines marked `adapt` may change (the port, the
+addresses of database servers on other machines, the limits). Installed as its header
+says: the program at `/usr/local/lib/celikdbmanager/celikdbmanager` (root, 0755), the unit
+at `/etc/systemd/system/`, then `systemctl daemon-reload` and
+`systemctl enable --now celikdbmanager`.
+
+- **Account and data.** `DynamicUser=yes`: an unprivileged account made by systemd for
+  this service alone. One writable folder, `/var/lib/private/celikdbmanager` (reached as
+  `/var/lib/celikdbmanager`), mode 0700, which is the program's data folder. The rest of
+  the system is read-only (`ProtectSystem=strict`), home folders are hidden, `/tmp` is
+  private.
+- **No privilege.** No new privileges, no capabilities, no set-user-ID, no namespaces, no
+  realtime, a system-call filter (`@system-service` without the privileged and resource
+  groups), native system calls only.
+- **No writable-and-executable memory** (`MemoryDenyWriteExecute=yes`), and **nothing is
+  executed but the program itself** (`NoExecPaths=/` with `ExecPaths=` naming only the
+  program), so no shell and no other program can start.
+- **Network.** IPv4, IPv6 and local sockets only; loopback addresses only, in and out
+  (`IPAddressDeny=any`, `IPAddressAllow=localhost`). The program itself listens on the
+  loopback addresses only. To reach a database server on another machine, add its address
+  to `IPAddressAllow=`.
+- **Limits.** Memory high 1 GiB, maximum 1.5 GiB, no swap (opened passwords never reach the
+  disk), 256 tasks, 4096 open files, no core files.
+
+The first setup needs the one-time code: the program writes no code to the journal (its
+output is not a terminal), and it is in `/var/lib/private/celikdbmanager/setup-code.txt`,
+readable by root, until the administrator password is set. The person reaches the program
+through the server's loopback address, for example through a tunnel of their remote shell:
+
+    ssh -L 8480:localhost:8480 SERVER
+
+and then `http://localhost:8480/` in their browser.
+
+Directives left out, and why (reasoned, not each run): `PrivateNetwork=yes` (the person
+and the database servers could not be reached); `RestrictAddressFamilies=` without
+`AF_UNIX` (a database's local socket could not be reached); a system-call filter that
+removes `@network-io` (the program is a network server); `IPAddressAllow=` limited further
+than `localhost` by default (a database on this machine over the network would fail).
+
+The panel mode (the program started by a panel for a signed-in person, on a socket the
+panel hands over) gets socket units of its own later; this unit is for stand-alone mode
+only.

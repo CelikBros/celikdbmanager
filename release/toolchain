@@ -1,0 +1,6 @@
+# The toolchains a release is built with. release/build.sh refuses to run with
+# any other. Go's version is not written here: it is the "go" line of go.mod,
+# used with GOTOOLCHAIN=local (no toolchain is downloaded by the build).
+# npm is the one that comes with this Node version.
+node=v24.18.0
+npm=11.16.0
