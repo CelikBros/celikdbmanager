@@ -3,6 +3,7 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"strconv"
 	"strings"
@@ -237,6 +238,41 @@ func (s *session) limited(text string, timeout time.Duration) string {
 	return fmt.Sprintf("SELECT /*+ MAX_EXECUTION_TIME(%d) */ %s", timeout.Milliseconds(), rest)
 }
 
+// beginRead begins the transaction a Read or a Count reads the table in:
+// START TRANSACTION READ ONLY ("START TRANSACTION", Access Mode, MariaDB). A
+// grid read changes nothing, as every change is shown as SQL before it runs:
+// a view whose stored function writes is refused with the
+// server's own words, and nothing is written (run on the lab's 11.8.9: error
+// 1792, "Cannot execute statement in a READ ONLY transaction", for a write to
+// an InnoDB table, to a MyISAM and to an Aria table, and for CREATE TEMPORARY
+// TABLE; without the transaction, a Read of such a view wrote, and committed,
+// a row for each time the function ran). It is not what protects the reader:
+// code a read runs still acts outside the transaction (GET_LOCK, run so too);
+// the caution does. The statement's lock limit and time limit stay on the
+// statement (limited). MySQL: untested, the lab has no MySQL.
+func (p *pinned) beginRead(ctx context.Context) error {
+	lib, g := p.s.watch(ctx, p.id)
+	_, err := p.conn.ExecContext(lib, "START TRANSACTION READ ONLY")
+	g.end()
+	return err
+}
+
+// endRead ends a read's transaction with ROLLBACK, under a time of its own:
+// the request may have ended. A connection the rollback fails on is closed
+// instead of going back to the pool, so that no connection of the pool is
+// left inside a transaction ("START TRANSACTION", autocommit: the transaction
+// lasts until COMMIT or ROLLBACK; run on the lab's 11.8.9: @@in_transaction is
+// 0 again after the rollback, also after a failed and after a cancelled read).
+// A begin that fails is rolled back too: the server may have begun.
+func (p *pinned) endRead() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := p.conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		p.s.forget(p.conn)
+		_ = p.conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+}
+
 func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
 	// The rows keep the session's life until they are closed (bind).
 	ctx, done := s.bind(ctx)
@@ -352,11 +388,16 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	// are there.
 	text += fmt.Sprintf(" LIMIT %d OFFSET %d", maxRows+1, max(req.Offset, 0))
 
+	if err := p.beginRead(ctx); err != nil {
+		p.endRead()
+		return fail(err)
+	}
 	lib, g := s.watch(ctx, p.id)
 	rows, err := p.conn.QueryContext(lib, s.limited(text, req.Limits.Timeout), args...)
 	if err != nil {
 		err = s.readWrap(p.wrap(ctx, err))
 		g.end()
+		p.endRead()
 		p.release()
 		cancel()
 		return nil, err
@@ -450,6 +491,7 @@ func (r *tableRows) Close() error {
 	drain(r.rows, r.p.meter)
 	_ = r.rows.Close()
 	r.g.end()
+	r.p.endRead()
 	r.p.release()
 	r.cancel()
 	return nil
@@ -539,6 +581,11 @@ func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 		if err != nil {
 			return err
 		}
+		if err := p.beginRead(ctx); err != nil {
+			p.endRead()
+			return err
+		}
+		defer p.endRead()
 		_, err = p.one(ctx, s.limited("SELECT COUNT(*) FROM "+qualified(rel.Ref)+cond, req.Limits.Timeout), args, &out.Rows)
 		return s.readWrap(err)
 	})

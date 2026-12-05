@@ -235,6 +235,26 @@ var reachFixture = []string{
 	"CREATE TABLE s.written (n int)",
 	`CREATE FUNCTION s.w(x int) RETURNS int LANGUAGE plpgsql AS $$BEGIN INSERT INTO s.written VALUES (x); RETURN x; END$$`,
 	"CREATE VIEW s.v_write AS SELECT id, s.w(x) AS y FROM s.plain",
+	// The superuser's function whose result is ownera's domain, its value
+	// cast to a built-in type in the view; the superuser's range and its
+	// multirange over ownera's domain, read from text.
+	`CREATE FUNCTION s.mkdom(x int) RETURNS a.dom LANGUAGE plpgsql AS $$BEGIN RETURN x; END$$`,
+	"CREATE VIEW s.v_sig AS SELECT id, s.mkdom(x)::int AS y FROM s.plain",
+	`CREATE FUNCTION s.outdom(x int, OUT v a.dom, OUT w int) LANGUAGE plpgsql AS $$BEGIN v := x; w := x; END$$`,
+	"CREATE VIEW s.v_out AS SELECT id, s.outdom(x) IS NOT NULL AS y FROM s.plain",
+	// The superuser's aggregate of int whose state is ownera's domain.
+	`CREATE FUNCTION s.sdom(st a.dom, v int) RETURNS a.dom LANGUAGE plpgsql AS $$BEGIN RETURN coalesce(st, 0) + v; END$$`,
+	`CREATE FUNCTION s.fdom(st a.dom) RETURNS int LANGUAGE plpgsql AS $$BEGIN RETURN st; END$$`,
+	"CREATE AGGREGATE s.aggd(int) (SFUNC = s.sdom, STYPE = a.dom, FINALFUNC = s.fdom)",
+	"CREATE VIEW s.v_aggd AS SELECT s.aggd(x) AS y FROM s.plain",
+	"CREATE TYPE s.rngd AS RANGE (SUBTYPE = a.dom, MULTIRANGE_TYPE_NAME = s.mrngd)",
+	`CREATE VIEW s.v_rngd AS SELECT id, ('[' || x || ',' || x + 1 || ')')::s.rngd::text AS y FROM s.plain`,
+	`CREATE VIEW s.v_mrngd AS SELECT id, ('{[' || x || ',' || x + 1 || ')}')::s.mrngd::text AS y FROM s.plain`,
+	// The superuser's view of the read's own settings.
+	"CREATE VIEW s.v_set AS SELECT current_setting('jit') AS j",
+	// A table of the superuser's, which another session alters.
+	"CREATE TABLE s.lk (id int PRIMARY KEY)",
+	"GRANT SELECT ON s.lk TO ownera",
 	"UPDATE s.phase SET n = n + 1",
 }
 
@@ -314,6 +334,11 @@ func TestTheCautionForASuperuser(t *testing.T) {
 			{"a view of the superuser's aggregate over the account's transition function", "v_agg"},
 			{"a view of the superuser's aggregate over the account's final function", "v_aggf"},
 			{"a view the planner estimates with the account's subtype_diff", "v_rng"},
+			{"a view casting away the result of the superuser's function, the account's domain", "v_sig"},
+			{"a view of the superuser's function with an OUT parameter of the account's domain", "v_out"},
+			{"a view of the superuser's aggregate whose state is the account's domain", "v_aggd"},
+			{"a view reading from text the superuser's range over the account's domain", "v_rngd"},
+			{"a view reading from text the superuser's multirange over the account's domain", "v_mrngd"},
 		} {
 			ref := at("s", c.view, engine.KindView)
 			ranAs(t, admin)
@@ -413,6 +438,64 @@ func TestTheCautionForASuperuser(t *testing.T) {
 		must(t, admin, "SELECT count(*) FROM s.v_write")
 		if got := strings.Join(must(t, admin, "SELECT count(*) FROM s.written"), ""); got != "2" {
 			t.Errorf("the console's read of the view wrote %s rows, want 2", got)
+		}
+	})
+
+	t.Run("the read's lock holds off a change of the relation until the read ends", func(t *testing.T) {
+		admin, err := su.Console(ctx, engine.Path{"postgres"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Close()
+		must(t, admin, "SET lock_timeout = '500ms'")
+		alter := func() error {
+			st, err := admin.Split("ALTER TABLE s.lk OWNER TO ownerb")
+			if err != nil {
+				return err
+			}
+			_, _, _, err = outcomeOf(admin, st[0])
+			return err
+		}
+		ref := at("s", "lk", engine.KindTable)
+		defer func() { guardedHook = nil }()
+		for _, who := range []struct {
+			name string
+			s    engine.Session
+			lock bool
+		}{{"the superuser", su, true}, {"an account that is not a superuser", cl.openAs(t, "ownera", plainPassword), false}} {
+			var during error
+			ran := false
+			guardedHook = func() { during, ran = alter(), true }
+			if err := readAll(who.s, ref, ""); err != nil {
+				t.Fatalf("%s: the read: %v", who.name, err)
+			}
+			guardedHook = nil
+			switch {
+			case !ran:
+				t.Errorf("%s: the change was not tried under the read", who.name)
+			case who.lock && during == nil:
+				t.Errorf("%s: under the read, ALTER TABLE ... OWNER TO did not wait for the read's lock", who.name)
+			case !who.lock && during != nil:
+				t.Errorf("%s: under a read that takes no lock, ALTER TABLE ... OWNER TO: %v", who.name, during)
+			}
+			if who.lock {
+				t.Logf("%s: under the read, the change: %v", who.name, during)
+				if err := alter(); err != nil {
+					t.Errorf("%s: the change once the read ended: %v", who.name, err)
+				}
+			}
+			must(t, admin, "ALTER TABLE s.lk OWNER TO CURRENT_USER")
+		}
+	})
+
+	t.Run("the caution leaves the read's settings as they were", func(t *testing.T) {
+		rows, err := su.Read(ctx, engine.ReadRequest{Relation: at("s", "v_set", engine.KindView), Limits: conformance.Limits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next(ctx) || rows.Row()[0].Text != "on" {
+			t.Errorf("jit in the read's own SELECT: %+v %v, want the session's on", rows.Row(), rows.Err())
 		}
 	})
 

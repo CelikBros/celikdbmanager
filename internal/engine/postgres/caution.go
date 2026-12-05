@@ -38,8 +38,13 @@ import (
 // relation and its columns, its indexes (pg_index), constraints
 // (pg_constraint), extended statistics (pg_statistic_ext), rules
 // (pg_rewrite), defaults and generated columns (pg_attrdef) and policies
-// (pg_policy). The types they name (pg_depend on pg_type), and through each
-// type the types inside it, to a depth of cautionDepth: a domain's base
+// (pg_policy). The types they name (pg_depend on pg_type) and the result and
+// argument types, OUT ones included (prorettype, proallargtypes or
+// proargtypes), of every function they name, of the functions of the
+// operators they name and of those functions' aggregates (a superuser's
+// function whose result is another account's domain runs that domain's CHECK
+// on what it returns, run so on the lab's 17.12); and through each type the
+// types inside it, to a depth of cautionDepth: a domain's base
 // (typbasetype), an array's element (typelem), a composite's attributes
 // (typrelid, pg_attribute), a range's subtype and a multirange's range
 // (pg_range); each domain's constraints (pg_constraint.contypid) are attached
@@ -80,7 +85,9 @@ import (
 // only a body in SQL written BEGIN ATOMIC does, and that is the called
 // function's, not followed), which is the trust a superuser placed in their
 // own function where the outer one is a superuser's, and is counted where it
-// is another account's; triggers, which a read does not fire; the input and
+// is another account's; the result and argument types of a function found only
+// through a domain's constraint (the domain's owner, who may change that
+// constraint, is counted); triggers, which a read does not fire; the input and
 // output functions of a base type, which only a superuser may make.
 //
 // When the reach passes its bounds, or its query its time limit, the caution
@@ -132,9 +139,29 @@ direct(classid, objid) AS (
   UNION ALL SELECT 'pg_attrdef'::regclass, a.oid FROM pg_attrdef a JOIN rels ON rels.oid = a.adrelid
   UNION ALL SELECT 'pg_policy'::regclass, p.oid FROM pg_policy p JOIN rels ON rels.oid = p.polrelid
 ),
+named(oid) AS (
+  SELECT d.refobjid FROM direct a
+    JOIN pg_depend d ON d.classid = a.classid AND d.objid = a.objid AND d.refclassid = 'pg_proc'::regclass
+  UNION
+  SELECT o.oprcode FROM direct a
+    JOIN pg_depend d ON d.classid = a.classid AND d.objid = a.objid AND d.refclassid = 'pg_operator'::regclass
+    JOIN pg_operator o ON o.oid = d.refobjid
+),
+signed(oid) AS (
+  SELECT oid FROM named
+  UNION
+  SELECT unnest(ARRAY[g.aggtransfn, g.aggfinalfn, g.aggcombinefn, g.aggserialfn, g.aggdeserialfn,
+                      g.aggmtransfn, g.aggminvtransfn, g.aggmfinalfn]::oid[])
+    FROM pg_aggregate g JOIN named ON named.oid = g.aggfnoid
+),
 types(oid, depth) AS (
-  SELECT d.refobjid, 0 FROM direct a
-    JOIN pg_depend d ON d.classid = a.classid AND d.objid = a.objid AND d.refclassid = 'pg_type'::regclass
+  SELECT oid, 0 FROM (
+    SELECT d.refobjid AS oid FROM direct a
+      JOIN pg_depend d ON d.classid = a.classid AND d.objid = a.objid AND d.refclassid = 'pg_type'::regclass
+    UNION
+    SELECT p.prorettype FROM signed JOIN pg_proc p ON p.oid = signed.oid
+    UNION
+    SELECT unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) FROM signed JOIN pg_proc p ON p.oid = signed.oid) seeds
   UNION
   SELECT x.oid, t.depth + 1 FROM types t, LATERAL (
     SELECT y.typbasetype AS oid FROM pg_type y WHERE y.oid = t.oid AND y.typbasetype <> 0
@@ -217,6 +244,13 @@ func (s *session) cautionIn(ctx context.Context, tx pgx.Tx, rel relation) (*engi
 // "The effects of SET LOCAL last only till the end of the current
 // transaction"; run on the lab's 17.12: a SET LOCAL after SAVEPOINT stays
 // after RELEASE, and is undone by ROLLBACK TO SAVEPOINT).
+//
+// The query runs without JIT compilation, and the session's own setting is
+// set again afterwards ("Just-in-Time Compilation (JIT)", "When to JIT?": a
+// query whose estimated cost passes jit_above_cost is compiled). Run on the
+// lab's 17.12: the
+// query's estimate passes the default, and its compilation took about 125 ms
+// where the query itself ran in about 1 ms.
 func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine.Caution, error) {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
@@ -228,6 +262,9 @@ func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine
 		digest             string
 	)
 	_, err = sp.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.FormatInt(cautionTimeout.Milliseconds(), 10))
+	if err == nil {
+		_, err = sp.Exec(ctx, "SET LOCAL jit = off")
+	}
 	if err == nil {
 		err = sp.QueryRow(ctx, reachQuery, rel.oid, cautionDepth, cautionRelations, engine.MaxCautionOwners).
 			Scan(&found, &depth, &owners, &many, &digest)
@@ -247,6 +284,9 @@ func (s *session) reachIn(ctx context.Context, tx pgx.Tx, rel relation) (*engine
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.FormatInt(engine.StructureTimeout.Milliseconds(), 10)); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, "SET LOCAL jit TO DEFAULT"); err != nil {
 		return nil, err
 	}
 	cut := false
@@ -325,15 +365,17 @@ func (s *session) guarded(ctx context.Context, tx pgx.Tx, ref engine.Ref, ack st
 		}
 	}
 	rel, err := s.describeIn(ctx, tx, ref)
-	if err != nil || !super {
-		return rel, err
-	}
-	c, err := s.reachIn(ctx, tx, rel)
 	if err != nil {
 		return rel, err
 	}
-	if c != nil && c.Token != ack {
-		return rel, errCaution(c)
+	if super {
+		c, err := s.reachIn(ctx, tx, rel)
+		if err != nil {
+			return rel, err
+		}
+		if c != nil && c.Token != ack {
+			return rel, errCaution(c)
+		}
 	}
 	if guardedHook != nil {
 		guardedHook()
