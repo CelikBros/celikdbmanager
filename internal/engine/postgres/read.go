@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -75,6 +76,22 @@ func errNoComparison(column string) error {
 		"empty, so that the comparison calls nothing of that user's", column))}
 }
 
+// errNoOperator refuses a comparison the server has no operator for on the
+// column's type (comparable).
+func errNoOperator(column, op string) error {
+	return &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: bound(fmt.Sprintf("the column %s "+
+		"cannot be compared with %s: the server has no such comparison for its type; it is compared by its text "+
+		"(contains, starts with) and by whether it is empty", column, op))}
+}
+
+// errNoSort refuses a sort by a column the server cannot sort by, or that the
+// driver does not sort by (ordered).
+func errNoSort(column string) error {
+	return &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: bound(fmt.Sprintf("the rows cannot be "+
+		"sorted by the column %s: the server has no order for its type, or its order would call what a database "+
+		"user made", column))}
+}
+
 // compared writes a comparison of a column with a parameter, or refuses it.
 //
 // An operator is chosen by the types of both sides, among the operators the
@@ -116,6 +133,10 @@ func errNoComparison(column string) error {
 // anything else (a composite, a range, an array of a user's type, a type of
 // an extension) is refused (errNoComparison): its comparison would call the
 // comparisons of the types inside it, and its input their input functions.
+// For the server's own types (and a domain over one) only the operators the
+// server resolves for the type are written (comparable); any other is refused
+// (errNoOperator) before anything is sent: json, xml and point, for example,
+// have no equality, and the server would refuse the statement.
 //
 // This holds for the SQL the driver writes. What the server runs while it
 // plans that SQL is not written by the driver: an IMMUTABLE function with
@@ -128,15 +149,97 @@ func compared(rel relation, column, op, param string) (string, error) {
 	ct := rel.types[column]
 	col := quote(column)
 	switch {
-	case ct.own:
-		return col + " OPERATOR(pg_catalog." + op + ") " + param, nil
-	case ct.kind == "d" && ct.baseOwn:
+	case ct.own || ct.kind == "d" && ct.baseOwn:
+		if !slices.Contains(ct.ops, op) {
+			return "", errNoOperator(column, op)
+		}
+		if ct.own {
+			return col + " OPERATOR(pg_catalog." + op + ") " + param, nil
+		}
 		return "(" + col + ")::" + ct.baseName + " OPERATOR(pg_catalog." + op + ") " + param + "::" + ct.baseName, nil
 	case ct.kind == "e":
 		fn := map[string]string{"=": "enum_eq", "<>": "enum_ne", "<": "enum_lt", "<=": "enum_le", ">": "enum_gt", ">=": "enum_ge"}[op]
 		return "pg_catalog." + fn + "(" + col + ", " + param + ")", nil
 	}
 	return "", errNoComparison(column)
+}
+
+// filterPart writes one condition of a filter, or refuses it. param adds a
+// parameter and returns its place. It is the only writer of a condition, and
+// a column's Filters are its answers (filtersOf).
+func filterPart(rel relation, cond engine.Condition, param func(any) string) (string, error) {
+	op := map[engine.Operator]string{engine.OpEqual: "=", engine.OpNotEqual: "<>", engine.OpLess: "<",
+		engine.OpLessOrEqual: "<=", engine.OpGreater: ">", engine.OpGreaterOrEqual: ">="}[cond.Op]
+	switch cond.Op {
+	case engine.OpEqual, engine.OpNotEqual, engine.OpLess, engine.OpLessOrEqual, engine.OpGreater, engine.OpGreaterOrEqual:
+		return compared(rel, cond.Column, op, param(cond.Value))
+	case engine.OpContains:
+		// E'\\' is one backslash whatever the server's setting for
+		// backslashes in plain strings is.
+		return textOf(rel, cond.Column) + " LIKE " + param("%"+likeEscape(cond.Value)+"%") + `::text ESCAPE E'\\'`, nil
+	case engine.OpStartsWith:
+		return textOf(rel, cond.Column) + " LIKE " + param(likeEscape(cond.Value)+"%") + `::text ESCAPE E'\\'`, nil
+	case engine.OpIsNull, engine.OpIsNotNull:
+		// A composite whose every field is NULL IS NULL, yet the grid
+		// shows it, as the server writes it, "(,)" (nullOf); so a
+		// composite, or a domain over one (or over another domain), is
+		// empty where its value is NULL. Any other column keeps IS NULL,
+		// which an index can answer.
+		ct := rel.types[cond.Column]
+		isNull, notNull := quote(cond.Column)+" IS NULL", quote(cond.Column)+" IS NOT NULL"
+		if ct.baseKind == "c" || ct.baseKind == "d" {
+			isNull, notNull = nullOf(cond.Column), "NOT "+nullOf(cond.Column)
+		}
+		if cond.Op == engine.OpIsNull {
+			return isNull, nil
+		}
+		return notNull, nil
+	}
+	return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
+}
+
+// filtersOf is a column's Filters: the operators filterPart writes for it.
+func filtersOf(rel relation, column string) []engine.Operator {
+	var out []engine.Operator
+	for _, op := range engine.Operators() {
+		n := 0
+		if _, err := filterPart(rel, engine.Condition{Column: column, Op: op}, func(any) string {
+			n++
+			return fmt.Sprintf("$%d", n)
+		}); err == nil {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// ordered writes a column of an ORDER BY, or refuses it. It is the only writer
+// of a sort, and a column's Sortable is its answer.
+//
+// The server sorts by the default btree operator class of the column's type
+// ("ORDER BY"; sortableType), and a sort calls the comparison of the type and
+// of every type inside it. So the driver sorts, as it compares (compared), by
+// a column of one of the server's own types, or a domain over one, where the
+// server has an order for the type; and by an enum, whose order is the
+// server's enum_cmp ("Enum Support Functions"). Any other column (a composite,
+// a range or an array of a user's type, a type of an extension) is refused
+// (errNoSort) before anything is sent.
+//
+// The column is named with its relation. A plain name in ORDER BY is first
+// looked for among the names of the select list ("SELECT", ORDER BY Clause:
+// "an output column's name ... In case of ambiguity, an ORDER BY name will be
+// interpreted as an output-column name"), and the select list's columns are
+// named after their outer function or type (case, convert_to, coalesce,
+// bytea, int8, bool); a qualified name is always a column of the relation.
+// The eighth review's L1: a table ("case" int PRIMARY KEY) was sorted by a
+// length, and with a second column the read failed, "ORDER BY "case" is
+// ambiguous".
+func ordered(rel relation, column string) (string, error) {
+	ct := rel.types[column]
+	if !(ct.kind == "e" || (ct.own || ct.kind == "d" && ct.baseOwn) && ct.sortable) {
+		return "", errNoSort(column)
+	}
+	return qualified(rel.Ref) + "." + quote(column), nil
 }
 
 // where builds the conditions of a filter. Every value travels as a parameter.
@@ -157,46 +260,23 @@ func where(rel relation, filter []engine.Condition, args *[]any) (string, error)
 		if !known[cond.Column] {
 			return "", notFound("there is no column %s", cond.Column)
 		}
-		op := map[engine.Operator]string{engine.OpEqual: "=", engine.OpNotEqual: "<>", engine.OpLess: "<",
-			engine.OpLessOrEqual: "<=", engine.OpGreater: ">", engine.OpGreaterOrEqual: ">="}[cond.Op]
-		switch cond.Op {
-		case engine.OpEqual, engine.OpNotEqual, engine.OpLess, engine.OpLessOrEqual, engine.OpGreater, engine.OpGreaterOrEqual:
-			part, err := compared(rel, cond.Column, op, param(cond.Value))
-			if err != nil {
-				return "", err
-			}
-			parts = append(parts, part)
-		case engine.OpContains:
-			// E'\\' is one backslash whatever the server's setting for
-			// backslashes in plain strings is.
-			parts = append(parts, textOf(rel, cond.Column)+" LIKE "+param("%"+likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
-		case engine.OpStartsWith:
-			parts = append(parts, textOf(rel, cond.Column)+" LIKE "+param(likeEscape(cond.Value)+"%")+`::text ESCAPE E'\\'`)
-		case engine.OpIsNull, engine.OpIsNotNull:
-			// A composite whose every field is NULL IS NULL, yet the grid
-			// shows it, as the server writes it, "(,)" (nullOf); so a
-			// composite, or a domain over one (or over another domain), is
-			// empty where its value is NULL. Any other column keeps IS NULL,
-			// which an index can answer.
-			ct := rel.types[cond.Column]
-			isNull, notNull := quote(cond.Column)+" IS NULL", quote(cond.Column)+" IS NOT NULL"
-			if ct.baseKind == "c" || ct.baseKind == "d" {
-				isNull, notNull = nullOf(cond.Column), "NOT "+nullOf(cond.Column)
-			}
-			if cond.Op == engine.OpIsNull {
-				parts = append(parts, isNull)
-			} else {
-				parts = append(parts, notNull)
-			}
-		default:
-			return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
+		part, err := filterPart(rel, cond, param)
+		if err != nil {
+			return "", err
 		}
+		parts = append(parts, part)
 	}
 	return " WHERE " + strings.Join(parts, " AND "), nil
 }
 
 func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
-	ctx, cancel := withLimit(ctx, req.Limits)
+	// The rows keep the session's life until they are closed (bind).
+	ctx, done := s.bind(ctx)
+	ctx, stop := withLimit(ctx, req.Limits)
+	cancel := func() {
+		stop()
+		done()
+	}
 	rel, err := s.describe(ctx, req.Relation)
 	if err != nil {
 		err = s.wrap(ctx, err)
@@ -265,35 +345,31 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	sql += cond
 
 	// The key's columns end every order, so that pages do not overlap when
-	// the chosen order leaves rows tied.
-	//
-	// Each is named with its relation. A plain name in ORDER BY is first
-	// looked for among the names of the select list ("SELECT", ORDER BY
-	// Clause: "an output column's name ... In case of ambiguity, an ORDER BY
-	// name will be interpreted as an output-column name"), and the select
-	// list's columns are named after their outer function or type (case,
-	// convert_to, coalesce, bytea, int8, bool); a qualified name is always a
-	// column of the relation. The eighth review's L1: a table ("case" int
-	// PRIMARY KEY) was sorted by a length, and with a second column the read
-	// failed, "ORDER BY "case" is ambiguous".
-	column := func(name string) string { return qualified(rel.Ref) + "." + quote(name) }
+	// the chosen order leaves rows tied. They are written as every column of
+	// a sort is (ordered), but are not refused: the server keeps a key by a
+	// btree index on its columns.
 	var orders []string
-	ordered := make(map[string]bool)
+	sorted := make(map[string]bool)
 	for _, o := range req.Sort {
 		if _, ok := byName[o.Column]; !ok {
 			cancel()
 			return nil, notFound("there is no column %s", o.Column)
 		}
+		column, err := ordered(rel, o.Column)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 		dir := " ASC"
 		if o.Descending {
 			dir = " DESC"
 		}
-		orders = append(orders, column(o.Column)+dir)
-		ordered[o.Column] = true
+		orders = append(orders, column+dir)
+		sorted[o.Column] = true
 	}
 	for _, k := range rel.Key {
-		if !ordered[k] {
-			orders = append(orders, column(k)+" ASC")
+		if !sorted[k] {
+			orders = append(orders, qualified(rel.Ref)+"."+quote(k)+" ASC")
 		}
 	}
 	if len(orders) > 0 {
@@ -450,6 +526,8 @@ func withLimit(ctx context.Context, limits engine.Limits) (context.Context, cont
 }
 
 func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
 	ctx, cancel := withLimit(ctx, req.Limits)
 	defer cancel()
 	rel, err := s.describe(ctx, req.Relation)

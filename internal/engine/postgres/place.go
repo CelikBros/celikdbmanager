@@ -102,9 +102,9 @@ const nameEncoding = `CASE WHEN pg_catalog.current_setting('server_encoding') OP
 // and SET SESSION AUTHORIZATION change ("SET ROLE": "the current user
 // identifier ... is changed").
 //
-// The question is one query by the simple protocol, the same as the round trip
-// Run makes before every statement (inside a transaction, one more before it:
-// isolationText, two SHOWs). It reads no table, writes nothing, makes no
+// The question is one query by the simple protocol (inside a transaction, a
+// lone Sync, the round trip Run makes before every statement there, and one
+// query more before it: isolationText, two SHOWs). It reads no table, writes nothing, makes no
 // temporary schema, sends the person no notice, and takes no lock a statement
 // could wait for. What it costs:
 //   - Like any message of the simple protocol, it ends the unnamed prepared
@@ -136,11 +136,12 @@ const nameEncoding = `CASE WHEN pg_catalog.current_setting('server_encoding') OP
 //     statement_timeout, "Client Connection Defaults"), and the driver cannot
 //     learn the limit without a statement (it is not among the settings the
 //     server reports by itself, "ParameterStatus"): isolationText, two SHOWs,
-//     runs under it. Stopped, it would fail the person's transaction; the
-//     shortest limit there is, 1 ms, did not stop it in 1,000 tries on the
-//     lab's 17.12 (TestHTinyTimeLimitsInATransaction), and Run's own round
-//     trip, the library's empty query, neither. lock_timeout holds only for
-//     waits on a lock, which neither takes. idle_in_transaction_session_timeout
+//     runs under it. Stopped, it fails the person's transaction: under the
+//     shortest limit there is, 1 ms, that happens rarely (the count is
+//     logged by TestHTinyTimeLimitsInATransaction), and it is a known limit.
+//     Run's own round trip in a transaction, a lone Sync, starts no
+//     statement and runs under no limit (syncRoundTrip). lock_timeout holds
+//     only for waits on a lock, which neither takes. idle_in_transaction_session_timeout
 //     and transaction_timeout end the session by themselves, whatever the
 //     driver asks.
 //   - In a failed transaction the server refuses every query but the end of
@@ -175,6 +176,16 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 	case 'E':
 		return engine.Place{}, notNow("the console's transaction has failed; the server answers nothing but its end (ROLLBACK)")
 	case 'T':
+		// First Run's own round trip, a lone Sync (syncRoundTrip): a cancel
+		// that the time limit of the person's last statement left for the
+		// server's next read is raised on it, and not on the question, whose
+		// answer would then be read out of step.
+		if err := syncRoundTrip(ctx, c.conn); err != nil {
+			return engine.Place{}, c.s.wrap(ctx, err)
+		}
+		if c.conn.TxStatus() != 'T' {
+			return engine.Place{}, notNow("the console's transaction has failed; the server answers nothing but its end (ROLLBACK)")
+		}
 		results, err := c.conn.Exec(ctx, isolationText).ReadAll()
 		if err != nil {
 			return engine.Place{}, c.s.wrap(ctx, err)

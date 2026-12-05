@@ -524,13 +524,20 @@ func (s *Server) closeConnection(c *call) {
 	noContent(c.w)
 }
 
+// listBody asks for one page of a container: the entries whose names come
+// after After (all of them when it is empty), in the order of their bytes
+// (engine.NameLess).
 type listBody struct {
 	Path  []string `json:"path"`
 	Kinds []string `json:"kinds"`
+	After string   `json:"after"`
 }
 
-// listJSON is a listing. More says that the container holds more entries than
-// are shown: the answer would have passed its budget with the next one.
+// listJSON is one page of a listing, in the order of the entries' bytes. More
+// says that the container holds more entries after the last one shown: the
+// driver's page ended (engine.ListPage), or the answer would have passed its
+// budget with the next one. The next page is asked for with that last entry's
+// name as after.
 type listJSON struct {
 	Objects []objectJSON `json:"objects"`
 	More    bool         `json:"more"`
@@ -551,7 +558,7 @@ func (s *Server) list(c *call) {
 	for _, k := range body.Kinds {
 		kinds = append(kinds, engine.Kind(k))
 	}
-	objects, err := ec.Session.List(ec.Ctx, engine.Path(body.Path), kinds...)
+	listing, err := ec.Session.List(ec.Ctx, engine.Path(body.Path), body.After, kinds...)
 	if err != nil {
 		callFail(c.w, ec, err)
 		return
@@ -559,14 +566,15 @@ func (s *Server) list(c *call) {
 	if interrupted(c.w, ec) {
 		return
 	}
-	out := listJSON{Objects: []objectJSON{}}
+	out := listJSON{Objects: []objectJSON{}, More: listing.More}
 	budget := answerBudget
-	for _, o := range objects {
+	for _, o := range listing.Objects {
 		if budget -= work.ObjectCost(o); budget < 0 {
 			out.More = true
 			break
 		}
-		out.Objects = append(out.Objects, objectJSON{Name: o.Ref.Name, Kind: string(o.Ref.Kind), Container: o.Container, Comment: o.Comment})
+		out.Objects = append(out.Objects, objectJSON{Name: o.Ref.Name, Kind: string(o.Ref.Kind), Container: o.Container,
+			Comment: o.Comment, CommentCut: o.CommentCut})
 	}
 	writeJSON(c.w, http.StatusOK, out)
 }
@@ -746,8 +754,10 @@ func (s *Server) count(c *call) {
 	writeJSON(c.w, http.StatusOK, countJSON{Rows: n.Rows, Estimated: n.Estimated})
 }
 
-// activityListJSON is the activity list. More says that more statements run
-// than are shown: the answer would have passed its budget with the next one.
+// activityListJSON is the activity list, the longest running first. More says
+// that more statements run than are shown: the driver's bound ended the list
+// (engine.MaxActivity), or the answer would have passed its budget with the
+// next one.
 type activityListJSON struct {
 	Activity []activityJSON `json:"activity"`
 	More     bool           `json:"more"`
@@ -776,15 +786,15 @@ func (s *Server) activity(c *call) {
 	if interrupted(c.w, ec) {
 		return
 	}
-	out := activityListJSON{Activity: []activityJSON{}}
+	out := activityListJSON{Activity: []activityJSON{}, More: list.More}
 	budget := answerBudget
-	for _, a := range list {
+	for _, a := range list.Entries {
 		if budget -= work.ActivityCost(a); budget < 0 {
 			out.More = true
 			break
 		}
 		out.Activity = append(out.Activity, activityJSON{ID: a.ID, User: a.User, Container: a.Container,
-			Statement: a.Statement, Since: a.Since, Own: a.Own})
+			Statement: a.Statement, StatementCut: a.StatementCut, Since: a.Since, Own: a.Own})
 	}
 	writeJSON(c.w, http.StatusOK, out)
 }

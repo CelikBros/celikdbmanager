@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -76,10 +78,29 @@ type Harness struct {
 	Rows func(n int) string
 	// LongTexts returns statements that make, in the fixture's container, a
 	// table named long_texts, replacing an older one, with one column, c,
-	// whose default is a text of n letters x, and give the table and the
-	// column comments of n letters x, or as long as the engine takes. The
-	// suite drops the table when it is done.
-	LongTexts func(n int) []string
+	// whose default is a text of n times the given letter, and give the
+	// table and the column comments of n times the letter, or as long as the
+	// engine takes. The letter may take more than one byte. The suite drops
+	// the table when it is done.
+	LongTexts func(n int, letter string) []string
+	// Crowd makes, quickly (in a few statements, not one per object), a
+	// container of its own, at the innermost level, holding a table for each
+	// name of tables and a view for each name of views, replacing an older
+	// one, and returns its path. It removes the container when t ends.
+	Crowd func(t *testing.T, s engine.Session, tables, views []string) engine.Path
+	// Choices returns statements that make, in the fixture's container, a
+	// table named choices, replacing an older one, with one column, c, of an
+	// enum type whose labels are the given ones, in that order. The suite
+	// drops the table when it is done.
+	Choices func(labels []string) []string
+	// Typed returns statements that make, in the fixture's container, a table
+	// named typed with columns of the engine's types the grid must handle
+	// (those without an order or a comparison included), and one row in
+	// which no value is NULL. The suite drops the table when it is done.
+	Typed []string
+	// StatementBound is the most bytes of a running statement's text the test
+	// engine keeps itself, or 0 when it keeps the whole text.
+	StatementBound int
 	// Forge returns an ID made of the statement part of running and the
 	// connection part of other, both IDs of statements running on two
 	// connections of the session: an ID that names no running statement.
@@ -148,6 +169,8 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Limits", func(t *testing.T) { limits(t, h, s, scope) })
 	t.Run("Activity", func(t *testing.T) { activity(t, h, s, scope) })
 	t.Run("Bounds", func(t *testing.T) { bounds(t, h, s, scope) })
+	t.Run("Pages", func(t *testing.T) { pages(t, h, s) })
+	t.Run("Filters", func(t *testing.T) { filters(t, h, s, scope) })
 	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
 }
 
@@ -239,12 +262,12 @@ func signIn(t *testing.T, h Harness, s engine.Session) {
 func tree(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 	ctx := context.Background()
 	for i, level := range h.Driver.Hierarchy() {
-		objects, err := s.List(ctx, scope[:i])
+		listing, err := s.List(ctx, scope[:i], "")
 		if err != nil {
 			t.Fatalf("listing %q: %v", scope[:i], err)
 		}
 		found := false
-		for _, o := range objects {
+		for _, o := range listing.Objects {
 			if o.Ref.Name == scope[i] && o.Ref.Kind == level.Kind {
 				found = true
 				if !o.Container {
@@ -260,12 +283,15 @@ func tree(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		}
 	}
 
-	objects, err := s.List(ctx, scope)
+	listing, err := s.List(ctx, scope, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	if listing.More {
+		t.Errorf("the fixture's container says more objects follow")
+	}
 	kinds := make(map[string]engine.Kind)
-	for _, o := range objects {
+	for _, o := range listing.Objects {
 		kinds[o.Ref.Name] = o.Ref.Kind
 		if o.Container {
 			t.Errorf("%q inside the innermost container is listed as a container", o.Ref.Name)
@@ -280,17 +306,17 @@ func tree(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		t.Errorf("view people_view is listed as %q", kinds["people_view"])
 	}
 
-	views, err := s.List(ctx, scope, engine.KindView)
+	views, err := s.List(ctx, scope, "", engine.KindView)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(views) != 1 || views[0].Ref.Name != "people_view" {
+	if len(views.Objects) != 1 || views.Objects[0].Ref.Name != "people_view" || views.More {
 		t.Errorf("asking for views only returned %+v", views)
 	}
 
 	missing := append(append(engine.Path{}, scope[:len(scope)-1]...), "no such container")
 	if len(scope) > 0 {
-		if _, err := s.List(ctx, missing); engine.CodeOf(err) != engine.CodeNotFound {
+		if _, err := s.List(ctx, missing, ""); engine.CodeOf(err) != engine.CodeNotFound {
 			t.Errorf("listing a container that does not exist: %v, want code %q", err, engine.CodeNotFound)
 		}
 	}
@@ -1264,7 +1290,7 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		if err != nil {
 			t.Fatalf("listing activity: %v", err)
 		}
-		for _, a := range list {
+		for _, a := range list.Entries {
 			if a.Own && strings.Contains(a.Statement, sleep) {
 				id = a.ID
 				if a.User != s.Server().User {
@@ -1290,7 +1316,7 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			if err != nil {
 				t.Fatalf("listing activity: %v", err)
 			}
-			for _, a := range list {
+			for _, a := range list.Entries {
 				if a.ID == id {
 					return a.Since
 				}
@@ -1427,9 +1453,10 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		c := open(t, s, scope)
 		// A long literal in a condition makes the text long. (A comment
 		// after the statement would not do: a console sends the statement
-		// without it.)
+		// without it.) The literal is of a letter of three bytes, so that the
+		// cut must fall at the start of a character.
 		start := "SELECT * FROM (" + h.Sleep(2) + ") q WHERE '"
-		long := start + strings.Repeat("x", 3*MaxText) + "' <> ''"
+		long := start + strings.Repeat("€", MaxText) + "' <> ''"
 		done := make(chan error, 1)
 		go func() {
 			_, err := run(c, context.Background(), long, Limits)
@@ -1446,13 +1473,38 @@ func activity(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			if err != nil {
 				t.Fatalf("listing activity: %v", err)
 			}
-			for _, a := range list {
-				for _, text := range []string{a.Statement, a.User, a.Container} {
+			if len(list.Entries) > engine.MaxActivity || list.More {
+				t.Errorf("the activity list holds %d statements, more %v", len(list.Entries), list.More)
+			}
+			for _, a := range list.Entries {
+				for _, text := range []string{a.User, a.Container} {
 					if len(text) > MaxText+3 || (len(text) > MaxText && !strings.HasSuffix(text, "…")) {
-						t.Errorf("a listed statement's text is %d bytes long", len(text))
+						t.Errorf("a listed user or database is %d bytes long", len(text))
 					}
 				}
-				found = found || (a.Own && strings.HasPrefix(a.Statement, start))
+				if len(a.Statement) > engine.ActivityText || !utf8.ValidString(a.Statement) {
+					t.Errorf("a listed statement's text is %d bytes long, valid UTF-8 %v", len(a.Statement), utf8.ValidString(a.Statement))
+				}
+				if a.StatementCut && len(a.Statement) <= engine.ActivityText-utf8.UTFMax {
+					t.Errorf("a statement's text of %d bytes is flagged as cut", len(a.Statement))
+				}
+				if !a.Own || !strings.HasPrefix(a.Statement, start) {
+					continue
+				}
+				found = true
+				switch {
+				case h.StatementBound == 0 || h.StatementBound > engine.ActivityText:
+					if !a.StatementCut || !strings.HasPrefix(long, a.Statement) {
+						t.Errorf("the long statement is listed with %d bytes, cut %v; want the first %d bytes or a few less, flagged",
+							len(a.Statement), a.StatementCut, engine.ActivityText)
+					}
+				default:
+					if a.StatementCut || len(a.Statement) > h.StatementBound || !strings.HasPrefix(long, a.Statement) {
+						t.Errorf("the long statement is listed with %d bytes, cut %v; the engine keeps %d bytes itself",
+							len(a.Statement), a.StatementCut, h.StatementBound)
+					}
+				}
+				t.Logf("the long statement (%d bytes) is listed with %d bytes, flagged as cut: %v", len(long), len(a.Statement), a.StatementCut)
 			}
 		}
 		if !found {
@@ -1476,7 +1528,7 @@ func listed(t *testing.T, s engine.Session, text, not string) string {
 			t.Fatalf("listing activity: %v", err)
 		}
 		seen = seen[:0]
-		for _, a := range list {
+		for _, a := range list.Entries {
 			if a.Own && strings.HasPrefix(a.Statement, text) && a.ID != not {
 				return a.ID
 			}
@@ -1488,12 +1540,17 @@ func listed(t *testing.T, s engine.Session, text, not string) string {
 	return ""
 }
 
-// bounds checks the bound of the texts that List, Describe and Activity hand
-// out and of error messages (Session.List).
+// bounds checks the bounds of the texts that List, Describe and Activity hand
+// out and of error messages (Session.List): the tighter bounds flagged, the
+// others marked.
 func bounds(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
 	c := open(t, s, scope)
 	const n = 3 * MaxText
-	Exec(t, c, h.LongTexts(n)...)
+	// A letter of three bytes: every cut must fall at the start of a
+	// character.
+	const letter = "€"
+	Exec(t, c, h.LongTexts(n, letter)...)
 	defer Exec(t, c, "DROP TABLE long_texts")
 	short := func(what, text string, mustCut bool) {
 		t.Helper()
@@ -1504,7 +1561,26 @@ func bounds(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 			t.Errorf("%s was cut without the mark", what)
 		}
 	}
-	rel, err := s.Describe(context.Background(), table(scope, "long_texts"))
+	// flagged checks a text bounded by limit and flagged: when the stored
+	// text is longer, the text is its beginning, cut at the start of a
+	// character no more than one character before the bound, and flagged.
+	flagged := func(what, text string, cut bool, limit int, stored string) {
+		t.Helper()
+		if !utf8.ValidString(text) || len(text) > limit {
+			t.Errorf("%s is %d bytes long (bound %d), valid UTF-8 %v", what, len(text), limit, utf8.ValidString(text))
+		}
+		long := len(stored) > limit
+		if cut != long {
+			t.Errorf("%s: flagged as cut %v, but the stored text is %d bytes long (bound %d)", what, cut, len(stored), limit)
+		}
+		if long && (len(text) <= limit-utf8.UTFMax || !strings.HasPrefix(stored, text)) {
+			t.Errorf("%s: %d bytes, not the beginning of the stored text up to the bound %d", what, len(text), limit)
+		}
+		if !long && text != stored {
+			t.Errorf("%s: %q, want the whole stored text %q", what, text, stored)
+		}
+	}
+	rel, err := s.Describe(ctx, table(scope, "long_texts"))
 	if err != nil {
 		t.Fatalf("describing long_texts: %v", err)
 	}
@@ -1513,17 +1589,79 @@ func bounds(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		t.Fatalf("long_texts is described as %+v", rel.Columns)
 	}
 	col := rel.Columns[0]
-	short("the column's default", *col.Default, true)
-	short("the column's comment", col.Comment, false)
-	short("the column's type", col.Type, false)
-	objects, err := s.List(context.Background(), scope)
+	if !utf8.ValidString(*col.Default) || len(*col.Default) > engine.ColumnText || !col.DefaultCut ||
+		len(*col.Default) <= engine.ColumnText-utf8.UTFMax || !strings.Contains(*col.Default, letter+letter) {
+		t.Errorf("the column's long default: %d bytes, cut %v", len(*col.Default), col.DefaultCut)
+	}
+	// The engine may bound a comment itself (to more than ColumnText bytes
+	// of the letter): what it keeps is a beginning of the text given.
+	flagged("the column's comment", col.Comment, col.CommentCut, engine.ColumnText, strings.Repeat(letter, n))
+	if col.TypeCut || col.ChoicesCut || col.Type == "" {
+		t.Errorf("the column's type %q: type cut %v, choices cut %v", col.Type, col.TypeCut, col.ChoicesCut)
+	}
+	people, err := s.Describe(ctx, table(scope, "people"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range people.Columns {
+		if c.TypeCut || c.DefaultCut || c.CommentCut || c.ChoicesCut {
+			t.Errorf("the short column %q is flagged as cut: %+v", c.Name, c)
+		}
+	}
+
+	listing, err := s.List(ctx, scope, "")
 	if err != nil {
 		t.Fatalf("listing the container: %v", err)
 	}
-	for _, o := range objects {
-		short("the comment of "+o.Ref.Name, o.Comment, false)
+	seen := false
+	for _, o := range listing.Objects {
+		if strings.Trim(o.Comment, letter) == "" && o.Ref.Name == "long_texts" {
+			seen = true
+			if !o.CommentCut || len(o.Comment) > engine.ListComment || len(o.Comment) <= engine.ListComment-utf8.UTFMax {
+				t.Errorf("the listed comment of long_texts: %d bytes, cut %v; want the first %d bytes or a few less, flagged",
+					len(o.Comment), o.CommentCut, engine.ListComment)
+			}
+			continue
+		}
+		if len(o.Comment) > engine.ListComment || (o.CommentCut && len(o.Comment) <= engine.ListComment-utf8.UTFMax) {
+			t.Errorf("the listed comment of %q: %d bytes, cut %v", o.Ref.Name, len(o.Comment), o.CommentCut)
+		}
 	}
-	_, err = run(c, context.Background(), "SELECT 1 FROM '"+strings.Repeat("x", n)+"'", Limits)
+	if !seen {
+		t.Errorf("long_texts is not listed with its comment of the letter")
+	}
+
+	t.Run("an enum's choices are bounded", func(t *testing.T) {
+		if h.Choices == nil {
+			t.Skip("the engine has no enum type")
+		}
+		for _, count := range []int{engine.MaxChoices, engine.MaxChoices + 1} {
+			labels := make([]string, count)
+			for i := range labels {
+				labels[i] = fmt.Sprintf("l%04d", i)
+			}
+			Exec(t, c, h.Choices(labels)...)
+			rel, err := s.Describe(ctx, table(scope, "choices"))
+			Exec(t, c, "DROP TABLE choices")
+			if err != nil {
+				t.Fatalf("describing choices: %v", err)
+			}
+			if len(rel.Columns) != 1 {
+				t.Fatalf("choices is described as %+v", rel.Columns)
+			}
+			col := rel.Columns[0]
+			want := min(count, engine.MaxChoices)
+			if len(col.Choices) != want || col.ChoicesCut != (count > engine.MaxChoices) ||
+				strings.Join(col.Choices, ",") != strings.Join(labels[:want], ",") {
+				t.Errorf("an enum of %d labels: %d choices, cut %v", count, len(col.Choices), col.ChoicesCut)
+			}
+			if len(col.Type) > engine.ColumnText || (col.TypeCut && len(col.Type) <= engine.ColumnText-utf8.UTFMax) {
+				t.Errorf("an enum of %d labels: type of %d bytes, cut %v", count, len(col.Type), col.TypeCut)
+			}
+		}
+	})
+
+	_, err = run(c, ctx, "SELECT 1 FROM '"+strings.Repeat("x", n)+"'", Limits)
 	if err == nil {
 		t.Fatal("a statement with a long error ran")
 	}
@@ -1532,6 +1670,190 @@ func bounds(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		t.Fatalf("the error is not the contract's: %v", err)
 	}
 	short("the error message", e.Message, false)
+}
+
+// pages checks that a listing comes in pages (Session.List): ListPage objects
+// and More, then the rest after the last name, in the order of NameLess, with
+// no name lost or listed twice, for every kind asked together and for one
+// kind alone; and that an object past the first page opens.
+func pages(t *testing.T, h Harness, s engine.Session) {
+	if h.Crowd == nil {
+		t.Fatal("the harness makes no crowded container")
+	}
+	ctx := context.Background()
+	// Names that sort differently by bytes, by case and by a collation:
+	// upper case before lower, a name before the same name continued,
+	// quotes, and letters outside ASCII of two and three bytes.
+	odd := []string{"A", "Z", "a", "a b", "a\"q", "a'q", "a`q", "ab", "ä", "é", "ı", "Ş", "z€", "zz", "~", "İ"}
+	var tables, views []string
+	for i := 0; len(tables)+len(views) < engine.ListPage+1-len(odd); i++ {
+		name := fmt.Sprintf("t%04d", i)
+		if i%1000 == 999 {
+			views = append(views, name)
+		} else {
+			tables = append(tables, name)
+		}
+	}
+	tables = append(tables, odd...)
+	start := time.Now()
+	scope := h.Crowd(t, s, tables, views)
+	t.Logf("%d tables and %d views made in %v", len(tables), len(views), time.Since(start).Round(time.Millisecond))
+
+	all := append(append([]string(nil), tables...), views...)
+	sort.Slice(all, func(i, j int) bool { return engine.NameLess(all[i], all[j]) })
+	walk := func(kinds ...engine.Kind) ([]string, []engine.Listing) {
+		t.Helper()
+		var names []string
+		var listings []engine.Listing
+		after := ""
+		for range 4 {
+			l, err := s.List(ctx, scope, after, kinds...)
+			if err != nil {
+				t.Fatalf("listing %q after %q: %v", scope, after, err)
+			}
+			listings = append(listings, l)
+			for _, o := range l.Objects {
+				names = append(names, o.Ref.Name)
+			}
+			if !l.More {
+				break
+			}
+			if len(l.Objects) == 0 {
+				t.Fatal("a listing with more to follow holds no object")
+			}
+			after = l.Objects[len(l.Objects)-1].Ref.Name
+		}
+		return names, listings
+	}
+
+	names, listings := walk()
+	if len(listings) != 2 || len(listings[0].Objects) != engine.ListPage || !listings[0].More ||
+		len(listings[1].Objects) != len(all)-engine.ListPage || listings[1].More {
+		var shape []string
+		for _, l := range listings {
+			shape = append(shape, fmt.Sprintf("%d more %v", len(l.Objects), l.More))
+		}
+		t.Errorf("%d objects come in pages %v; want %d with more, then %d", len(all), shape, engine.ListPage, len(all)-engine.ListPage)
+	}
+	if strings.Join(names, "\x00") != strings.Join(all, "\x00") {
+		for i := range min(len(names), len(all)) {
+			if names[i] != all[i] {
+				t.Errorf("listed name %d is %q, want %q (%d listed, %d made)", i, names[i], all[i], len(names), len(all))
+				break
+			}
+		}
+		if len(names) != len(all) {
+			t.Errorf("%d names listed, %d made", len(names), len(all))
+		}
+	}
+
+	both, _ := walk(engine.KindTable, engine.KindView)
+	if strings.Join(both, "\x00") != strings.Join(all, "\x00") {
+		t.Errorf("asking for tables and views: %d names, want the %d of every kind in the same order", len(both), len(all))
+	}
+	onlyViews, _ := walk(engine.KindView)
+	if strings.Join(onlyViews, ",") != strings.Join(views, ",") {
+		t.Errorf("asking for views: %q, want %q", onlyViews, views)
+	}
+	onlyTables, tablePages := walk(engine.KindTable)
+	sorted := append([]string(nil), tables...)
+	sort.Slice(sorted, func(i, j int) bool { return engine.NameLess(sorted[i], sorted[j]) })
+	if strings.Join(onlyTables, "\x00") != strings.Join(sorted, "\x00") || len(tablePages) != 1 {
+		t.Errorf("asking for tables: %d names in %d pages, want the %d tables in one", len(onlyTables), len(tablePages), len(tables))
+	}
+
+	last := all[len(all)-1]
+	rel, err := s.Describe(ctx, engine.Ref{Path: scope, Kind: engine.KindTable, Name: last})
+	if err != nil || len(rel.Columns) == 0 {
+		t.Errorf("describing %q, past the first page: %+v %v", last, rel, err)
+	}
+	if l, err := s.List(ctx, scope, last); err != nil || len(l.Objects) != 0 || l.More {
+		t.Errorf("listing after the last name: %+v %v", l, err)
+	}
+}
+
+// filters checks a column's Filters and Sortable against what Read and Count
+// do, for every column of the fixture: an operator in Filters runs, one
+// outside is refused with CodeNotSupported; a sort by a column that is
+// Sortable runs, one by a column that is not is refused the same way.
+func filters(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
+	ctx := context.Background()
+	c := open(t, s, scope)
+	if len(h.Typed) > 0 {
+		Exec(t, c, h.Typed...)
+		defer Exec(t, c, "DROP TABLE typed")
+	}
+	refs := []engine.Ref{table(scope, "people"), table(scope, "series"), table(scope, "nokey"), table(scope, "kinds"),
+		table(scope, OddTable), {Path: scope, Kind: engine.KindView, Name: "people_view"}}
+	if len(h.Typed) > 0 {
+		refs = append(refs, table(scope, "typed"))
+	}
+	offered, refused, unsorted := 0, 0, 0
+	for _, ref := range refs {
+		rel, err := s.Describe(ctx, ref)
+		if err != nil {
+			t.Fatalf("describing %q: %v", ref.Name, err)
+		}
+		_, rows, _ := all(t, s, engine.ReadRequest{Relation: ref, Limits: engine.Limits{Timeout: Limits.Timeout, MaxRows: 1, MaxCellBytes: 256}})
+		for i, col := range rel.Columns {
+			value := ""
+			if len(rows) > 0 && !rows[0][i].Binary && !rows[0][i].Truncated {
+				value = rows[0][i].Text
+			}
+			last := engine.Operator(0)
+			for _, op := range col.Filters {
+				if op <= last || op < engine.OpEqual || op > engine.OpIsNotNull {
+					t.Errorf("%s.%s: Filters %v are not in the order of Operators", ref.Name, col.Name, col.Filters)
+				}
+				last = op
+			}
+			for _, op := range engine.Operators() {
+				filter := []engine.Condition{{Column: col.Name, Op: op, Value: value}}
+				rows, rerr := s.Read(ctx, engine.ReadRequest{Relation: ref, Filter: filter, Limits: Limits})
+				if rerr == nil {
+					for rows.Next(ctx) {
+					}
+					rerr = rows.Err()
+					_ = rows.Close()
+				}
+				_, cerr := s.Count(ctx, engine.CountRequest{Relation: ref, Filter: filter, Limits: Limits})
+				if col.Accepts(op) {
+					offered++
+					if rerr != nil || cerr != nil {
+						t.Errorf("%s.%s (%s): operator %d with %.20q is offered, but Read gives %v and Count %v",
+							ref.Name, col.Name, col.Type, op, value, rerr, cerr)
+					}
+				} else {
+					refused++
+					if engine.CodeOf(rerr) != engine.CodeNotSupported || engine.CodeOf(cerr) != engine.CodeNotSupported {
+						t.Errorf("%s.%s (%s): operator %d is not offered, but Read gives %v and Count %v; want code %q",
+							ref.Name, col.Name, col.Type, op, rerr, cerr, engine.CodeNotSupported)
+					}
+				}
+			}
+			for _, desc := range []bool{false, true} {
+				rows, err := s.Read(ctx, engine.ReadRequest{Relation: ref, Sort: []engine.Order{{Column: col.Name, Descending: desc}}, Limits: Limits})
+				if err == nil {
+					for rows.Next(ctx) {
+					}
+					err = rows.Err()
+					_ = rows.Close()
+				}
+				if col.Sortable && err != nil {
+					t.Errorf("%s.%s (%s) is sortable, but the sort gives %v", ref.Name, col.Name, col.Type, err)
+				}
+				if !col.Sortable {
+					if !desc {
+						unsorted++
+					}
+					if engine.CodeOf(err) != engine.CodeNotSupported {
+						t.Errorf("%s.%s (%s) is not sortable, but the sort gives %v; want code %q", ref.Name, col.Name, col.Type, err, engine.CodeNotSupported)
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d operators offered and run, %d refused, %d columns not sortable", offered, refused, unsorted)
 }
 
 func denied(t *testing.T, h Harness, scope engine.Path) {

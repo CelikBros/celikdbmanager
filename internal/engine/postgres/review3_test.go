@@ -149,7 +149,7 @@ func TestStopNamesTheStatement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, a := range list {
+			for _, a := range list.Entries {
 				if a.Own && strings.HasPrefix(a.Statement, text) {
 					return a.ID
 				}
@@ -256,7 +256,7 @@ func TestARowLargerThanTheBoundIsRefused(t *testing.T) {
 	if err := s.wrap(ctx, pool.QueryRow(ctx, "SELECT repeat('x', 100 * 1024 * 1024)").Scan(&big)); err != errRowTooLarge {
 		t.Errorf("a pooled connection's row of 100 MiB: %v", err)
 	}
-	if _, err := s.List(ctx, engine.Path{"cdmtest_fix3_pg_l2"}); err != nil {
+	if _, err := s.List(ctx, engine.Path{"cdmtest_fix3_pg_l2"}, ""); err != nil {
 		t.Errorf("the session after a pooled connection tripped: %v", err)
 	}
 

@@ -31,8 +31,13 @@ type Object struct {
 	Ref Ref
 	// Container reports whether the entry can be opened with List.
 	Container bool
-	// Comment is the engine's stored comment on the object, if any.
+	// Comment is the engine's stored comment on the object, if any: at most
+	// ListComment bytes of it, cut at the start of a character, without a
+	// mark.
 	Comment string
+	// CommentCut reports that Comment holds only the beginning of the
+	// stored comment.
+	CommentCut bool
 }
 
 // Relation describes a table or view.
@@ -78,6 +83,12 @@ const (
 )
 
 // Column describes one column of a relation or of a result.
+//
+// In a description (Describe, and the columns of a Read) the texts Type,
+// Default and Comment are each at most ColumnText bytes, cut at the start of a
+// character without a mark, and the matching Cut field says when one was cut;
+// Choices holds at most MaxChoices entries. A console's result columns carry
+// only Name, Type, Class and Nullable, and no Filters.
 type Column struct {
 	Name string
 	// Type is the type exactly as the engine writes it.
@@ -92,10 +103,37 @@ type Column struct {
 	// Generated reports that the engine computes the value: the grid does
 	// not offer it for editing.
 	Generated bool
-	// Choices lists the allowed values of an enum or set column.
+	// Choices lists the allowed values of an enum or set column, in the
+	// engine's order.
 	Choices []string
 	// Comment is the engine's stored comment on the column, if any.
 	Comment string
+
+	// TypeCut, DefaultCut and CommentCut report that Type, Default or
+	// Comment holds only the beginning of the engine's text; ChoicesCut that
+	// the column has more choices than Choices holds.
+	TypeCut, DefaultCut, CommentCut, ChoicesCut bool
+
+	// Filters are the operators a ReadRequest's or a CountRequest's
+	// Condition may use on this column, in the order of Operators. A
+	// condition with any other operator is refused with CodeNotSupported
+	// before anything is sent to the server. The driver answers from the
+	// same code that writes the condition, so the two cannot disagree.
+	Filters []Operator
+	// Sortable reports that a ReadRequest may sort by this column. A sort by
+	// a column that is not is refused with CodeNotSupported before anything
+	// is sent to the server.
+	Sortable bool
+}
+
+// Accepts reports whether op is among the column's Filters.
+func (c Column) Accepts(op Operator) bool {
+	for _, f := range c.Filters {
+		if f == op {
+			return true
+		}
+	}
+	return false
 }
 
 // Value is one cell.

@@ -49,6 +49,10 @@ type console struct {
 }
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
+	// The console is made under the session's life (bind); once handed out
+	// it is closed by Close, as every console of the session.
+	ctx, done := s.bind(ctx)
+	defer done()
 	if len(scope) > 1 {
 		return nil, notFound("there is no container inside the database %s", scope[0])
 	}

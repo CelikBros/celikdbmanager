@@ -385,3 +385,43 @@ func TestTheContractImportsOnlyTheStandardLibrary(t *testing.T) {
 		}
 	}
 }
+
+// CutText cuts at the start of a character, never past the bound, and says
+// whether it took anything off; a text within the bound is whole.
+func TestCutTextCutsAtACharacter(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		limit int
+		want  string
+		cut   bool
+	}{
+		{"abc", 3, "abc", false},
+		{"abcd", 3, "abc", true},
+		{"€€", 6, "€€", false},
+		{"€€", 5, "€", true},
+		{"€€", 4, "€", true},
+		{"€€", 3, "€", true},
+		{"€€", 2, "", true},
+		{"a€", 3, "a", true},
+		{"", 0, "", false},
+		{"\xff\xfe", 1, "\xff", true},
+	} {
+		got, cut := CutText(c.in, c.limit)
+		if got != c.want || cut != c.cut {
+			t.Errorf("CutText(%q, %d) = %q, %v; want %q, %v", c.in, c.limit, got, cut, c.want, c.cut)
+		}
+	}
+}
+
+// Accepts answers from Filters alone.
+func TestAColumnAcceptsItsFilters(t *testing.T) {
+	c := Column{Filters: []Operator{OpContains, OpIsNull}}
+	for _, op := range Operators() {
+		if c.Accepts(op) != (op == OpContains || op == OpIsNull) {
+			t.Errorf("Accepts(%d) = %v", op, c.Accepts(op))
+		}
+	}
+	if len(Operators()) != int(OpIsNotNull) {
+		t.Errorf("Operators lists %d operators", len(Operators()))
+	}
+}

@@ -236,10 +236,10 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 		if _, err := s.Describe(ctx, ref); err != nil {
 			t.Errorf("%s: Describe: %v", who.name, err)
 		}
-		if _, err := s.List(ctx, engine.Path{"postgres", "hostile"}); err != nil {
+		if _, err := s.List(ctx, engine.Path{"postgres", "hostile"}, ""); err != nil {
 			t.Errorf("%s: List: %v", who.name, err)
 		}
-		if _, err := s.List(ctx, engine.Path{"postgres"}); err != nil {
+		if _, err := s.List(ctx, engine.Path{"postgres"}, ""); err != nil {
 			t.Errorf("%s: List: %v", who.name, err)
 		}
 		if got := hostileLog(t, admin); got != "" {
@@ -358,7 +358,7 @@ func TestTheGridsSQLCallsNothingOfATypesOwner(t *testing.T) {
 	if _, err := super.Describe(ctx, carrier); err != nil {
 		t.Errorf("Describe: %v", err)
 	}
-	if _, err := super.List(ctx, engine.Path{"postgres", "hostile"}); err != nil {
+	if _, err := super.List(ctx, engine.Path{"postgres", "hostile"}, ""); err != nil {
 		t.Errorf("List: %v", err)
 	}
 	if got := hostileLog(t, admin); got != "" {

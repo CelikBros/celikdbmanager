@@ -101,9 +101,17 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	if ctx != nil && errors.Is(context.Cause(ctx), closedCause) {
+		// Close ended the work (session.bind), whatever the connection
+		// reported afterwards.
+		return errSessionClosed
+	}
 	var own *engine.Error
 	if errors.As(err, &own) {
 		return own
+	}
+	if errors.Is(err, mysql.ErrCleartextPassword) {
+		return errCleartext
 	}
 	out := &engine.Error{Code: engine.CodeEngine, Position: -1}
 
@@ -178,5 +186,17 @@ func isClosed(err error) bool {
 func notFound(format string, name string) error {
 	return &engine.Error{Code: engine.CodeNotFound, Message: bound(strings.ReplaceAll(format, "%s", strconv.Quote(name))), Position: -1}
 }
+
+// errCleartext answers a server that asked for the password in clear text (the
+// mysql_clear_password plugin, "Authentication Plugin - mysql_clear_password",
+// MariaDB): the library refuses it, as the driver tells it to (config,
+// AllowCleartextPasswords), with ErrCleartextPassword before anything is sent,
+// and its own words tell the reader to change the connection string, which
+// this tool has none of. TestACleartextPasswordIsNeverSent pins the library's
+// error on a stand-in server.
+var errCleartext = &engine.Error{Code: engine.CodeTLS, Position: -1, Message: "the server asked for the password in " +
+	"clear text, and it was not sent: whoever answers on the way, or a server standing in for this one, would read " +
+	"it. This tool never sends the password in clear text. Give the account a method that checks the password " +
+	"without sending it, such as mysql_native_password, ed25519 or parsec"}
 
 var errSessionClosed = &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}

@@ -2,12 +2,14 @@ package postgres
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
 // maxText bounds every text a session hands out of List, Describe and
-// Activity, and every error message: at most 16 KiB of the text, cut at the
+// Activity that no tighter bound of the contract covers (see below), and every
+// error message: at most 16 KiB of the text, cut at the
 // edge of a character, and the mark "…" (three bytes) after a text that was
 // cut. Names are not cut: the engine bounds them itself, at 63 bytes
 // (NAMEDATALEN less one, "Identifiers and Key Words"), and the labels of an
@@ -44,3 +46,25 @@ func bound(s string) string {
 	}
 	return cut(s, maxText) + "…"
 }
+
+// The tighter bounds of the contract (engine.ListComment, ColumnText,
+// MaxChoices, MaxActivity, ActivityText, ListPage) are asked of the server the
+// same way: a text is asked for one character more than its bound in bytes, so
+// that a text whose bytes pass the bound always arrives with more bytes than
+// the bound (a text of more characters than the bound has at least as many
+// bytes), and is cut here at a character's start and flagged (cutText); a list
+// is asked for one entry more than its bound.
+var (
+	listCut     = strconv.Itoa(engine.ListComment + 1)
+	columnCut   = strconv.Itoa(engine.ColumnText + 1)
+	activityCut = strconv.Itoa(engine.ActivityText + 1)
+	choicesCut  = strconv.Itoa(engine.MaxChoices + 1)
+	pageCut     = strconv.Itoa(engine.ListPage + 1)
+)
+
+// maxActivity is the most statements Activity hands out. It is a variable so
+// that a lab test can lower it (TestActivityIsBoundedOnTheServer).
+var maxActivity = engine.MaxActivity
+
+// cutText bounds a text the server already cut to one character over limit.
+func cutText(s string, limit int) (string, bool) { return engine.CutText(s, limit) }

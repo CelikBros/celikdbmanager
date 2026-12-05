@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,11 @@ import (
 // session is one sign-in. A PostgreSQL connection is bound to one database, so
 // the session keeps a small pool per database it has been asked about, all with
 // the same user.
+//
+// Its methods may be called at once (engine.Session). The lock guards the maps
+// only: no call holds it while it talks to the server. A pool is made once per
+// database (pool), and Close ends every call that runs by ending life, which
+// every method's context is bound to (bind).
 type session struct {
 	settings settings
 	// application marks this session's connections in the server's activity
@@ -26,20 +32,59 @@ type session struct {
 	server      engine.Server
 	features    engine.Set
 
+	// life ends when the session is closed; end ends it.
+	life context.Context
+	end  context.CancelFunc
+
 	mu       sync.Mutex
 	closed   bool
-	pools    map[string]*pgxpool.Pool
+	pools    map[string]*poolEntry
 	consoles map[*console]struct{}
+}
+
+// poolEntry is the pool of one database. The first caller that asks for the
+// database makes it, outside the session's lock; a caller that asks while it
+// is being made waits for ready, or for its own context.
+type poolEntry struct {
+	ready chan struct{}
+	// pool and err are set before ready is closed, and not changed after.
+	pool *pgxpool.Pool
+	err  error
+	// gaveUp reports that the maker's own context ended before the pool was
+	// made: a waiter then makes the pool itself, under its own context,
+	// instead of taking the maker's error.
+	gaveUp bool
 }
 
 func newSession(st settings) *session {
 	mark := make([]byte, 6)
 	_, _ = rand.Read(mark)
+	life, end := context.WithCancelCause(context.Background())
 	return &session{
 		settings:    st,
 		application: "celikdbmanager-" + hex.EncodeToString(mark),
-		pools:       make(map[string]*pgxpool.Pool),
+		life:        life,
+		end:         func() { end(errSessionClosed) },
+		pools:       make(map[string]*poolEntry),
 		consoles:    make(map[*console]struct{}),
+	}
+}
+
+// errSessionClosed is the cause life ends with. wrap answers an error of work
+// that ended by it as errClosed.
+var errSessionClosed = errors.New("the session is closed")
+
+// errClosed answers a call made after Close, or one that Close ended.
+var errClosed = &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}
+
+// bind returns ctx, ended also when the session is closed, and the function
+// that lets it go. Every method of the session runs under it.
+func (s *session) bind(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(s.life, func() { cancel(errSessionClosed) })
+	return ctx, func() {
+		stop()
+		cancel(context.Canceled)
 	}
 }
 
@@ -51,15 +96,63 @@ func notFound(format string, name string) error {
 }
 
 // pool returns the pool for one database, connecting on first use.
+//
+// The lock is held only to look at and change the map. Making the pool (a
+// sign-in, and a first round trip that proves the connection works) happens
+// outside it, so a database that is slow to answer holds up no call to
+// another database and no Close. Callers that ask for the same database while
+// its pool is made wait for that one pool: two callers never end with two
+// pools. A pool that could not be made is not kept; the next caller tries
+// again. TestAPoolIsMadeOutsideTheLock shows both with a stand-in server that
+// stalls one database's sign-in.
 func (s *session) pool(ctx context.Context, database string) (*pgxpool.Pool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, errClosed
+		}
+		e, ok := s.pools[database]
+		if !ok {
+			e = &poolEntry{ready: make(chan struct{})}
+			s.pools[database] = e
+			s.mu.Unlock()
+			p, err := s.connect(ctx, database)
+			s.mu.Lock()
+			switch {
+			case err != nil:
+				e.err, e.gaveUp = err, ctx.Err() != nil
+				if s.pools[database] == e {
+					delete(s.pools, database)
+				}
+			case s.closed:
+				// Close ran while the pool was made, and did not see it.
+				p.Close()
+				e.err = errClosed
+			default:
+				e.pool = p
+			}
+			s.mu.Unlock()
+			close(e.ready)
+			return e.pool, e.err
+		}
+		s.mu.Unlock()
+		select {
+		case <-e.ready:
+		case <-ctx.Done():
+			return nil, s.wrap(ctx, ctx.Err())
+		}
+		if e.err == nil {
+			return e.pool, nil
+		}
+		if !e.gaveUp {
+			return nil, e.err
+		}
 	}
-	if p, ok := s.pools[database]; ok {
-		return p, nil
-	}
+}
+
+// connect makes the pool of one database and proves it with a round trip.
+func (s *session) connect(ctx context.Context, database string) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(placeholder)
 	if err != nil {
 		return nil, invalid("the connection settings could not be prepared")
@@ -77,7 +170,6 @@ func (s *session) pool(ctx context.Context, database string) (*pgxpool.Pool, err
 		p.Close()
 		return nil, s.wrap(ctx, err)
 	}
-	s.pools[database] = p
 	return p, nil
 }
 
@@ -89,106 +181,150 @@ func (s *session) database(path engine.Path) string {
 	return s.settings.database
 }
 
-func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
-	wanted := func(k engine.Kind) bool {
-		if len(kinds) == 0 {
+// nameKey is the key a listing is ordered and paged by: the bytes of a name as
+// the driver receives them (engine.NameLess), in UTF-8, and in a SQL_ASCII
+// database as the bytes it holds (readEncoding). The server compares two
+// bytea values byte by byte, the shorter first where one begins the other
+// ("Binary String Functions and Operators": bytea's comparison operators;
+// byteacmp, src/backend/utils/adt/varlena.c, compares with memcmp and then
+// the lengths), which is the order of NameLess. A collation never takes part:
+// the name's text order would depend on the database's collation, and the
+// comparison of the name type stops at 63 bytes. Proven with names in upper
+// case, with quotes and outside ASCII by the conformance suite's paging check
+// (bounds).
+func nameKey(column string) string {
+	return "convert_to(" + column + "::text, " + readEncoding + ")"
+}
+
+// relkinds are the values of pg_class.relkind a listing of a schema answers for
+// kinds: r a table, p a partitioned table, f a foreign table, v a view, m a
+// materialized view ("pg_class", system catalogs). Every one of them is a
+// relation, and the names of the relations of one schema are unique whatever
+// their kind ("CREATE TABLE": the name "must be distinct from the name of any
+// other relation (table, sequence, index, view, materialized view, or foreign
+// table) in the same schema"), so one listing pages through all of them in one
+// order.
+func relkinds(kinds []engine.Kind) []string {
+	if len(kinds) == 0 {
+		return []string{"r", "p", "f", "v", "m"}
+	}
+	var out []string
+	for _, k := range kinds {
+		switch k {
+		case engine.KindTable:
+			out = append(out, "r", "p", "f")
+		case engine.KindView:
+			out = append(out, "v")
+		case KindMaterializedView:
+			out = append(out, "m")
+		}
+	}
+	return out
+}
+
+func wants(kinds []engine.Kind, kind engine.Kind) bool {
+	if len(kinds) == 0 {
+		return true
+	}
+	for _, k := range kinds {
+		if k == kind {
 			return true
 		}
-		for _, w := range kinds {
-			if w == k {
-				return true
-			}
-		}
-		return false
 	}
+	return false
+}
+
+func (s *session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
+	var out engine.Listing
 	if len(parent) > 2 {
-		return nil, notFound("there is no container inside the schema %s", parent[1])
+		return out, notFound("there is no container inside the schema %s", parent[1])
 	}
 	pool, err := s.pool(ctx, s.database(parent))
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 
-	var out []engine.Object
-	add := func(kind engine.Kind, name, comment string, container bool) {
-		if wanted(kind) {
-			out = append(out, engine.Object{
-				Ref:       engine.Ref{Path: append(engine.Path(nil), parent...), Kind: kind, Name: name},
-				Container: container,
-				Comment:   comment,
-			})
-		}
-	}
-
+	// Every listing asks for one page and one object more (pageCut), after
+	// the given name, in the order of nameKey; the comment is asked for one
+	// character over its bound (listCut).
+	var (
+		rows pgx.Rows
+		kind engine.Kind
+	)
 	switch len(parent) {
 	case 0:
+		if !wants(kinds, engine.KindDatabase) {
+			return out, nil
+		}
 		// Catalog pg_database; has_database_privilege is in "Access
 		// Privilege Inquiry Functions".
-		rows, err := pool.Query(ctx, `
-			SELECT d.datname::text, coalesce(left(shobj_description(d.oid, 'pg_database'), `+textCut+`), '')
+		kind = engine.KindDatabase
+		rows, err = pool.Query(ctx, `
+			SELECT d.datname::text, 'd', coalesce(left(shobj_description(d.oid, 'pg_database'), `+listCut+`), '')
 			FROM pg_database d
 			WHERE d.datallowconn AND NOT d.datistemplate AND has_database_privilege(d.oid, 'CONNECT')
-			ORDER BY d.datname`)
-		if err != nil {
-			return nil, s.wrap(ctx, err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name, comment string
-			if err := rows.Scan(&name, &comment); err != nil {
-				return nil, s.wrap(ctx, err)
-			}
-			add(engine.KindDatabase, name, bound(comment), true)
-		}
-		return out, s.wrap(ctx, rows.Err())
+			  AND `+nameKey("d.datname")+` > $1
+			ORDER BY `+nameKey("d.datname")+`
+			LIMIT `+pageCut, afterKey(after))
 
 	case 1:
-		rows, err := pool.Query(ctx, `
-			SELECT n.nspname::text, coalesce(left(obj_description(n.oid, 'pg_namespace'), `+textCut+`), '')
+		if !wants(kinds, engine.KindSchema) {
+			return out, nil
+		}
+		kind = engine.KindSchema
+		rows, err = pool.Query(ctx, `
+			SELECT n.nspname::text, 's', coalesce(left(obj_description(n.oid, 'pg_namespace'), `+listCut+`), '')
 			FROM pg_namespace n
 			WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
 			  AND has_schema_privilege(n.oid, 'USAGE')
-			ORDER BY n.nspname`)
-		if err != nil {
-			return nil, s.wrap(ctx, err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var name, comment string
-			if err := rows.Scan(&name, &comment); err != nil {
-				return nil, s.wrap(ctx, err)
-			}
-			add(engine.KindSchema, name, bound(comment), true)
-		}
-		return out, s.wrap(ctx, rows.Err())
-	}
+			  AND `+nameKey("n.nspname")+` > $1
+			ORDER BY `+nameKey("n.nspname")+`
+			LIMIT `+pageCut, afterKey(after))
 
-	var exists bool
-	err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)`, parent[1]).Scan(&exists)
-	if err != nil {
-		return nil, s.wrap(ctx, err)
+	default:
+		var exists bool
+		err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = $1)`, parent[1]).Scan(&exists)
+		if err != nil {
+			return out, s.wrap(ctx, err)
+		}
+		if !exists {
+			return out, notFound("there is no schema %s", parent[1])
+		}
+		wanted := relkinds(kinds)
+		if len(wanted) == 0 {
+			return out, nil
+		}
+		rows, err = pool.Query(ctx, `
+			SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+listCut+`), '')
+			FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relkind::text = ANY ($2::text[])
+			  AND `+nameKey("c.relname")+` > $3
+			ORDER BY `+nameKey("c.relname")+`
+			LIMIT `+pageCut, parent[1], wanted, afterKey(after))
 	}
-	if !exists {
-		return nil, notFound("there is no schema %s", parent[1])
-	}
-	// Catalog pg_class: relkind r is a table, p a partitioned table, f a
-	// foreign table, v a view, m a materialized view.
-	rows, err := pool.Query(ctx, `
-		SELECT c.relname::text, c.relkind::text, coalesce(left(obj_description(c.oid, 'pg_class'), `+textCut+`), '')
-		FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
-		ORDER BY c.relname`, parent[1])
 	if err != nil {
-		return nil, s.wrap(ctx, err)
+		return out, s.wrap(ctx, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var name, relkind, comment string
 		if err := rows.Scan(&name, &relkind, &comment); err != nil {
-			return nil, s.wrap(ctx, err)
+			return out, s.wrap(ctx, err)
 		}
-		add(kindOf(relkind), name, bound(comment), false)
+		if len(out.Objects) == engine.ListPage {
+			out.More = true
+			break
+		}
+		o := engine.Object{Ref: engine.Ref{Path: append(engine.Path(nil), parent...), Kind: kind, Name: name}, Container: len(parent) < 2}
+		if len(parent) == 2 {
+			o.Ref.Kind = kindOf(relkind)
+		}
+		o.Comment, o.CommentCut = cutText(comment, engine.ListComment)
+		out.Objects = append(out.Objects, o)
 	}
+	rows.Close()
 	return out, s.wrap(ctx, rows.Err())
 }
 
@@ -214,12 +350,17 @@ type relation struct {
 
 // columnType is what the grid's SQL needs to know of a column's type: the
 // type, and the type a domain is built on (the type itself otherwise), each
-// with its kind (pg_type.typtype) and whether it is one of the server's own.
+// with its kind (pg_type.typtype) and whether it is one of the server's own;
+// and what the server offers for that base type: the comparison operators of
+// pg_catalog it resolves (ops) and whether it sorts by it (sortable). See
+// comparable and sortableType.
 type columnType struct {
 	oid, base      uint32
 	kind, baseKind string
 	baseName       string
 	own, baseOwn   bool
+	ops            []string
+	sortable       bool
 }
 
 // firstNormalObjectId is the first OID the server gives to an object made
@@ -229,7 +370,97 @@ type columnType struct {
 // user made it, and nobody who is not a superuser can change it.
 const firstNormalObjectId = 16384
 
+// trueArray is true where the type named by alias is an array in the sense the
+// server's polymorphic anyarray matches: an element type and the array
+// subscript handler (IsTrueArrayType, src/include/catalog/pg_type.h; "pg_type":
+// typelem, typsubscript). A fixed-length type with an element (point, name) is
+// not one.
+func trueArray(alias string) string {
+	return "(" + alias + ".typelem <> 0 AND " + alias + ".typsubscript = 'array_subscript_handler'::regproc)"
+}
+
+// defaultClass is true where the type named by alias has a default operator
+// class of one of the index methods (btree 403, hash 405; "pg_am"), as the
+// server finds one for a type (GetDefaultOpClass,
+// src/backend/commands/indexcmds.c): for the type itself, for a type it is
+// converted to without a function and without asking (pg_cast: castmethod b,
+// castcontext i, "pg_cast"), or the polymorphic class of a range, multirange
+// or enum ("Polymorphic Types"). The server sorts by a type's default btree
+// class ("ORDER BY": "the default B-tree operator class for the expression's
+// data type"), and compares the elements of an array by it, or for equality
+// by the hash class's (array_eq and array_cmp, src/backend/utils/adt/
+// arrayfuncs.c, take them from the type cache).
+func defaultClass(alias, methods string) string {
+	return `EXISTS (SELECT FROM pg_opclass k WHERE k.opcmethod IN (` + methods + `) AND k.opcdefault AND (
+	           k.opcintype = ` + alias + `.oid
+	        OR k.opcintype IN (SELECT c.casttarget FROM pg_cast c
+	                           WHERE c.castsource = ` + alias + `.oid AND c.castmethod = 'b' AND c.castcontext = 'i')
+	        OR (k.opcintype = 'anyrange'::regtype AND ` + alias + `.typtype = 'r')
+	        OR (k.opcintype = 'anymultirange'::regtype AND ` + alias + `.typtype = 'm')
+	        OR (k.opcintype = 'anyenum'::regtype AND ` + alias + `.typtype = 'e')))`
+}
+
+// binaryOp is true where pg_catalog has the binary operator op taking the type
+// expression typ on both sides.
+func binaryOp(op, typ string) string {
+	return `EXISTS (SELECT FROM pg_operator o WHERE o.oprnamespace = 'pg_catalog'::regnamespace AND o.oprkind = 'b'
+	        AND o.oprname = ` + op + ` AND o.oprleft = ` + typ + ` AND o.oprright = ` + typ + `)`
+}
+
+// comparable lists the comparison operators of pg_catalog (=, <>, <, <=, >,
+// >=) the server resolves for a column of the type b compared with a
+// parameter, as the driver writes it ("col OPERATOR(pg_catalog.op) $1",
+// compared): the parameter is of no type, and is taken as the column's type
+// ("Operator Type Resolution", step 2.a), so an operator taking b on both
+// sides is the one found; failing that, the server's polymorphic one for an
+// array (anyarray, whose comparison then needs one of the element type: el,
+// defaultClass), a range (anyrange) and a multirange (anymultirange); failing
+// those, the operator of the one type b is converted to without asking
+// (pg_cast, castcontext i), where there is exactly one such type with the
+// operator, or among several exactly one that is the preferred type of b's
+// category (step 3.d: "keep those that accept preferred types ... at the most
+// positions where type conversion will be required"; pg_type.typispreferred,
+// typcategory), as text is for varchar; where the choice is less plain the
+// server may find it ambiguous, and the driver does not offer the operator. A type of the
+// server's own has no conversion made by a database user to another of the
+// server's own types ("CREATE CAST": the maker must own one of the types).
+//
+// TestTheOperatorsOfEveryServerType holds this to what the server does for
+// every type of the lab's server that a column can have, and for an array of
+// each.
+var comparable = `ARRAY(SELECT op FROM unnest(ARRAY['=', '<>', '<', '<=', '>', '>=']) op WHERE
+	   ` + binaryOp("op", "b.oid") + `
+	OR (` + trueArray("b") + ` AND ` + binaryOp("op", "'anyarray'::regtype") + ` AND
+	    CASE WHEN op IN ('=', '<>') THEN ` + defaultClass("el", "403, 405") + ` ELSE ` + defaultClass("el", "403") + ` END)
+	OR (b.typtype = 'r' AND ` + binaryOp("op", "'anyrange'::regtype") + `)
+	OR (b.typtype = 'm' AND ` + binaryOp("op", "'anymultirange'::regtype") + `)
+	OR (NOT ` + trueArray("b") + ` AND b.typtype NOT IN ('r', 'm') AND (
+	       (SELECT count(*) FROM pg_cast c WHERE c.castsource = b.oid AND c.castcontext = 'i'
+	        AND ` + binaryOp("op", "c.casttarget") + `) = 1
+	    OR (SELECT count(*) FROM pg_cast c JOIN pg_type p ON p.oid = c.casttarget
+	        WHERE c.castsource = b.oid AND c.castcontext = 'i' AND p.typispreferred AND p.typcategory = b.typcategory
+	        AND ` + binaryOp("op", "c.casttarget") + `) = 1)))`
+
+// sortableType is true where the server sorts by a column of the type b: b has
+// a default btree class (defaultClass), and where b is an array, its element
+// type has one too (the type cache gives an array the class array_ops only
+// when its element has a comparison: array_element_has_compare,
+// src/backend/utils/cache/typcache.c).
+var sortableType = `(` + defaultClass("b", "403") + ` AND (NOT ` + trueArray("b") + ` OR ` + defaultClass("el", "403") + `))`
+
+// The relation's own comment keeps the bound of every other text (maxText,
+// with its mark); a column's type, default and comment are bounded by
+// engine.ColumnText and flagged, its labels by engine.MaxChoices. The number
+// of columns is bounded by the engine: 1600 per table ("Appendix K.
+// PostgreSQL Limits": columns per table, 1600; and fewer where the row does
+// not fit in a page). A label is a name, at most 63 bytes ("Enumerated
+// Types": "An enum value's textual label is limited by the NAMEDATALEN
+// setting compiled into PostgreSQL; in standard builds this means at most 63
+// bytes"), and is never cut.
+
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
 	rel, err := s.describe(ctx, ref)
 	return rel.Relation, err
 }
@@ -258,24 +489,38 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 	rel.Comment = bound(rel.Comment)
 	rel.Ref = engine.Ref{Path: append(engine.Path(nil), ref.Path...), Kind: kindOf(relkind), Name: ref.Name}
 
-	// Catalogs pg_attribute, pg_type, pg_attrdef and pg_enum. A domain is
-	// classed by the type it is built on. The texts are bounded (maxText).
+	// Catalogs pg_attribute, pg_type, pg_attrdef, pg_enum, pg_depend and
+	// pg_extension. A domain is classed by the type it is built on.
+	//
+	// citext is classed as text only where the type is the one the citext
+	// extension made: a type is a member of an extension where pg_depend
+	// holds a dependency of type e on it ("pg_depend": DEPENDENCY_EXTENSION;
+	// "Packaging Related Objects into an Extension"). Anybody who may create
+	// a type in a schema may name it citext; the eighth review asked that
+	// such a type not be taken for text. TestOnlyTheExtensionsCitextIsText.
 	rows, err := pool.Query(ctx, `
 		SELECT a.attname::text,
-		       format_type(a.atttypid, a.atttypmod),
+		       left(format_type(a.atttypid, a.atttypmod), `+columnCut+`),
 		       NOT a.attnotnull,
-		       left(pg_get_expr(d.adbin, d.adrelid), `+textCut+`),
+		       left(pg_get_expr(d.adbin, d.adrelid), `+columnCut+`),
 		       a.attgenerated::text <> '',
-		       coalesce(left(col_description(a.attrelid, a.attnum), `+textCut+`), ''),
-		       CASE WHEN b.oid < 16384 OR b.typname = 'citext' THEN b.typname::text ELSE '' END,
+		       coalesce(left(col_description(a.attrelid, a.attnum), `+columnCut+`), ''),
+		       CASE WHEN b.oid < 16384 OR (b.typname = 'citext' AND EXISTS (
+		           SELECT FROM pg_depend dep JOIN pg_extension x ON x.oid = dep.refobjid
+		           WHERE dep.classid = 'pg_type'::regclass AND dep.objid = b.oid AND dep.objsubid = 0
+		             AND dep.refclassid = 'pg_extension'::regclass AND dep.deptype = 'e' AND x.extname = 'citext'))
+		       THEN b.typname::text ELSE '' END,
 		       b.typtype::text, b.typcategory::text,
 		       CASE WHEN b.typtype = 'e' THEN ARRAY(
-		           SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder)
+		           SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = b.oid ORDER BY e.enumsortorder LIMIT `+choicesCut+`)
 		       END,
-		       t.oid, t.typtype::text, b.oid, format_type(b.oid, -1)
+		       t.oid, t.typtype::text, b.oid, format_type(b.oid, -1),
+		       `+comparable+`,
+		       `+sortableType+`
 		FROM pg_attribute a
 		JOIN pg_type t ON t.oid = a.atttypid
 		JOIN pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+		LEFT JOIN pg_type el ON el.oid = b.typelem
 		LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
 		WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped
 		ORDER BY a.attnum`, rel.oid)
@@ -292,15 +537,20 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 			ct                         columnType
 		)
 		if err := rows.Scan(&col.Name, &col.Type, &col.Nullable, &expr, &col.Generated, &col.Comment,
-			&typname, &typtype, &category, &labels, &ct.oid, &ct.kind, &ct.base, &ct.baseName); err != nil {
+			&typname, &typtype, &category, &labels, &ct.oid, &ct.kind, &ct.base, &ct.baseName,
+			&ct.ops, &ct.sortable); err != nil {
 			return rel, s.wrap(ctx, err)
 		}
 		if !col.Generated && expr != nil {
-			d := bound(*expr)
-			col.Default = &d
+			d, cut := cutText(*expr, engine.ColumnText)
+			col.Default, col.DefaultCut = &d, cut
 		}
-		col.Type, col.Comment = bound(col.Type), bound(col.Comment)
+		col.Type, col.TypeCut = cutText(col.Type, engine.ColumnText)
+		col.Comment, col.CommentCut = cutText(col.Comment, engine.ColumnText)
 		col.Class = classOf(typname, typtype, category)
+		if len(labels) > engine.MaxChoices {
+			labels, col.ChoicesCut = labels[:engine.MaxChoices], true
+		}
 		col.Choices = labels
 		ct.baseKind = typtype
 		ct.own, ct.baseOwn = ct.oid < firstNormalObjectId, ct.base < firstNormalObjectId
@@ -314,6 +564,11 @@ func (s *session) describe(ctx context.Context, ref engine.Ref) (relation, error
 		return rel, s.wrap(ctx, err)
 	}
 	rows.Close()
+	for i := range rel.Columns {
+		rel.Columns[i].Filters = filtersOf(rel, rel.Columns[i].Name)
+		_, err := ordered(rel, rel.Columns[i].Name)
+		rel.Columns[i].Sortable = err == nil
+	}
 
 	// The key: the primary key, or else the smallest unique index that is
 	// complete (no condition, no expression), checked at once, and has no
@@ -422,10 +677,20 @@ func parseActivityID(id string) (pid int32, backend, query int64, ok bool) {
 	return int32(p), b, q, true
 }
 
-func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
+// Activity asks for maxActivity statements and one more, the longest running
+// first, each text cut on the server to one character over
+// engine.ActivityText (activityCut). The server itself keeps only the first
+// track_activity_query_size bytes of a statement's text, 1024 unless the
+// server is set otherwise ("Run-time Statistics": track_activity_query_size;
+// it can be changed only at server start), so a cut of the driver's shows
+// only on a server set to keep more than engine.ActivityText.
+func (s *session) Activity(ctx context.Context) (engine.Running, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
+	var out engine.Running
 	pool, err := s.pool(ctx, s.settings.database)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	// View pg_stat_activity, "The Cumulative Statistics System". A user who
 	// may not see another user's statement gets a fixed text in its place.
@@ -433,17 +698,17 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 		SELECT a.pid, (extract(epoch FROM a.backend_start) * 1000000)::bigint,
 		       (extract(epoch FROM a.query_start) * 1000000)::bigint,
 		       coalesce(a.usename::text, ''), coalesce(a.datname::text, ''),
-		       coalesce(left(a.query, `+textCut+`), ''), a.query_start,
+		       coalesce(left(a.query, `+activityCut+`), ''), a.query_start,
 		       a.application_name = $1 AND a.usename = current_user
 		FROM pg_stat_activity a
 		WHERE a.state = 'active' AND a.pid <> pg_backend_pid() AND a.backend_type = 'client backend'
 		  AND a.backend_start IS NOT NULL AND a.query_start IS NOT NULL
-		ORDER BY a.query_start`, s.application)
+		ORDER BY a.query_start, a.pid
+		LIMIT $2`, s.application, maxActivity+1)
 	if err != nil {
-		return nil, s.wrap(ctx, err)
+		return out, s.wrap(ctx, err)
 	}
 	defer rows.Close()
-	var out []engine.Activity
 	for rows.Next() {
 		var (
 			a              engine.Activity
@@ -451,19 +716,27 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 			backend, query int64
 		)
 		if err := rows.Scan(&pid, &backend, &query, &a.User, &a.Container, &a.Statement, &a.Since, &a.Own); err != nil {
-			return nil, s.wrap(ctx, err)
+			return out, s.wrap(ctx, err)
+		}
+		if len(out.Entries) == maxActivity {
+			out.More = true
+			break
 		}
 		a.ID = activityID(pid, backend, query)
 		if a.Statement == "<insufficient privilege>" {
 			a.Statement = ""
 		}
-		a.User, a.Container, a.Statement = bound(a.User), bound(a.Container), bound(a.Statement)
-		out = append(out, a)
+		a.User, a.Container = bound(a.User), bound(a.Container)
+		a.Statement, a.StatementCut = cutText(a.Statement, engine.ActivityText)
+		out.Entries = append(out.Entries, a)
 	}
+	rows.Close()
 	return out, s.wrap(ctx, rows.Err())
 }
 
 func (s *session) Stop(ctx context.Context, id string) error {
+	ctx, done := s.bind(ctx)
+	defer done()
 	pid, backend, query, ok := parseActivityID(id)
 	if !ok {
 		return notFound("there is no running statement %s", bound(id))
@@ -493,6 +766,10 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	return nil
 }
 
+// Close ends life first, so that every call that runs ends at once, with its
+// work on the server stopped as its context's end stops it, and then closes the
+// consoles and the pools. A pool that is being made when Close runs is closed
+// by its maker (pool).
 func (s *session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -500,6 +777,7 @@ func (s *session) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.end()
 	consoles := make([]*console, 0, len(s.consoles))
 	for c := range s.consoles {
 		consoles = append(consoles, c)
@@ -511,8 +789,18 @@ func (s *session) Close() error {
 	for _, c := range consoles {
 		_ = c.Close()
 	}
-	for _, p := range pools {
-		p.Close()
+	for _, e := range pools {
+		select {
+		case <-e.ready:
+			if e.pool != nil {
+				e.pool.Close()
+			}
+		default:
+		}
 	}
 	return nil
 }
+
+// afterKey is the bytes of a listing's after for its parameter: never nil, which
+// the library would send as NULL, after which no name comes.
+func afterKey(after string) []byte { return append(make([]byte, 0, len(after)), after...) }

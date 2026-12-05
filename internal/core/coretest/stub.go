@@ -64,24 +64,36 @@ const (
 
 var wideText = strings.Repeat("w", WideCell)
 
-// Crowd and CrowdText give the size of the stub's answers that pass any
-// answer's budget: the container ["crowd"] lists Crowd objects, the relation
-// "crowd" has Crowd columns (it describes and reads with them, and has no
-// rows), and a session signed in as the user "crowd" lists Crowd running
-// statements. Each carries a text of CrowdText bytes: Crowd*CrowdText is more
-// than 16 MiB. The relation "throng" describes with half the crowd's columns,
-// about 10 MiB.
+// Crowd and CrowdText give the size of the stub's largest answers: the
+// container ["crowd"] holds Crowd objects, listed a page of engine.ListPage at
+// a time, each with a comment of CrowdText bytes cut to engine.ListComment and
+// flagged; the relation "crowd" has Crowd columns, each with a comment of
+// CrowdText bytes (it describes and reads with them, and has no rows), more
+// than 16 MiB in all, which passes any answer's budget; a session signed in as
+// the user "crowd" runs Crowd statements, of which Activity lists
+// engine.MaxActivity, each text cut to engine.ActivityText and flagged, each
+// in a database whose name is nearly 16 KiB long, the contract's bound: more
+// than 16 MiB in all. The container ["long names"] holds engine.ListPage
+// objects whose names (which the contract does not bound) are LongName bytes
+// long: more than 16 MiB in all. The relation "throng" describes with half the
+// crowd's columns, about 10 MiB.
 const (
 	Crowd     = 20000
 	CrowdText = 1024
+	LongName  = 4096
 )
 
 var crowdText = strings.Repeat("c", CrowdText)
 
+// crowdDatabase is the database of the crowd's statements: as long as the
+// contract lets a driver hand over a text (16 KiB, with room for the mark).
+var crowdDatabase = strings.Repeat("d", 16<<10)
+
 func crowdColumns() []engine.Column {
 	cols := make([]engine.Column, Crowd)
 	for i := range cols {
-		cols[i] = engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText, Comment: crowdText}
+		cols[i] = engine.Column{Name: fmt.Sprintf("c%d", i), Type: "text", Class: engine.ClassText, Comment: crowdText,
+			Filters: engine.Operators(), Sortable: true}
 	}
 	return cols
 }
@@ -532,28 +544,54 @@ func notFound(what string) error {
 	return &engine.Error{Code: engine.CodeNotFound, Message: what + " does not exist", Position: -1}
 }
 
-func (s *Session) List(ctx context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
+// page answers one page of objects, already in the order of engine.NameLess:
+// those after after, at most engine.ListPage.
+func page(all []engine.Object, after string) engine.Listing {
+	var out engine.Listing
+	for _, o := range all {
+		if after != "" && !engine.NameLess(after, o.Ref.Name) {
+			continue
+		}
+		if len(out.Objects) == engine.ListPage {
+			out.More = true
+			break
+		}
+		out.Objects = append(out.Objects, o)
+	}
+	return out
+}
+
+func (s *Session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
 	switch {
 	case len(parent) == 1 && parent[0] == "wait":
 		s.wait(ctx)
-		return nil, stopped()
+		return engine.Listing{}, stopped()
 	case len(parent) == 1 && parent[0] == "undescribed":
-		return nil, undescribed()
+		return engine.Listing{}, undescribed()
 	case len(parent) == 1 && parent[0] == "crowd":
 		out := make([]engine.Object, Crowd)
+		comment, cut := engine.CutText(crowdText, engine.ListComment)
 		for i := range out {
-			out[i] = engine.Object{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: fmt.Sprintf("t%d", i)}, Comment: crowdText}
+			out[i] = engine.Object{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: fmt.Sprintf("t%05d", i)},
+				Comment: comment, CommentCut: cut}
 		}
-		return out, nil
+		return page(out, after), nil
+	case len(parent) == 1 && parent[0] == "long names":
+		out := make([]engine.Object, engine.ListPage)
+		for i := range out {
+			name := fmt.Sprintf("n%05d", i)
+			out[i] = engine.Object{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: name + strings.Repeat("x", LongName-len(name))}}
+		}
+		return page(out, after), nil
 	case len(parent) == 0:
-		return []engine.Object{{Ref: engine.Ref{Kind: engine.KindDatabase, Name: "app"}, Container: true}}, nil
+		return page([]engine.Object{{Ref: engine.Ref{Kind: engine.KindDatabase, Name: "app"}, Container: true}}, after), nil
 	case len(parent) == 1 && parent[0] == "app":
 		all := []engine.Object{
 			{Ref: engine.Ref{Path: parent, Kind: engine.KindTable, Name: "t"}, Comment: "a table"},
 			{Ref: engine.Ref{Path: parent, Kind: engine.KindView, Name: "v"}},
 		}
 		if len(kinds) == 0 {
-			return all, nil
+			return page(all, after), nil
 		}
 		var out []engine.Object
 		for _, o := range all {
@@ -563,9 +601,9 @@ func (s *Session) List(ctx context.Context, parent engine.Path, kinds ...engine.
 				}
 			}
 		}
-		return out, nil
+		return page(out, after), nil
 	}
-	return nil, notFound("the container")
+	return engine.Listing{}, notFound("the container")
 }
 
 func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
@@ -586,8 +624,11 @@ func (s *Session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation
 	}
 	def := "0"
 	return engine.Relation{Ref: ref, Key: []string{"id"}, Columns: []engine.Column{
-		{Name: "id", Type: "int", Class: engine.ClassInteger, Default: &def},
-		{Name: "name", Type: "text", Class: engine.ClassText, Nullable: true},
+		{Name: "id", Type: "int", Class: engine.ClassInteger, Default: &def, Filters: engine.Operators(), Sortable: true},
+		// The stub's name compares by its text and by whether it is empty
+		// only, and does not sort: a column with a narrower answer.
+		{Name: "name", Type: "text", Class: engine.ClassText, Nullable: true,
+			Filters: []engine.Operator{engine.OpContains, engine.OpStartsWith, engine.OpIsNull, engine.OpIsNotNull}},
 	}}, nil
 }
 
@@ -693,18 +734,24 @@ func (s *Session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	return c, nil
 }
 
-func (s *Session) Activity(context.Context) ([]engine.Activity, error) {
-	var out []engine.Activity
+func (s *Session) Activity(context.Context) (engine.Running, error) {
+	var out engine.Running
 	if s.user == "crowd" {
+		text, cut := engine.CutText(strings.Repeat(crowdText, 3), engine.ActivityText)
 		for i := range Crowd {
-			out = append(out, engine.Activity{ID: fmt.Sprint(i), User: s.user, Statement: crowdText})
+			if len(out.Entries) == engine.MaxActivity {
+				out.More = true
+				break
+			}
+			out.Entries = append(out.Entries, engine.Activity{ID: fmt.Sprint(i), User: s.user, Container: crowdDatabase,
+				Statement: text, StatementCut: cut})
 		}
 		return out, nil
 	}
 	for _, c := range s.Consoles() {
 		c.mu.Lock()
 		if c.sleeping != nil {
-			out = append(out, engine.Activity{ID: c.id, User: s.user, Statement: c.sleepText, Since: c.since, Own: true})
+			out.Entries = append(out.Entries, engine.Activity{ID: c.id, User: s.user, Statement: c.sleepText, Since: c.since, Own: true})
 		}
 		c.mu.Unlock()
 	}

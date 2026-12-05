@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 	"github.com/CelikBros/celikdbmanager/internal/engine/conformance"
@@ -110,12 +112,26 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Sleep: func(seconds int) string { return fmt.Sprintf("SELECT SLEEP(%d)", seconds) },
 		Rows:  func(n int) string { return fmt.Sprintf("SELECT seq FROM seq_1_to_%d", n) },
 		// The engine takes a table comment of at most 2048 characters and a
-		// column comment of at most 1024 ("CREATE TABLE", MariaDB).
-		LongTexts: func(n int) []string {
+		// column comment of at most 1024 ("CREATE TABLE", MariaDB). The
+		// default is kept to 4096 characters: with a letter of three bytes a
+		// longer one makes the table's definition too large for the server.
+		LongTexts: func(n int, letter string) []string {
 			return []string{"DROP TABLE IF EXISTS long_texts", fmt.Sprintf(
 				"CREATE TABLE long_texts (c TEXT DEFAULT '%s' COMMENT '%s') COMMENT '%s'",
-				strings.Repeat("x", n), strings.Repeat("x", min(n, 1024)), strings.Repeat("x", min(n, 2048)))}
+				strings.Repeat(letter, min(n, 4096)), strings.Repeat(letter, min(n, 1024)), strings.Repeat(letter, min(n, 2048)))}
 		},
+		Crowd: crowd,
+		Choices: func(labels []string) []string {
+			return []string{"DROP TABLE IF EXISTS choices", "CREATE TABLE choices (c ENUM(" + literals(labels) + "))"}
+		},
+		// Every type takes every comparison and sorts (filterPart); the
+		// table holds the types where that is least obvious.
+		Typed: []string{"DROP TABLE IF EXISTS typed",
+			`CREATE TABLE typed (id int PRIMARY KEY, e ENUM('calm', 'bright'), s SET('a', 'b'), j JSON, b BIT(4),
+				y YEAR, u UUID, i6 INET6, i4 INET4, p POINT, g GEOMETRY, d DATE, bl BLOB, v VECTOR(2))`,
+			`INSERT INTO typed VALUES (1, 'calm', 'a,b', '{"a": 1}', b'1010', 2024, '00000000-0000-0000-0000-000000000001',
+				'::1', '1.2.3.4', ST_GeomFromText('POINT(1 2)'), ST_GeomFromText('POINT(1 2)'), '2024-02-29', 'x',
+				VEC_FromText('[1,2]'))`},
 		// "<connection>-<query id>" (activityID).
 		Forge: func(running, other string) string {
 			_, query, _ := strings.Cut(running, "-")
@@ -124,6 +140,123 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		},
 		Moves: moves,
 	}
+}
+
+// literals writes texts as a list of string literals, quotes doubled; the
+// fixture's texts hold no backslash.
+func literals(texts []string) string {
+	var out []string
+	for _, t := range texts {
+		out = append(out, "'"+strings.ReplaceAll(t, "'", "''")+"'")
+	}
+	return strings.Join(out, ", ")
+}
+
+// crowdDatabase holds the crowded container of the conformance suite's paging
+// check.
+const crowdDatabase = "cdmtest_crowd"
+
+// crowd makes the paging check's container: a database of its own, the tables
+// and views made by compound statements of a thousand each ("BEGIN END":
+// BEGIN NOT ATOMIC runs its statements one after the other). The tables are
+// of the MEMORY storage engine, whose tables are made without files of data
+// ("MEMORY Storage Engine"), so that thousands are made in seconds.
+func crowd(t *testing.T, s engine.Session, tables, views []string) engine.Path {
+	t.Helper()
+	// The server writes a file for each table's and view's definition, and
+	// removes it again when it drops one: with thousands, a DROP DATABASE took
+	// more than the suite's 30 s time limit on the lab. These statements have a
+	// longer one, and the cleanup drops the objects side by side first.
+	long := conformance.Limits
+	long.Timeout = 5 * time.Minute
+	for _, text := range []string{"DROP DATABASE IF EXISTS " + crowdDatabase, "CREATE DATABASE " + crowdDatabase + " CHARACTER SET utf8mb4"} {
+		if err := runOne(s, nil, text, long); err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+	}
+	block := func(names []string, make func(string) string) []string {
+		var out []string
+		for len(names) > 0 {
+			n := min(len(names), 1000)
+			var b strings.Builder
+			b.WriteString("BEGIN NOT ATOMIC ")
+			for _, name := range names[:n] {
+				b.WriteString(make(quote(name)) + "; ")
+			}
+			b.WriteString("END")
+			out = append(out, b.String())
+			names = names[n:]
+		}
+		return out
+	}
+	scope := engine.Path{crowdDatabase}
+	blocks := append(block(tables, func(q string) string { return "CREATE TABLE " + q + " (id int) ENGINE=MEMORY" }),
+		block(views, func(q string) string { return "CREATE VIEW " + q + " AS SELECT 1 AS id" })...)
+	// Each block runs on a console of its own, side by side: one after the
+	// other they took about 20 s on the lab, a table's definition being
+	// written as a file of its own.
+	sideBySide := func(what string, blocks []string) {
+		errs := make([]error, len(blocks))
+		var wg sync.WaitGroup
+		for i, text := range blocks {
+			wg.Go(func() { errs[i] = runOne(s, scope, text, long) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+	}
+	t.Cleanup(func() {
+		start := time.Now()
+		sideBySide("dropping the crowd", append(block(tables, func(q string) string { return "DROP TABLE " + q }),
+			block(views, func(q string) string { return "DROP VIEW " + q })...))
+		if err := runOne(s, nil, "DROP DATABASE IF EXISTS "+crowdDatabase, long); err != nil {
+			t.Errorf("dropping the crowd's database: %v", err)
+		}
+		t.Logf("the crowd dropped in %v", time.Since(start).Round(time.Millisecond))
+	})
+	sideBySide("making the crowd", blocks)
+	if t.Failed() {
+		t.FailNow()
+	}
+	return scope
+}
+
+// runOne runs one statement on a console of its own and reads all it gives.
+// It does not call t, so it may run on any goroutine.
+func runOne(s engine.Session, scope engine.Path, text string, limits engine.Limits) error {
+	ctx := context.Background()
+	c, err := s.Console(ctx, scope)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	st, err := c.Split(text)
+	if err != nil {
+		return err
+	}
+	for _, one := range st {
+		out, err := c.Run(ctx, one, limits)
+		if err != nil {
+			return err
+		}
+		for {
+			_, err := out.Next(ctx)
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				_ = out.Close()
+				return err
+			}
+		}
+		if err := out.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // moves are the ways the lab user can change a console's place. USE is
@@ -275,6 +408,7 @@ func TestLikeMatchesItself(t *testing.T) {
 		}
 		for _, col := range []engine.Column{text, other} {
 			rel := relation{Relation: engine.Relation{Columns: []engine.Column{col}}, dataTypes: map[string]string{"v": "varchar"}}
+			rel.Columns[0].Filters = filtersOf(rel, "v")
 			for _, probe := range []string{`%`, `_`, `\`, `!`, `\\`, `!%`, `\%`, `x`} {
 				var args []any
 				cond, err := where(rel, []engine.Condition{{Column: "v", Op: engine.OpContains, Value: probe}}, &args)

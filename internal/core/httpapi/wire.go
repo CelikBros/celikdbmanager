@@ -797,6 +797,9 @@ type objectJSON struct {
 	Kind      string `json:"kind"`
 	Container bool   `json:"container"`
 	Comment   string `json:"comment"`
+	// CommentCut says that Comment is only the beginning of the stored
+	// comment (engine.ListComment).
+	CommentCut bool `json:"comment_cut"`
 }
 
 type columnJSON struct {
@@ -808,6 +811,17 @@ type columnJSON struct {
 	Generated bool     `json:"generated"`
 	Choices   []string `json:"choices"`
 	Comment   string   `json:"comment"`
+	// The cut flags say that the text, or the list of choices, is only the
+	// beginning of the engine's (engine.Column).
+	TypeCut    bool `json:"type_cut"`
+	DefaultCut bool `json:"default_cut"`
+	CommentCut bool `json:"comment_cut"`
+	ChoicesCut bool `json:"choices_cut"`
+	// Filters are the operators a filter may use on the column, by their
+	// names in a read's filter, in a fixed order; Sortable says that a read
+	// may sort by it. A console's result columns have neither.
+	Filters  []string `json:"filters"`
+	Sortable bool     `json:"sortable"`
 }
 
 var classes = map[engine.TypeClass]string{
@@ -841,8 +855,16 @@ func columnsJSON(cols []engine.Column) []columnJSON {
 		if choices == nil {
 			choices = []string{}
 		}
+		filters := []string{}
+		for _, op := range c.Filters {
+			if name, ok := operatorNames[op]; ok {
+				filters = append(filters, name)
+			}
+		}
 		out = append(out, columnJSON{Name: c.Name, Type: c.Type, Class: class, Nullable: c.Nullable,
-			Default: c.Default, Generated: c.Generated, Choices: choices, Comment: c.Comment})
+			Default: c.Default, Generated: c.Generated, Choices: choices, Comment: c.Comment,
+			TypeCut: c.TypeCut, DefaultCut: c.DefaultCut, CommentCut: c.CommentCut, ChoicesCut: c.ChoicesCut,
+			Filters: filters, Sortable: c.Sortable})
 	}
 	return out
 }
@@ -891,6 +913,15 @@ var operators = map[string]engine.Operator{
 	"is_not_null": engine.OpIsNotNull,
 }
 
+// operatorNames are the names of operators, for a column's filters.
+var operatorNames = func() map[engine.Operator]string {
+	out := make(map[engine.Operator]string, len(operators))
+	for name, op := range operators {
+		out[op] = name
+	}
+	return out
+}()
+
 func conditions(in []conditionJSON) ([]engine.Condition, error) {
 	out := make([]engine.Condition, 0, len(in))
 	for _, c := range in {
@@ -912,12 +943,15 @@ func orders(in []orderJSON) []engine.Order {
 }
 
 type activityJSON struct {
-	ID        string    `json:"id"`
-	User      string    `json:"user"`
-	Container string    `json:"container"`
-	Statement string    `json:"statement"`
-	Since     time.Time `json:"since"`
-	Own       bool      `json:"own"`
+	ID        string `json:"id"`
+	User      string `json:"user"`
+	Container string `json:"container"`
+	Statement string `json:"statement"`
+	// StatementCut says that Statement is only the beginning of the text
+	// the server gave (engine.ActivityText).
+	StatementCut bool      `json:"statement_cut"`
+	Since        time.Time `json:"since"`
+	Own          bool      `json:"own"`
 }
 
 // --- consoles -------------------------------------------------------------

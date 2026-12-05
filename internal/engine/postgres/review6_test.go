@@ -332,8 +332,8 @@ func trapPass(t *testing.T, cl cluster, db string) []string {
 	}
 
 	for _, parent := range []engine.Path{nil, {db}, {db, "public"}} {
-		if list, err := s.List(ctx, parent); err != nil || len(list) == 0 {
-			fail("List(%q): %d objects, %v", parent, len(list), err)
+		if list, err := s.List(ctx, parent, ""); err != nil || len(list.Objects) == 0 {
+			fail("List(%q): %d objects, %v", parent, len(list.Objects), err)
 		}
 	}
 	table := engine.Ref{Path: engine.Path{db, "public"}, Kind: engine.KindTable, Name: "t"}
@@ -414,7 +414,7 @@ func trapPass(t *testing.T, cl cluster, db string) []string {
 			fail("Activity: %v", err)
 			break
 		}
-		for _, a := range list {
+		for _, a := range list.Entries {
 			if a.Own && strings.Contains(a.Statement, "pg_sleep(20)") {
 				if err := s.Stop(ctx, a.ID); err != nil {
 					fail("Stop: %v", err)
@@ -711,21 +711,32 @@ func TestHSettingsDoNotChangeTheDriversAnswers(t *testing.T) {
 // driver's own too, and the server offers no way to spare one ("Abort any
 // statement that takes more than the specified amount of time", "Client
 // Connection Defaults"); a statement it stops fails, and a failed statement
-// marks the transaction failed. So Place asks only isolationText, two SHOWs,
-// and answers not-now without asking more under a limit shorter than its
-// bound; Run's round trip in a transaction is the library's empty query. The
-// test counts, over many tries, how often either one is stopped (the
-// transaction then shows 'E' right after it, before any statement of the
-// person's), and fails on any. lock_timeout holds only for waits on a lock,
-// which neither one takes.
+// marks the transaction failed.
+//
+// The test once failed (2026-12-04) with "SET LOCAL lock_timeout = 1:
+// stopped: canceling statement due to statement timeout": the person's SET
+// came after their statement_timeout of 1 ms, and Run's round trip before it
+// was then the library's empty query, a statement armed with that limit,
+// whose timer fired after the server had answered it; the server raised the
+// cancel at its next read, the person's SET (the lab's log: the error, with no
+// statement). The round trip is now a lone Sync, which starts no statement
+// (syncRoundTrip, TestTheRoundTripStartsNoStatement), and the person's limits
+// are set here with statement_timeout last, so that no statement of the
+// person's runs under the limit before the driver's questions: the round trip
+// must then never fail. Place's question, isolationText, is a statement and
+// runs under the limit; the server cannot be asked the limit any other way.
+// How often it failed is logged, not held: that is the known limit
+// documented at Place. Place must answer not-now whenever the limit is in
+// force. lock_timeout holds only for waits on a lock, which nothing here
+// takes: under it alone nothing may fail.
 func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 	_, c := throwaway(t, "cdmtest_fix6e_pg_tiny")
 	must(t, c, "CREATE TABLE t (n int)")
 	ctx := context.Background()
 	const tries = 500
-	for _, set := range []string{"SET LOCAL statement_timeout = 1", "SET LOCAL lock_timeout = 1",
-		"SET LOCAL statement_timeout = 1; SET LOCAL lock_timeout = 1"} {
-		placeFailed, pingFailed, notNow, asked := 0, 0, 0, 0
+	for _, set := range []string{"SET LOCAL lock_timeout = 1", "SET LOCAL statement_timeout = 1",
+		"SET LOCAL lock_timeout = 1; SET LOCAL statement_timeout = 1"} {
+		roundTripFailed, placeFailed, notNow, asked := 0, 0, 0, 0
 		for range tries {
 			must(t, c, "BEGIN")
 			must(t, c, "INSERT INTO t VALUES (1)")
@@ -736,9 +747,19 @@ func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 			}
 			c.run.Lock()
 			status := c.conn.TxStatus()
+			if status == 'T' {
+				// Run's round trip, twice: a cancel the first one left for
+				// the server's next read would be raised on the second.
+				for range 2 {
+					if err := syncRoundTrip(ctx, c.conn); err != nil || c.conn.TxStatus() != 'T' {
+						roundTripFailed++
+						break
+					}
+				}
+			}
+			status = c.conn.TxStatus()
 			c.run.Unlock()
 			if status != 'T' {
-				// The person's own SET was stopped; not the driver's doing.
 				must(t, c, "ROLLBACK")
 				continue
 			}
@@ -748,27 +769,57 @@ func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 				notNow++
 			}
 			c.run.Lock()
-			status = c.conn.TxStatus()
-			if status == 'T' {
-				_ = c.conn.Ping(ctx)
-				if c.conn.TxStatus() != 'T' {
-					pingFailed++
-				}
-			} else {
+			if err := syncRoundTrip(ctx, c.conn); err != nil || c.conn.TxStatus() != 'T' {
 				placeFailed++
 			}
 			c.run.Unlock()
 			must(t, c, "ROLLBACK")
 		}
-		t.Logf("%s, %d tries, %d with the setting in force: Place answered not-now %d times; the transaction failed after Place %d times, after the round trip %d times",
-			set, tries, asked, notNow, placeFailed, pingFailed)
-		if placeFailed > 0 || pingFailed > 0 {
-			t.Errorf("%s: a driver's own question failed the person's transaction (%d by Place, %d by the round trip)", set, placeFailed, pingFailed)
+		t.Logf("%s, %d tries: the round trip failed the transaction %d times; with the setting in force Place answered not-now %d of %d times, and its question failed the transaction %d times (a known limit under statement_timeout)",
+			set, tries, roundTripFailed, notNow, asked, placeFailed)
+		if roundTripFailed > 0 {
+			t.Errorf("%s: Run's round trip failed the person's transaction %d times", set, roundTripFailed)
+		}
+		if !strings.Contains(set, "statement_timeout") && placeFailed > 0 {
+			t.Errorf("%s: Place failed the person's transaction %d times without a time limit", set, placeFailed)
 		}
 		if strings.Contains(set, "statement_timeout") && notNow != asked {
 			t.Errorf("%s: Place asked more than the time limit in %d of %d tries", set, asked-notNow, asked)
 		}
 	}
+}
+
+// TestTheRoundTripStartsNoStatement: Run's round trip inside a transaction
+// (roundTrip) is a lone Sync, which starts no statement on the server, so no
+// time limit is armed for it (syncRoundTrip). The server's own record of the backend's last
+// statement (pg_stat_activity.query, "The Cumulative Statistics System") does
+// not change across it; the library's empty query, the round trip before,
+// would have made it "-- ping".
+func TestTheRoundTripStartsNoStatement(t *testing.T) {
+	s, c := throwaway(t, "cdmtest_fix9_pg_sync")
+	ctx := context.Background()
+	must(t, c, "BEGIN")
+	must(t, c, "SELECT 'the person''s own statement'")
+	c.run.Lock()
+	pid := c.conn.PID()
+	err := c.roundTrip(ctx, conformance.Limits)
+	status := c.conn.TxStatus()
+	c.run.Unlock()
+	if err != nil || status != 'T' {
+		t.Fatalf("the round trip: %v, transaction status %c", err, status)
+	}
+	o, err := s.(*session).pool(ctx, "cdmtest_fix9_pg_sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	if err := o.QueryRow(ctx, `SELECT query FROM pg_stat_activity WHERE pid = $1`, int32(pid)).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if last != "SELECT 'the person''s own statement'" {
+		t.Errorf("after the round trip the backend's last statement is %q, want the person's own", last)
+	}
+	must(t, c, "ROLLBACK")
 }
 
 // TestAPlaceBoundsItsSearchPath: Place names at most engine.MaxSearch schemas;

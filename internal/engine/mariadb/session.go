@@ -32,6 +32,12 @@ type session struct {
 	// statement never waits for a connection that is busy.
 	control *sql.DB
 
+	// life ends when the session is closed; end ends it. Every method's
+	// context is bound to it (bind), so that Close ends every call that runs:
+	// its guard stops the statement on the server (watch).
+	life context.Context
+	end  context.CancelFunc
+
 	mu       sync.Mutex
 	closed   bool
 	ids      map[any]known // what the driver knows of each connection of db, by the library's connection
@@ -51,14 +57,32 @@ func newSession(st settings) (*session, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	life, end := context.WithCancelCause(context.Background())
 	return &session{
 		settings: st,
 		db:       db,
 		control:  control,
+		life:     life,
+		end:      func() { end(closedCause) },
 		ids:      make(map[any]known),
 		consoles: make(map[*console]struct{}),
 		since:    make(map[string]time.Time),
 	}, nil
+}
+
+// closedCause is the cause life ends with. wrap answers an error of work that
+// ended by it as errSessionClosed.
+var closedCause = errors.New("the session is closed")
+
+// bind returns ctx, ended also when the session is closed, and the function
+// that lets it go.
+func (s *session) bind(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(s.life, func() { cancel(closedCause) })
+	return ctx, func() {
+		stop()
+		cancel(context.Canceled)
+	}
 }
 
 func (s *session) Server() engine.Server { return s.server }
@@ -320,38 +344,72 @@ func (s *session) schemaExists(ctx context.Context, p *pinned, name string) (boo
 		[]any{name, name}, &one)
 }
 
-func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.Kind) ([]engine.Object, error) {
-	wanted := func(k engine.Kind) bool {
-		if len(kinds) == 0 {
-			return true
-		}
-		for _, w := range kinds {
-			if w == k {
-				return true
-			}
-		}
-		return false
+// nameKey is the key a listing is ordered and paged by: the bytes of a name
+// (engine.NameLess). The catalogue's columns are of a character set of up to
+// three bytes and compare without case; the cast to bytes compares them byte
+// by byte ("CAST": "CAST(expr AS BINARY)"; a binary string is compared by "the
+// numeric values of the bytes", "Binary and Non-Binary Strings", MariaDB), and
+// a name cannot hold a character outside the Basic Multilingual Plane
+// ("Identifier Names"), so its bytes there are its UTF-8 bytes, the bytes the
+// driver receives. Proven with names in upper case, with quotes and outside
+// ASCII by the conformance suite's paging check (bounds).
+func nameKey(column string) string { return "CAST(" + column + " AS BINARY)" }
+
+// tableTypes is the condition on TABLES.TABLE_TYPE for the kinds a listing of a
+// database asks for (kindOf), or "" for all of them. Tables, views and
+// sequences of one database share one namespace ("CREATE VIEW": "Base tables
+// and views share the same namespace"; a sequence is a table, "CREATE
+// SEQUENCE"), so one listing pages through all of them in one order.
+func tableTypes(kinds []engine.Kind) (string, bool) {
+	if len(kinds) == 0 {
+		return "", true
 	}
+	var parts []string
+	for _, k := range kinds {
+		switch k {
+		case engine.KindTable:
+			parts = append(parts, "TABLE_TYPE NOT IN ('VIEW', 'SYSTEM VIEW', 'SEQUENCE')")
+		case engine.KindView:
+			parts = append(parts, "TABLE_TYPE IN ('VIEW', 'SYSTEM VIEW')")
+		case KindSequence:
+			parts = append(parts, "TABLE_TYPE = 'SEQUENCE'")
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	return " AND (" + strings.Join(parts, " OR ") + ")", true
+}
+
+func (s *session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
+	var out engine.Listing
 	if len(parent) > 1 {
-		return nil, notFound("there is no container inside the database %s", parent[0])
+		return out, notFound("there is no container inside the database %s", parent[0])
 	}
-	var out []engine.Object
+	// One page and one object more (pageCut) after the given name, in the
+	// order of nameKey; the comment one character over its bound (listCut).
 	add := func(kind engine.Kind, name, comment string, container bool) {
-		if wanted(kind) {
-			out = append(out, engine.Object{
-				Ref:       engine.Ref{Path: append(engine.Path(nil), parent...), Kind: kind, Name: name},
-				Container: container,
-				Comment:   comment,
-			})
+		if len(out.Objects) == engine.ListPage {
+			out.More = true
+			return
 		}
+		o := engine.Object{Ref: engine.Ref{Path: append(engine.Path(nil), parent...), Kind: kind, Name: name}, Container: container}
+		o.Comment, o.CommentCut = cutText(comment, engine.ListComment)
+		out.Objects = append(out.Objects, o)
 	}
 	err := s.withConn(ctx, func(p *pinned) error {
 		if len(parent) == 0 {
+			if !wants(kinds, engine.KindDatabase) {
+				return nil
+			}
 			// SCHEMATA lists the databases the user has some right in, or
 			// all of them with SHOW DATABASES ("Information Schema
 			// SCHEMATA Table").
 			return p.each(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
-				WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?) ORDER BY SCHEMA_NAME`, systemSchemas,
+				WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?) AND `+nameKey("SCHEMA_NAME")+` > ?
+				ORDER BY `+nameKey("SCHEMA_NAME")+` LIMIT `+pageCut, append(append([]any(nil), systemSchemas...), afterKey(after)),
 				func(rows *sql.Rows) error {
 					var name string
 					if err := rows.Scan(&name); err != nil {
@@ -368,8 +426,13 @@ func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.
 		if !exists {
 			return notFound("there is no database %s", parent[0])
 		}
-		return p.each(ctx, `SELECT TABLE_NAME, TABLE_TYPE, LEFT(TABLE_COMMENT, `+textCut+`) FROM information_schema.TABLES
-			WHERE `+sameName("TABLE_SCHEMA")+` ORDER BY TABLE_NAME`, []any{parent[0], parent[0]},
+		types, some := tableTypes(kinds)
+		if !some {
+			return nil
+		}
+		return p.each(ctx, `SELECT TABLE_NAME, TABLE_TYPE, LEFT(TABLE_COMMENT, `+listCut+`) FROM information_schema.TABLES
+			WHERE `+sameName("TABLE_SCHEMA")+types+` AND `+nameKey("TABLE_NAME")+` > ?
+			ORDER BY `+nameKey("TABLE_NAME")+` LIMIT `+pageCut, []any{parent[0], parent[0], afterKey(after)},
 			func(rows *sql.Rows) error {
 				var name, kind, comment string
 				if err := rows.Scan(&name, &kind, &comment); err != nil {
@@ -379,14 +442,26 @@ func (s *session) List(ctx context.Context, parent engine.Path, kinds ...engine.
 				if k == engine.KindView {
 					comment = ""
 				}
-				add(k, name, bound(comment), false)
+				add(k, name, comment, false)
 				return nil
 			})
 	})
 	if err != nil {
-		return nil, err
+		return engine.Listing{}, err
 	}
 	return out, nil
+}
+
+func wants(kinds []engine.Kind, kind engine.Kind) bool {
+	if len(kinds) == 0 {
+		return true
+	}
+	for _, k := range kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // kindOf reads TABLES.TABLE_TYPE: BASE TABLE, VIEW, SYSTEM VIEW, SEQUENCE,
@@ -410,6 +485,8 @@ type relation struct {
 }
 
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
 	var rel relation
 	err := s.withConn(ctx, func(p *pinned) error {
 		var err error
@@ -447,9 +524,15 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 	// "Information Schema COLUMNS Table". COLUMN_TYPE is the type as the
 	// engine writes it; COLUMN_DEFAULT is the default as stored (MariaDB
 	// quotes a literal since 10.2.7, MySQL does not). The texts are bounded
-	// (maxText).
-	err = p.each(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, LEFT(COLUMN_DEFAULT, `+textCut+`), EXTRA,
-			COALESCE(GENERATION_EXPRESSION, '') <> '', LEFT(COLUMN_COMMENT, `+textCut+`)
+	// by engine.ColumnText and flagged; COLUMN_TYPE is read whole (maxText).
+	//
+	// The number of columns is bounded by the engine: at most 4096 per table,
+	// and fewer where the row or the table's definition does not fit ("MariaDB
+	// Server Limitations": "Maximum number of columns in a table is 4096");
+	// InnoDB, the default storage engine, takes at most 1017 ("InnoDB
+	// Limitations": "InnoDB tables can have a maximum of 1,017 columns").
+	err = p.each(ctx, `SELECT COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, IS_NULLABLE, LEFT(COLUMN_DEFAULT, `+columnCut+`), EXTRA,
+			COALESCE(GENERATION_EXPRESSION, '') <> '', LEFT(COLUMN_COMMENT, `+columnCut+`)
 		FROM information_schema.COLUMNS
 		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME")+`
 		ORDER BY ORDINAL_POSITION`, []any{db, db, ref.Name, ref.Name},
@@ -467,14 +550,18 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 			col.Nullable = nullable == "YES"
 			col.Generated = expression || generatedExtra(extra)
 			if def.Valid && !col.Generated {
-				d := bound(def.String)
-				col.Default = &d
+				d, cut := cutText(def.String, engine.ColumnText)
+				col.Default, col.DefaultCut = &d, cut
 			}
 			col.Class = classOf(dataType)
 			if col.Class == engine.ClassEnum || col.Class == engine.ClassSet {
 				col.Choices = choices(col.Type)
+				if len(col.Choices) > engine.MaxChoices {
+					col.Choices, col.ChoicesCut = col.Choices[:engine.MaxChoices], true
+				}
 			}
-			col.Type, col.Comment = bound(col.Type), bound(col.Comment)
+			col.Type, col.TypeCut = cutText(col.Type, engine.ColumnText)
+			col.Comment, col.CommentCut = cutText(col.Comment, engine.ColumnText)
 			rel.Columns = append(rel.Columns, col)
 			rel.dataTypes[col.Name] = dataType
 			return nil
@@ -486,6 +573,11 @@ func (s *session) describe(ctx context.Context, p *pinned, ref engine.Ref) (rela
 		// The table vanished between the two questions, or the user may
 		// see the table and none of its columns.
 		return rel, notFound("there is no table or view %s", ref.Name)
+	}
+	for i := range rel.Columns {
+		rel.Columns[i].Filters = filtersOf(rel, rel.Columns[i].Name)
+		_, err := ordered(rel, rel.Columns[i].Name)
+		rel.Columns[i].Sortable = err == nil
 	}
 	if kind == engine.KindView {
 		return rel, nil
@@ -691,25 +783,31 @@ func parseActivityID(id string) (conn, statement uint64, ok bool) {
 	return conn, statement, true
 }
 
-func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
+func (s *session) Activity(ctx context.Context) (engine.Running, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
 	// "Information Schema PROCESSLIST Table": without the PROCESS right a
 	// user sees only their own threads. The start is worked out on the
 	// server, from its clock and the statement's running time: @@timestamp
 	// (the time this statement started, in seconds since 1970 with
 	// microseconds, whatever the time zone; "timestamp", server system
 	// variables) less TIME_MS (milliseconds, three decimals) on MariaDB;
-	// UNIX_TIMESTAMP() less TIME (whole seconds) on MySQL. The statement's text is cut on the server (maxText).
-	query := `SELECT ID, QUERY_ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + textCut + `), ''),
+	// UNIX_TIMESTAMP() less TIME (whole seconds) on MySQL. The statement's text
+	// is cut on the server to one character over engine.ActivityText; the
+	// process list holds the whole text (INFO, "Information Schema
+	// PROCESSLIST Table"). At most maxActivity statements and one more are
+	// asked for, the longest running first.
+	query := `SELECT ID, QUERY_ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + activityCut + `), ''),
 			CAST(@@timestamp * 1000000 AS SIGNED) - CAST(TIME_MS * 1000 AS SIGNED)
 		FROM information_schema.PROCESSLIST
 		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
-		ORDER BY 6`
+		ORDER BY 6, ID LIMIT ` + strconv.Itoa(maxActivity+1)
 	if !s.mariadb {
-		query = `SELECT ID, UNIX_TIMESTAMP() - TIME, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + textCut + `), ''),
+		query = `SELECT ID, UNIX_TIMESTAMP() - TIME, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + activityCut + `), ''),
 			(UNIX_TIMESTAMP() - TIME) * 1000000
 		FROM information_schema.PROCESSLIST
 		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
-		ORDER BY 6`
+		ORDER BY 6, ID LIMIT ` + strconv.Itoa(maxActivity+1)
 	}
 	own := make(map[uint64]bool)
 	s.mu.Lock()
@@ -722,6 +820,7 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 	s.mu.Unlock()
 
 	var out []engine.Activity
+	more := false
 	err := s.withConn(ctx, func(p *pinned) error {
 		return p.each(ctx, query, nil,
 			func(rows *sql.Rows) error {
@@ -734,8 +833,13 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 				if err := rows.Scan(&conn, &stmt, &user, &db, &text, &micros); err != nil {
 					return err
 				}
+				if len(out) == maxActivity {
+					more = true
+					return nil
+				}
 				a.ID = activityID(conn, stmt)
-				a.User, a.Container, a.Statement = bound(user), bound(db), bound(text)
+				a.User, a.Container = bound(user), bound(db)
+				a.Statement, a.StatementCut = cutText(text, engine.ActivityText)
 				// To the millisecond: the server's clock is read anew for
 				// every list, and the microseconds wander by one or two.
 				a.Since = time.UnixMilli(micros / 1000)
@@ -745,7 +849,7 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 			})
 	})
 	if err != nil {
-		return nil, err
+		return engine.Running{}, err
 	}
 	// A statement listed before keeps the start it was first listed with.
 	s.mu.Lock()
@@ -758,10 +862,12 @@ func (s *session) Activity(ctx context.Context) ([]engine.Activity, error) {
 	}
 	s.since = since
 	s.mu.Unlock()
-	return out, nil
+	return engine.Running{Entries: out, More: more}, nil
 }
 
 func (s *session) Stop(ctx context.Context, id string) error {
+	ctx, done := s.bind(ctx)
+	defer done()
 	conn, stmt, ok := parseActivityID(id)
 	if !ok {
 		return notFound("there is no running statement %s", bound(id))
@@ -806,6 +912,10 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	return nil
 }
 
+// Close ends life first: every call that runs then ends, its guard stopping its
+// statement on the server (watch). The pool's Close waits for the statements
+// that have started to finish ("DB.Close", database/sql), which the guards'
+// KILL QUERY, sent over control, brings about; control is closed last.
 func (s *session) Close() error {
 	s.mu.Lock()
 	if s.closed {
@@ -813,6 +923,7 @@ func (s *session) Close() error {
 		return nil
 	}
 	s.closed = true
+	s.end()
 	consoles := make([]*console, 0, len(s.consoles))
 	for c := range s.consoles {
 		consoles = append(consoles, c)
@@ -826,3 +937,7 @@ func (s *session) Close() error {
 	_ = s.control.Close()
 	return nil
 }
+
+// afterKey is the bytes of a listing's after for its parameter: never nil, which
+// the library would send as NULL, after which no name comes.
+func afterKey(after string) []byte { return append(make([]byte, 0, len(after)), after...) }

@@ -92,10 +92,95 @@ func asText(col engine.Column, dataType string) string {
 	return "CAST(" + expr + " AS CHAR)"
 }
 
-// where builds the conditions of a filter. Every value travels as a parameter
-// ("?", the engine's only placeholder). A text compared with a column is
-// converted by the server to the column's type ("Type Conversion in Expression
-// Evaluation"), which is how a typed text finds a number or a date.
+// filterPart writes one condition of a filter, or refuses it. param adds a
+// parameter ("?", the engine's only placeholder). A text compared with a
+// column is converted by the server to the column's type ("Type Conversion in
+// Expression Evaluation"), which is how a typed text finds a number or a date.
+// It is the only writer of a condition, and a column's Filters are its answers
+// (filtersOf).
+//
+// The server takes every comparison with a text on every type: on the lab's
+// 11.8.9 the six comparisons and ORDER BY ran, with a text that is and one that
+// is not a value of the type, on POINT, GEOMETRY, INET6, INET4, UUID, JSON,
+// BIT, YEAR, SET, ENUM, VECTOR, BLOB and DATE columns; a text that is not a
+// value of the type gives a warning ("Incorrect inet6 value", 1292), not an
+// error. So every column takes the six comparisons, and sorts.
+//
+// Contains and starts with compare the column's text (asText), and a VECTOR
+// has none: on the lab's 11.8.9 CAST of a VECTOR AS CHAR is refused ("Illegal
+// parameter data type vector for operation 'cast_as_char'"), and Read
+// shows only its length (renderOf). So a VECTOR column does not take them.
+func filterPart(rel relation, c engine.Column, cond engine.Condition, param func(any)) (string, error) {
+	col := quote(cond.Column)
+	if (cond.Op == engine.OpContains || cond.Op == engine.OpStartsWith) && rel.dataTypes[c.Name] == "vector" {
+		return "", &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: bound(fmt.Sprintf(
+			"the column %s has no text to search: it is compared by value and by whether it is empty", c.Name))}
+	}
+	compare := func(op string) (string, error) {
+		param(cond.Value)
+		return col + " " + op + " ?", nil
+	}
+	switch cond.Op {
+	case engine.OpEqual:
+		return compare("=")
+	case engine.OpNotEqual:
+		return compare("<>")
+	case engine.OpLess:
+		return compare("<")
+	case engine.OpLessOrEqual:
+		return compare("<=")
+	case engine.OpGreater:
+		return compare(">")
+	case engine.OpGreaterOrEqual:
+		return compare(">=")
+	case engine.OpContains:
+		param("%" + likeEscape(cond.Value) + "%")
+		return asText(c, rel.dataTypes[c.Name]) + " LIKE ?" + likeTail, nil
+	case engine.OpStartsWith:
+		param(likeEscape(cond.Value) + "%")
+		return asText(c, rel.dataTypes[c.Name]) + " LIKE ?" + likeTail, nil
+	case engine.OpIsNull:
+		return col + " IS NULL", nil
+	case engine.OpIsNotNull:
+		return col + " IS NOT NULL", nil
+	}
+	return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
+}
+
+// filtersOf is a column's Filters: the operators filterPart writes for it.
+func filtersOf(rel relation, column string) []engine.Operator {
+	var c engine.Column
+	for _, col := range rel.Columns {
+		if col.Name == column {
+			c = col
+		}
+	}
+	var out []engine.Operator
+	for _, op := range engine.Operators() {
+		if _, err := filterPart(rel, c, engine.Condition{Column: column, Op: op}, func(any) {}); err == nil {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// ordered writes a column of an ORDER BY. It is the only writer of a sort, and
+// a column's Sortable is its answer: every column sorts (see filterPart).
+//
+// The column is named with its relation. ORDER BY may name a select
+// expression by its alias, and where an alias is also the name of a column of
+// the FROM clause it takes the alias, without a warning; a column is reached
+// for certain by qualifying it with its table ("ORDER BY", section "Aliases in
+// ORDER BY"). A select expression without an alias is named by its own text:
+// on MariaDB 11.8.9 in the lab, a column named OCTET_LENGTH(`b`) beside a
+// binary column b, and one named NULL, sorted by the driver's own select
+// expressions of those texts, and in the qualified form by their values (the
+// eighth review's L1, found on PostgreSQL; TestTheSortNamesTheTablesColumn).
+func ordered(rel relation, column string) (string, error) {
+	return qualified(rel.Ref) + "." + quote(column), nil
+}
+
+// where builds the conditions of a filter. Every value travels as a parameter.
 func where(rel relation, filter []engine.Condition, args *[]any) (string, error) {
 	if len(filter) == 0 {
 		return "", nil
@@ -110,37 +195,14 @@ func where(rel relation, filter []engine.Condition, args *[]any) (string, error)
 		if !ok {
 			return "", notFound("there is no column %s", cond.Column)
 		}
-		col := quote(cond.Column)
-		compare := func(op string) {
-			*args = append(*args, cond.Value)
-			parts = append(parts, col+" "+op+" ?")
+		if !c.Accepts(cond.Op) {
+			return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not offered for this column", Position: -1}
 		}
-		switch cond.Op {
-		case engine.OpEqual:
-			compare("=")
-		case engine.OpNotEqual:
-			compare("<>")
-		case engine.OpLess:
-			compare("<")
-		case engine.OpLessOrEqual:
-			compare("<=")
-		case engine.OpGreater:
-			compare(">")
-		case engine.OpGreaterOrEqual:
-			compare(">=")
-		case engine.OpContains:
-			*args = append(*args, "%"+likeEscape(cond.Value)+"%")
-			parts = append(parts, asText(c, rel.dataTypes[c.Name])+" LIKE ?"+likeTail)
-		case engine.OpStartsWith:
-			*args = append(*args, likeEscape(cond.Value)+"%")
-			parts = append(parts, asText(c, rel.dataTypes[c.Name])+" LIKE ?"+likeTail)
-		case engine.OpIsNull:
-			parts = append(parts, col+" IS NULL")
-		case engine.OpIsNotNull:
-			parts = append(parts, col+" IS NOT NULL")
-		default:
-			return "", &engine.Error{Code: engine.CodeNotSupported, Message: "the comparison is not known", Position: -1}
+		part, err := filterPart(rel, c, cond, func(v any) { *args = append(*args, v) })
+		if err != nil {
+			return "", err
 		}
+		parts = append(parts, part)
 	}
 	return " WHERE " + strings.Join(parts, " AND "), nil
 }
@@ -163,7 +225,13 @@ func (s *session) limited(text string, timeout time.Duration) string {
 }
 
 func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
-	ctx, cancel := withLimit(ctx, req.Limits)
+	// The rows keep the session's life until they are closed (bind).
+	ctx, done := s.bind(ctx)
+	ctx, stop := withLimit(ctx, req.Limits)
+	cancel := func() {
+		stop()
+		done()
+	}
 	p, err := s.pin(ctx)
 	if err != nil {
 		cancel()
@@ -228,35 +296,32 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	text += cond
 
 	// The key's columns end every order, so that pages do not overlap when
-	// the chosen order leaves rows tied.
-	//
-	// Each is named with its relation. ORDER BY may name a select
-	// expression by its alias, and where an alias is also the name of a
-	// column of the FROM clause it takes the alias, without a warning; a
-	// column is reached for certain by qualifying it with its table ("ORDER
-	// BY", section "Aliases in ORDER BY"). A select expression without an
-	// alias is named by its own text: on MariaDB 11.8.9 in the lab, a column
-	// named OCTET_LENGTH(`b`) beside a binary column b, and one named NULL,
-	// sorted by the driver's own select expressions of those texts, and in
-	// the qualified form by their values (the eighth review's L1, found on
-	// PostgreSQL; TestTheSortNamesTheTablesColumn).
-	column := func(name string) string { return qualified(rel.Ref) + "." + quote(name) }
+	// the chosen order leaves rows tied. Every column is written by ordered.
 	var orders []string
-	ordered := make(map[string]bool)
+	sorted := make(map[string]bool)
 	for _, o := range req.Sort {
-		if _, ok := byName[o.Column]; !ok {
+		c, ok := byName[o.Column]
+		if !ok {
 			return fail(notFound("there is no column %s", o.Column))
+		}
+		if !c.Sortable {
+			return fail(&engine.Error{Code: engine.CodeNotSupported, Message: "the rows cannot be sorted by this column", Position: -1})
+		}
+		column, err := ordered(rel, o.Column)
+		if err != nil {
+			return fail(err)
 		}
 		dir := " ASC"
 		if o.Descending {
 			dir = " DESC"
 		}
-		orders = append(orders, column(o.Column)+dir)
-		ordered[o.Column] = true
+		orders = append(orders, column+dir)
+		sorted[o.Column] = true
 	}
 	for _, k := range rel.Key {
-		if !ordered[k] {
-			orders = append(orders, column(k)+" ASC")
+		if !sorted[k] {
+			column, _ := ordered(rel, k)
+			orders = append(orders, column+" ASC")
 		}
 	}
 	if len(orders) > 0 {
@@ -420,6 +485,8 @@ func withLimit(ctx context.Context, limits engine.Limits) (context.Context, cont
 }
 
 func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	ctx, done := s.bind(ctx)
+	defer done()
 	ctx, cancel := withLimit(ctx, req.Limits)
 	defer cancel()
 	var out engine.Count

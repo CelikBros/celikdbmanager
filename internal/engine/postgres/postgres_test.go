@@ -97,11 +97,21 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Prepare:         prepare,
 		Sleep:           func(seconds int) string { return fmt.Sprintf("SELECT pg_sleep(%d)", seconds) },
 		Rows:            func(n int) string { return fmt.Sprintf("SELECT generate_series(1, %d)", n) },
-		LongTexts: func(n int) []string {
-			x := strings.Repeat("x", n)
+		LongTexts: func(n int, letter string) []string {
+			x := strings.Repeat(letter, n)
 			return []string{"DROP TABLE IF EXISTS long_texts", "CREATE TABLE long_texts (c text DEFAULT '" + x + "')",
 				"COMMENT ON TABLE long_texts IS '" + x + "'", "COMMENT ON COLUMN long_texts.c IS '" + x + "'"}
 		},
+		Crowd: crowd,
+		Choices: func(labels []string) []string {
+			return []string{"DROP TABLE IF EXISTS choices", "DROP TYPE IF EXISTS choices_e",
+				"CREATE TYPE choices_e AS ENUM (" + literals(labels) + ")", "CREATE TABLE choices (c choices_e)"}
+		},
+		Typed: typed,
+		// The server keeps the first track_activity_query_size bytes of a
+		// running statement's text, less the end byte: 1024 on the lab, the
+		// default ("Run-time Statistics").
+		StatementBound: 1023,
 		// "<pid>-<backend start>-<statement start>" (activityID).
 		Forge: func(running, other string) string {
 			_, rest, _ := strings.Cut(running, "-")
@@ -110,6 +120,75 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		},
 		Moves: moves,
 	}
+}
+
+// literals writes texts as a list of string literals.
+func literals(texts []string) string {
+	var out []string
+	for _, t := range texts {
+		out = append(out, "'"+strings.ReplaceAll(t, "'", "''")+"'")
+	}
+	return strings.Join(out, ", ")
+}
+
+// crowdDatabase holds the crowded schema of the conformance suite's paging
+// check. It is a database of its own so that it is dropped in one statement:
+// dropping thousands of tables in one transaction takes a lock on each, more
+// than the server's lock table holds by default (max_locks_per_transaction,
+// "Lock Management").
+const crowdDatabase = "cdmtest_crowd"
+
+// crowd makes the paging check's container: a schema in a database of its own,
+// the tables and views made by DO blocks of a thousand each, each block a
+// transaction of its own for the same reason.
+func crowd(t *testing.T, s engine.Session, tables, views []string) engine.Path {
+	t.Helper()
+	ctx := context.Background()
+	exec := func(scope engine.Path, statements ...string) {
+		t.Helper()
+		c, err := s.Console(ctx, scope)
+		if err != nil {
+			t.Fatalf("console in %q: %v", scope, err)
+		}
+		defer c.Close()
+		conformance.Exec(t, c, statements...)
+	}
+	exec(nil, "DROP DATABASE IF EXISTS "+crowdDatabase+" WITH (FORCE)", "CREATE DATABASE "+crowdDatabase)
+	t.Cleanup(func() { exec(nil, "DROP DATABASE IF EXISTS "+crowdDatabase+" WITH (FORCE)") })
+	exec(engine.Path{crowdDatabase}, "CREATE SCHEMA crowd")
+	block := func(names []string, make string) []string {
+		var out []string
+		for len(names) > 0 {
+			n := min(len(names), 1000)
+			out = append(out, "DO $$ DECLARE n text; BEGIN FOREACH n IN ARRAY ARRAY["+literals(names[:n])+
+				"]::text[] LOOP EXECUTE format('"+make+"', n); END LOOP; END $$")
+			names = names[n:]
+		}
+		return out
+	}
+	scope := engine.Path{crowdDatabase, "crowd"}
+	exec(scope, append(block(tables, "CREATE TABLE crowd.%I (id integer)"),
+		block(views, "CREATE VIEW crowd.%I AS SELECT 1 AS id")...)...)
+	return scope
+}
+
+// typed is the conformance suite's table of types (Harness.Typed): types with
+// and without comparisons and an order (json, xml, point, an array of point),
+// arrays, a range and a multirange, a domain, an enum and a composite of the
+// fixture's own.
+var typed = []string{
+	"DROP TABLE IF EXISTS typed", "DROP TYPE IF EXISTS typed_mood", "DROP DOMAIN IF EXISTS typed_count",
+	"DROP TYPE IF EXISTS typed_pair",
+	"CREATE TYPE typed_mood AS ENUM ('calm', 'bright')",
+	"CREATE DOMAIN typed_count AS integer CHECK (VALUE >= 0)",
+	"CREATE TYPE typed_pair AS (a integer, b text)",
+	`CREATE TABLE typed (id integer PRIMARY KEY, j json, jb jsonb, p point, x xml, arr integer[], vc varchar(20),
+		ch char(3), net cidr, u uuid, mood typed_mood, cnt typed_count, pair typed_pair, r int4range,
+		mr int4multirange, b boolean, ts timestamptz, iv interval, cash money, bits bit(4), tsv tsvector,
+		words text[], pts point[], n name, oid oid)`,
+	`INSERT INTO typed VALUES (1, '{"a": 1}', '{"a": 1}', '(1,2)', '<a/>', '{1,2}', 'vc', 'abc', '10.0.0.0/8',
+		'00000000-0000-0000-0000-000000000001', 'calm', 5, '(1,x)', '[1,5)', '{[1,5)}', true,
+		'2024-02-29 13:14:15+00', '1 day', 12.5, B'1010', 'a b', '{x,y}', '{"(1,2)"}', 'name', 7)`,
 }
 
 // moves are the ways the lab user can change a console's place. The lab user

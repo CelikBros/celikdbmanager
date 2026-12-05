@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/CelikBros/celikdbmanager/internal/core/coretest"
+	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
@@ -65,4 +66,63 @@ func TestASignInWithoutAPasswordCheckIsPassedOnAndHoldsNothing(t *testing.T) {
 		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": "not the password"}), http.StatusUnauthorized, codeWrongPassword, nil)
 	}
 	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+}
+
+// A connection stored without a password, as a version before the password
+// field was required wrote one (its record holds no sealed secret), is still
+// listed, can still be opened (the driver then refuses the sign-in with
+// no_password_check, before any connection is made) and deleted, and no edit
+// is taken, not even a new name alone, until the password is typed: each is
+// refused with `the field "password" is required` (updateConnection).
+func TestAConnectionStoredWithoutAPassword(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	values := map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"}
+	old, err := e.auth.Current().Create(standalone.Draft{Name: "older", Driver: coretest.ID, Values: values})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old.SecretsSet) != 0 {
+		t.Fatalf("the connection was stored with the secrets %v", old.SecretsSet)
+	}
+
+	var list []connectionJSON
+	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
+	if len(list) != 1 || list[0].ID != old.ID || list[0].Name != "older" || len(list[0].SecretsSet) != 0 {
+		t.Fatalf("the list: %+v", list)
+	}
+
+	var refused struct{ Error apiError }
+	e.want(e.do("POST", "/api/v1/connections/"+old.ID+"/open", nil), http.StatusUnprocessableEntity,
+		string(engine.CodeNoPasswordCheck), &refused)
+	if refused.Error.Message != coretest.NoPasswordMessage {
+		t.Fatalf("the open's message: %q", refused.Error.Message)
+	}
+	if n := e.drv.OpenSessions(); n != 0 {
+		t.Fatalf("%d sessions open after the refused open", n)
+	}
+
+	other := map[string]string{"via": "network", "host": "db2", "port": "5432", "user": "app"}
+	for _, edit := range []map[string]any{
+		{"name": "renamed", "driver": coretest.ID, "values": values},
+		{"name": "older", "driver": coretest.ID, "values": values},
+		{"name": "older", "driver": coretest.ID, "values": values, "secrets": map[string]string{"password": ""}},
+		{"name": "renamed", "driver": coretest.ID, "values": other, "secrets": map[string]string{}},
+	} {
+		var out struct{ Error apiError }
+		e.want(e.put(old.ID, edit), http.StatusBadRequest, codeInvalidRequest, &out)
+		if out.Error.Field != "password" || out.Error.Message != `the field "password" is required` {
+			t.Fatalf("the edit %v: %+v", edit, out.Error)
+		}
+	}
+	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
+	if len(list) != 1 || list[0].Name != "older" || list[0].Version != old.Version || list[0].Values["host"] != "db" {
+		t.Fatalf("after the refused edits: %+v", list)
+	}
+
+	e.want(e.do("DELETE", "/api/v1/connections/"+old.ID, nil), http.StatusNoContent, "", nil)
+	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", &list)
+	if len(list) != 0 {
+		t.Fatalf("after the delete: %+v", list)
+	}
 }

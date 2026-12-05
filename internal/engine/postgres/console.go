@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -55,6 +56,10 @@ type known struct {
 var errConsoleLost = &engine.Error{Code: engine.CodeConnectionLost, Message: "the console's connection is closed", Position: -1}
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
+	// The console is made under the session's life (bind); once handed out
+	// it is closed by Close, as every console of the session.
+	ctx, done := s.bind(ctx)
+	defer done()
 	if len(scope) > 2 {
 		return nil, notFound("there is no container inside the schema %s", scope[1])
 	}
@@ -119,7 +124,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if s.closed {
 		s.mu.Unlock()
 		_ = conn.Close(context.Background())
-		return nil, &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}
+		return nil, errClosed
 	}
 	s.consoles[c] = struct{}{}
 	s.mu.Unlock()
@@ -294,6 +299,18 @@ func check(stmt engine.Statement, r reading) error {
 	return nil
 }
 
+// roundTrip is Run's round trip before a statement (see Run): outside a
+// transaction it sets the engine's own time limit, inside one it is a lone
+// Sync. The caller holds c.run.
+func (c *console) roundTrip(ctx context.Context, limits engine.Limits) error {
+	if c.conn.TxStatus() == 'I' && limits.Timeout > 0 {
+		ms := (limits.Timeout + 2*time.Second).Milliseconds()
+		_, err := c.conn.Exec(ctx, timeoutText(ms)).ReadAll()
+		return err
+	}
+	return syncRoundTrip(ctx, c.conn)
+}
+
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
 	c.run.Lock()
 	if c.conn.IsClosed() {
@@ -325,10 +342,19 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// (it stands behind the tool's, a little later, for the case that the
 	// tool cannot ask the server to stop; inside a transaction the setting
 	// would be undone by a rollback and refused after an error), and
-	// otherwise a query that holds only a comment, as the library's Ping
-	// sends it: the server answers it with EmptyQueryResponse without
-	// looking at the transaction, so it is taken in a failed transaction too
-	// and changes nothing there (TestTheRoundTripChangesNoTransaction).
+	// otherwise a lone Sync of the extended protocol (syncRoundTrip): the
+	// server answers it with ReadyForQuery and starts no statement for it,
+	// so it is taken in a failed transaction too and changes nothing there
+	// (TestTheRoundTripChangesNoTransaction), and it arms no time limit. The
+	// round trip was a query that held only a comment (the library's Ping)
+	// until the flaky TestHTinyTimeLimitsInATransaction showed what that
+	// cost: the empty query is a statement, and under the person's
+	// statement_timeout of 1 ms its timer could fire after the server had
+	// answered it and before the timer was disarmed; the server then raised
+	// the cancel at its next read, and the person's next statement failed
+	// with "canceling statement due to statement timeout" without having run
+	// (the lab's log at 2026-12-04 17:11:55: the error with no statement).
+	// TestTheRoundTripStartsNoStatement holds roundTrip to that.
 	//
 	// What remains is the time between the round trip's answer and the
 	// moment the server reads the statement: a reload signalled then is
@@ -340,22 +366,14 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// the person has given one back to the file with RESET, RESET ALL or
 	// DISCARD ALL and an administrator changes it in the file and reloads in
 	// that same moment.
-	idle := c.conn.TxStatus() == 'I'
-	var err error
-	if idle && limits.Timeout > 0 {
-		ms := (limits.Timeout + 2*time.Second).Milliseconds()
-		_, err = c.conn.Exec(ctx, timeoutText(ms)).ReadAll()
-	} else {
-		err = c.conn.Ping(ctx)
-	}
-	if err != nil {
+	if err := c.roundTrip(ctx, limits); err != nil {
 		return fail(c.s.wrap(ctx, err))
 	}
 	k := c.note()
 	if err := check(stmt, k.reading); err != nil {
 		return fail(err)
 	}
-	idle = k.tx == 'I'
+	idle := k.tx == 'I'
 	c.lastNotices()
 
 	o := &outcome{c: c, parent: parent, ctx: ctx, cancel: cancel, limits: limits, started: time.Now(),
@@ -723,4 +741,41 @@ func (r *consoleRows) Close() error {
 	}
 	r.end()
 	return r.err
+}
+
+// syncRoundTrip sends a lone Sync and reads the server's ReadyForQuery ("Message
+// Flow", "Extended Query": Sync; the backend's main loop answers it by
+// finishing a transaction command only where one was started, and starts none:
+// src/backend/tcop/postgres.c, PqMsg_Sync). Before that ReadyForQuery the
+// server applies a pending reload and reports the settings that changed
+// (ParameterStatus), as it does for any message.
+//
+// A Sync itself fails in no way but the end of the connection. An error that
+// answers it was raised while the server waited for the message: the time
+// limit (statement_timeout) of the statement before it fired after that
+// statement had done its work and before the server disarmed it, and the
+// server raised the cancel at its next read (ProcessClientReadInterrupt and
+// ProcessInterrupts, src/backend/tcop/postgres.c: a statement timeout is
+// raised also while a command is read). The server then sends the error and a
+// ReadyForQuery of its own, and reads the Sync, which it answers with another
+// ReadyForQuery. The library takes the first as the Sync's answer; the second
+// is read here, so that the next message's answer is not taken from it. The
+// error stands: inside a transaction the server has marked the transaction
+// failed.
+func syncRoundTrip(ctx context.Context, conn *pgconn.PgConn) error {
+	p := conn.StartPipeline(ctx)
+	err := p.Sync()
+	if closeErr := p.Close(); err == nil {
+		err = closeErr
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		msg, rerr := conn.ReceiveMessage(ctx)
+		if _, ok := msg.(*pgproto3.ReadyForQuery); rerr != nil || !ok {
+			// Not the answer the protocol promises: the connection cannot
+			// be trusted to answer in step, and is given up.
+			_ = conn.Close(context.Background())
+		}
+	}
+	return err
 }

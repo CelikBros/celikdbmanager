@@ -488,7 +488,7 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		}
 		defer s.Close()
 		from := cl.mark(t)
-		if _, err := s.List(ctx, engine.Path{"cdmtest_nopw_b"}); engine.CodeOf(err) != engine.CodeNoPasswordCheck {
+		if _, err := s.List(ctx, engine.Path{"cdmtest_nopw_b"}, ""); engine.CodeOf(err) != engine.CodeNoPasswordCheck {
 			t.Errorf("a pool for cdmtest_nopw_b: %v, want code %q", err, engine.CodeNoPasswordCheck)
 		}
 		if c, err := s.Console(ctx, engine.Path{"cdmtest_nopw_b"}); engine.CodeOf(err) != engine.CodeNoPasswordCheck {
@@ -501,7 +501,7 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 			t.Errorf("the server authorized %d connections to cdmtest_nopw_b, want 2 (the pool's, the console's)", len(methods))
 		}
 		// The session's own database still works.
-		if _, err := s.List(ctx, engine.Path{"cdmtest_nopw_a"}); err != nil {
+		if _, err := s.List(ctx, engine.Path{"cdmtest_nopw_a"}, ""); err != nil {
 			t.Errorf("the session's own database: %v", err)
 		}
 	})

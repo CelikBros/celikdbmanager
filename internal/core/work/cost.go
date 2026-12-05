@@ -25,8 +25,11 @@ const (
 	// rowOverhead: the brackets and comma of one row.
 	rowOverhead = 4
 	// columnOverhead: {"name":"","type":"","class":"datetime_zone","nullable":false,
-	// "default":null,"generated":false,"choices":[],"comment":""},
-	columnOverhead = 128
+	// "default":null,"generated":false,"choices":[],"comment":"","type_cut":false,
+	// "default_cut":false,"comment_cut":false,"choices_cut":false,"filters":["eq",
+	// "ne","lt","le","gt","ge","contains","starts_with","is_null","is_not_null"],
+	// "sortable":false}, (307 bytes)
+	columnOverhead = 320
 	// resultOverhead: one result of a statement without columns, rows or
 	// messages: {"columns":null,"rows":[],"more":false,"affected":-9223372036854775808,"messages":[]},
 	resultOverhead = 128
@@ -44,11 +47,13 @@ const (
 	// "target":{"connection":,"opened_path":[],"place":{"path":[],"search":[],"user":""},
 	// "place_unknown":"not_now"},"statements_total":500,
 	targetOverhead = 192
-	// objectOverhead: {"name":"","kind":"","container":false,"comment":""},
-	objectOverhead = 64
+	// objectOverhead: {"name":"","kind":"","container":false,"comment":"",
+	// "comment_cut":false}, (73 bytes)
+	objectOverhead = 96
 	// activityOverhead: {"id":"","user":"","container":"","statement":"",
-	// "since":"2026-12-04T10:00:00.123456789+14:00","own":false},
-	activityOverhead = 128
+	// "statement_cut":false,"since":"2026-12-04T10:00:00.123456789+14:00",
+	// "own":false}, (130 bytes)
+	activityOverhead = 160
 )
 
 // EngineMessageBytes is the longest engine message an answer carries (see

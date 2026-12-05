@@ -465,7 +465,7 @@ func TestStopNamesTheStatement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, a := range list {
+			for _, a := range list.Entries {
 				if a.Own && strings.HasPrefix(a.Statement, text) {
 					return a.ID
 				}
@@ -596,7 +596,7 @@ func TestARowLargerThanTheBoundIsRefused(t *testing.T) {
 	if err != errRowTooLarge {
 		t.Errorf("a pooled connection's row of 100 MiB: %v", err)
 	}
-	if _, err := s.List(ctx, nil); err != nil {
+	if _, err := s.List(ctx, nil, ""); err != nil {
 		t.Errorf("the session after a pooled connection tripped: %v", err)
 	}
 

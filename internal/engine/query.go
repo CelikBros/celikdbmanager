@@ -284,8 +284,14 @@ type Activity struct {
 	User string
 	// Container is the database it runs in, where the engine says.
 	Container string
-	// Statement is the statement's text, where this user may see it.
+	// Statement is the statement's text, where this user may see it: at
+	// most ActivityText bytes of it, cut at the start of a character,
+	// without a mark.
 	Statement string
+	// StatementCut reports that Statement holds only the beginning of the
+	// text the server gave. (A server may keep only the beginning of a
+	// statement's text itself; each driver says where.)
+	StatementCut bool
 	// Since is when it started. A statement listed again by the same
 	// session keeps the same Since.
 	Since time.Time

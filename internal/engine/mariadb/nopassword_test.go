@@ -266,7 +266,7 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 			}
 			t.Errorf("a console: %v, want code %q", err, engine.CodeNoPasswordCheck)
 		}
-		if _, err := s.List(ctx, nil); engine.CodeOf(err) != engine.CodeNoPasswordCheck {
+		if _, err := s.List(ctx, nil, ""); engine.CodeOf(err) != engine.CodeNoPasswordCheck {
 			t.Errorf("List: %v, want code %q", err, engine.CodeNoPasswordCheck)
 		}
 		if connects := sv.nothingRan(t, from); len(connects) < 4 {

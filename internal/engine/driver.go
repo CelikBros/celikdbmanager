@@ -78,6 +78,13 @@ type Target struct {
 // engine whose connections are bound to a database); that is the driver's
 // business. Every method honours its context: when the context ends, the method
 // stops the work on the server and returns.
+//
+// The methods of a session may be called from several goroutines at once: a
+// slow call (a first connection to another database, a long read) holds up no
+// other call. Close may be called while other calls run; they then stop their
+// work and end with an Error of CodeConnectionLost, and every call after Close
+// answers the same. A Console keeps its own rule (see Console): one Run at a
+// time, and its Outcome closed before the next.
 type Session interface {
 	// Server says what the session is connected to.
 	Server() Server
@@ -85,18 +92,31 @@ type Session interface {
 	// Features says what this session can do. See Set.
 	Features() Set
 
-	// List returns the containers or objects directly inside parent. With no
-	// kinds it returns everything the tree shows at that place.
+	// List returns one page of the containers or objects directly inside
+	// parent: those whose names come after after (all of them when after is
+	// ""), in the order of NameLess (the bytes of the name), at most
+	// ListPage of them; Listing.More reports that more follow. With no kinds
+	// it returns everything the tree shows at that place; with kinds, only
+	// objects of those kinds, in one order across them. The names of one
+	// listing are unique: a driver answers in one listing only kinds whose
+	// names the engine keeps apart from each other. The bound is applied on
+	// the server: the driver asks for one object more than ListPage, in that
+	// order and after that name, and reads no other.
 	//
 	// The texts that List, Describe and Activity hand out, and the Message of
 	// every Error a driver returns, are bounded: at most 16 KiB of the text,
 	// cut at the edge of a character, followed by the mark "…" (three bytes)
-	// when it was cut. Names (of containers, objects, columns, users) are
-	// never cut; each engine bounds them itself, and its driver says where.
-	// The number of objects, columns and choices is not bounded.
-	List(ctx context.Context, parent Path, kinds ...Kind) ([]Object, error)
+	// when it was cut. Tighter bounds, flagged instead of marked, hold for an
+	// object's comment in a listing (ListComment), a column's type, default
+	// and comment (ColumnText), a column's choices (MaxChoices) and a running
+	// statement's text (ActivityText). Names (of containers, objects,
+	// columns, users) are never cut; each engine bounds them itself, and its
+	// driver says where.
+	List(ctx context.Context, parent Path, after string, kinds ...Kind) (Listing, error)
 
-	// Describe returns the columns and the row key of a table or view.
+	// Describe returns the columns and the row key of a table or view. It
+	// finds a relation by its name whatever page of a listing it is on. The
+	// number of columns is bounded by the engine; each driver says where.
 	Describe(ctx context.Context, ref Ref) (Relation, error)
 
 	// Read returns rows of a table or view.
@@ -111,8 +131,9 @@ type Session interface {
 	Console(ctx context.Context, scope Path) (Console, error)
 
 	// Activity lists the statements running on the server that this user may
-	// see.
-	Activity(ctx context.Context) ([]Activity, error)
+	// see, at most MaxActivity of them; Running.More reports that there
+	// were more. The bound is applied on the server, as List's is.
+	Activity(ctx context.Context) (Running, error)
 
 	// Stop ends the running statement with the given Activity.ID, and only
 	// that statement. When it has ended, or the ID is not one Activity
@@ -122,7 +143,9 @@ type Session interface {
 	// refused without asking the server.
 	Stop(ctx context.Context, id string) error
 
-	// Close ends the sign-in and every connection and console it holds.
+	// Close ends the sign-in and every connection and console it holds. It
+	// may be called while other calls run (see Session): it stops their work
+	// as the end of their contexts would.
 	Close() error
 }
 

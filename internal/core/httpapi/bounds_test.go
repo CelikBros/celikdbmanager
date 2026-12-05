@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/CelikBros/celikdbmanager/internal/core/coretest"
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
+	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
 // --- item: requests before sign-in ----------------------------------------
@@ -293,12 +295,45 @@ func TestEveryAnswerSizedByTheEngineIsBounded(t *testing.T) {
 	base := "/api/v1/connections/" + e.connection()
 	const most = answerBudget + 64<<10
 
-	// The tree: cut, and it says so.
-	rec := e.do("POST", base+"/list", map[string]any{"path": []string{"crowd"}})
+	// The tree comes a page at a time (engine.ListPage), each page after the
+	// last name of the one before, and says when more follow; the comments
+	// are cut by the driver and flagged.
 	var list listJSON
+	var names []string
+	after := ""
+	for range 5 {
+		rec := e.do("POST", base+"/list", map[string]any{"path": []string{"crowd"}, "after": after})
+		e.want(rec, http.StatusOK, "", &list)
+		if len(list.Objects) == 0 || len(list.Objects) > engine.ListPage || rec.Body.Len() > most {
+			t.Fatalf("a page of the crowd: %d objects, %d bytes", len(list.Objects), rec.Body.Len())
+		}
+		for _, o := range list.Objects {
+			if !o.CommentCut || len(o.Comment) != engine.ListComment {
+				t.Fatalf("a crowd's comment: %d bytes, cut %v", len(o.Comment), o.CommentCut)
+			}
+			names = append(names, o.Name)
+		}
+		if !list.More {
+			break
+		}
+		after = list.Objects[len(list.Objects)-1].Name
+	}
+	if len(names) != coretest.Crowd || list.More || !slices.IsSorted(names) || len(slices.Compact(slices.Clone(names))) != len(names) {
+		t.Fatalf("the crowd came as %d names, more at the end %v", len(names), list.More)
+	}
+
+	// A page whose names pass the budget: cut, and it says so; the next page,
+	// after the last name shown, holds the rest.
+	rec := e.do("POST", base+"/list", map[string]any{"path": []string{"long names"}})
 	e.want(rec, http.StatusOK, "", &list)
-	if !list.More || len(list.Objects) == 0 || len(list.Objects) >= coretest.Crowd || rec.Body.Len() > most {
+	if !list.More || len(list.Objects) == 0 || len(list.Objects) >= engine.ListPage || rec.Body.Len() > most {
 		t.Fatalf("a listing past the budget: %d objects, more %v, %d bytes", len(list.Objects), list.More, rec.Body.Len())
+	}
+	shown := len(list.Objects)
+	rec = e.do("POST", base+"/list", map[string]any{"path": []string{"long names"}, "after": list.Objects[shown-1].Name})
+	e.want(rec, http.StatusOK, "", &list)
+	if list.More || shown+len(list.Objects) != engine.ListPage {
+		t.Fatalf("after the cut page of %d: %d objects, more %v", shown, len(list.Objects), list.More)
 	}
 	e.want(e.do("POST", base+"/list", map[string]any{"path": []string{"app"}}), http.StatusOK, "", &list)
 	if list.More || len(list.Objects) != 2 {
@@ -324,8 +359,13 @@ func TestEveryAnswerSizedByTheEngineIsBounded(t *testing.T) {
 	rec = e.do("GET", busy+"/activity", nil)
 	var activity activityListJSON
 	e.want(rec, http.StatusOK, "", &activity)
-	if !activity.More || len(activity.Activity) == 0 || len(activity.Activity) >= coretest.Crowd || rec.Body.Len() > most {
+	if !activity.More || len(activity.Activity) == 0 || len(activity.Activity) >= engine.MaxActivity || rec.Body.Len() > most {
 		t.Fatalf("an activity list past the budget: %d, more %v, %d bytes", len(activity.Activity), activity.More, rec.Body.Len())
+	}
+	for _, a := range activity.Activity {
+		if !a.StatementCut || len(a.Statement) != engine.ActivityText {
+			t.Fatalf("a crowd's statement: %d bytes, cut %v", len(a.Statement), a.StatementCut)
+		}
 	}
 
 	// A run whose results carry no rows: the reviewer's 2,000 results of
@@ -508,5 +548,59 @@ func TestAnEditFromAnOlderVersionIsRefused(t *testing.T) {
 		http.StatusBadRequest, codeInvalidRequest, &refused)
 	if !strings.Contains(refused.Error.Message, `"version"`) {
 		t.Fatalf("the message: %q", refused.Error.Message)
+	}
+}
+
+// The wire carries what a driver says of a listing's, a description's and an
+// activity list's bounds, and of a column's filters and sort: after in, more
+// out, the cut flags, the filters by their names in a read's filter, in the
+// order of engine.Operators, and sortable. A console's result columns carry
+// no filters.
+func TestTheBoundsAndTheFiltersTravel(t *testing.T) {
+	e := newEnv(t, nil)
+	e.setUp()
+	base := "/api/v1/connections/" + e.connection()
+
+	rec := e.do("POST", base+"/list", map[string]any{"path": []string{"app"}, "after": "t"})
+	var list listJSON
+	e.want(rec, http.StatusOK, "", &list)
+	if len(list.Objects) != 1 || list.Objects[0].Name != "v" || list.More {
+		t.Fatalf("the listing after t: %+v", list)
+	}
+	rec = e.do("POST", base+"/list", map[string]any{"path": []string{"app"}})
+	if !strings.Contains(rec.Body.String(), `"comment":"a table","comment_cut":false`) || !strings.Contains(rec.Body.String(), `"more":false`) {
+		t.Fatalf("the listing: %s", rec.Body.String())
+	}
+
+	rec = e.do("POST", base+"/describe", map[string]any{"path": []string{"app"}, "kind": "table", "name": "t"})
+	var described describeJSON
+	e.want(rec, http.StatusOK, "", &described)
+	if len(described.Columns) != 2 {
+		t.Fatalf("the description: %+v", described)
+	}
+	id, name := described.Columns[0], described.Columns[1]
+	if strings.Join(id.Filters, ",") != "eq,ne,lt,le,gt,ge,contains,starts_with,is_null,is_not_null" || !id.Sortable {
+		t.Errorf("id: filters %v, sortable %v", id.Filters, id.Sortable)
+	}
+	if strings.Join(name.Filters, ",") != "contains,starts_with,is_null,is_not_null" || name.Sortable {
+		t.Errorf("name: filters %v, sortable %v", name.Filters, name.Sortable)
+	}
+	for _, key := range []string{`"type_cut":false`, `"default_cut":false`, `"comment_cut":false`, `"choices_cut":false`} {
+		if !strings.Contains(rec.Body.String(), key) {
+			t.Errorf("the description lacks %s: %s", key, rec.Body.String())
+		}
+	}
+
+	console := e.console(strings.TrimPrefix(base, "/api/v1/connections/"))
+	rec = e.do("POST", console+"/run", map[string]string{"script": "select 1"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"filters":[],"sortable":false`) {
+		t.Fatalf("a console's result columns: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = e.do("GET", base+"/activity", nil)
+	var activity activityListJSON
+	e.want(rec, http.StatusOK, "", &activity)
+	if activity.More {
+		t.Fatalf("the activity list: %+v", activity)
 	}
 }

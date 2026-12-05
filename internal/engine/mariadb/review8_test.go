@@ -110,7 +110,18 @@ func TestACleartextPasswordIsNeverSent(t *testing.T) {
 	if b := sent(); bytes.Contains(b, []byte(secret)) {
 		t.Fatalf("the password went to the stand-in server in clear text: %q", b)
 	}
-	t.Logf("refused with %s: %v", engine.CodeOf(err), err)
+	// The refusal is the driver's own words, under CodeTLS, never the
+	// library's, which point at a connection string this tool has none of.
+	if engine.CodeOf(err) != engine.CodeTLS || err.Error() != errCleartext.Error() ||
+		strings.Contains(err.Error(), "allowCleartextPasswords") {
+		t.Errorf("refused with %s: %v; want errCleartext", engine.CodeOf(err), err)
+	}
+	// The library's error that the driver maps, pinned to its words
+	// (errors.go of go-sql-driver/mysql v1.11.0), so that a new version
+	// that changes them is seen.
+	if !strings.Contains(mysql.ErrCleartextPassword.Error(), "allowCleartextPasswords=1") {
+		t.Errorf("the library's refusal reads %q", mysql.ErrCleartextPassword)
+	}
 
 	addr, sent = standIn(t)
 	host, port, _ = net.SplitHostPort(addr)

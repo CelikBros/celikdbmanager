@@ -50,6 +50,11 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	if ctx != nil && errors.Is(context.Cause(ctx), errSessionClosed) {
+		// Close ended the work (session.bind), whatever the connection
+		// reported afterwards.
+		return errClosed
+	}
 	var own *engine.Error
 	if errors.As(err, &own) {
 		return own

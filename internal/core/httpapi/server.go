@@ -77,18 +77,49 @@ const (
 // answerBudget, standalone.MaxStoreBytes), and the JSON written for it is at
 // most that plus a fixed part of a few KiB.
 //
-// What is held while it is made is bounded only for a run, a read page and the
-// saved connections: a run's and a page's rows are taken in one at a time
-// against the budget, and the saved connections are bounded by the store
-// (standalone's recordCost counts the memory of each connection and of a
+// What is held while it is made: a run's and a page's rows are taken in one at
+// a time against the budget, and the saved connections are bounded by the
+// store (standalone's recordCost counts the memory of each connection and of a
 // list's copy of it). A listing, a description and the activity list are
-// bounded in what is written, not in what is held while they are made: the
-// driver hands over its whole answer (every object, column or statement), the
-// core cuts it to the budget only then, and the contract does not bound how
-// many it may hand over, so what such a call holds grows with what the engine
-// returns (the eighth review: eight listings at once, of 4,096 objects with a
-// comment of 16 KiB each, peaked at 797 MiB). The figures below are for runs,
-// pages and the saved connections only. For one of them:
+// handed over by the driver whole, and cut to the budget only then; since 5
+// December 2026 the contract bounds them (engine.ListPage, ListComment,
+// ColumnText, MaxChoices, MaxActivity, ActivityText; the driver applies the
+// bounds on the server). They still count as large answers, and keep their
+// budget, by this arithmetic (escaped, a byte of a text costs at most 6 bytes
+// of JSON; cost.go):
+//
+//   - A listing: at most 5,000 objects, each with a comment of at most 256
+//     bytes, at most 1,536 written, and a name the contract does not bound:
+//     each engine bounds it (the first two drivers' engines at 63 bytes, and
+//     at 64 characters, at most 192 bytes), at most 1,152 bytes written. With the overhead
+//     and the kind, at most about 2.9 KB an object: 14.2 MB written, close
+//     to the 16 MiB budget, and held while made a few MB. A driver whose
+//     engine allows longer names could pass the budget, which stays as the
+//     cut (more, and the next page after the last name shown).
+//   - The activity list: at most 1,000 statements, each text at most 2 KiB,
+//     at most 12 KiB written, and a user, a database and an ID, which the
+//     engines bound (the first two drivers' engines at 63 bytes each, and at
+//     128 and 64 characters) and the contract at 16 KiB with the mark: about 13 MB
+//     written from names the engines allow, more than 16 MiB only from names
+//     near the contract's bound, where the budget cuts. Held while made, at
+//     most about 35 MB (1,000 × (2 KiB + 2 × 16 KiB)), a few MB from real
+//     names.
+//   - A description: as many columns as the engine allows (1,600 and 4,096 on
+//     the first two drivers' engines), each with a type, a default and a
+//     comment of at most 1 KiB and up to 1,000 choices. Written, up to 1,600
+//     × 1,000 labels of 63 bytes on the first engine alone, about 100 MB, far
+//     past the budget: a description over 16 MiB is refused with too_large.
+//     Held while made, that same 100 MB at worst (every column of one enum
+//     type of 1,000 long labels: the driver receives each column's labels
+//     apart); on the second engine a table's definition, all its enum and
+//     set labels included, must fit the server's limit (about 64 KiB), so
+//     about 13 MB at worst (4,096 × 3 KiB). Each driver states its engine's
+//     limits where it describes.
+//
+// So a listing and the activity list are now bounded in what is held, and a
+// description is bounded only by the engine's own limits, at worst about 100
+// MB held while it is made. The figures below are for runs, pages and the
+// saved connections; for one of them:
 //
 //   - While it is written (the long part: a client that reads slowly), the
 //     encoded answer, once: at most 16 MiB and the fixed part. The values it
