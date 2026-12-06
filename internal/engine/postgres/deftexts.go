@@ -20,6 +20,9 @@ var definitionTexts = engine.Texts{
 			"in the same order and of the same types; it may add columns at the end.",
 		noteViewRights: "The tables the view reads are read with the rights of the view's owner, not of the one who reads " +
 			"the view, unless the view's option security_invoker is on (from version 15).",
+		noteMatviewRuns: "The view's query runs now, as the view is made with its data (WITH DATA, the default): the functions " +
+			"it calls run with your rights, and the time it takes counts within this change's time limit. A replace makes the " +
+			"view anew and runs the query again. WITH NO DATA makes it empty, to be filled later by REFRESH MATERIALIZED VIEW.",
 		noteMatviewDrop: "The server cannot replace a materialized view in place: it is dropped and made again from the text. " +
 			"Its indexes, its comment and its rights are not kept, and you become its owner. If another object uses it, the " +
 			"server refuses the drop and nothing is changed.",
@@ -47,6 +50,9 @@ var definitionTexts = engine.Texts{
 			"aynı türlerde vermelidir; sona sütun ekleyebilir.",
 		noteViewRights: "Görünümün okuduğu tablolar, görünümü okuyanın değil görünümün sahibinin haklarıyla okunur; görünümün " +
 			"security_invoker seçeneği açıksa (sürüm 15'ten başlayarak) öyle olmaz.",
+		noteMatviewRuns: "Görünüm verisiyle (varsayılan WITH DATA) yapıldığı için sorgusu şimdi çalışır: çağırdığı işlevler " +
+			"sizin haklarınızla çalışır ve geçen süre bu değişikliğin süre sınırına dahildir. Değiştirme görünümü yeniden yapar ve " +
+			"sorguyu yeniden çalıştırır. WITH NO DATA onu boş yapar; sonra REFRESH MATERIALIZED VIEW ile doldurulur.",
 		noteMatviewDrop: "Sunucu gerçekleştirilmiş bir görünümü yerinde değiştiremez: görünüm kaldırılır ve metinden yeniden " +
 			"yapılır. Dizinleri, açıklaması ve hakları korunmaz; sahibi siz olursunuz. Onu başka bir nesne kullanıyorsa sunucu " +
 			"kaldırmayı reddeder ve hiçbir şey değişmez.",

@@ -81,6 +81,7 @@ const (
 	noteDefRenameEvent   engine.Text = ID + ".definition.note.rename_event"
 	noteDefDrop          engine.Text = ID + ".definition.note.drop"
 	noteDefSchedulerOff  engine.Text = ID + ".definition.note.scheduler_off"
+	noteDefEventRuns     engine.Text = ID + ".definition.note.event_runs"
 	noteDefDefinerChange engine.Text = ID + ".definition.note.definer_change"
 )
 
@@ -389,6 +390,8 @@ type textRead struct {
 	// INVOKER.
 	definer []token
 	invoker bool
+	// disabled marks an event made DISABLE.
+	disabled bool
 	// effect is the console's class of the statement (classifyText), no
 	// better than a change of structure.
 	effect engine.Effect
@@ -596,11 +599,50 @@ func readText(text string, want textWant) (textRead, error) {
 		}
 		out.table, out.tablePos = table, tablePos
 	}
-	out.effect = classifyText(st.Text, tokens, want.m)
-	if out.effect != engine.EffectUnknown && out.effect != engine.EffectDestructive {
-		out.effect = engine.EffectStructure
+	if want.kind == KindEvent {
+		// ENABLE, DISABLE and DISABLE ON SLAVE stand among the clauses
+		// before DO ("CREATE EVENT"); the body follows DO.
+		do := v.top(end, "DO")
+		if do < 0 {
+			return out, engine.TextRefused(pos(end), "the event's body (DO ...) was not found")
+		}
+		out.disabled = v[end:do].top(0, "DISABLE") >= 0
 	}
+	// The console's class of a statement that begins with CREATE is a change
+	// of structure, or unknown, or destructive (classify, create, calls,
+	// which only lowers a read or a session change): never milder, so it is
+	// taken as it is. TestADefinitionTextIsReadAsTheServerReadsIt holds it of
+	// every text read, and engine.CheckDefinitionPlan of every plan.
+	out.effect = classifyText(st.Text, tokens, want.m)
 	return out, nil
+}
+
+// sameObject holds the text of a replace to the object as read: the same name,
+// and for a trigger the same table.
+func sameObject(ref engine.DefinitionRef, got textRead) error {
+	if got.name != ref.Name {
+		return engine.TextRefused(got.namePos, "the text names another object than the one replaced")
+	}
+	if ref.Kind == engine.KindTrigger && got.table != ref.Table {
+		return engine.TextRefused(got.tablePos, "the text puts the trigger on another table than its own")
+	}
+	return nil
+}
+
+// eventNotes says when the event a text makes runs. An event is made enabled
+// unless the text says DISABLE ("CREATE EVENT"), and the event scheduler runs
+// an enabled event at the times of its schedule, the first of which may have
+// come already (AT a time that has come; EVERY, whose STARTS is the moment the
+// event is made where the text gives none: "CREATE EVENT", "Events Overview"),
+// with the rights of its definer. While the scheduler is off no event runs.
+func eventNotes(got textRead, scheduler string) []engine.Text {
+	switch {
+	case !strings.EqualFold(scheduler, "ON"):
+		return []engine.Text{noteDefSchedulerOff}
+	case !got.disabled:
+		return []engine.Text{noteDefEventRuns}
+	}
+	return nil
 }
 
 // openComment returns where a block comment that is not closed begins in the
@@ -759,11 +801,8 @@ func (s *session) planDefIn(ctx context.Context, p *pinned, req engine.Definitio
 		if req.Op == engine.DefinitionMake {
 			plan.Object.Name, plan.Object.Table = got.name, got.table
 		} else {
-			if got.name != req.Object.Name {
-				return out, engine.TextRefused(got.namePos, "the text names another object than the one replaced")
-			}
-			if req.Object.Kind == engine.KindTrigger && got.table != req.Object.Table {
-				return out, engine.TextRefused(got.tablePos, "the text puts the trigger on another table than its own")
+			if err := sameObject(req.Object, got); err != nil {
+				return out, err
 			}
 			plan.Notes = append(plan.Notes, slices.DeleteFunc(slices.Clone(out.was.def.Notes), func(n engine.Text) bool {
 				return n == noteDefRunsAs
@@ -789,8 +828,8 @@ func (s *session) planDefIn(ctx context.Context, p *pinned, req engine.Definitio
 		if req.Op == engine.DefinitionReplace && certain && out.was.def.RunsAs != "" && who != out.was.def.RunsAs {
 			plan.Notes = append(plan.Notes, noteDefDefinerChange)
 		}
-		if req.Object.Kind == KindEvent && !strings.EqualFold(st.scheduler, "ON") {
-			plan.Notes = append(plan.Notes, noteDefSchedulerOff)
+		if req.Object.Kind == KindEvent {
+			plan.Notes = append(plan.Notes, eventNotes(got, st.scheduler)...)
 		}
 	case engine.DefinitionRename:
 		if len([]rune(req.Name)) > maxName || strings.HasSuffix(req.Name, " ") {

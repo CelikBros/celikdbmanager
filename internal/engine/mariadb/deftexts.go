@@ -49,6 +49,9 @@ var definitionTexts = engine.Texts{
 		noteDefDrop: "The server does not check what uses the object: a view, routine or trigger that uses it fails when " +
 			"it next runs.",
 		noteDefSchedulerOff: "The server's event scheduler is off: no event runs until it is switched on.",
+		noteDefEventRuns: "The event is made switched on, and the server's event scheduler runs: it runs the event at the " +
+			"first time of its schedule, which may be at once (AT a time that has come, or EVERY without STARTS, which starts " +
+			"when the event is made), with the rights of its definer. DISABLE makes it switched off.",
 	},
 	"tr": {
 		kindEventTitle: "Olay",
@@ -82,6 +85,9 @@ var definitionTexts = engine.Texts{
 		noteDefDrop: "Sunucu nesneyi neyin kullandığını denetlemez: onu kullanan bir görünüm, yordam ya da tetikleyici bir " +
 			"sonraki çalışmasında hata verir.",
 		noteDefSchedulerOff: "Sunucunun olay zamanlayıcısı kapalı: açılana kadar hiçbir olay çalışmaz.",
+		noteDefEventRuns: "Olay açık olarak yapılır ve sunucunun olay zamanlayıcısı çalışıyor: olayı zamanlamasının ilk " +
+			"anında çalıştırır; bu an hemen olabilir (gelmiş bir AT zamanı ya da STARTS olmadan EVERY, olay yapıldığı anda " +
+			"başlar). Olay tanımlayanın haklarıyla çalışır. DISABLE onu kapalı yapar.",
 	},
 }
 

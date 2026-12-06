@@ -121,6 +121,10 @@ func TestADefinitionTextIsReadAsTheServerReadsIt(t *testing.T) {
 		{"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1", function, want{refused: "$$ SELECT 1"}},
 		{`CREATE VIEW "v AS SELECT 1`, view, want{refused: `"v AS`}},
 		{"CREATE VIEW v AS SELECT 1 /* open", view, want{refused: "/* open"}},
+		// Tokens that touch, which the server's lexer may cut otherwise.
+		{"CREATE VIEW v AS SELECT 'a'AS x", view, want{refused: "'a'AS"}},
+		{`CREATE VIEW v AS SELECT "a"b FROM t`, view, want{refused: `"a"b`}},
+		{"CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT 1$$IMMUTABLE", function, want{refused: "$$SELECT"}},
 		{"CREATE VIEW v AS SELECT 1 /* a /* b */ open", view, want{refused: "/* a"}},
 		{"CREATE VIEW v AS SELECT 1 -- /* not open", view, want{name: "v"}},
 		{"CREATE VIEW v AS SELECT 1 /* closed */ -- /* x\n", view, want{name: "v"}},
@@ -373,5 +377,102 @@ func TestATextThatMakesAnotherFunctionIsRolledBackOnTheServer(t *testing.T) {
 	}
 	if now, err := defs.Definition(ctx, f); err != nil || now.Text != def.Text || now.Mark != def.Mark {
 		t.Errorf("the function asked for changed: %v", err)
+	}
+}
+
+// A replace's text is held, at the plan, to the object as read: its name (a
+// function's own, without its argument types) and a trigger's table, each
+// refused at its place in the text.
+func TestAReplaceNamesTheObjectAsRead(t *testing.T) {
+	view := engine.DefinitionRef{Path: engine.Path{"d", "s"}, Kind: engine.KindView, Name: "v"}
+	function := engine.DefinitionRef{Path: engine.Path{"d", "s"}, Kind: engine.KindFunction, Name: "f(integer)"}
+	trigger := engine.DefinitionRef{Path: engine.Path{"d", "s"}, Kind: engine.KindTrigger, Name: "tr", Table: "t"}
+	for _, c := range []struct {
+		name string
+		ref  engine.DefinitionRef
+		was  defRead
+		got  textRead
+		at   int
+	}{
+		{"the view", view, defRead{}, textRead{name: "v", namePos: 12}, -1},
+		{"another view", view, defRead{}, textRead{name: "w", namePos: 12}, 12},
+		{"the function by its own name", function, defRead{proname: "f"}, textRead{name: "f", namePos: 27}, -1},
+		{"the function by the tree's name", function, defRead{proname: "f"}, textRead{name: "f(integer)", namePos: 27}, 27},
+		{"another function", function, defRead{proname: "f"}, textRead{name: "g", namePos: 27}, 27},
+		{"the trigger on its table", trigger, defRead{}, textRead{name: "tr", namePos: 26, table: "t", tablePos: 50}, -1},
+		{"the trigger on another table", trigger, defRead{}, textRead{name: "tr", namePos: 26, table: "u", tablePos: 50}, 50},
+		{"another trigger", trigger, defRead{}, textRead{name: "tr2", namePos: 26, table: "t", tablePos: 50}, 26},
+	} {
+		err := sameObject(c.ref, c.was, c.got)
+		if c.at < 0 {
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		var e *engine.Error
+		if !errors.As(err, &e) || e.Code != engine.CodeTextRefused || e.Position != c.at {
+			t.Errorf("%s: %v, want text_refused at %d", c.name, err, c.at)
+		}
+	}
+}
+
+// A materialized view made with its data says that its query runs at the
+// make and at a replace; one made WITH NO DATA does not.
+func TestAMaterializedViewSaysItsQueryRuns(t *testing.T) {
+	want := textWant{kind: KindMaterializedView, db: "d", schema: "s"}
+	for text, runs := range map[string]bool{
+		"CREATE MATERIALIZED VIEW m AS SELECT 1":                        true,
+		"CREATE MATERIALIZED VIEW m AS SELECT 1 WITH DATA":              true,
+		"CREATE MATERIALIZED VIEW m AS SELECT 1 WITH NO DATA":           false,
+		"CREATE MATERIALIZED VIEW m AS SELECT 1 with no data;":          false,
+		"CREATE MATERIALIZED VIEW m AS SELECT 1 WITH NO DATA -- x":      false,
+		"CREATE MATERIALIZED VIEW m AS SELECT 'WITH NO DATA'":           true,
+		"CREATE MATERIALIZED VIEW m AS (SELECT 1) WITH DATA":            true,
+		"CREATE MATERIALIZED VIEW m WITH (fillfactor = 70) AS SELECT 1": true,
+	} {
+		got, err := readText(text, want)
+		if err != nil {
+			t.Fatalf("%q: %v", text, err)
+		}
+		if notes := matviewRuns(got); (len(notes) == 1 && notes[0] == noteMatviewRuns) != runs {
+			t.Errorf("%q: notes %v, want the query's run said %v", text, notes, runs)
+		}
+	}
+	if !shipped(noteMatviewRuns) {
+		t.Errorf("the note is not shipped in every language")
+	}
+}
+
+// shipped reports whether a text is the driver's in every language.
+func shipped(key engine.Text) bool {
+	texts := New().Texts()
+	for _, lang := range engine.Languages {
+		if strings.TrimSpace(texts[lang][key]) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// The text's class is the console's: a plain make is a change of structure,
+// and a replace of a view or a trigger, which sets every option anew, asks.
+func TestATextIsClassedAsTheConsoleClassesIt(t *testing.T) {
+	for _, c := range []struct {
+		text   string
+		want   textWant
+		effect engine.Effect
+	}{
+		{"CREATE VIEW v AS SELECT 1", textWant{kind: engine.KindView, db: "d", schema: "s"}, engine.EffectStructure},
+		{"CREATE OR REPLACE VIEW v AS SELECT 1", textWant{kind: engine.KindView, db: "d", schema: "s", replace: true}, engine.EffectUnknown},
+		{"CREATE OR REPLACE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+			textWant{kind: engine.KindTrigger, db: "d", schema: "s", replace: true}, engine.EffectUnknown},
+		{"CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+			textWant{kind: engine.KindFunction, db: "d", schema: "s"}, engine.EffectUnknown},
+	} {
+		got, err := readText(c.text, c.want)
+		if err != nil || got.effect != c.effect {
+			t.Errorf("%q: %d, %v, want %d", c.text, got.effect, err, c.effect)
+		}
 	}
 }

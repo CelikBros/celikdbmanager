@@ -13,7 +13,9 @@ import (
 // under the mark "m1"; Wide names a view whose definition, and whose plans,
 // are large; Stale a view whose plans answer engine.CodeStructureChanged when
 // they run. A text is refused (engine.CodeTextRefused) unless it begins with
-// "CREATE", at the place of its first byte. The contract's own check
+// "CREATE", at the place of its first byte; a text that holds "UNKNOWN" is
+// classed engine.EffectUnknown, as a driver's classifier may class a text it
+// cannot tell. The contract's own check
 // (engine.CheckDefinitionRequest) holds every request.
 
 // stubKinds are the kinds every container of the stub takes.
@@ -81,8 +83,12 @@ func (s *Session) PlanDefinition(ctx context.Context, req engine.DefinitionReque
 		if req.Op == engine.DefinitionMake {
 			plan.Object.Name = "made"
 		}
+		effect := engine.EffectStructure
+		if strings.Contains(req.Text, "UNKNOWN") {
+			effect = engine.EffectUnknown
+		}
 		plan.Statements = []engine.PlannedStatement{{Text: "USE stub", Effect: engine.EffectSession},
-			{Text: req.Text, Effect: engine.EffectStructure}}
+			{Text: req.Text, Effect: effect}}
 	case engine.DefinitionRename:
 		plan.Statements = []engine.PlannedStatement{{Text: "RENAME " + req.Object.Name + " TO " + req.Name, Effect: engine.EffectStructure}}
 	case engine.DefinitionDrop:

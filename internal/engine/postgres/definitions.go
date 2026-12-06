@@ -80,6 +80,7 @@ const (
 	noteViewKept         engine.Text = ID + ".definition.note.view_kept"
 	noteViewRights       engine.Text = ID + ".definition.note.view_rights"
 	noteMatviewDrop      engine.Text = ID + ".definition.note.matview_drop"
+	noteMatviewRuns      engine.Text = ID + ".definition.note.matview_runs"
 	noteRoutineKept      engine.Text = ID + ".definition.note.routine_kept"
 	noteTriggerKept      engine.Text = ID + ".definition.note.trigger_kept"
 	noteTriggerDrop      engine.Text = ID + ".definition.note.trigger_drop"
@@ -381,6 +382,8 @@ type textRead struct {
 	namePos, tablePos int
 	// definer marks SECURITY DEFINER in a function or procedure.
 	definer bool
+	// noData marks a materialized view made WITH NO DATA.
+	noData bool
 	// effect is the console's class of the statement (classify), no better
 	// than a change of structure.
 	effect engine.Effect
@@ -595,11 +598,35 @@ func readText(text string, want textWant) (textRead, error) {
 		}
 		out.table, out.tablePos = table, tablePos
 	}
-	out.effect = classify(st.Text, st.tokens, reading{})
-	if out.effect != engine.EffectUnknown && out.effect != engine.EffectDestructive {
-		out.effect = engine.EffectStructure
+	if want.kind == KindMaterializedView {
+		// WITH NO DATA is the statement's last clause, after the query
+		// ("CREATE MATERIALIZED VIEW"); WITH is a reserved word, so the
+		// three words at the end, outside parentheses, are that clause.
+		n := len(v)
+		for n > 0 && v.other(n-1, ";") {
+			n--
+		}
+		out.noData = n >= 3 && v.word(n-3) == "WITH" && v.word(n-2) == "NO" && v.word(n-1) == "DATA"
 	}
+	// The console's class of a statement that begins with CREATE is a change
+	// of structure, or unknown, or destructive (classify, create, calls,
+	// which only lowers a read or a session change): never milder, so it is
+	// taken as it is. TestADefinitionTextIsReadAsTheServerReadsIt holds it of
+	// every text read, and engine.CheckDefinitionPlan of every plan.
+	out.effect = classify(st.Text, st.tokens, reading{})
 	return out, nil
+}
+
+// matviewRuns notes that a materialized view made with data runs its query
+// when it is made ("CREATE MATERIALIZED VIEW": "The query is executed and used
+// to populate the view at the time the command is issued (unless WITH NO DATA
+// is used)"; the query "will run within a security-restricted operation"), so
+// at a make and at a replace, which makes it anew.
+func matviewRuns(got textRead) []engine.Text {
+	if got.noData {
+		return nil
+	}
+	return []engine.Text{noteMatviewRuns}
 }
 
 // openComment returns where a block comment that is not closed begins in the
@@ -735,6 +762,8 @@ func (s *session) planDefIn(ctx context.Context, tx pgx.Tx, req engine.Definitio
 			if req.Op == engine.DefinitionMake {
 				plan.Notes = append(plan.Notes, noteViewRights)
 			}
+		case KindMaterializedView:
+			plan.Notes = append(plan.Notes, matviewRuns(got)...)
 		case engine.KindFunction, engine.KindProcedure:
 			if req.Op == engine.DefinitionReplace {
 				plan.Notes = append(plan.Notes, noteRoutineSignature)

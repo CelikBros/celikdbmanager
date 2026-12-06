@@ -118,6 +118,11 @@ func TestADefinitionTextIsReadAsTheServerReadsIt(t *testing.T) {
 		{"CREATE VIEW v AS SELECT 1 /*!50000 , 2 */", view, want{refused: "/*!"}},
 		{"CREATE VIEW v AS SELECT 1 /*M! , 2 */", view, want{refused: "/*M!"}},
 		{"CREATE VIEW v AS SELECT 1 /* open", view, want{refused: "/* open"}},
+		// Tokens that touch, which the server's lexer may cut otherwise.
+		{"CREATE VIEW v AS SELECT 'a'AS x", view, want{refused: "'a'AS"}},
+		{"CREATE VIEW v AS SELECT `a`b FROM t", view, want{refused: "`a`b"}},
+		// An event's body.
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY", event, want{refused: "ON SCHEDULE"}},
 		{"CREATE VIEW v AS SELECT 1 /* a /* b */", view, want{name: "v"}},
 		{"CREATE VIEW v AS SELECT 1 # /* not open", view, want{name: "v"}},
 		{"CREATE VIEW v AS SELECT 1 -- x\n/* open", view, want{refused: "/* open"}},
@@ -261,5 +266,91 @@ func TestEachStartingTextIsAMakeOfItsKind(t *testing.T) {
 	}
 	if err := engine.CheckDefinitionKinds(New(), kinds); err != nil {
 		t.Error(err)
+	}
+}
+
+// A replace's text is held, at the plan, to the object as read: its name and a
+// trigger's table, each refused at its place in the text.
+func TestAReplaceNamesTheObjectAsRead(t *testing.T) {
+	view := engine.DefinitionRef{Path: engine.Path{"d"}, Kind: engine.KindView, Name: "v"}
+	trigger := engine.DefinitionRef{Path: engine.Path{"d"}, Kind: engine.KindTrigger, Name: "tr", Table: "t"}
+	for _, c := range []struct {
+		name string
+		ref  engine.DefinitionRef
+		got  textRead
+		at   int
+	}{
+		{"the view", view, textRead{name: "v", namePos: 12}, -1},
+		{"another view", view, textRead{name: "w", namePos: 12}, 12},
+		{"the view in another case", view, textRead{name: "V", namePos: 12}, 12},
+		{"the trigger on its table", trigger, textRead{name: "tr", namePos: 26, table: "t", tablePos: 50}, -1},
+		{"the trigger on another table", trigger, textRead{name: "tr", namePos: 26, table: "u", tablePos: 50}, 50},
+		{"another trigger", trigger, textRead{name: "tr2", namePos: 26, table: "t", tablePos: 50}, 26},
+	} {
+		err := sameObject(c.ref, c.got)
+		if c.at < 0 {
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		var e *engine.Error
+		if !errors.As(err, &e) || e.Code != engine.CodeTextRefused || e.Position != c.at {
+			t.Errorf("%s: %v, want text_refused at %d", c.name, err, c.at)
+		}
+	}
+}
+
+// An event says when it runs: not while the scheduler is off; at once, maybe,
+// when it is made switched on while the scheduler runs; nothing more when the
+// text switches it off.
+func TestAnEventSaysWhenItRuns(t *testing.T) {
+	want := textWant{kind: KindEvent, db: "d", m: mode{backslashes: true}}
+	for _, c := range []struct {
+		text, scheduler string
+		note            engine.Text
+	}{
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1", "OFF", noteDefSchedulerOff},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SELECT 1", "ON", noteDefEventRuns},
+		{"CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP ENABLE DO SELECT 1", "ON", noteDefEventRuns},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1", "ON", ""},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DISABLE ON SLAVE DO SELECT 1", "ON", ""},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO BEGIN ALTER EVENT e DISABLE; END", "ON", noteDefEventRuns},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY COMMENT 'DISABLE' DO SELECT 1", "ON", noteDefEventRuns},
+		{"CREATE EVENT e ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1", "OFF", noteDefSchedulerOff},
+	} {
+		got, err := readText(c.text, want)
+		if err != nil {
+			t.Fatalf("%q: %v", c.text, err)
+		}
+		notes := eventNotes(got, c.scheduler)
+		if (c.note == "" && len(notes) != 0) || (c.note != "" && (len(notes) != 1 || notes[0] != c.note)) {
+			t.Errorf("%q, scheduler %s: %v, want %q", c.text, c.scheduler, notes, c.note)
+		}
+	}
+	texts := New().Texts()
+	for _, lang := range engine.Languages {
+		if strings.TrimSpace(texts[lang][noteDefEventRuns]) == "" {
+			t.Errorf("the note is not shipped in %s", lang)
+		}
+	}
+}
+
+// The text's class is the console's: a plain make is a change of structure,
+// and a replace, which makes the object anew, asks.
+func TestATextIsClassedAsTheConsoleClassesIt(t *testing.T) {
+	m := mode{backslashes: true}
+	for _, c := range []struct {
+		text   string
+		want   textWant
+		effect engine.Effect
+	}{
+		{"CREATE VIEW v AS SELECT 1", textWant{kind: engine.KindView, db: "d", m: m}, engine.EffectStructure},
+		{"CREATE OR REPLACE VIEW v AS SELECT 1", textWant{kind: engine.KindView, db: "d", replace: true, m: m}, engine.EffectUnknown},
+	} {
+		got, err := readText(c.text, c.want)
+		if err != nil || got.effect != c.effect {
+			t.Errorf("%q: %d, %v, want %d", c.text, got.effect, err, c.effect)
+		}
 	}
 }

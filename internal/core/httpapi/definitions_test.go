@@ -77,6 +77,15 @@ func TestADefinitionChangeIsPlannedShownAndRunOnce(t *testing.T) {
 		}
 	})
 
+	t.Run("a text whose effect the driver cannot tell confirms", func(t *testing.T) {
+		var p definitionPlanJSON
+		e.want(e.do("POST", base+"/definitions/plan", map[string]any{"op": "replace", "object": stubView("v"), "mark": "m1",
+			"text": "CREATE OR REPLACE VIEW v AS SELECT 1 -- UNKNOWN"}), http.StatusOK, "", &p)
+		if !p.Confirms || len(p.Statements) != 2 || p.Statements[1].Effect != "unknown" {
+			t.Fatalf("plan: %+v", p)
+		}
+	})
+
 	t.Run("a drop confirms and names no object, a rename the new name, a make the object made", func(t *testing.T) {
 		var p definitionPlanJSON
 		e.want(e.do("POST", base+"/definitions/plan", map[string]any{"op": "drop", "object": stubView("v"), "mark": "m1"}),
