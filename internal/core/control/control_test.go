@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -815,4 +816,26 @@ func TestEveryBufferOfARequestIsClearedOnceItIsAnswered(t *testing.T) {
 	r.ContentLength = -1
 	e.mustStatus(e.do(r), http.StatusRequestEntityTooLarge)
 	check("a body over the bound")
+}
+
+// An error of no kind the API knows is answered with its fixed sentence,
+// never with its own text, which may quote what it was given. The registry
+// fails only with the kinds answerOf names (its field errors, its caps and a
+// binding in use), so this is asked of answerOf itself.
+func TestAnErrorOfNoKnownKindIsAnsweredWithoutItsText(t *testing.T) {
+	for _, err := range []error{
+		errors.New("dial tcp: the password panel-test-Pw-5512 was refused"),
+		fmt.Errorf("register: %w", errors.New("panel-test-Pw-5512")),
+	} {
+		status, body := answerOf(err)
+		eb, ok := body.(errorBody)
+		if status != http.StatusInternalServerError || !ok || eb.Error.Code != CodeInternal ||
+			eb.Error.Message != "the sign-in could not be registered" || eb.Error.Field != "" {
+			t.Fatalf("%v: %d %+v", err, status, body)
+		}
+		data, _ := json.Marshal(body)
+		if strings.Contains(string(data), "panel-test-Pw-5512") || strings.Contains(string(data), "dial") {
+			t.Fatalf("the error's own text is answered: %s", data)
+		}
+	}
 }

@@ -437,6 +437,20 @@ func TestThePanelWayTakesTheSocketsTheServiceManagerHandsOver(t *testing.T) {
 		t.Fatalf("a TCP socket handed over: %s", got)
 	}
 	_ = srv.end(30 * time.Second)
+
+	// Handed a socket and given a path for it as well, it does not start,
+	// and makes nothing at the path.
+	made := filepath.Join(fx.sock, "h.sock")
+	srv = startLabChild(t, fx.exe, []string{"CDM_PANEL_CHILD=serve", "CDM_PANEL_ALLOWED=" + acctPanel, "CDM_PANEL_SET_LISTEN_PID=1",
+		"LISTEN_FDS=2", "LISTEN_FDNAMES=control:http", "CDM_PANEL_HTTP=" + made}, tool.cred(), ctlFile, httpFile)
+	got := srv.wait(60*time.Second, "READY", "REFUSED")
+	if !strings.HasPrefix(got, "REFUSED") || !strings.Contains(got, "handed the http socket by the service manager and given -http-socket as well") {
+		t.Fatalf("a socket handed over and a path for it: %s", got)
+	}
+	_ = srv.end(30 * time.Second)
+	if _, err := os.Lstat(made); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused start made %s: %v", made, err)
+	}
 }
 
 // What the start refuses, for real: a setuid bit in effect, a capability, a
@@ -527,6 +541,49 @@ func setuidDir(t *testing.T, own string) string {
 	return ""
 }
 
+// An idle sign-in is ended by the program's own sweep with no request at all:
+// its engine session closes, as the engine itself lists its sessions, while
+// nothing is asked of the program; a request after it is refused. The
+// program's registry runs on a clock sixty times as fast (CDM_PANEL_CLOCK_RATE),
+// so that the shortest idle limit, two minutes, passes in two seconds.
+func TestThePanelWaySweepsAnIdleSigninForReal(t *testing.T) {
+	needRoot(t)
+	env := lab(t)
+	tool, pnl, _ := labAccounts(t)
+	fx := newLabFixture(t, tool, pnl)
+	httpSock, ctlSock := filepath.Join(fx.sock, "http.sock"), filepath.Join(fx.sock, "control.sock")
+	pg0, _ := engineSessions(t, env)
+	srv := startLabChild(t, fx.exe, []string{"CDM_PANEL_CHILD=serve", "CDM_PANEL_ALLOWED=" + acctPanel, "CDM_PANEL_CLOCK_RATE=60",
+		"CDM_PANEL_HTTP=" + httpSock, "CDM_PANEL_CONTROL=" + ctlSock}, tool.cred())
+	if got := srv.wait(60*time.Second, "READY", "REFUSED"); !strings.HasPrefix(got, "READY") {
+		t.Fatalf("start: %s", got)
+	}
+	swept := filepath.Join(fx.dir, "swept")
+	idle := startLabChild(t, fx.exe, []string{"CDM_PANEL_CHILD=idle", "CDM_PANEL_HTTP=" + httpSock, "CDM_PANEL_CONTROL=" + ctlSock,
+		"CDM_PANEL_SWEPT=" + swept}, pnl.cred())
+	idle.wait(2*time.Minute, "OPENED")
+	opened := time.Now()
+	if pg, _ := engineSessions(t, env); pg <= pg0 {
+		t.Fatalf("the opened sign-in has no engine session: %d, before %d", pg, pg0)
+	}
+	if !waitFor(30*time.Second, func() bool { pg, _ := engineSessions(t, env); return pg == pg0 }) {
+		t.Fatal("the idle sign-in's engine session was not closed without a request")
+	}
+	t.Logf("the engine session closed %v after the sign-in fell idle, with no request", time.Since(opened).Round(100*time.Millisecond))
+	if err := os.WriteFile(swept, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := idle.end(2 * time.Minute); err != nil || !strings.Contains(strings.Join(idle.out, "\n"), "--- PASS: TestPanelLabChild") {
+		t.Fatalf("the idle sign-in's side: %v %q %s", err, idle.out, idle.stderr)
+	}
+	if err := srv.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.end(60 * time.Second); err != nil || !strings.Contains(strings.Join(srv.out, "\n"), "STOPPED <nil>") {
+		t.Fatalf("the stop: %v %q", err, srv.out)
+	}
+}
+
 // TestPanelLabChild is not a test of its own: the tests above run it in
 // processes of their own, as the program, a client, or the panel's flow.
 func TestPanelLabChild(t *testing.T) {
@@ -537,6 +594,8 @@ func TestPanelLabChild(t *testing.T) {
 		childClient()
 	case "flow":
 		childFlow(t, lab(t))
+	case "idle":
+		childIdle(t, lab(t))
 	default:
 		t.Skip("only run by the panel way's lab tests")
 	}
@@ -551,6 +610,15 @@ func childServe(t *testing.T) {
 			err = syscall.Exec(exe, os.Args, os.Environ())
 		}
 		t.Fatalf("exec: %v", err)
+	}
+	if r := os.Getenv("CDM_PANEL_CLOCK_RATE"); r != "" {
+		rate, err := strconv.Atoi(r)
+		if err != nil || rate < 1 {
+			t.Fatalf("CDM_PANEL_CLOCK_RATE: %q", r)
+		}
+		start := time.Now()
+		panelClock = func() time.Time { return start.Add(time.Since(start) * time.Duration(rate)) }
+		panelSweepEvery = 200 * time.Millisecond
 	}
 	a, err := NewPanel(PanelConfig{AllowedUser: os.Getenv("CDM_PANEL_ALLOWED"),
 		HTTPSocket: os.Getenv("CDM_PANEL_HTTP"), ControlSocket: os.Getenv("CDM_PANEL_CONTROL")})
@@ -630,6 +698,51 @@ func panelBrowser(t *testing.T, sock, binding string) *browser {
 	b := newBrowser(t, "http://127.0.0.1:9")
 	b.client = &http.Client{Timeout: 2 * time.Minute, Transport: &bindingTransport{base: unixClient(sock).Transport, binding: binding}}
 	return b
+}
+
+// childIdle registers a sign-in on PostgreSQL with the shortest idle limit,
+// opens it, says OPENED, and then asks nothing until the test has seen its
+// engine session closed (the file CDM_PANEL_SWEPT appears); then a request
+// with its binding must be refused.
+func childIdle(t *testing.T, env map[string]string) {
+	httpSock, ctlSock := os.Getenv("CDM_PANEL_HTTP"), os.Getenv("CDM_PANEL_CONTROL")
+	var pg engineCase
+	for _, e := range engines(env) {
+		if e.driver == "postgresql" {
+			pg = e
+		}
+	}
+	binding := newBindingText(t)
+	reg := panelRegistration(binding, "lab")
+	reg["driver"], reg["values"], reg["idle"] = pg.driver, pg.values, 120
+	reg["secrets"] = map[string]string{"password": env["PASSWORD"]}
+	data, _ := json.Marshal(reg)
+	resp, err := unixClient(ctlSock).Post("http://control"+control.PathRegister, "application/json", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register: %d %v", resp.StatusCode, out)
+	}
+	b := panelBrowser(t, httpSock, binding)
+	b.must("POST", "/api/v1/connections/"+out["connection"].(string)+"/open", nil, http.StatusOK, nil)
+	fmt.Println("OPENED")
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		if _, err := os.Stat(os.Getenv("CDM_PANEL_SWEPT")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the test did not see the engine session closed")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if status, body := b.call("GET", "/api/v1/connections", nil); status != http.StatusUnauthorized {
+		t.Fatalf("a request after the sweep: %d %s", status, body)
+	}
 }
 
 // childFlow is the panel and its people: for each engine, a sign-in

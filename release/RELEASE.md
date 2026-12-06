@@ -261,6 +261,58 @@ and the database servers could not be reached); `RestrictAddressFamilies=` witho
 removes `@network-io` (the program is a network server); `IPAddressAllow=` limited further
 than `localhost` by default (a database on this machine over the network would fail).
 
-The panel mode (the program started by a panel for a signed-in person, on a socket the
-panel hands over) gets socket units of its own later; this unit is for stand-alone mode
-only.
+This unit is for stand-alone mode only; the panel mode has units of its own (below).
+
+## The service units (panel mode)
+
+In panel mode the hosting panel signs people in and registers each sign-in with the
+program over a control socket; the panel's door forwards each person's requests to an
+HTTP socket. Three templates in `release/systemd/` run it so:
+
+- `celikdbmanager-panel-http.socket` and `celikdbmanager-panel-control.socket`: systemd
+  makes the two sockets, `/run/celikdbmanager-panel/http.sock` and `control.sock`, owned
+  by root and the panel's group, mode 0660, and removes them when the units stop. One
+  unit for each, because a unit's `FileDescriptorName=` names all its sockets and the
+  program takes its sockets by the names `http` and `control`.
+- `celikdbmanager-panel.service`: the program with `-panel -panel-user`, started by
+  systemd at the first connection to either socket, handed both sockets
+  (`LISTEN_FDS`, `LISTEN_FDNAMES`). It stops with either socket unit; every sign-in ends
+  when it stops, and nothing is stored.
+
+**What the installer fills in.** `@PANEL_USER@` in the service (the panel's account, a
+name or a user id: the only account the program lets in, on either socket) and
+`@PANEL_GROUP@` in both socket units (a group of the panel's account: the only group that
+may open the sockets' files). Unfilled, the program refuses to start and systemd makes no
+socket. Then: the program at `/usr/local/lib/celikdbmanager/celikdbmanager` (root, 0755),
+the three files at `/etc/systemd/system/`, `systemctl daemon-reload`, and
+`systemctl enable --now celikdbmanager-panel-http.socket celikdbmanager-panel-control.socket`.
+The panel's door connects to the HTTP socket as the panel's account and sends the
+binding header; the panel registers and ends sign-ins on the control socket (the
+routes are in `internal/core/control`).
+
+**The sandbox** is the stand-alone unit's, with these differences: no data folder; no
+network at all (`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`,
+`IPAddressDeny=any`), so the databases of the machine are reached through their local
+sockets; and never `PrivateUsers=`, with which the program would see every other
+account's connection under one id and refuses to start. The lines the program cannot
+live without: `-panel -panel-user`, the two socket units with their names, no
+capability and no root (it refuses both), no private user namespace, and sockets that
+are Unix stream sockets. To reach a database over the network, adapt the network lines
+as the service's comments say.
+
+**Check on the lab machine** (with the lab's lock taken):
+
+    GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o DIR/celikdbmanager ./cmd/celikdbmanager
+    GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o DIR/panelcheck ./release/lab/panelcheck
+    cp release/systemd/celikdbmanager-panel* DIR/
+    wsl -d CelikDBManager-Lab -u root -- sh /mnt/c/.../release/lab/panel-service-check.sh /mnt/c/.../DIR
+
+`release/lab/panel-service-check.sh` installs the program and the units under names of
+its own (`cdmtest_panel`) with two test accounts, starts the socket units, lets the first
+connection start the service, shows what its sandbox holds, tries both sockets from the
+panel's account, from another member of the panel's group and from root (only the
+first is answered), registers sign-ins and uses them against both engines over their
+local sockets, stops the service (the engines' sessions close; the sockets still listen
+and the next connection starts it again, with no sign-in), stops the socket units (the
+files go), prints what `systemd-analyze security` says, and removes everything it made.
+The release archive does not carry these three files yet.

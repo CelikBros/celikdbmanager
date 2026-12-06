@@ -397,11 +397,15 @@ func TestASocketIsMadeOnlyInAClosedFolder(t *testing.T) {
 	if err := os.MkdirAll(inner, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(open, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := makeSocket(socketControl, filepath.Join(inner, "c.sock")); err == nil || !strings.Contains(err.Error(), "no sticky bit") {
-		t.Fatalf("under an open folder: %v", err)
+	// Open to everybody, or to its group only: either may put another
+	// folder in the place of the one below.
+	for _, mode := range []os.FileMode{0o775, 0o757, 0o777} {
+		if err := os.Chmod(open, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := makeSocket(socketControl, filepath.Join(inner, "c.sock")); err == nil || !strings.Contains(err.Error(), "no sticky bit") {
+			t.Fatalf("under a folder of mode %v: %v", mode, err)
+		}
 	}
 	// Through a link, the folder is checked where it really is.
 	link := filepath.Join(base, "link")
@@ -442,6 +446,35 @@ func TestASocketIsMadeOnlyInAClosedFolder(t *testing.T) {
 			t.Fatalf("another user's socket: %v", err)
 		}
 		_ = other.Close()
+		_ = os.Remove(path)
+
+		// Another user's socket put in the place of the one just made, before
+		// its mode is set: the read-back refuses it. (Only the owner can be
+		// shown so: the mode is set on whatever is there, so a mode other than
+		// socketMode would need a hook after the change of mode.)
+		var swapped *net.UnixListener
+		socketBound = func(p string) {
+			_ = os.Remove(p)
+			l, err := net.ListenUnix("unix", &net.UnixAddr{Name: p, Net: "unix"})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			l.SetUnlinkOnClose(false)
+			swapped = l
+			if err := os.Lchown(p, 4242, 4242); err != nil {
+				t.Error(err)
+			}
+		}
+		_, _, err = makeSocket(socketControl, path)
+		socketBound = func(string) {}
+		if swapped != nil {
+			_ = swapped.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "not the program's own socket") {
+			t.Fatalf("a socket of another user put in its place: %v", err)
+		}
+		_ = os.Remove(path)
 	}
 }
 

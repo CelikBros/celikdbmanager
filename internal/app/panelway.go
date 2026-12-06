@@ -61,6 +61,14 @@ var (
 	controlWriteTimeout = time.Minute
 )
 
+// panelSweepEvery is how often the panel way looks for idle sign-ins and
+// consoles (sweepEvery; tests only make it shorter), and panelClock is the
+// registry's clock (time.Now when nil; tests only set it).
+var (
+	panelSweepEvery = sweepEvery
+	panelClock      func() time.Time
+)
+
 // controlMaxHeaderBytes bounds a control request's head: the panel sends a
 // few short headers.
 const controlMaxHeaderBytes = 16 << 10
@@ -141,7 +149,7 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 	if err != nil {
 		return nil, fmt.Errorf("a driver breaks the rules of the contract: %w", err)
 	}
-	reg, err := panel.New(panel.Options{Drivers: drvs})
+	reg, err := panel.New(panel.Options{Drivers: drvs, Now: panelClock})
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +208,7 @@ func (a *PanelApp) Announce(w io.Writer) {
 func (a *PanelApp) Serve(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
-		t := time.NewTicker(sweepEvery)
+		t := time.NewTicker(panelSweepEvery)
 		defer t.Stop()
 		for {
 			select {
