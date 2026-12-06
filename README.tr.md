@@ -11,4 +11,6 @@ English: [README.md](README.md)
 
 ## Lisans
 
-GNU Genel Kamu Lisansı, sürüm 3. Bkz. [LICENSE](LICENSE).
+Kaynak kodu herkese açıktır; lisans bir açık kaynak lisansı değildir. Araç, ticari olmayan
+amaçlarla ücretsiz kullanılabilir. Ticari kullanım, değişiklik, yeniden dağıtım ve çatallama
+(fork) sahibin yazılı iznini gerektirir. Koşullar için bkz. [LICENSE](LICENSE) (İngilizce).
