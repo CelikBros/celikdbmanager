@@ -153,6 +153,9 @@ type State struct {
 	openOptions []engine.OpenOptions
 	// tableRuns counts the runs of structure changes (tables.go).
 	tableRuns int
+	// definitionRuns counts the runs of changes of definitions
+	// (definitions.go).
+	definitionRuns int
 }
 
 // HoldPlace makes every Console.Place wait until release is called or its
@@ -561,6 +564,7 @@ func (s *Session) Features() engine.Set {
 		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 		answers[engine.StructureChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
+		answers[engine.DefinitionChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 	}
 	return engine.NewSet(answers)
 }

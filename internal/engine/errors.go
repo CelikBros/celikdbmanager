@@ -73,6 +73,17 @@ const (
 	// it, and the table is no longer so (TableOp): another session changed it
 	// since. Nothing was changed; read the table again and plan again.
 	CodeStructureChanged Code = "structure_changed"
+	// CodeTextRefused: a text the person wrote for a change of a definition
+	// (Definitions) is not one the driver runs as the change asked: not
+	// exactly one statement, a statement the driver cannot read whole, of
+	// another kind, or naming another object or another container.
+	// Error.Position says where in the text, as a byte offset. Nothing of the
+	// text was sent to the server; the console is the place for free SQL.
+	// The one case where the text was sent: the driver found, after it ran
+	// and before anything was committed, that it made or replaced another
+	// object than the one asked for (Position -1); the run was rolled back,
+	// and nothing was changed.
+	CodeTextRefused Code = "text_refused"
 	// CodeWarning: the engine warned about a change (a value cut or
 	// converted, a trigger's warning). The change was rolled back, and the
 	// message holds the engine's warnings. Where the table cannot roll back,

@@ -3,7 +3,7 @@ package postgres
 import "github.com/CelikBros/celikdbmanager/internal/engine"
 
 func (Driver) Texts() engine.Texts {
-	return withTableTexts(engine.Texts{
+	return withDefinitionTexts(withTableTexts(engine.Texts{
 		"en": {
 			"postgresql.level.database":       "Database",
 			"postgresql.level.schema":         "Schema",
@@ -122,5 +122,5 @@ func (Driver) Texts() engine.Texts {
 			"postgresql.change.cascade":          "Buradaki bir satır silindiğinde ya da anahtarı değiştiğinde, başka tabloların yabancı anahtarları kendi satırlarını değiştirir ya da siler.",
 			"postgresql.change.compared_in_part": "Sayfanın kesik gösterdiği bir değer ya da bir bayt değeri yalnızca başı ve uzunluğuyla karşılaştırılır: başka yerde yapılan ve ikisini de koruyan bir değişiklik görülmez.",
 		},
-	})
+	}))
 }

@@ -107,6 +107,7 @@ var sharedFeatures = []FeatureInfo{
 	{StructureIndexCondition, Varying, "Make an index of only the rows that meet a condition"},
 	{StructureIndexPrefix, Varying, "Make an index of only the beginning of a column's values"},
 	{StructureIndexRename, Varying, "Rename an index"},
+	{DefinitionChange, Varying, "Make, replace, rename and drop views, functions, procedures, triggers and the other objects defined by a text, each shown as SQL before it runs"},
 }
 
 // Support is a driver's answer for one feature.

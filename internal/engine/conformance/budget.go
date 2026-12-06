@@ -193,6 +193,12 @@ func budget(t *testing.T, h Harness) {
 			}},
 			{"list the scope again", func() error { _, err := s.List(ctx, f.Scope, ""); return err }},
 		}
+		if defs, ok := s.(engine.Definitions); ok && s.Features().Has(engine.DefinitionChange) {
+			steps = append(steps, struct {
+				name string
+				do   func() error
+			}{"a view made, read and dropped", func() error { return definitionRoundTrip(ctx, defs, f.Scope) }})
+		}
 		for _, st := range steps {
 			if err := st.do(); err != nil {
 				t.Fatalf("%s: %v", st.name, err)
@@ -497,6 +503,20 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 			wantCode(t, name+" in a database outside the list", err, engine.CodeDatabaseNotListed)
 		}
 	}
+	if defs, ok := s.(engine.Definitions); ok {
+		inOtherView := engine.DefinitionRef{Path: f.Other, Kind: engine.KindView, Name: "budget_view"}
+		for name, call := range map[string]func() error{
+			"definition kinds": func() error { _, err := defs.DefinitionKinds(ctx, f.Other); return err },
+			"definition":       func() error { _, err := defs.Definition(ctx, inOtherView); return err },
+			"definition plan": func() error {
+				_, err := defs.PlanDefinition(ctx, engine.DefinitionRequest{Op: engine.DefinitionDrop, Object: inOtherView, Mark: "m"})
+				return err
+			},
+		} {
+			err := call()
+			wantCode(t, name+" in a database outside the list", err, engine.CodeDatabaseNotListed)
+		}
+	}
 	c, err := s.Console(ctx, f.Scope)
 	if err != nil {
 		t.Fatalf("a console in the listed database: %v", err)
@@ -540,4 +560,31 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 		t.Fatalf("the statement in the other database was not running when the activity was read: %v", err)
 	default:
 	}
+}
+
+// definitionRoundTrip makes a view in a container through a planned change of
+// a definition, reads it and drops it.
+func definitionRoundTrip(ctx context.Context, defs engine.Definitions, scope engine.Path) error {
+	made, err := defs.PlanDefinition(ctx, engine.DefinitionRequest{Op: engine.DefinitionMake,
+		Object: engine.DefinitionRef{Path: scope, Kind: engine.KindView}, Text: "CREATE VIEW budget_view AS SELECT 1 AS one"})
+	if err != nil {
+		return err
+	}
+	res, err := made.Run(ctx)
+	if err != nil {
+		return err
+	}
+	if res.Object == nil {
+		return errors.New("the make names no object")
+	}
+	def, err := defs.Definition(ctx, *res.Object)
+	if err != nil {
+		return err
+	}
+	drop, err := defs.PlanDefinition(ctx, engine.DefinitionRequest{Op: engine.DefinitionDrop, Object: *res.Object, Mark: def.Mark})
+	if err != nil {
+		return err
+	}
+	_, err = drop.Run(ctx)
+	return err
 }

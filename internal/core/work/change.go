@@ -41,9 +41,10 @@ var ErrUnknownPlan = errors.New("there is no such plan")
 // change of a table's structure (tables.go). Both kinds share the entry's
 // bound (MaxPlans), and a plan is taken only as its own kind.
 type heldPlan struct {
-	change engine.Change
-	table  engine.TableChange
-	made   time.Time
+	change     engine.Change
+	table      engine.TableChange
+	definition engine.PlannedDefinition
+	made       time.Time
 }
 
 // Planned is a plan the workspace keeps: its identifier, the plan, and when it

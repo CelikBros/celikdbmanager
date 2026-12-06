@@ -69,6 +69,14 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 	var tablePlanned tablePlanJSON
 	e.want(e.do("POST", conn+"/tables/plan", wideComment), http.StatusOK, "", &tablePlanned)
 
+	// A view of the stub whose definition is a text of about 512 KiB of such
+	// characters: its read and its plan pass largeAnswer; its run's warnings
+	// are cut to a small answer.
+	wideView := map[string]any{"path": []string{"app"}, "kind": "view", "name": coretest.Wide}
+	wideReplace := map[string]any{"op": "replace", "object": wideView, "mark": "m1", "text": "CREATE OR REPLACE VIEW wide AS SELECT 1"}
+	var definitionPlanned definitionPlanJSON
+	e.want(e.do("POST", conn+"/definitions/plan", wideReplace), http.StatusOK, "", &definitionPlanned)
+
 	type recipe struct {
 		method, path string
 		body         any
@@ -119,6 +127,11 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		"POST " + v1 + "/connections/{id}/tables/describe":     {"POST", conn + "/tables/describe", table(coretest.Wide), 0},
 		"POST " + v1 + "/connections/{id}/tables/plan":         {"POST", conn + "/tables/plan", wideComment, 0},
 		"POST " + v1 + "/connections/{id}/tables/run":          {"POST", conn + "/tables/run", map[string]string{"plan": tablePlanned.Plan}, 0},
+		"POST " + v1 + "/connections/{id}/definitions/kinds":   {"POST", conn + "/definitions/kinds", map[string]any{"path": []string{"app"}}, 0},
+		"POST " + v1 + "/connections/{id}/definitions/read":    {"POST", conn + "/definitions/read", map[string]any{"object": wideView}, 0},
+		"POST " + v1 + "/connections/{id}/definitions/plan":    {"POST", conn + "/definitions/plan", wideReplace, 0},
+		"POST " + v1 + "/connections/{id}/definitions/run": {"POST", conn + "/definitions/run",
+			map[string]string{"plan": definitionPlanned.Plan}, 0},
 	}
 	var patterns []string
 	for pattern := range e.srv.routeOf {

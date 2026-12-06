@@ -3,7 +3,7 @@ package mariadb
 import "github.com/CelikBros/celikdbmanager/internal/engine"
 
 func (Driver) Texts() engine.Texts {
-	return withTableTexts(engine.Texts{
+	return withDefinitionTexts(withTableTexts(engine.Texts{
 		"en": {
 			"mariadb.level.database":   "Database",
 			"mariadb.form.via":         "Connect through",
@@ -84,5 +84,5 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.change.no_rollback":      "Tablonun depolama motoru geri alamaz: bir değişikliğin başarısız olmadan önce yaptığı kalır ve satırlar birer birer silinir.",
 			"mariadb.change.compared_in_part": "Sayfanın kesik gösterdiği bir değer ya da bir bayt değeri yalnızca başı ve uzunluğuyla karşılaştırılır: başka yerde yapılan ve ikisini de koruyan bir değişiklik görülmez.",
 		},
-	})
+	}))
 }

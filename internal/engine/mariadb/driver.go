@@ -78,13 +78,18 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "The engine indexes every row of a table."},
 		engine.StructureIndexPrefix: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
 		engine.StructureIndexRename: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.DefinitionChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; each change is one statement that commits at once, a stored routine and a trigger cannot be renamed, and the server does not refuse a drop that others depend on."},
 	}
 }
 
 func (Driver) OwnFeatures() []engine.OwnFeature { return nil }
 
-// OwnKinds: none. A sequence is the shared kind.
-func (Driver) OwnKinds() []engine.OwnKind { return nil }
+// OwnKinds: an event is the engine's own ("CREATE EVENT"). A sequence is the
+// shared kind.
+func (Driver) OwnKinds() []engine.OwnKind {
+	return []engine.OwnKind{{Kind: KindEvent, Title: kindEventTitle, Group: kindEventGroup}}
+}
 
 // The driver's own columns of its sections.
 const (
@@ -406,7 +411,7 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 		// A change of structure uses SET STATEMENT, which is MariaDB's
 		// (tables.go), and no MySQL server was run.
 		for _, f := range []engine.Feature{engine.StructureChange, engine.StructureColumnPlace,
-			engine.StructureIndexPrefix, engine.StructureIndexRename} {
+			engine.StructureIndexPrefix, engine.StructureIndexRename, engine.DefinitionChange} {
 			answers[f] = engine.Answer{Support: engine.NotSupported, Note: "This driver changes structure on MariaDB only."}
 		}
 	}

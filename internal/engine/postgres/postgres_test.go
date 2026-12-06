@@ -150,6 +150,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 				Expression: "'x' || 'y'",
 			}
 		},
+		Definitions: definitionsFixture,
 	}
 }
 

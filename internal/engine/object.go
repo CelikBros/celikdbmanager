@@ -15,11 +15,14 @@ const (
 	KindSequence  Kind = "sequence"
 	KindFunction  Kind = "function"
 	KindProcedure Kind = "procedure"
+	// KindTrigger is code the engine runs on a change of a table's rows; it
+	// belongs to the table (DefinitionKind.OnTable).
+	KindTrigger Kind = "trigger"
 )
 
 // SharedKinds returns the shared kinds.
 func SharedKinds() []Kind {
-	return []Kind{KindDatabase, KindSchema, KindTable, KindView, KindSequence, KindFunction, KindProcedure}
+	return []Kind{KindDatabase, KindSchema, KindTable, KindView, KindSequence, KindFunction, KindProcedure, KindTrigger}
 }
 
 // IsShared reports whether k is one of the shared kinds.

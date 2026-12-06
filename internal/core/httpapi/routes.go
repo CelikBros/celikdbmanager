@@ -82,6 +82,8 @@ func (s *Server) routes() {
 	s.handleLarge("POST "+v1+"/connections/{id}/changes/run", s.runChange)
 	// Changes of a table's structure (tables.go).
 	s.tableRoutes(v1)
+	// Changes of the objects defined by a text (definitions.go).
+	s.definitionRoutes(v1)
 
 	// Consoles.
 	s.handle("POST "+v1+"/connections/{id}/consoles", signedIn, s.newConsole)

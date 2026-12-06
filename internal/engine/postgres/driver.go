@@ -65,6 +65,8 @@ func (Driver) Declaration() engine.Declaration {
 		engine.StructureIndexPrefix: {Support: engine.NotSupported,
 			Note: "The engine indexes whole values, or an expression of them."},
 		engine.StructureIndexRename: yes,
+		engine.DefinitionChange: {Support: engine.Differs,
+			Note: "A materialized view, and a trigger before version 14, are replaced by a drop and a make; a replace of a view or a trigger always asks for a confirmation, as the text sets every option anew. Each change runs in one transaction."},
 	}
 }
 

@@ -163,7 +163,8 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Cautions:    cautionsOf(env),
 		// The budget's accounts sign in over TCP with their password, the
 		// way the panel's customers' do.
-		Budget: budgetFixture(env, tlsEncrypt),
+		Budget:      budgetFixture(env, tlsEncrypt),
+		Definitions: definitionsFixture,
 	}
 }
 
