@@ -21,8 +21,12 @@ The owner's word always comes first.
 - First engines: MariaDB / MySQL and PostgreSQL, then SQLite as the third.
 - 2026-12-03: proving a driver on one version of its engine is enough for now, on Debian or
   Ubuntu with the system's own packages. Other versions and other Linux systems come later.
-- Nothing of this tool enters CelikPanel before CelikPanel's first beta. The panel's side
-  is separate work in CelikPanel's own repository.
+- 2026-12-06: a second lab machine (Ubuntu 24.04) is approved, to prove the drivers on
+  the other versions CelikPanel's first beta meets as well: PostgreSQL 16 and 18,
+  MariaDB 10.11.
+- 2026-12-06: the tool is part of CelikPanel's first beta. This replaces the earlier rule
+  "nothing of this tool enters CelikPanel before CelikPanel's first beta". The panel's
+  side is separate work in CelikPanel's own repository.
 - 2026-12-03: there is always a free version, and the tool is free now. A paid edition
   beside it may come later; nothing of it is decided or built, so nothing of it is written
   on the product's pages.
@@ -38,8 +42,7 @@ The owner's word always comes first.
   be reached from another computer. Reached only from its own computer, the first screen
   asks for the password to be chosen and for no code.
 - 2026-12-05: the tool is to be ready in time for CelikPanel's first beta, as fast as
-  possible. What the panel needs of the tool first comes before everything else. The
-  rule above stands: nothing of it enters the panel before that beta.
+  possible. What the panel needs of the tool first comes before everything else.
 
 ## How to work with the owner
 

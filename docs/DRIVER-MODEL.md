@@ -1040,7 +1040,7 @@ project takes from them. Each item is *decided, not built* unless it says otherw
 6. SQLite.
 7. Packaging and update.
 
-The CelikPanel side is separate work in CelikPanel's repository, after its first beta.
+The CelikPanel side is separate work in CelikPanel's repository.
 
 ## Open points
 
