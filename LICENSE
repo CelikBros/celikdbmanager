@@ -1,33 +1,28 @@
-CELIKBROS NON-COMMERCIAL LICENSE
-Version 1.0
+CELIKBROS FREE-USE LICENSE
+Version 1.1
 
 Copyright (c) 2026 CELIKBROS. All rights reserved.
 
 This license applies to the CELIKBROS-owned portions of CelikDBManager (the
 "Licensed Work").
 
-1. Non-commercial use
+1. Free use
 
 You may, free of charge, read the source of the Licensed Work, and download,
-install and run unmodified copies of it, for non-commercial purposes only.
+install and run unmodified copies of it, for any purpose, including in the
+operations of a business.
 
-A purpose is non-commercial when it is personal or private use, study,
-teaching, research, or evaluation, and is not carried out by or for a business
-and is not intended for or directed toward commercial advantage or monetary
-compensation. Every other use is commercial use, including use in the
-operations of a business and offering the Licensed Work, or what it does, to
-others as a product or a service.
+2. No sale
 
-2. Commercial use
-
-Commercial use requires a separate written license from CELIKBROS. Where
-CELIKBROS delivers the Licensed Work as a part of another CELIKBROS product,
-the license of that product says what use of that copy it permits.
+You may not sell, rent or lease the Licensed Work, or offer it to others for a
+fee, whether as a product, as a part of a product, or as a hosted service.
+Where CELIKBROS delivers the Licensed Work as a part of another CELIKBROS
+product, the license of that product says what use of that copy it permits.
 
 3. No modification, redistribution or forks
 
-This license does not grant modification, redistribution, sublicensing, sale,
-or derivative-work rights. Those rights require prior written permission from
+This license does not grant modification, redistribution, sublicensing, or
+derivative-work rights. Those rights require prior written permission from
 CELIKBROS.
 
 Making the Licensed Work available in a public source repository does not
@@ -62,6 +57,6 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, WHETHER EXPRESS, IMPLIED, OR
 STATUTORY, AND CELIKBROS IS NOT LIABLE FOR ANY DAMAGES ARISING FROM THE
 LICENSED WORK OR ITS USE.
 
-8. Permissions and commercial licensing
+8. Permissions
 
-For written permission or a commercial license, contact CELIKBROS.
+For written permission, contact CELIKBROS.
