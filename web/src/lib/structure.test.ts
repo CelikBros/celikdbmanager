@@ -179,3 +179,9 @@ test('a column’s keys: a short mark each, said whole in words with the constra
   assert.match(fk.long, /public\.customers\.id/);
   assert.equal(keyMark({ kind: 'unique', constraint: 'u', target: null, target_column: '' }, x()).short, 'UQ');
 });
+
+test('a read the page makes by itself says open_only; one the person asks for does not', async () => {
+  const { readBody } = await import('./refresh.ts');
+  assert.deepEqual(readBody({ path: ['db'] }, true), { path: ['db'], open_only: true });
+  assert.deepEqual(readBody({ path: ['db'] }, false), { path: ['db'] });
+});

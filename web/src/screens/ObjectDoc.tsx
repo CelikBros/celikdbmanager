@@ -3,12 +3,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
+import { accept, fromDescribe, fromDescribeFailure, fromRefusal, UNKNOWN, type CautionState } from '../lib/caution.ts';
 import { RELATION_KINDS } from '../lib/explorer.ts';
 import { has } from '../lib/features.ts';
 import { plainMarked } from '../lib/marks.ts';
-import { mayRefresh } from '../lib/probe.ts';
+import { readBody } from '../lib/refresh.ts';
 import { afterKey, askedTab, docTabIds, firstSectionPage, keyMark, kindTitle, nextSectionPage, refText, sectionTabId as secTab, sectionTabs, sectionTitle, STRUCTURE_READ, type SectionPages, type Texts } from '../lib/structure.ts';
-import type { Column, ColumnKey, Connection, Described, Driver, Feature, FactsAnswer, OutlineAnswer, Ref, SectionAnswer } from '../lib/wire.ts';
+import type { Caution, Column, ColumnKey, Connection, Described, Driver, Feature, FactsAnswer, OutlineAnswer, Ref, SectionAnswer } from '../lib/wire.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Shown } from '../ui/Shown.tsx';
@@ -27,11 +28,15 @@ import { HeadingFacts, PropertiesView, SectionView, useTabAsk, type Loaded } fro
 // key). The rows are read when the Data tab is first shown. Every tab stays
 // as it was while another is shown.
 //
-// While the document is shown, its outline, its facts and a section shown
-// with one page are read again every 30 seconds, quietly: a read that fails
-// keeps what is shown. Before such a read the page asks whether the
-// connection is still open where it can (lib/probe.ts), so that nothing opens
-// it again by itself.
+// While the document is shown, its description, its outline, its facts and a
+// section shown with one page are read again every 30 seconds, quietly: a
+// read that fails keeps what is shown. Those reads say open_only
+// (lib/refresh.ts): a connection closed elsewhere is said closed, and nothing
+// opens it again by itself.
+//
+// A table's or view's caution (lib/caution.ts) is held here, for this
+// document only: a description, a refused read or the person's choice
+// changes it; closing the document forgets it.
 
 /** How often a shown document reads its structure again. */
 export const DOC_REFRESH_MS = 30_000;
@@ -65,6 +70,7 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
   // and the key columns are missing, and the screen says why.
   const [describeError, setDescribeError] = useState<unknown>(null);
   const [round, setRound] = useState(0);
+  const [caution, setCaution] = useState<CautionState>(UNKNOWN);
   const [estimate, setEstimate] = useState<number | null>(null);
   const [outline, setOutline] = useState<Loaded<OutlineAnswer> | undefined>(undefined);
   const [facts, setFacts] = useState<Loaded<FactsAnswer> | undefined>(undefined);
@@ -85,15 +91,33 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
     work
       .post<Described>(connectionPath(connId, '/describe'), relation)
       .then((d) => {
-        if (!gone) setDescribed(d);
+        if (gone) return;
+        setDescribed(d);
+        setCaution((was) => fromDescribe(was, d.caution));
       })
       .catch((err: unknown) => {
-        if (!gone) setDescribeError(err);
+        if (gone) return;
+        setDescribeError(err);
+        setCaution(fromDescribeFailure);
       });
     return () => {
       gone = true;
     };
   }, [work, connId, relation, round, isRelation]);
+
+  /** The description again, by the page itself: a failure keeps what is shown. */
+  const quietDescribe = useCallback(async () => {
+    const mine = ask1('describe');
+    try {
+      const d = await work.post<Described>(connectionPath(connId, '/describe'), readBody(relation, true));
+      if (!mine()) return;
+      setDescribed(d);
+      setDescribeError(null);
+      setCaution((was) => fromDescribe(was, d.caution));
+    } catch {
+      // Kept as it was; the person's Try again asks again.
+    }
+  }, [work, connId, relation]);
 
   const readOutline = useCallback(
     async (quiet: boolean) => {
@@ -101,7 +125,7 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
       const mine = ask1('outline');
       if (!quiet) setOutline({ status: 'loading' });
       try {
-        const value = await work.post<OutlineAnswer>(connectionPath(connId, '/outline'), relation);
+        const value = await work.post<OutlineAnswer>(connectionPath(connId, '/outline'), readBody(relation, quiet));
         if (mine()) setOutline({ status: 'loaded', value });
       } catch (error) {
         if (mine()) setOutline((was) => (quiet && was?.status === 'loaded' ? was : { status: 'failed', error }));
@@ -115,7 +139,7 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
       const mine = ask1('facts');
       if (!quiet) setFacts({ status: 'loading' });
       try {
-        const value = await work.post<FactsAnswer>(connectionPath(connId, '/facts'), relation);
+        const value = await work.post<FactsAnswer>(connectionPath(connId, '/facts'), readBody(relation, quiet));
         if (mine()) setFacts({ status: 'loaded', value });
       } catch (error) {
         if (mine()) setFacts((was) => (quiet && was?.status === 'loaded' ? was : { status: 'failed', error }));
@@ -129,7 +153,7 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
       const mine = ask1(`s:${id}`);
       if (!quiet) setSections((all) => ({ ...all, [id]: { status: 'loading' } }));
       try {
-        const answer = await work.post<SectionAnswer>(connectionPath(connId, '/section'), { object: relation, section: id, after: '' });
+        const answer = await work.post<SectionAnswer>(connectionPath(connId, '/section'), readBody({ object: relation, section: id, after: '' }, quiet));
         if (mine()) setSections((all) => ({ ...all, [id]: { status: 'loaded', value: firstSectionPage(answer) } }));
       } catch (error) {
         if (mine()) setSections((all) => (quiet && all[id]?.status === 'loaded' ? all : { ...all, [id]: { status: 'failed', error } }));
@@ -181,7 +205,8 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
   // The shown document reads its structure again by itself.
   const refresh = useRef<() => Promise<void>>(async () => undefined);
   refresh.current = async () => {
-    if (!structured || !(await mayRefresh(work, connId, features))) return;
+    if (isRelation && described !== null) void quietDescribe();
+    if (!structured) return;
     void readOutline(true);
     void readFacts(true);
     if (shown.startsWith('sec:')) {
@@ -214,6 +239,8 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
     tabsRef.current?.querySelector<HTMLElement>(`[data-tab="${CSS.escape(next)}"]`)?.focus();
   };
   const onEstimate = useCallback((n: number | null) => setEstimate(n), []);
+  const onAccept = useCallback(() => setCaution(accept), []);
+  const onRefused = useCallback((c: Caution, sent: string) => setCaution((was) => fromRefusal(was, c, sent)), []);
 
   const kindWord = kindTitle(relation.kind, driver, x);
   const factList = facts?.status === 'loaded' ? facts.value.facts : [];
@@ -337,6 +364,9 @@ export function ObjectDoc({ work, connId, identity, relation, features, driver, 
             describeError={describeError}
             onRetryDescribe={() => setRound((n) => n + 1)}
             onEstimate={onEstimate}
+            caution={caution}
+            onAccept={onAccept}
+            onRefused={onRefused}
           />}
         </div>
       )}

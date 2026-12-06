@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 
-import type { Locator, Page } from 'playwright-core';
+import type { Locator, Page, Request, Route } from 'playwright-core';
 
 import {
   connAct,
@@ -23,9 +23,11 @@ import {
   expandPath,
   inBackground,
   labUntil,
+  labValue,
   leftovers,
   makeFixture,
   mariadbIn,
+  makeSecondUser,
   MARIADB_PORT,
   openBrowser,
   PG_PORT,
@@ -126,16 +128,17 @@ after(async () => {
 });
 
 // A failed test leaves a picture of where it stopped and a new window of the
-// same sign-in for the next one (harness.ts, renewPage), in English and the
-// dense layout: the browser keeps those choices for every window, and a test
-// that failed while it showed Turkish or the roomy layout would leave them.
+// same sign-in for the next one (harness.ts, renewPage), in English, the
+// device's look and the dense layout: the browser keeps those choices for
+// every window, and a test that failed while it showed Turkish, the dark look
+// or the roomy layout would leave them.
 // Every test after the setup opens its connection itself (openConnection).
 afterEach(async (t) => {
   if (t.passed) return;
   await shot(page, `failed-${t.name.slice(0, 48).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
   page = await renewPage(g);
-  const now = await page.evaluate(() => ({ lang: document.documentElement.getAttribute('lang'), density: document.documentElement.getAttribute('data-density') }));
-  if (now.lang !== 'en' || now.density !== 'dense') await prefs(page, { lang: 'en', density: 'dense' });
+  const now = await page.evaluate(() => ({ lang: document.documentElement.getAttribute('lang'), density: document.documentElement.getAttribute('data-density'), look: localStorage.getItem('cdm.look') }));
+  if (now.lang !== 'en' || now.density !== 'dense' || now.look !== null) await prefs(page, { lang: 'en', density: 'dense', look: 'device' });
 });
 
 const byId = (id: string) => shownId(page, id);
@@ -477,7 +480,7 @@ test('a section read in pages (the answer reshaped: the lab table has two indexe
   await clean('section pages');
 });
 
-test('PostgreSQL: an object another session holds says so where it could not be read, with Try again, and reads after', async () => {
+test('PostgreSQL: an object another session holds says so where it could not be read (its structure and its rows), in the database’s words, with Try again, and reads after', async () => {
   assert.ok(fixture);
   await openConnection(PG);
   // The last tab chosen is Columns: the locked table opens on it, and its
@@ -485,7 +488,7 @@ test('PostgreSQL: an object another session holds says so where it could not be 
   await openDoc(relation('orders'), 'orders');
   await inDoc('[data-testid="tab-columns"]').click();
   await visible(relation('locked_one'));
-  const held = inBackground('postgresql', fixture, 'BEGIN;\nLOCK TABLE public.locked_one IN ACCESS EXCLUSIVE MODE;\nSELECT pg_sleep(25);\nROLLBACK;');
+  const held = inBackground('postgresql', fixture, 'BEGIN;\nLOCK TABLE public.locked_one IN ACCESS EXCLUSIVE MODE;\nSELECT pg_sleep(40);\nROLLBACK;');
   try {
     await labUntil('postgresql', fixture, "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'locked_one' AND l.mode = 'AccessExclusiveLock' AND l.granted;", /^1$/);
     await openDoc(relation('locked_one'), 'locked_one');
@@ -500,16 +503,35 @@ test('PostgreSQL: an object another session holds says so where it could not be 
     await sectionTab('structure.indexes').click();
     const failed = inDoc('[data-testid="sec-failed"]');
     await visible(failed, 30_000);
-    await textMatches(failed, /Another session is changing this object right now/);
+    await textMatches(failed, /Another session holds a lock on this object right now/);
+    // The engine's own message, led in as the database's words.
+    await textMatches(failed, /In the database's own words: \S/);
     await visible(inDoc('[data-testid="sec-retry"]'));
     assert.equal(await inDoc('[data-testid="sec-empty"]').count(), 0);
     await shot(page, 'structure-locked-pg');
     await prefs(page, { lang: 'tr' });
     await shot(page, 'structure-locked-pg-tr');
     await prefs(page, { lang: 'en' });
+    // The rows: refused past the lock limit, said as the structure is, with Try again.
+    await inDoc('[data-testid="tab-data"]').click();
+    const rows = inDoc('[data-testid="grid-failed"]');
+    await visible(rows, 30_000);
+    await textMatches(rows, /Another session holds a lock on this object right now/);
+    await textMatches(rows, /In the database's own words: \S/);
+    await visible(rows.getByRole('button', { name: 'Try again' }));
+    assert.equal(await inDoc('[data-testid="grid"] tbody tr').count(), 0, 'no rows are shown');
+    // Said once: the estimate the page asked by itself, refused behind the same lock, says nothing.
+    await visible(inDoc('[data-testid="count-exact-button"]'), 30_000);
+    assert.equal(await inDoc('[data-testid="count-failed"]').count(), 0);
+    assert.equal(await inDoc('[data-testid="grid-view"] [data-guidance]').count(), 1, 'one problem, said once');
+    await page.mouse.move(1, 1);
+    await shot(page, 'grid-locked-pg');
   } finally {
     await held.ended;
   }
+  await inDoc('[data-testid="grid-failed"]').getByRole('button', { name: 'Try again' }).click();
+  await visible(inDoc('[data-testid="grid-empty"]'), 30_000);
+  await sectionTab('structure.indexes').click();
   await inDoc('[data-testid="sec-retry"]').click();
   const idx = inDoc('[data-testid="section"][data-section="structure.indexes"]');
   await visible(idx, 30_000);
@@ -524,21 +546,33 @@ test('MariaDB: an object another session holds says so in its tabs and its prope
   await openConnection(MDB);
   await visible(relation('slow'));
   // CREATE TABLE ... SELECT holds the new table's exclusive metadata lock until it ends.
-  const held = inBackground('mariadb', fixture, 'DROP TABLE slow;\nCREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, SLEEP(20) AS x;');
+  // The test ends it, not a clock: a hold of a fixed length ran out before the document
+  // was opened when the lab answered slowly, and the document then met no lock at all.
+  const making = `FROM information_schema.PROCESSLIST WHERE DB = '${fixture.name}' AND INFO LIKE 'CREATE TABLE slow%';`;
+  const held = inBackground('mariadb', fixture, 'DROP TABLE slow;\nCREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, SLEEP(120) AS x;');
   try {
-    await labUntil('mariadb', fixture, `SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = '${fixture.name}' AND INFO LIKE 'CREATE TABLE slow%';`, /^1$/);
+    await labUntil('mariadb', fixture, `SELECT COUNT(*) ${making}`, /^1$/);
     await openDoc(relation('slow'), 'slow');
     const outline = inDoc('[data-testid="outline-failed"]');
     await visible(outline, 30_000);
-    await textMatches(outline, /Another session is changing this object right now/);
+    await textMatches(outline, /Another session holds a lock on this object right now/);
     await inDoc('[data-testid="tab-properties"]').click();
     const props = inDoc('[data-testid="props-failed"]');
     await visible(props, 30_000);
-    await textMatches(props, /Another session is changing this object right now/);
+    await textMatches(props, /Another session holds a lock on this object right now/);
     await page.mouse.move(1, 1);
     await shot(page, 'structure-locked-mariadb');
+    assert.equal(labValue('mariadb', fixture, `SELECT COUNT(*) ${making}`), '1', 'the lock was held during every check above');
   } finally {
+    // Stopped, the statement takes the table it was making with it: the table is made again for the reads after.
+    try {
+      const id = labValue('mariadb', fixture, `SELECT ID ${making}`);
+      if (/^[0-9]+$/.test(id)) labValue('mariadb', fixture, `KILL QUERY ${id};`);
+    } catch {
+      // It ended by itself.
+    }
     await held.ended;
+    mariadbIn(fixture, 'CREATE OR REPLACE TABLE slow (id INT PRIMARY KEY) ENGINE=InnoDB;');
   }
   await inDoc('[data-testid="props-retry"]').click();
   await visible(inDoc('[data-testid="props"]'), 30_000);
@@ -546,4 +580,315 @@ test('MariaDB: an object another session holds says so in its tabs and its prope
   await inDoc('[data-testid="outline-failed"]').waitFor({ state: 'detached', timeout: 30_000 });
   await closeConnection();
   await clean('MariaDB locked', [/status of 409/]);
+});
+
+// --- the caution of a table or view ---------------------------------------------
+
+/** The reads and counts of rows a page sends from now on, with their bodies. */
+function rowRequests(p: Page) {
+  const seen: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const on = (r: Request) => {
+    const path = new URL(r.url()).pathname;
+    if (r.method() !== 'POST' || !/\/(read|count)$/.test(path)) return;
+    seen.push({ path, body: (r.postDataJSON() ?? {}) as Record<string, unknown> });
+  };
+  p.on('request', on);
+  return { seen, stop: () => p.off('request', on) };
+}
+
+/** The caution of a describe answer the page received. */
+async function describedCaution(answer: Promise<{ json: () => Promise<unknown> }>): Promise<{ token: string; owners: string[] } | null> {
+  const body = (await (await answer).json()) as { caution?: { token: string; owners: string[] } | null };
+  return body.caution ?? null;
+}
+
+const describeAnswer = () => page.waitForResponse((r) => r.url().endsWith('/describe') && r.request().method() === 'POST');
+
+/**
+ * Holds the descriptions the page asks for by itself (open_only, the
+ * document's 30-second refresh) until released: the caution can then change
+ * on the screen only through a refused read or count, never through a
+ * description read again. release lets them go on; the test's end takes
+ * the route away (page.unroute of every describe route).
+ */
+async function holdQuietDescribe(p: Page): Promise<{ release: () => void }> {
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => (release = r));
+  const handler = async (route: Route) => {
+    if ((route.request().postDataJSON() as { open_only?: boolean } | null)?.open_only !== true) return route.fallback();
+    await gate;
+    await route.fallback().catch(() => undefined);
+  };
+  await p.route('**/describe', handler);
+  return { release };
+}
+
+/** Closes the document shown now from its tab. */
+async function closeShownDoc() {
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+}
+
+let secondUser = '';
+
+test('MariaDB, for real: a view another account wrote, run with the reader’s rights, asks before its rows are read; accepted, its rows and exact count carry the token; changed, it asks again; closed and opened, it asks again', async () => {
+  assert.ok(fixture);
+  if (secondUser === '') secondUser = makeSecondUser(fixture);
+  // Run as the lab's administrator: the definer is the second account, the reader the fixture's.
+  mariadbIn(fixture, `CREATE OR REPLACE DEFINER = '${secondUser}'@'%' SQL SECURITY INVOKER VIEW guarded AS SELECT id, name FROM items;`);
+  try {
+    await openConnection(MDB);
+    const sent = rowRequests(page);
+    const first = describeAnswer();
+    await openDoc(relation('guarded'), 'guarded');
+    const caution = await describedCaution(first);
+    assert.ok(caution && caution.token !== '', 'the program gives a caution');
+    await inDoc('[data-testid="tab-data"]').click();
+    const box = inDoc('[data-testid="caution"]');
+    await visible(box);
+    await textMatches(box.getByTestId('caution-reason'), /This view runs with the rights of the account that reads it, and another account wrote it/);
+    assert.deepEqual(await box.getByTestId('caution-owner').allInnerTexts(), [`${secondUser}@%`]);
+    assert.equal(await box.getByTestId('caution-owners-cut').count(), 0, 'every account is named: nothing said cut');
+    await textMatches(box.getByTestId('caution-accept'), /^Read the rows all the same$/);
+    assert.equal(await box.locator('[data-guidance="blocked"]').count(), 1, 'a warning, not an error');
+    assert.equal(await inDoc('[data-testid="grid"]').count(), 0, 'no grid while asked');
+    assert.deepEqual(sent.seen.filter((r) => r.path.endsWith('/read')), [], 'no row was asked for');
+    // The estimate does not wait for the acceptance: it is asked without a
+    // token. A view has no estimate in MariaDB, so the program counts it, and
+    // refuses that count until the caution is accepted (engine/mariadb, Count).
+    assert.ok(sent.seen.length >= 1, 'the estimate was asked before the acceptance');
+    for (const r of sent.seen) {
+      assert.equal(r.body.estimate, true, 'only the estimate was asked');
+      assert.equal('acknowledged' in r.body, false, 'the estimate asked before the acceptance carries no token');
+    }
+    assert.equal(await inDoc('[data-testid="count-exact-button"]').count(), 0, 'no exact count is offered before the acceptance');
+    await page.mouse.move(1, 1);
+    await shot(page, 'caution-mariadb');
+    await prefs(page, { lang: 'tr' });
+    await textMatches(box.getByTestId('caution-reason'), /Bu görünüm onu okuyan hesabın yetkileriyle çalışır/);
+    await textMatches(box.getByTestId('caution-accept'), /^Satırları yine de oku$/);
+    await shot(page, 'caution-mariadb-tr');
+    await prefs(page, { look: 'dark' });
+    await shot(page, 'caution-mariadb-tr-dark');
+    await prefs(page, { lang: 'en', density: 'roomy' });
+    await shot(page, 'caution-mariadb-roomy-dark');
+    await prefs(page, { look: 'device' });
+    await shot(page, 'caution-mariadb-roomy');
+    await prefs(page, { density: 'dense' });
+
+    // Accepted: the rows and the count (a view's is always counted), each
+    // carrying the token; then the exact count of a condition, asked with the
+    // button, carrying it too.
+    const accepted = sent.seen.length;
+    await box.getByTestId('caution-accept').click();
+    await visible(inDoc('[data-testid="grid"] tbody tr'), 30_000);
+    await textMatches(inDoc('[data-testid="page-range"]'), /Rows 1–/);
+    await textMatches(inDoc('[data-testid="count-exact"]'), /^250 rows \(counted\)$/);
+    await inDoc('[data-testid="filter-toggle"]').click();
+    await inDoc('[data-testid="filter-column"]').selectOption('id');
+    await inDoc('[data-testid="filter-op"]').selectOption('eq');
+    await inDoc('[data-testid="filter-value"]').fill('3');
+    await inDoc('[data-testid="filter-apply"]').click();
+    await inDoc('[data-testid="count-exact-button"]').click();
+    await textMatches(inDoc('[data-testid="count-exact"]'), /^1 matching rows \(counted\)$/);
+    const after = sent.seen.slice(accepted);
+    const reads = after.filter((r) => r.path.endsWith('/read'));
+    const counts = after.filter((r) => r.path.endsWith('/count'));
+    assert.ok(reads.length >= 2, `the rows were read, and read again under the condition: ${reads.length}`);
+    assert.ok(counts.some((r) => r.body.estimate === true) && counts.some((r) => r.body.estimate === false && r.body.filter !== undefined), 'the count asked with the estimate and the exact count of the condition');
+    for (const r of after) assert.equal(r.body.acknowledged, caution.token, `${r.path} carries the token accepted`);
+    await shot(page, 'caution-mariadb-accepted');
+    await inDoc('[data-testid="filter-remove"]').click();
+    await textMatches(inDoc('[data-testid="count-exact"]'), /^250 rows \(counted\)$/);
+    // The rows of no condition read again, so that no read is under way below.
+    await textMatches(inDoc('[data-testid="page-range"]'), /^Rows 1–100 · more rows follow$/);
+
+    // Changed (another definer): the next read is refused, the rows go, and
+    // the caution is asked again as changed, by the refusal itself (the
+    // document's own descriptions are held meanwhile).
+    const quiet = await holdQuietDescribe(page);
+    mariadbIn(fixture, `ALTER DEFINER = 'root'@'localhost' SQL SECURITY INVOKER VIEW guarded AS SELECT id, name FROM items;`);
+    const refusal = page.waitForResponse((r) => r.url().endsWith('/read') && r.request().method() === 'POST');
+    await inDoc('[data-testid="grid-refresh"]').click();
+    assert.equal((await refusal).status(), 409, 'the read under the old token is refused');
+    const changed = inDoc('[data-testid="caution"][data-changed="true"]');
+    await visible(changed, 10_000);
+    await textMatches(changed, /has changed since you accepted it, so the rows were taken away/);
+    assert.deepEqual(await changed.getByTestId('caution-owner').allInnerTexts(), ['root@localhost']);
+    assert.equal(await inDoc('[data-testid="grid"]').count(), 0, 'the rows are taken away');
+    assert.equal(await inDoc('[data-testid="count-exact"]').count(), 0, 'the exact count is taken away');
+    assert.equal(await inDoc('[data-testid="obj-estimate"]').count(), 0, 'so is the heading’s figure, counted under the earlier acceptance');
+    await page.mouse.move(1, 1);
+    await shot(page, 'caution-mariadb-changed');
+    const before = sent.seen.length;
+    await changed.getByTestId('caution-accept').click();
+    await visible(inDoc('[data-testid="grid"] tbody tr'), 30_000);
+    const again = sent.seen.slice(before).filter((r) => r.path.endsWith('/read'));
+    assert.ok(again.length >= 1 && again.every((r) => typeof r.body.acknowledged === 'string' && r.body.acknowledged !== caution.token), 'the new token is sent');
+    quiet.release();
+
+    // Closed and opened again: nothing of the choice is kept.
+    await closeShownDoc();
+    const from = sent.seen.length;
+    await openDoc(relation('guarded'), 'guarded');
+    await inDoc('[data-testid="tab-data"]').click();
+    await visible(inDoc('[data-testid="caution"]'));
+    assert.equal(await inDoc('[data-testid="caution"][data-changed="true"]').count(), 0, 'asked as new, not as changed');
+    await page.waitForTimeout(1_000);
+    assert.deepEqual(sent.seen.slice(from).filter((r) => r.path.endsWith('/read')), [], 'no row was asked for');
+    const kept = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + location.href);
+    for (const token of [caution.token, String(again[0]!.body.acknowledged)]) assert.ok(!kept.includes(token), 'no token in storage or the address');
+    sent.stop();
+    await closeShownDoc();
+    await closeConnection();
+    await clean('MariaDB caution', [/status of 409/]);
+  } finally {
+    await page.unroute('**/describe').catch(() => undefined);
+    mariadbIn(fixture, 'DROP VIEW IF EXISTS guarded;');
+  }
+});
+
+test('PostgreSQL (answers reshaped: the lab signs in as no superuser): the caution names its accounts and says when there are more; a refusal of an accepted token asks again as changed', async () => {
+  assert.ok(fixture);
+  const caution = (token: string) => ({ owners: ['writer_one', 'writer_two'], owners_cut: true, reason: 'postgresql.caution.owners', token });
+  let present = 'token-one';
+  await page.route('**/describe', async (route: Route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({ response: res, json: { ...body, caution: caution(present) } });
+  });
+  // The program asks for the present token; what it is sent on is the read without it (the lab has no caution).
+  const held = async (route: Route) => {
+    const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+    if (body.estimate !== true && body.acknowledged !== present) {
+      return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'caution', message: 'not acknowledged', state: '', position: -1, caution: caution(present) } }) });
+    }
+    const { acknowledged: _token, ...rest } = body;
+    return route.continue({ postData: JSON.stringify(rest) });
+  };
+  await page.route('**/read', held);
+  await page.route('**/count', held);
+  try {
+    await openConnection(PG);
+    // items is analysed in the fixture: the engine has an estimate of it, so
+    // the exact count is the person's own question.
+    const sent = rowRequests(page);
+    await openDoc(relation('items'), 'items');
+    await inDoc('[data-testid="tab-data"]').click();
+    const box = inDoc('[data-testid="caution"]');
+    await visible(box);
+    await textMatches(box.getByTestId('caution-reason'), /You are signed in as a superuser/);
+    assert.deepEqual(await box.getByTestId('caution-owner').allInnerTexts(), ['writer_one', 'writer_two']);
+    await textMatches(box.getByTestId('caution-owners-cut'), /and more accounts than are listed here/);
+    // The estimate is read while the caution is asked; it reads no row and carries no token.
+    for (let i = 0; i < 100 && sent.seen.length === 0; i++) await page.waitForTimeout(200);
+    assert.ok(sent.seen.length >= 1 && sent.seen.every((r) => r.path.endsWith('/count') && r.body.estimate === true && !('acknowledged' in r.body)), JSON.stringify(sent.seen));
+    await page.mouse.move(1, 1);
+    await shot(page, 'caution-pg-reshaped');
+    await box.getByTestId('caution-accept').click();
+    await visible(inDoc('[data-testid="grid"] tbody tr'), 30_000);
+    await textMatches(inDoc('[data-testid="count-estimate"]'), /About 250 rows/);
+    await inDoc('[data-testid="count-exact-button"]').click();
+    await textMatches(inDoc('[data-testid="count-exact"]'), /^250 rows \(counted\)$/);
+    const exact = sent.seen.filter((r) => r.path.endsWith('/count') && r.body.estimate === false);
+    assert.equal(exact.length, 1);
+    assert.equal(exact[0]!.body.acknowledged, 'token-one', 'the exact count carries the token accepted');
+    sent.stop();
+    // The caution changes: the next read is refused with the new one, and
+    // that refusal itself asks again (the document's own descriptions are
+    // held meanwhile).
+    const quiet = await holdQuietDescribe(page);
+    present = 'token-two';
+    await inDoc('[data-testid="grid-refresh"]').click();
+    await visible(inDoc('[data-testid="caution"][data-changed="true"]'), 10_000);
+    assert.equal(await inDoc('[data-testid="grid"]').count(), 0);
+    await inDoc('[data-testid="caution-accept"]').click();
+    await visible(inDoc('[data-testid="grid"] tbody tr'), 30_000);
+    // Changed again: the exact count the person asks for is refused, and
+    // that refusal asks again too, taking the rows away.
+    await visible(inDoc('[data-testid="count-estimate"]'));
+    present = 'token-three';
+    await inDoc('[data-testid="count-exact-button"]').click();
+    await visible(inDoc('[data-testid="caution"][data-changed="true"]'), 10_000);
+    assert.equal(await inDoc('[data-testid="grid"]').count(), 0);
+    await inDoc('[data-testid="caution-accept"]').click();
+    await visible(inDoc('[data-testid="grid"] tbody tr'), 30_000);
+    quiet.release();
+    await closeShownDoc();
+    await closeConnection();
+    await clean('PostgreSQL caution, reshaped', [/status of 409/]);
+  } finally {
+    await page.unroute('**/describe');
+    await page.unroute('**/read', held);
+    await page.unroute('**/count', held);
+  }
+});
+
+test('the page’s own refreshes never sign in: the tree’s and the document’s reads say open_only; a connection closed behind the page’s back is said closed and left closed', async () => {
+  assert.ok(fixture);
+  await openConnection(PG);
+  await openDoc(relation('orders'), 'orders');
+  // A section shown with one page is read again with the rest.
+  await showSection('structure.indexes');
+  const sent: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const on = (r: Request) => {
+    const path = new URL(r.url()).pathname;
+    if (r.method() === 'POST' && path.startsWith('/api/')) sent.push({ path, body: (r.postDataJSON() ?? {}) as Record<string, unknown> });
+  };
+  const READS = /\/(list|kinds|outline|facts|section|describe)$/;
+  page.on('request', on);
+  await page.mouse.move(1, 1);
+  // Open, and left alone past one period of both refreshes: every read the
+  // page sends by itself says open_only, the tree's and the document's.
+  await page.waitForTimeout(31_000);
+  const open = sent.splice(0).filter((r) => READS.test(r.path));
+  const asked = new Set(open.map((r) => r.path.slice(r.path.lastIndexOf('/') + 1)));
+  for (const p of ['list', 'describe', 'outline', 'facts', 'section']) assert.ok(asked.has(p), `the page read ${p} again by itself: ${[...asked].join(', ')}`);
+  for (const r of open) assert.equal(r.body.open_only, true, `${r.path} says open_only`);
+
+  // The person's window list is held: the page can learn of the close only
+  // from its own reads, which are answered not_open.
+  const list = /\/api\/v1\/connections(\?[^/]*)?$/;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((r) => (release = r));
+  const hold = async (route: Route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    await gate;
+    await route.continue().catch(() => undefined);
+  };
+  // Closed as another window would close it: the program's own route, with this page's key.
+  const id = await page.evaluate(async () => {
+    const key = sessionStorage.getItem('cdm.key') ?? '';
+    const all = (await (await fetch('/api/v1/connections', { headers: { 'X-CDM-Key': key } })).json()) as Array<{ id: string; name: string }>;
+    return all.find((c) => c.name === 'PG lab')!.id;
+  });
+  await page.route(list, hold);
+  try {
+    const status = await page.evaluate(async (id) => {
+      const key = sessionStorage.getItem('cdm.key') ?? '';
+      const res = await fetch(`/api/v1/connections/${encodeURIComponent(id)}/close`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CDM-Request': '1', 'X-CDM-Key': key }, body: '{}' });
+      return res.status;
+    }, id);
+    assert.equal(status, 204);
+    await visible(byId('ws-closed'), 45_000);
+    // Past one more period of both refreshes: still nothing opens.
+    await page.waitForTimeout(32_000);
+  } finally {
+    release();
+    await page.unroute(list, hold);
+  }
+  page.off('request', on);
+  const reads = sent.filter((r) => READS.test(r.path));
+  assert.ok(reads.length >= 1, 'the page learnt of the close from a read of its own');
+  for (const r of reads) assert.equal(r.body.open_only, true, `${r.path} says open_only`);
+  assert.deepEqual(sent.filter((r) => /\/(open|read|count)$/.test(r.path)).map((r) => r.path), [], 'nothing opened, no row read');
+  const still = await page.evaluate(async (id) => {
+    const key = sessionStorage.getItem('cdm.key') ?? '';
+    const res = await fetch(`/api/v1/connections/${encodeURIComponent(id)}/activity`, { headers: { 'X-CDM-Key': key } });
+    return { status: res.status, code: ((await res.json()) as { error?: { code?: string } }).error?.code ?? '' };
+  }, id);
+  assert.deepEqual(still, { status: 409, code: 'not_open' }, 'the connection is still closed');
+  await page.mouse.move(1, 1);
+  await shot(page, 'refresh-left-closed');
+  await page.getByTestId('ws-dismiss').first().click();
+  await clean('closed behind the page', [/status of 409/]);
 });

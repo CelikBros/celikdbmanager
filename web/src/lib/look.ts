@@ -8,11 +8,9 @@
 // script because the Content-Security-Policy allows no inline script. The unit
 // test runs both and compares them.
 //
-// Pattern taken from the owner's catalogue, entry M (bioexamine,
-// frontend/src/workspace/gorunum/gorunum.ts and frontend/public/gorunum.js at
-// commit 5339e368 / c487baee, read here at 8a025f26 on 2026-12-04): token sets
-// over one layout, a before-paint script, the module and the script compared by
-// a test. Written anew for two looks and no account storage.
+// Taken from the owner's catalogue, entry M (looks over one layout): token
+// sets over one layout, a before-paint script, the module and the script
+// compared by a test. Written anew for two looks and no account storage.
 
 export const LOOKS = ['light', 'dark'] as const;
 export type Look = (typeof LOOKS)[number];

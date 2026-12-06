@@ -10,12 +10,9 @@ import { Shown } from './Shown.tsx';
 // result, success and a neutral lead. Only the title is a live region: an
 // alert for a failure, polite otherwise.
 //
-// Ported from the owner's catalogue, entry D: celikpanel
-// web/src/components/kit/rows/Guidance.tsx (commit 8c9c9ce64, catalogue read at
-// 10020d034, this copy read at 88d877b23 on 2026-12-04). Its look came from a
-// CSS framework and an icon package that this project does not use; the
-// structure, the tones and the live-region rule are kept, the look is this
-// project's tokens.
+// Taken from the owner's catalogue, entry D (operation guidance): the
+// structure, the tones and the live-region rule. The look is this project's
+// tokens.
 
 export type Tone = 'neutral' | 'progress' | 'waiting' | 'blocked' | 'failed' | 'unknown' | 'success';
 

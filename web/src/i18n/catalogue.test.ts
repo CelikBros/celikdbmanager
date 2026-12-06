@@ -9,10 +9,9 @@ import { en } from './en.ts';
 import { catalogues, fill, placeholders, translate } from './i18n.ts';
 import { tr } from './tr.ts';
 
-// Rules for the text catalogues, after the owner's catalogue, entry D
-// (celikpanel web/tests/deletion-guide-alpha133.test.mjs and
-// kit-rows-alpha132.test.mjs): every key in both languages, no unfilled
-// placeholder, no command or private path in a sentence for a person.
+// Rules for the text catalogues, taken from the owner's catalogue, entry D
+// (operation guidance): every key in both languages, no unfilled placeholder,
+// no command or private path in a sentence for a person.
 
 const keys = Object.keys(en) as (keyof typeof en)[];
 

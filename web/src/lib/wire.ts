@@ -312,6 +312,25 @@ export interface Described {
   columns: Column[];
   key: string[];
   comment: string;
+  /**
+   * Reading the rows may run, with the reader's rights, code that other
+   * accounts wrote: the rows are read, and counted exactly, only with this
+   * caution's token as "acknowledged". null (or absent from an older
+   * program) when nothing is asked.
+   */
+  caution?: Caution | null;
+}
+
+/** POST .../describe's caution, and the one a refused read or count carries (internal/core/httpapi, wire.go). */
+export interface Caution {
+  /** The accounts whose code the read may run, as the engine writes them; at most a bound of them. */
+  owners: string[];
+  /** There are more accounts than owners names. */
+  owners_cut: boolean;
+  /** A text key of the connection's driver, shown in the person's language. */
+  reason: string;
+  /** What a read or a count sends back as "acknowledged" once the person has accepted the caution. */
+  token: string;
 }
 
 export interface ReadAnswer {
@@ -379,6 +398,8 @@ export interface ErrorBody {
   limit?: number;
   /** With store_full only: "count" (limit is the number of connections) or "size" (limit is in bytes). */
   bound?: string;
+  /** With caution only: the caution that refused the read or count, as it stands now. */
+  caution?: Caution;
 }
 
 export interface ResultSet {

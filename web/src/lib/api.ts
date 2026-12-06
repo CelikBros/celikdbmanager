@@ -11,12 +11,13 @@
 //     when the error is about one input, "limit" when a value is too long (and
 //     with store_full, beside "bound") and "retry_after_seconds" with
 //     too_many_attempts; a script that needs confirmation adds "statements"
-//     and "confirmation".
+//     and "confirmation"; a read or count refused with caution carries the
+//     caution as it stands now.
 //
 // No request here extends the sign-in; only POST /presence does, and only the
 // presence reporter (presence.ts) sends it.
 
-import type { ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
+import type { Caution, ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
 
 export const PAGE_KEY_HEADER = 'X-CDM-Key';
 /** The sessionStorage entry that holds the page key. */
@@ -53,6 +54,8 @@ export class ApiError extends Error {
   readonly statementsTotal: number | null;
   /** With confirmation_required: what the statements would run on; null when not said. */
   readonly target: ConfirmTarget | null;
+  /** With caution: the caution that refused the read or count; null when absent or not whole. */
+  readonly caution: Caution | null;
 
   constructor(
     status: number,
@@ -74,10 +77,24 @@ export class ApiError extends Error {
     this.confirmation = extra.confirmation ?? '';
     this.statementsTotal = typeof extra.statementsTotal === 'number' ? extra.statementsTotal : null;
     this.target = confirmTarget(extra.target);
+    this.caution = cautionOf(body.caution);
   }
 }
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === 'string');
+
+/**
+ * A caution as the page keeps it, taken only when it is whole: accounts, a
+ * reason and a token that is not empty. A caution that is not whole is
+ * treated as none here; the program still refuses a read it holds, and the
+ * screen says that refusal as the error it is.
+ */
+export function cautionOf(wire: unknown): Caution | null {
+  if (!wire || typeof wire !== 'object') return null;
+  const c = wire as Partial<Record<keyof Caution, unknown>>;
+  if (!strings(c.owners) || typeof c.reason !== 'string' || typeof c.token !== 'string' || c.token === '') return null;
+  return { owners: c.owners, owners_cut: c.owners_cut === true, reason: c.reason, token: c.token };
+}
 
 /**
  * The confirmation's target as the page keeps it (internal/core/httpapi,

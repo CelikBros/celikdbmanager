@@ -9,11 +9,9 @@
 // status 404 and the engine's with 422. So the family is chosen by the status
 // and the code together.
 //
-// Pattern from the owner's catalogue, entry D (celikpanel, operation guidance:
-// docs/OPERATION-GUIDANCE.md and web/src/components/kit/rows/Guidance.tsx at
-// commit 10020d034, read here at 88d877b23 on 2026-12-04): a title, then Why,
-// Who acts and Next step; an unknown code gets a neutral sentence and the code
-// under the technical details.
+// Taken from the owner's catalogue, entry D (operation guidance): a title, then
+// Why, Who acts and Next step; an unknown code gets a neutral sentence and the
+// code under the technical details.
 
 import { ApiError, NO_ANSWER } from './api.ts';
 import type { TextKey } from '../i18n/i18n.ts';
@@ -62,10 +60,15 @@ const TOOL: Record<string, Who> = {
   // shorter than the question's inside a transaction; the texts name none as
   // the only one.
   not_now: 'you',
-  // A structure read waited past its lock limit behind another session's
-  // lock on the object (engine.CodeLocked, 409): nothing was changed, and a
-  // later try may be answered.
+  // A read of structure or of rows waited past its lock limit behind another
+  // session's lock on the object (engine.CodeLocked, 409): nothing was
+  // changed, and a later try may be answered.
   locked: 'you',
+  // A read or count refused until the relation's caution is accepted
+  // (engine.CodeCaution, 409). The Data tab asks with the caution the
+  // answer carries (lib/caution.ts); this is said only when an answer
+  // carries none the page can show.
+  caution: 'you',
   // The page's own: a request stopped because the connection was changed elsewhere (lib/guard.ts).
   changed_elsewhere: 'you',
   busy: 'you',
@@ -121,6 +124,7 @@ const QUIET = new Set([
   'password_too_short',
   'password_too_long',
   'not_open',
+  'caution',
   'changed_elsewhere',
   'record_damaged',
   'edited_elsewhere',
@@ -142,6 +146,7 @@ export interface ExplainContext {
 }
 
 export const NO_PASSWORD_CHECK = 'no_password_check';
+export const LOCKED = 'locked';
 
 export function explain(err: unknown, context: ExplainContext = {}): Explained {
   if (!(err instanceof ApiError)) {
@@ -170,8 +175,10 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
     words: QUIET.has(err.code) ? '' : err.detail,
     // result_too_large arrives among the engine's answers but is the
     // program's own; no_password_check is said in the driver's words, not
-    // the database's.
-    wordsFrom: engine && err.code !== 'result_too_large' && err.code !== NO_PASSWORD_CHECK ? 'database' : 'program',
+    // the database's. locked comes with 409, not 422, but its message is the
+    // engine's own (engine.Error.Message, written as it is by the core's
+    // fail for CodeLocked, with the engine's state).
+    wordsFrom: (engine && err.code !== 'result_too_large' && err.code !== NO_PASSWORD_CHECK) || err.code === LOCKED ? 'database' : 'program',
     code: err.code,
     state: err.state,
   };

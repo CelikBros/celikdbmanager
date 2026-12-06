@@ -5,15 +5,17 @@ import { numberText } from '../i18n/i18n.ts';
 import { canSort, nextSort, operatorsFor, pageRange, takesValue } from '../lib/cells.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
 import { tooManyAnswers } from '../lib/busy.ts';
+import { gateOf, refusedBy, withToken, type CautionState } from '../lib/caution.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import { keyOf, Latest, shownFor, type Outcome } from '../lib/latest.ts';
 import { PAGE_SIZE, PAGE_SIZES, READ_SECONDS } from '../lib/limits.ts';
 import { plainMarked } from '../lib/marks.ts';
-import type { Cell, Column, Condition, CountAnswer, Described, Feature, Operator, Order, ReadAnswer, Ref } from '../lib/wire.ts';
+import type { Caution, Cell, Column, Condition, CountAnswer, Described, Feature, Operator, Order, ReadAnswer, Ref } from '../lib/wire.ts';
 import { CellDetail, DataGrid } from '../ui/Cells.tsx';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Shown } from '../ui/Shown.tsx';
+import { CautionView } from './CautionView.tsx';
 
 // The Data tab of a table or view: its rows read page by page under the
 // program's row limit (POST .../read, .../count). A page may hold fewer rows
@@ -28,10 +30,16 @@ import { Shown } from '../ui/Shown.tsx';
 // names, and an earlier question's rows, count or failure are never shown
 // under a later question's label. While a page is read, or when its read
 // failed, no rows are shown.
+//
+// Where the relation has a caution (lib/caution.ts), no row is read until the
+// person accepts it: the tab shows the caution in place of the rows, and every
+// read and exact count then carries its token. A refusal of that token (the
+// caution changed) takes the rows and the count away and asks again. The
+// engine's estimate reads no rows and is asked either way.
 
 type CountState = { status: 'none' } | { status: 'busy' } | { status: 'done'; answer: CountAnswer; filtered: boolean } | { status: 'failed'; error: unknown };
 
-export function Grid({ client, connId, relation, features, described, describeError, onRetryDescribe, onEstimate }: {
+export function Grid({ client, connId, relation, features, described, describeError, onRetryDescribe, onEstimate, caution, onAccept, onRefused }: {
   client: Client;
   connId: string;
   relation: Ref;
@@ -41,6 +49,11 @@ export function Grid({ client, connId, relation, features, described, describeEr
   onRetryDescribe: () => void;
   /** The engine's estimate of the rows, for the document's heading. */
   onEstimate: (rows: number | null) => void;
+  /** The document's caution: whether rows may be read, and with which token. */
+  caution: CautionState;
+  onAccept: () => void;
+  /** A read or count was refused with caution; sent is the token it carried. */
+  onRefused: (caution: Caution, sent: string) => void;
 }) {
   const { t, lang } = useI18n();
   const [sort, setSort] = useState<Order | null>(null);
@@ -50,6 +63,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
   const [history, setHistory] = useState<number[]>([]);
   const [picked, setPicked] = useState<{ row: number; col: number } | null>(null);
   const estimate = has(features, FEATURE.countEstimate);
+  const { allowed, acknowledged } = gateOf(caution);
 
   // The condition being written, added only with Apply.
   const [adding, setAdding] = useState(false);
@@ -63,26 +77,47 @@ export function Grid({ client, connId, relation, features, described, describeEr
   const [kept, setKept] = useState<Outcome<ReadAnswer> | null>(null);
   const [took, setTook] = useState<{ key: string; ms: number } | null>(null);
   const [asking, setAsking] = useState<string | null>(null);
-  const pageKey = keyOf({ offset, sort, filters, pageSize });
+  const pageKey = keyOf({ offset, sort, filters, pageSize, acknowledged });
 
+  // Asked only while rows are allowed: by the effect below, and by the
+  // buttons, which are shown only then.
   const read = useCallback(async () => {
-    const key = keyOf({ offset, sort, filters, pageSize });
+    const key = keyOf({ offset, sort, filters, pageSize, acknowledged });
     setAsking(key);
     setPicked(null);
     const body: Record<string, unknown> = { relation, offset, page_size: pageSize };
     if (sort) body.sort = [sort];
     if (filters.length > 0) body.filter = filters;
     const began = performance.now();
-    const out = await reads.current.ask(key, () => client.post<ReadAnswer>(connectionPath(connId, '/read'), body));
+    const out = await reads.current.ask(key, () => client.post<ReadAnswer>(connectionPath(connId, '/read'), withToken(body, { allowed, acknowledged })));
     if (out === null) return; // a later question was asked
+    const refused = out.ok ? null : refusedBy(out.error);
+    if (refused) {
+      // The document asks again: the gate closes, and the effect below takes
+      // the rows away.
+      onRefused(refused, acknowledged);
+      return;
+    }
     setKept(out);
     setTook({ key, ms: Math.round(performance.now() - began) });
     setAsking(null);
-  }, [client, connId, relation, offset, sort, filters, pageSize]);
+  }, [client, connId, relation, offset, sort, filters, pageSize, allowed, acknowledged, onRefused]);
 
+  // Rows not allowed (a caution asked) are taken away, and any read under
+  // way is dropped; so is the heading's figure, which may have been counted
+  // under the earlier acceptance (an estimate asked again replaces it).
+  // Allowed, or with another token, the rows are read again.
   useEffect(() => {
+    if (!allowed) {
+      reads.current.drop();
+      setKept(null);
+      setAsking(null);
+      setPicked(null);
+      onEstimate(null);
+      return;
+    }
     void read();
-  }, [read]);
+  }, [read, allowed, onEstimate]);
 
   const shown = shownFor(kept, pageKey);
   const page = shown?.ok ? shown.value : null;
@@ -92,24 +127,38 @@ export function Grid({ client, connId, relation, features, described, describeEr
   // --- the count -------------------------------------------------------------
   const counts = useRef(new Latest());
   const [count, setCount] = useState<{ key: string; state: CountState } | null>(null);
-  const countKey = keyOf(filters);
+  const countKey = keyOf({ filters, acknowledged });
 
-  /** own: the estimate the page asks for by itself; refused because the program is busy, it says nothing, and Count rows stays. */
+  /**
+   * own: the estimate the page asks for by itself; failed, it says nothing,
+   * and Count rows stays. An exact count waits for the caution to be
+   * accepted (its button is shown only then); the estimate does not.
+   */
   const countRows = useCallback(
     async (asEstimate: boolean, own = false) => {
-      const key = keyOf(filters);
+      const key = keyOf({ filters, acknowledged });
       setCount({ key, state: { status: 'busy' } });
       const body: Record<string, unknown> = { relation, estimate: asEstimate };
       if (filters.length > 0) body.filter = filters;
-      const out = await counts.current.ask(key, () => client.post<CountAnswer>(connectionPath(connId, '/count'), body));
+      const out = await counts.current.ask(key, () => client.post<CountAnswer>(connectionPath(connId, '/count'), withToken(body, { allowed, acknowledged })));
       if (out === null) return;
-      if (own && !out.ok && tooManyAnswers(out.error)) {
+      // Refused with caution: the document asks again (the person's count
+      // with the rows; the page's own estimate changes nothing while the
+      // caution is asked).
+      const refused = out.ok ? null : refusedBy(out.error);
+      if (refused) onRefused(refused, acknowledged);
+      // The estimate the page asked by itself and that failed says nothing,
+      // and Count the rows stays: the rows' own failure (refused because the
+      // program is busy, a lock another session holds) is said once, where
+      // the rows would be, with its Try again; a count the person asks for
+      // says why it failed.
+      if (refused || (own && !out.ok)) {
         setCount(null);
         return;
       }
       setCount({ key, state: out.ok ? { status: 'done', answer: out.value, filtered: filters.length > 0 } : { status: 'failed', error: out.error } });
     },
-    [client, connId, relation, filters],
+    [client, connId, relation, filters, allowed, acknowledged, onRefused],
   );
 
   // The engine's estimate costs nothing to ask for, where the driver says it
@@ -179,6 +228,20 @@ export function Grid({ client, connId, relation, features, described, describeEr
   })();
   const countText =
     countWords === null ? null : <span data-testid={countNow.status === 'done' && countNow.answer.estimated ? 'count-estimate' : 'count-exact'}>{countWords}</span>;
+
+  // A caution asked, or the description still awaited: no row is read, and
+  // the caution (or the wait) stands where the rows would.
+  if (!allowed) {
+    return (
+      <section className="grid-view" aria-label={plainMarked(relation.name)} data-testid="grid-view">
+        {caution.kind === 'asked' ? (
+          <CautionView caution={caution.caution} changed={caution.changed} onAccept={onAccept} />
+        ) : (
+          <Busy testId="grid-loading">{t('grid.loading')}</Busy>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="grid-view" aria-label={plainMarked(relation.name)} data-testid="grid-view">

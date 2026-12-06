@@ -1,15 +1,12 @@
 // The browser run's harness: it builds and starts the REAL program, makes
 // throwaway users and databases in the lab machine's real engines, and drives
-// an installed browser (Edge, or Chrome) with playwright-core. Nothing is
-// mocked.
+// an installed browser. Nothing is mocked.
 //
-// Guards, after the owner's catalogue entry J (bioexamine
-// frontend/e2e/disari-istek-yok.spec.ts at commit 13dee051, read here at
-// 8a025f26 on 2026-12-04): the run fails on any request to a host other than
-// the program's own. Added here: any Content-Security-Policy violation, any
-// error in the browser console except the program's own 4xx answers to API
-// requests (the browser logs those by itself), any uncaught page error, and any
-// browser dialog.
+// Guards, taken from the owner's catalogue, entry J (no request to another
+// site): the run fails on any request to a host other than the program's own.
+// Added here: any Content-Security-Policy violation, any error in the browser
+// console except the program's own 4xx answers to API requests (the browser
+// logs those by itself), any uncaught page error, and any browser dialog.
 //
 // Where things go:
 //   CDM_WEB_WORK   scratch folder for the built program, data folders and logs

@@ -667,6 +667,26 @@ kbd,
   margin-top: 2px;
 }
 
+/* A caution in place of a table's rows (screens/CautionView.tsx): the
+   accounts named one per line, the note on how long the choice holds. */
+.caution-owners {
+  margin-top: 4px;
+}
+
+.caution-owners ul {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0 0 0 12px;
+}
+
+.caution-owners li {
+  overflow-wrap: anywhere;
+}
+
+.caution .guide > p.muted {
+  margin-top: 4px;
+}
+
 /* Compact: a problem inside a tree row or under a toolbar. */
 .problem.compact .guide {
   margin: 2px 0;

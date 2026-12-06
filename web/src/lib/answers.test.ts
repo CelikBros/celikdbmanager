@@ -140,3 +140,12 @@ test('a form gives a password when one is typed, or a stored one stays', () => {
   assert.equal(anySecretGiven({ password: { mode: 'clear', value: '' } }), false);
   assert.equal(anySecretGiven({ password: { mode: 'replace', value: '' } }), false);
 });
+
+test('locked (409) is the tool’s family, but its words are the database’s: the engine’s message, said with the database’s lead-in', () => {
+  const err = new ApiError(409, { code: 'locked', message: 'canceling statement due to lock timeout', state: '55P03' });
+  const e = explain(err);
+  assert.equal(e.title, 'err.tool.locked.title');
+  assert.equal(e.words, 'canceling statement due to lock timeout');
+  assert.equal(e.wordsFrom, 'database');
+  assert.equal(explain(new ApiError(409, { code: 'not_now', message: 'a statement of this console is running' })).wordsFrom, 'program', 'not_now keeps the program’s lead-in');
+});

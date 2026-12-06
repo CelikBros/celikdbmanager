@@ -5,10 +5,10 @@ import { runInNewContext } from 'node:vm';
 
 import { effectiveDensity, effectiveLang, effectiveLook } from './look.ts';
 
-// Acceptance cases taken from the owner's catalogue, entry M (bioexamine,
-// frontend/src/workspace/gorunum/gorunum.test.ts): the before-paint script and
-// the module decide the same; every look defines the same tokens; components
-// use no literal colour; text contrast at least 4.5:1 in every look.
+// Acceptance cases taken from the owner's catalogue, entry M (looks over one
+// layout): the before-paint script and the module decide the same; every look
+// defines the same tokens; components use no literal colour; text contrast at
+// least 4.5:1 in every look.
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8');
 const beforePaint = read('../../public/look.js');

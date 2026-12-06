@@ -10,7 +10,7 @@ import { has } from '../lib/features.ts';
 import { buildTree, connKey, groupKey, listedApart, listKey, refKey, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { afterOf, firstPage, nextPage } from '../lib/paging.ts';
-import { mayRefresh } from '../lib/probe.ts';
+import { readBody } from '../lib/refresh.ts';
 import { groupTitle as kindGroupTitle, kindTitle, sectionInfo, sectionTitle, STRUCTURE_READ, type Texts } from '../lib/structure.ts';
 import type { OpenConnection } from '../lib/openConn.ts';
 import { treeKey, typeAhead, visibleRows, type Row } from '../lib/treeModel.ts';
@@ -123,6 +123,10 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     return phase?.kind === 'open' && has(phase.opened.features, STRUCTURE_READ);
   }, [ctlOf]);
 
+  // A quiet load is one the page makes by itself (the 30-second refresh, the
+  // refresh after a run): it says open_only and never signs in
+  // (lib/refresh.ts). One the person asks for is sent as it is.
+
   /** The groups of a container with their counts; a refresh that fails keeps what is shown. */
   const loadKinds = useCallback(
     async (connId: string, path: string[], quiet: boolean) => {
@@ -134,7 +138,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       const at = listKey(connId, path);
       if (!quiet) setKinds((all) => ({ ...all, [at]: { status: 'loading' } }));
       try {
-        const answer = await ctl.work.post<KindsAnswer>(connectionPath(connId, '/kinds'), { path });
+        const answer = await ctl.work.post<KindsAnswer>(connectionPath(connId, '/kinds'), readBody({ path }, quiet));
         if (asked.current.get(k) !== n) return;
         setKinds((all) => ({ ...all, [at]: { status: 'loaded', answer } }));
       } catch (error) {
@@ -156,7 +160,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       asked.current.set(k, n);
       if (!quiet) setLists((all) => ({ ...all, [k]: { status: 'loading' } }));
       try {
-        const out = await ctl.work.post<ListAnswer>(connectionPath(connId, '/list'), { path });
+        const out = await ctl.work.post<ListAnswer>(connectionPath(connId, '/list'), readBody({ path }, quiet));
         if (asked.current.get(k) !== n) return;
         setLists((all) => {
           const prev = all[k];
@@ -197,9 +201,13 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     [ctlOf, lists],
   );
 
-  /** A group listed on its own (a kind listed apart from its container's listing): its first page, or its next. */
+  /**
+   * A group listed on its own (a kind listed apart from its container's
+   * listing): its first page, or its next. self: the page asks by itself (a
+   * refresh, or the first page asked once the counts came), so open_only.
+   */
   const loadGroup = useCallback(
-    async (connId: string, path: string[], kind: string, how: 'first' | 'quiet' | 'more' = 'first') => {
+    async (connId: string, path: string[], kind: string, how: 'first' | 'quiet' | 'more' = 'first', self = how === 'quiet') => {
       const ctl = ctlOf(connId);
       if (!ctl) return;
       const k = groupKey(connId, path, kind);
@@ -211,7 +219,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       if (how === 'more' && prev?.status === 'loaded') setGroupLists((all) => ({ ...all, [k]: { ...prev, loadingMore: true, moreError: undefined } }));
       const held = prev?.status === 'loaded' ? { objects: prev.objects, more: prev.more, pages: prev.pages ?? 1 } : null;
       try {
-        const out = await ctl.work.post<ListAnswer>(connectionPath(connId, '/list'), how === 'more' && held ? { path, kinds: [kind], after: afterOf(held) } : { path, kinds: [kind] });
+        const out = await ctl.work.post<ListAnswer>(connectionPath(connId, '/list'), readBody(how === 'more' && held ? { path, kinds: [kind], after: afterOf(held) } : { path, kinds: [kind] }, self));
         if (asked.current.get(k) !== n) return;
         setGroupLists((all) => {
           const was = all[k];
@@ -238,7 +246,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       if (!connId || pathJson === undefined) continue;
       const path = JSON.parse(pathJson) as string[];
       for (const kind of listedApart(k.answer, lists[at])) {
-        if (!groupLists[groupKey(connId, path, kind)]) void loadGroup(connId, path, kind);
+        if (!groupLists[groupKey(connId, path, kind)]) void loadGroup(connId, path, kind, 'first', true);
       }
     }
   }, [kinds, lists, groupLists, loadGroup]);
@@ -339,10 +347,9 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   const refreshRef = useRef(refreshOpen);
   refreshRef.current = refreshOpen;
 
-  // The refresh the tree makes on its own must not open a connection by
-  // itself: the activity list is asked first where the driver has it
-  // (lib/probe.ts).
-  const autoRefresh = useCallback(async () => {
+  // The refresh the tree makes on its own: its reads say open_only, so a
+  // connection closed elsewhere is said closed and never opened again.
+  const autoRefresh = useCallback(() => {
     const ids = new Set<string>();
     for (const k of Object.keys(lists)) {
       const connId = k.split('\u0001')[1];
@@ -352,15 +359,13 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       const ctl = ctlOf(connId);
       const phase = ctl?.state.phase;
       if (!ctl || phase?.kind !== 'open') continue;
-      if (!(await mayRefresh(ctl.work, connId, phase.opened.features))) continue;
-      if (ctl.state.phase.kind !== 'open') continue;
       refreshRef.current(connId);
     }
   }, [lists, ctlOf]);
   const autoRef = useRef(autoRefresh);
   autoRef.current = autoRefresh;
   useEffect(() => {
-    const timer = setInterval(() => void autoRef.current(), TREE_REFRESH_MS);
+    const timer = setInterval(() => autoRef.current(), TREE_REFRESH_MS);
     return () => clearInterval(timer);
   }, []);
 
