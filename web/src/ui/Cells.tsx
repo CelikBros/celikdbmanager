@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { cellView, isNumeric, sizeText } from '../lib/cells.ts';
@@ -94,6 +94,25 @@ export function CellDetail({ column, cell, onClose }: { column: Column; cell: Ce
 const posKey = (p: GridPos) => `${p.row},${p.col}`;
 
 /**
+ * What a grid that changes rows adds (screens/Grid.tsx): its keys before the
+ * grid's own, a double click, a click with Ctrl, Cmd or Shift (or on a row's
+ * number) that chooses rows, the rows chosen and the one just changed, the
+ * cell being edited with its editor in place of the value, and the current
+ * place as it moves.
+ */
+export interface GridEdit {
+  /** A key on a cell or a header; true when it was taken. Keys inside the editor never come here. */
+  onKey: (e: KeyboardEvent<HTMLTableElement>, at: GridPos) => boolean;
+  onDoubleClick: (row: number, col: number) => void;
+  /** A click on a row's number, or on a cell; true when it was taken (a choice of rows). */
+  onRowClick: (row: number, e: MouseEvent<HTMLElement>, onNumber: boolean) => boolean;
+  chosen: (row: number) => boolean;
+  changed: (row: number) => boolean;
+  editor: { row: number; col: number; node: ReactNode } | null;
+  onActive: (at: GridPos) => void;
+}
+
+/**
  * A table of rows: one Tab stop. Inside it the arrow keys move the current
  * cell between the headers and the cells (Home, End, Page Up, Page Down and
  * Ctrl+Home/End too, lib/gridkeys.ts); the current cell's row is the selected
@@ -101,7 +120,7 @@ const posKey = (p: GridPos) => `${p.row},${p.col}`;
  * by it where sorting is offered; Escape closes the value. Each header gives
  * the column's name and, under it, its type; numbers stand right-aligned.
  */
-export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort, keyColumns, filtered, firstRow = 1, testId }: {
+export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort, keyColumns, filtered, firstRow = 1, testId, edit }: {
   columns: Column[];
   rows: Cell[][];
   /** The name read aloud for the table. */
@@ -117,6 +136,8 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
   /** The number of the first row shown. */
   firstRow?: number;
   testId?: string;
+  /** Changing rows, where offered. */
+  edit?: GridEdit;
 }) {
   const { t, lang } = useI18n();
   const tableRef = useRef<HTMLTableElement>(null);
@@ -130,13 +151,20 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
     row: Math.min(active.row, rows.length - 1),
     col: Math.max(0, Math.min(active.col, columns.length - 1)),
   };
+  const onActive = edit?.onActive;
+  useEffect(() => {
+    onActive?.(at);
+    // The place, not the callback, is what is followed.
+  }, [at.row, at.col]);
 
   const focusAt = (p: GridPos) => {
     tableRef.current?.querySelector<HTMLElement>(`[data-pos="${posKey(p)}"]`)?.focus();
   };
 
   const onKey = (e: KeyboardEvent<HTMLTableElement>) => {
+    if (edit && (e.target as HTMLElement).closest('[data-editor]')) return;
     setEngaged(true);
+    if (edit?.onKey(e, at)) return;
     if (e.key === 'Escape' && picked) {
       e.preventDefault();
       onUnpick();
@@ -224,9 +252,16 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
         </thead>
         <tbody>
           {rows.map((row, r) => (
-            <tr key={r} className={engaged && r === at.row ? 'sel' : undefined}>
+            <tr
+              key={r}
+              className={[engaged && r === at.row ? 'sel' : '', edit?.chosen(r) ? 'chosen' : '', edit?.changed(r) ? 'changed' : ''].filter(Boolean).join(' ') || undefined}
+              aria-selected={edit ? edit.chosen(r) : undefined}
+              data-chosen={edit?.chosen(r) ? 'true' : undefined}
+              data-changed={edit?.changed(r) ? 'true' : undefined}
+              data-testid={edit ? 'grid-row' : undefined}
+            >
               {/* The row's number is a reading aid, like the header above it: not read aloud with the row, not copied with it. */}
-              <td className="rn" aria-hidden="true">
+              <td className="rn" aria-hidden="true" onClick={edit ? (e) => edit.onRowClick(r, e, true) : undefined}>
                 {numberText(firstRow + r, lang)}
               </td>
               {row.map((cell, c) => {
@@ -240,11 +275,19 @@ export function DataGrid({ columns, rows, label, picked, onPick, onUnpick, sort,
                     tabIndex={tab(pos)}
                     data-pos={posKey(pos)}
                     aria-selected={isPicked}
-                    onClick={() => onPick(r, c)}
+                    onClick={(e) => {
+                      if (edit && ((e.target as HTMLElement).closest('[data-editor]') || edit.onRowClick(r, e, false))) return;
+                      onPick(r, c);
+                    }}
+                    onDoubleClick={edit ? (e) => !(e.target as HTMLElement).closest('[data-editor]') && edit.onDoubleClick(r, c) : undefined}
                   >
-                    <div className="cell-box">
-                      <CellValue cell={cell} />
-                    </div>
+                    {edit?.editor && edit.editor.row === r && edit.editor.col === c ? (
+                      edit.editor.node
+                    ) : (
+                      <div className="cell-box">
+                        <CellValue cell={cell} />
+                      </div>
+                    )}
                   </td>
                 );
               })}

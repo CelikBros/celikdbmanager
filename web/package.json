@@ -12,7 +12,7 @@
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p e2e/tsconfig.json",
     "test": "npm run typecheck && node --test \"src/**/*.test.ts\"",
-    "e2e": "node --test --test-concurrency=1 --test-timeout=300000 e2e/walk.spec.ts e2e/review.spec.ts e2e/second.spec.ts e2e/third.spec.ts e2e/limits.spec.ts e2e/nopassword.spec.ts e2e/structure.spec.ts",
+    "e2e": "node --test --test-concurrency=1 --test-timeout=300000 e2e/walk.spec.ts e2e/review.spec.ts e2e/second.spec.ts e2e/third.spec.ts e2e/limits.spec.ts e2e/nopassword.spec.ts e2e/structure.spec.ts e2e/edit.spec.ts",
     "e2e:idle": "node --test --test-timeout=300000 e2e/idle.spec.ts"
   },
   "dependencies": {

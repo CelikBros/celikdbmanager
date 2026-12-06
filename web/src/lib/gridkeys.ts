@@ -47,3 +47,28 @@ export function gridMove(at: GridPos, key: string, ctrl: boolean, rows: number, 
   }
   return next;
 }
+
+/**
+ * The keys that change rows, where the grid offers changes (screens/Grid.tsx):
+ * F2 edits the current cell, and so does Enter once its whole value is shown
+ * below (the first Enter shows it); Shift+Space chooses the current row or
+ * lets it go, Shift+Up and Shift+Down choose it and the next row on; Delete
+ * plans the deletion of the chosen rows; Insert opens a new row. Ctrl, Alt and
+ * Cmd leave every key to the browser.
+ */
+export type EditKey = 'edit' | 'choose' | 'choose-up' | 'choose-down' | 'delete' | 'insert';
+
+export function editKey(key: string, mods: { shift: boolean; ctrl: boolean; alt: boolean; meta: boolean }, valueShown: boolean): EditKey | null {
+  if (mods.ctrl || mods.alt || mods.meta) return null;
+  if (mods.shift) {
+    if (key === ' ') return 'choose';
+    if (key === 'ArrowUp') return 'choose-up';
+    if (key === 'ArrowDown') return 'choose-down';
+    return null;
+  }
+  if (key === 'F2') return 'edit';
+  if (key === 'Enter' && valueShown) return 'edit';
+  if (key === 'Delete') return 'delete';
+  if (key === 'Insert') return 'insert';
+  return null;
+}

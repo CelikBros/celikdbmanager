@@ -289,6 +289,31 @@ export interface Column {
   charset?: string;
   keys?: ColumnKey[];
   keys_cut?: boolean;
+  /**
+   * What a change may give the column, in a description of a connection that
+   * offers changes; null (or absent) otherwise, and in a read's columns.
+   */
+  settable?: Settable | null;
+}
+
+/** What a change may give a column: a value of its own in an insert, in a change, and as text (else only NULL). */
+export interface Settable {
+  insert: boolean;
+  update: boolean;
+  text: boolean;
+}
+
+/**
+ * Whether the rows of a described relation can be changed: reason is a text
+ * key of the driver, set where a kind is not offered; notes are text keys
+ * every plan of a change of the relation carries.
+ */
+export interface Editing {
+  insert: boolean;
+  update: boolean;
+  delete: boolean;
+  reason: string;
+  notes: string[];
 }
 
 /** One key a column takes part in; for a foreign key the table it points at and the column of it this one matches. */
@@ -319,6 +344,8 @@ export interface Described {
    * program) when nothing is asked.
    */
   caution?: Caution | null;
+  /** Whether rows can be changed; null (or absent) where the connection offers no changes. */
+  editing?: Editing | null;
 }
 
 /** POST .../describe's caution, and the one a refused read or count carries (internal/core/httpapi, wire.go). */
@@ -428,4 +455,77 @@ export interface RunAnswer {
 export interface ConsoleStatus {
   running: boolean;
   in_transaction: boolean;
+}
+
+// Changes of rows (internal/core/httpapi/change.go): plan, show, run.
+
+export type ChangeKind = 'insert' | 'update' | 'delete';
+
+/** A value the page read of one column of a row, in the cell's shape, named by its column. */
+export interface RowValue {
+  column: string;
+  null: boolean;
+  text: string;
+  binary: boolean;
+  size: number;
+  truncated: boolean;
+}
+
+/** What a change gives one column: NULL, or a text (bytes as hexadecimal digits). */
+export interface ChangeInput {
+  column: string;
+  null: boolean;
+  default: boolean;
+  text: string;
+}
+
+/** POST .../changes/plan's body. */
+export interface ChangeBody {
+  relation: Ref;
+  kind: ChangeKind;
+  rows: { values: RowValue[] }[];
+  set: ChangeInput[];
+  acknowledged: string;
+}
+
+/** One parameter of a planned statement, in the order of its placeholders. */
+export interface PlanParam {
+  column: string;
+  /** value, key, read, read_start, read_length. */
+  role: string;
+  null: boolean;
+  text: string;
+}
+
+export interface PlannedStatement {
+  /** Exactly what is sent to the engine, with its placeholders. */
+  text: string;
+  effect: Effect;
+  params: PlanParam[];
+}
+
+/** POST .../changes/plan's answer: the plan as the person is shown it. */
+export interface Plan {
+  plan: string;
+  expires_in_seconds: number;
+  kind: ChangeKind;
+  relation: Ref;
+  rows: number;
+  statements: PlannedStatement[];
+  all_or_nothing: boolean;
+  /** Text keys of the connection's driver. */
+  notes: string[];
+  /** The caution the request acknowledged, or null. */
+  caution: Caution | null;
+  /** The plan's window is the tool's confirmation of a destructive change. */
+  confirms: boolean;
+}
+
+/** POST .../changes/run's answer. */
+export interface ChangeAnswer {
+  kind: ChangeKind;
+  columns: Column[];
+  /** The row after an insert or a change; null after a delete or where it could not be read back. */
+  row: Cell[] | null;
+  deleted: number;
 }

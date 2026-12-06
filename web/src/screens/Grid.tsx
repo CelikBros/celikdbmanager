@@ -16,6 +16,7 @@ import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Shown } from '../ui/Shown.tsx';
 import { CautionView } from './CautionView.tsx';
+import { useGridEditing } from './GridEditing.tsx';
 
 // The Data tab of a table or view: its rows read page by page under the
 // program's row limit (POST .../read, .../count). A page may hold fewer rows
@@ -80,8 +81,9 @@ export function Grid({ client, connId, relation, features, described, describeEr
   const pageKey = keyOf({ offset, sort, filters, pageSize, acknowledged });
 
   // Asked only while rows are allowed: by the effect below, and by the
-  // buttons, which are shown only then.
-  const read = useCallback(async () => {
+  // buttons, which are shown only then. The answer, for a change that reads
+  // the page again (screens/GridEditing.tsx).
+  const read = useCallback(async (): Promise<ReadAnswer | null> => {
     const key = keyOf({ offset, sort, filters, pageSize, acknowledged });
     setAsking(key);
     setPicked(null);
@@ -90,17 +92,18 @@ export function Grid({ client, connId, relation, features, described, describeEr
     if (filters.length > 0) body.filter = filters;
     const began = performance.now();
     const out = await reads.current.ask(key, () => client.post<ReadAnswer>(connectionPath(connId, '/read'), withToken(body, { allowed, acknowledged })));
-    if (out === null) return; // a later question was asked
+    if (out === null) return null; // a later question was asked
     const refused = out.ok ? null : refusedBy(out.error);
     if (refused) {
       // The document asks again: the gate closes, and the effect below takes
       // the rows away.
       onRefused(refused, acknowledged);
-      return;
+      return null;
     }
     setKept(out);
     setTook({ key, ms: Math.round(performance.now() - began) });
     setAsking(null);
+    return out.ok ? out.value : null;
   }, [client, connId, relation, offset, sort, filters, pageSize, allowed, acknowledged, onRefused]);
 
   // Rows not allowed (a caution asked) are taken away, and any read under
@@ -174,6 +177,26 @@ export function Grid({ client, connId, relation, features, described, describeEr
     if (countNow.status === 'done' && !countNow.filtered) onEstimate(countNow.answer.rows);
   }, [countNow, onEstimate]);
 
+  // --- changing rows, where offered ------------------------------------------
+  const viewRef = useRef<HTMLElement>(null);
+  const editing = useGridEditing({
+    client,
+    connId,
+    relation,
+    described,
+    page,
+    pageKey,
+    valueShown: (at) => picked !== null && picked.row === at.row && picked.col === at.col,
+    unpick: () => setPicked(null),
+    read,
+    onChanged: () => {
+      counts.current.drop();
+      setCount(null);
+      if (estimate && filters.length === 0) void countRows(true, true);
+    },
+    viewRef,
+  });
+
   // --- the screen ------------------------------------------------------------
   const columns: Column[] = page?.columns ?? described?.columns ?? [];
   const keyColumns = new Set(described?.key ?? []);
@@ -244,7 +267,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
   }
 
   return (
-    <section className="grid-view" aria-label={plainMarked(relation.name)} data-testid="grid-view">
+    <section ref={viewRef} className="grid-view" aria-label={plainMarked(relation.name)} data-testid="grid-view">
       <div className="tb" role="toolbar" aria-label={t('grid.toolbar')}>
         <button type="button" className="btn btn-icon" aria-disabled={prevOff} onClick={goPrev} title={t('grid.prev')} aria-label={t('grid.prev')} data-testid="page-prev">
           <Icon name="prev" />
@@ -275,6 +298,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
           <Icon name="filter" />
           <span className="tl">{t('grid.filter.add')}</span>
         </button>
+        {editing.toolbar}
         <div className="right">
           <span className="count" data-testid="count">
             {countNow.status === 'busy' && <Busy testId="count-busy">{t('grid.counting')}</Busy>}
@@ -467,6 +491,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
             filtered={filtered}
             firstRow={offset + 1}
             testId="grid"
+            edit={editing.edit}
           />
         )}
         {page && page.rows.length === 0 && (
@@ -475,7 +500,8 @@ export function Grid({ client, connId, relation, features, described, describeEr
           </p>
         )}
       </div>
-      {pickedCell && pickedColumn && <CellDetail column={pickedColumn} cell={pickedCell} onClose={() => setPicked(null)} />}
+      {pickedCell && pickedColumn && !editing.panel && <CellDetail column={pickedColumn} cell={pickedCell} onClose={() => setPicked(null)} />}
+      {editing.panel}
 
       <div className="foot" data-testid="grid-foot">
         <span className="cell">
@@ -483,6 +509,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
         </span>
         {countWords && <span className="cell">{countWords}</span>}
         {tookMs !== null && <span className="cell">{t('grid.took', { ms: numberText(tookMs, lang) })}</span>}
+        {editing.foot}
         {page?.size_limited === true && (
           <span className="cell warn" data-testid="page-size-limited">
             {t('grid.size_limited')}
@@ -491,6 +518,7 @@ export function Grid({ client, connId, relation, features, described, describeEr
         <span className="grow" />
         <span className="cell">{t('grid.limits', { rows: numberText(pageSize, lang), seconds: READ_SECONDS })}</span>
       </div>
+      {editing.window}
     </section>
   );
 }
