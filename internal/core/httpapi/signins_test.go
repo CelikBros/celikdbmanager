@@ -67,7 +67,7 @@ func (h *headerWay) add(name, host, user string, idle, life time.Duration) *head
 			return engine.Target{}, nil, nil, work.ErrUnknownConnection
 		}
 		return target, engine.Secrets{"password": engine.NewSecret(coretest.Password)}, si.conn, nil
-	})
+	}, engine.OpenOptions{})
 	h.mu.Lock()
 	si.started, si.last = h.now(), h.now()
 	h.live[name] = si

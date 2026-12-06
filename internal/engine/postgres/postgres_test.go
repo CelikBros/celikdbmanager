@@ -137,6 +137,9 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Canary:      canaryOf(env),
 		Cautions:    cautionsOf(env),
 		Changes:     changeFixture,
+		// The budget's roles sign in over TCP with their password, the
+		// way the panel's customers' do.
+		Budget: budgetFixture(env, tlsEncrypt),
 	}
 }
 

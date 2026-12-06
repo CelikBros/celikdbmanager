@@ -58,7 +58,8 @@ func stamp(version string) string { return strings.TrimPrefix(version, "v") }
 // inspectArchive refuses an archive that is not a release of exactly this
 // version, commit and platform: every entry a folder or a regular file under
 // the one top folder, no name twice, no "..", the program, the licence and
-// the RELEASE file present; the program built by the toolchain running this
+// the RELEASE file present, and on Linux the service units (units.go); the
+// program built by the toolchain running this
 // check, for this platform, without cgo, with trimmed paths, without a
 // version-control stamp, and with the version stamped.
 func inspectArchive(data []byte, m manifest.Manifest) error {
@@ -71,6 +72,7 @@ func inspectArchive(data []byte, m manifest.Manifest) error {
 	seen := map[string]bool{}
 	var program, release []byte
 	licence := false
+	units := unitCheck{}
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -114,7 +116,16 @@ func inspectArchive(data []byte, m manifest.Manifest) error {
 			}
 		case "LICENSE":
 			licence = true
+		default:
+			if rel := strings.TrimPrefix(name, root+"/"); isUnit(rel) {
+				if err := units.take(rel, hdr, tr); err != nil {
+					return err
+				}
+			}
 		}
+	}
+	if lack := units.missing(m.OS); len(lack) > 0 {
+		return fmt.Errorf("the archive holds no %s/%s", root, strings.Join(lack, ", "))
 	}
 	switch {
 	case program == nil:

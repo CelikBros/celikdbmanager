@@ -136,6 +136,11 @@ type Options struct {
 	// PlaceTimeout overrides the bound on asking a console's place
 	// (engine.PlaceTimeout) (tests).
 	PlaceTimeout time.Duration
+	// Open are the options every session of the workspace is opened with
+	// (engine.OpenWith): the panel's way asks for a budget of connections
+	// and the refusal of a privileged user; the zero value opens with
+	// Driver.Open.
+	Open engine.OpenOptions
 }
 
 // Workspace is the open work of one person.
@@ -148,6 +153,8 @@ type Workspace struct {
 	aboutCost   func(about any) int
 	// placeTimeout bounds Console.Place (see Console.where).
 	placeTimeout time.Duration
+	// openOptions are Options.Open.
+	openOptions engine.OpenOptions
 
 	// ctx ends, with ErrEnded as its cause, when the workspace is closed:
 	// every engine call, sign-in and connection test of the workspace runs
@@ -209,6 +216,7 @@ func New(o Options) *Workspace {
 		aboutCost:    o.AboutCost,
 		conns:        make(map[string]*conn),
 		placeTimeout: o.PlaceTimeout,
+		openOptions:  o.Open,
 	}
 	if w.placeTimeout == 0 {
 		w.placeTimeout = engine.PlaceTimeout
@@ -401,7 +409,7 @@ func (w *Workspace) open(ctx context.Context, id string) (engine.Session, engine
 	if !ok {
 		return nil, nil, nil, ErrUnknownDriver
 	}
-	s, err := d.Open(ctx, target, secrets)
+	s, err := engine.OpenWith(ctx, d, target, secrets, w.openOptions)
 	if err != nil {
 		return nil, nil, nil, err
 	}

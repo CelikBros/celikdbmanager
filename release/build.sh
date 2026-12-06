@@ -123,8 +123,12 @@ for target in $TARGETS; do
 	cp LICENSE "$stage/LICENSE"
 	printf 'version=%s\ncommit=%s\nos=%s\narch=%s\n' "$version" "$commit" "$os" "$arch" >"$stage/RELEASE"
 	if [ "$os" = linux ]; then
+		# The service units: stand-alone mode's, and panel mode's service
+		# with its two socket units (the release tool checks all four).
 		mkdir "$stage/systemd"
-		cp release/systemd/celikdbmanager.service "$stage/systemd/"
+		cp release/systemd/celikdbmanager.service release/systemd/celikdbmanager-panel.service \
+			release/systemd/celikdbmanager-panel-http.socket release/systemd/celikdbmanager-panel-control.socket \
+			"$stage/systemd/"
 	fi
 	say "packing $name.tar.gz"
 	"$tool" pack -mtime "$epoch" -exec "$PROGRAM$exe" -o "$out/$name.tar.gz" "$stage"

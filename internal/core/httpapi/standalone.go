@@ -246,7 +246,7 @@ func (m *standaloneMode) newWorkspace(sess *standalone.Session) {
 		}
 		return target, secrets, toConnectionJSON(conn), nil
 	}
-	sess.Attach(m.s.newWork(source))
+	sess.Attach(m.s.newWork(source, engine.OpenOptions{}))
 }
 
 // --- signing in -----------------------------------------------------------

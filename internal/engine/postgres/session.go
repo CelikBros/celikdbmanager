@@ -60,7 +60,7 @@ func newSession(st settings) *session {
 	mark := make([]byte, 6)
 	_, _ = rand.Read(mark)
 	life, end := context.WithCancelCause(context.Background())
-	return &session{
+	s := &session{
 		settings:    st,
 		application: "celikdbmanager-" + hex.EncodeToString(mark),
 		life:        life,
@@ -68,6 +68,10 @@ func newSession(st settings) *session {
 		pools:       make(map[string]*poolEntry),
 		consoles:    make(map[*console]struct{}),
 	}
+	// A connection wanted while every slot of the budget is taken first
+	// closes the pools' idle ones.
+	st.budget.SetEvict(s.evict)
+	return s
 }
 
 // errSessionClosed is the cause life ends with. wrap answers an error of work
@@ -79,12 +83,18 @@ var errClosed = &engine.Error{Code: engine.CodeConnectionLost, Message: "the ses
 
 // bind returns ctx, ended also when the session is closed, and the function
 // that lets it go. Every method of the session runs under it.
+//
+// Under a budget of connections the call is one piece of work of the budget
+// (budget.Bind): the place it takes when it first asks for a pool is given
+// back when it is let go.
 func (s *session) bind(ctx context.Context) (context.Context, func()) {
+	ctx, leave := s.settings.budget.Bind(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(s.life, func() { cancel(errSessionClosed) })
 	return ctx, func() {
 		stop()
 		cancel(context.Canceled)
+		leave()
 	}
 }
 
@@ -106,6 +116,11 @@ func notFound(format string, name string) error {
 // again. TestAPoolIsMadeOutsideTheLock shows both with a stand-in server that
 // stalls one database's sign-in.
 func (s *session) pool(ctx context.Context, database string) (*pgxpool.Pool, error) {
+	// Under a budget, the call takes its place before it uses a connection
+	// (budget.Take); it waits for one at most the budget's wait.
+	if err := s.settings.budget.Take(ctx); err != nil {
+		return nil, s.wrap(ctx, err)
+	}
 	for {
 		s.mu.Lock()
 		if s.closed {
@@ -160,6 +175,15 @@ func (s *session) connect(ctx context.Context, database string) (*pgxpool.Pool, 
 	s.settings.fill(&cfg.ConnConfig.Config, database, s.application)
 	cfg.ConnConfig.RuntimeParams["search_path"] = ownSearchPath
 	cfg.MaxConns = 4
+	if b := s.settings.budget; b != nil {
+		// Each connection of the pool holds a slot of the budget (count);
+		// the pool holds no more than the budget.
+		cfg.MaxConns = int32(b.Max())
+		cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+			s.settings.count(&cc.Config, nil)
+			return nil
+		}
+	}
 	cfg.MinConns = 0
 	cfg.MaxConnIdleTime = 2 * time.Minute
 	p, err := pgxpool.NewWithConfig(ctx, cfg)

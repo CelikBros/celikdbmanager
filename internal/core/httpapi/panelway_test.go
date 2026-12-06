@@ -558,9 +558,10 @@ func TestOnlyAWellFormedBindingNamesASignIn(t *testing.T) {
 		})
 	}
 	// The sign-in is untouched: it answers its well-formed binding, and no
-	// engine session was opened for it.
+	// engine session was opened for it beyond the one its registration
+	// opened (panelsignin.go).
 	e.want(e.do(one, "GET", "/api/v1/connections", nil), http.StatusOK, "", nil)
-	if one.si.Ended() || e.openSessions("app_one") != 0 {
+	if one.si.Ended() || e.openSessions("app_one") != 1 {
 		t.Fatal("a malformed binding changed the sign-in")
 	}
 

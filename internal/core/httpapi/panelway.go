@@ -117,7 +117,7 @@ func (m *panelMode) newWorkspace(si *panel.Signin) *work.Workspace {
 			return engine.Target{}, nil, nil, err
 		}
 		return target, secrets, m.connectionOf(si), nil
-	})
+	}, openOptions(si))
 }
 
 // sweep ends every sign-in past its limits and returns the workspaces of

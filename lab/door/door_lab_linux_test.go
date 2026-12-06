@@ -42,17 +42,17 @@ func labEnv(t *testing.T) map[string]string {
 	return env
 }
 
-// sessions counts the lab user's sessions on an engine, as the engine lists
-// them (PostgreSQL's pg_stat_activity, MariaDB's PROCESSLIST).
-func sessions(t *testing.T, env map[string]string, driver string) int {
+// sessions counts a user's sessions on an engine, as the engine lists them
+// (PostgreSQL's pg_stat_activity, MariaDB's PROCESSLIST).
+func sessions(t *testing.T, env map[string]string, driver, user string) int {
 	t.Helper()
 	var cmd *exec.Cmd
 	if driver == "postgresql" {
 		cmd = exec.Command("runuser", "-u", "postgres", "--", "psql", "-X", "-p", env["PG_PORT"], "-qAt", "-c",
-			"SELECT count(*) FROM pg_stat_activity WHERE usename = '"+env["USER"]+"'")
+			"SELECT count(*) FROM pg_stat_activity WHERE usename = '"+user+"'")
 	} else {
 		cmd = exec.Command("mariadb", "--protocol=socket", "-N", "-e",
-			"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '"+env["USER"]+"'")
+			"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '"+user+"'")
 	}
 	out, err := cmd.Output()
 	if err != nil {
@@ -132,17 +132,21 @@ func (b *browser) open(id, user string) {
 	}
 }
 
+// The program's panel way refuses a database user whose rights reach beyond
+// its own databases; the lab's test user may make databases on PostgreSQL, so
+// there the door signs in as the lab's plain user. On MariaDB the test user's
+// rights are on its own databases only.
 func TestTheDoorInFrontOfTheRealProgram(t *testing.T) {
 	env := labEnv(t)
 	for _, c := range []struct {
-		driver string
-		values map[string]string
+		driver, password string
+		values           map[string]string
 	}{
-		{"postgresql", map[string]string{"via": "network", "host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "encrypt",
-			"user": env["USER"], "database": "postgres"}},
-		{"mariadb", map[string]string{"via": "socket", "socket": env["MARIADB_SOCKET"], "user": env["USER"]}},
+		{"postgresql", env["PLAIN_PASSWORD"], map[string]string{"via": "network", "host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "encrypt",
+			"user": env["PLAIN_USER"], "database": "postgres"}},
+		{"mariadb", env["PASSWORD"], map[string]string{"via": "socket", "socket": env["MARIADB_SOCKET"], "user": env["USER"]}},
 	} {
-		t.Run(c.driver, func(t *testing.T) { doorFlow(t, env, c.driver, c.values) })
+		t.Run(c.driver, func(t *testing.T) { doorFlow(t, env, c.driver, c.values, c.password) })
 	}
 	for _, a := range []string{"cdmtest_dtool", "cdmtest_dpanel"} {
 		if exec.Command("getent", "passwd", a).Run() == nil || exec.Command("getent", "group", a).Run() == nil {
@@ -151,12 +155,16 @@ func TestTheDoorInFrontOfTheRealProgram(t *testing.T) {
 	}
 }
 
-func doorFlow(t *testing.T, env map[string]string, driver string, values map[string]string) {
-	before := sessions(t, env, driver)
+func doorFlow(t *testing.T, env map[string]string, driver string, values map[string]string, password string) {
+	user := values["user"]
+	if user == "" || password == "" {
+		t.Fatal("the lab's settings name no user or password for " + driver)
+	}
+	before := sessions(t, env, driver, user)
 	valuesJSON, _ := json.Marshal(values)
 	cmd := exec.Command("bash", os.Getenv("CDM_DOOR_START"), os.Getenv("CDM_DOOR_BIN"))
 	cmd.Env = append(os.Environ(), "CDM_DOOR_DRIVER="+driver, "CDM_DOOR_VALUES="+string(valuesJSON),
-		"CDM_DOOR_SECRET="+env["PASSWORD"], "CDM_DOOR_LISTEN=127.0.0.1:0", "CDM_DOOR_DATABASES=one,two")
+		"CDM_DOOR_SECRET="+password, "CDM_DOOR_LISTEN=127.0.0.1:0", "CDM_DOOR_DATABASES=one,two")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -232,8 +240,8 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	if id == "" {
 		t.Fatal("no connection")
 	}
-	b.open(id, env["USER"])
-	if n := sessions(t, env, driver); n <= before {
+	b.open(id, user)
+	if n := sessions(t, env, driver, user); n <= before {
 		t.Fatalf("no engine session after open: %d, before %d", n, before)
 	}
 
@@ -245,7 +253,7 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	if status, _ := b.connections(); status != http.StatusUnauthorized {
 		t.Fatalf("after the end: %d", status)
 	}
-	if !eventually(15*time.Second, func() bool { return sessions(t, env, driver) == before }) {
+	if !eventually(15*time.Second, func() bool { return sessions(t, env, driver, user) == before }) {
 		t.Fatal("the ended sign-in's engine session is left")
 	}
 	// Opened from the panel again: a new sign-in.
@@ -256,7 +264,7 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	if status != http.StatusOK || id2 == "" || id2 == id {
 		t.Fatalf("after again: %d %q", status, id2)
 	}
-	b.open(id2, env["USER"])
+	b.open(id2, user)
 
 	// The test closes start.sh's input: the door ends its sign-in, the
 	// program stops, and what start.sh made is removed.
@@ -280,10 +288,10 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	if !strings.Contains(all, "DOOR STOPPED") || !strings.Contains(all, "start.sh: gone:") || strings.Contains(all, "STILL THERE") {
 		t.Fatalf("the stop: %s", all)
 	}
-	if strings.Contains(all, env["PASSWORD"]) {
+	if strings.Contains(all, password) {
 		t.Fatal("start.sh or the door printed the password")
 	}
-	if !eventually(15*time.Second, func() bool { return sessions(t, env, driver) == before }) {
+	if !eventually(15*time.Second, func() bool { return sessions(t, env, driver, user) == before }) {
 		t.Fatal("an engine session is left after the stop")
 	}
 	t.Logf("%s: %s", driver, strings.Join(out, " | "))

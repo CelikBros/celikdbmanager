@@ -218,8 +218,10 @@ type Server struct {
 	attempts  chan struct{}
 	anonymous chan struct{}
 	// answers holds one token for each answer under way that counts
-	// against maxAnswers.
-	answers chan struct{}
+	// against maxAnswers (or Options.MaxAnswers); answerWait is
+	// Options.AnswerWait.
+	answers    chan struct{}
+	answerWait time.Duration
 
 	// log is the request log; nil when it is off.
 	log *requestLog
@@ -234,7 +236,7 @@ func New(o Options) *Server {
 	case o.Panel != nil && o.Auth != nil:
 		panic("httpapi: both the stand-alone sign-in and the panel's registry were given; give one")
 	case o.Panel != nil:
-		return newServer(o, func(s *Server) signins { return &panelMode{s: s, reg: o.Panel} })
+		return newServer(o, func(s *Server) signins { return newPanelMode(s, o.Panel) })
 	case o.Auth == nil:
 		panic("httpapi: neither the stand-alone sign-in nor the panel's registry was given; give one")
 	}
@@ -261,7 +263,8 @@ func newServer(o Options, mode func(*Server) signins) *Server {
 		routeOf:     make(map[string]route),
 		attempts:    make(chan struct{}, maxAttempts),
 		anonymous:   make(chan struct{}, maxAnonymous),
-		answers:     make(chan struct{}, maxAnswers),
+		answers:     make(chan struct{}, answersOf(o)),
+		answerWait:  o.AnswerWait,
 	}
 	if len(s.hosts) == 0 {
 		s.hosts = []string{"127.0.0.1", "::1", "localhost"}
@@ -421,7 +424,7 @@ func (s *Server) connectionPlace(w http.ResponseWriter, c *connectionJSON) (func
 	case s.answers <- struct{}{}:
 		return func() { <-s.answers }, true
 	default:
-		fail(w, errTooManyAnswers)
+		fail(w, s.answersFull())
 		return nil, false
 	}
 }
@@ -741,13 +744,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// or its time passed (see recorder). A request whose client goes
 		// away while it is made ends with its context, and gives its place
 		// back the same way.
-		select {
-		case s.answers <- struct{}{}:
-			defer func() { <-s.answers }()
-		default:
-			fail(rec, errTooManyAnswers)
+		if !s.takeAnswer(r.Context()) {
+			fail(rec, s.answersFull())
 			return
 		}
+		defer func() { <-s.answers }()
 	case rt.access == public && hasBody:
 		if s.mode.find(r) == nil {
 			select {
@@ -868,7 +869,10 @@ func (s *Server) checkChange(r *http.Request) string {
 // standaloneMode.newWorkspace). What source gives as about must be the
 // connection as the API writes it (a connectionJSON), so that the open answer
 // and the confirmation answers can show it (see connectionOf).
-func (s *Server) newWork(source work.Source) *work.Workspace {
+//
+// open are the options every session of the workspace is opened with
+// (work.Options.Open): the zero value in the stand-alone way.
+func (s *Server) newWork(source work.Source, open engine.OpenOptions) *work.Workspace {
 	return work.New(work.Options{
 		Registry:    s.reg,
 		Source:      source,
@@ -876,5 +880,6 @@ func (s *Server) newWork(source work.Source) *work.Workspace {
 		ConsoleIdle: s.consoleIdle,
 		TokenKey:    s.tokenKey,
 		AboutCost:   aboutCost,
+		Open:        open,
 	})
 }

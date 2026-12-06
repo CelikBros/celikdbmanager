@@ -135,10 +135,19 @@ func release(t *testing.T, ldVersion string) (dir, archive, manPath string, m ma
 	const version, commit = "v0.1.0", "0123456789abcdef0123456789abcdef01234567"
 	dir = t.TempDir()
 	stage := filepath.Join(dir, rootName(version, "linux", "amd64"))
-	writeTree(t, stage, map[string]string{
+	files := map[string]string{
 		"LICENSE": "licence text",
 		"RELEASE": releaseFile(version, commit, "linux", "amd64"),
-	}, time.Now())
+	}
+	// The repository's own units, as release/build.sh copies them.
+	for _, u := range linuxUnits {
+		data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(u)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[u] = string(data)
+	}
+	writeTree(t, stage, files, time.Now())
 	ldflags := "-ldflags=-w"
 	if ldVersion != "" {
 		ldflags += " -X " + versionVar + "=" + ldVersion

@@ -222,6 +222,13 @@ func runPanelInMemory(t *testing.T) *panelRun {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// These tests are about the sockets, the stop and the two servers over
+	// one registry, with no database to sign in to: here a registration
+	// does not sign in (TestARegistrationSignsInBeforeItIsAnswered, and the
+	// lab's tests, sign in).
+	if !signInAtRegistration(t) {
+		a.reg.SetSignIn(nil)
+	}
 	r.a = a
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel

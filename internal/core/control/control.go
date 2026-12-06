@@ -34,6 +34,7 @@ import (
 
 	"github.com/CelikBros/celikdbmanager/internal/core/panel"
 	"github.com/CelikBros/celikdbmanager/internal/core/work"
+	"github.com/CelikBros/celikdbmanager/internal/engine"
 	"github.com/CelikBros/celikdbmanager/internal/product"
 )
 
@@ -106,6 +107,43 @@ const (
 	CodeCapReached = "cap_reached"
 	// CodeInternal: the program failed; nothing was registered.
 	CodeInternal = "internal"
+
+	// The codes of a registration whose sign-in to the database failed
+	// (panel.SetSignIn): nothing was registered, and the connection the
+	// sign-in opened, if any, was closed. The message is the program's own:
+	// no answer carries the database server's text, which could repeat what
+	// the registration sent.
+
+	// CodePasswordRefused: the database server refused the user name or
+	// the password (422).
+	CodePasswordRefused = "password_refused"
+	// CodeNoPasswordCheck: the database server let the user in without
+	// checking the password, or no password was given (422): its rule for
+	// this user and address must ask for the password.
+	CodeNoPasswordCheck = "no_password_check"
+	// CodePrivilegedUser: the database user's rights reach beyond its own
+	// databases (422); rights names each way, in the driver's words.
+	CodePrivilegedUser = "privileged_user"
+	// CodeConnectionLimit: the database server refused the connection at a
+	// limit on connections, the user's (which the customer's own programs
+	// share), the database's or the server's (503). Nothing is wrong with
+	// the password.
+	CodeConnectionLimit = "connection_limit"
+	// CodeUnreachable: no connection could be made to the database server's
+	// address (502).
+	CodeUnreachable = "unreachable"
+	// CodeTLSFailed: the connection could not be protected as the
+	// registration's values ask (502).
+	CodeTLSFailed = "tls_failed"
+	// CodeTimeLimit: the sign-in did not finish within its bound (504;
+	// limit holds the bound in seconds).
+	CodeTimeLimit = "time_limit"
+	// CodeSignInFailed: the sign-in failed otherwise (502); engine_code is
+	// the driver's code for why.
+	CodeSignInFailed = "sign_in_failed"
+	// CodeEnded: the sign-in was ended (by the panel's end of its panel
+	// session, or by the program's stop) while it signed in (409).
+	CodeEnded = "ended"
 )
 
 // errorJSON is an error answer's one member, "error".
@@ -115,6 +153,13 @@ type errorJSON struct {
 	Field   string `json:"field,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 	Cap     string `json:"cap,omitempty"`
+	// Rights, with privileged_user only: each way the database user's
+	// rights reach beyond its own databases, as stable words of lower-case
+	// letters and "_" (the driver's).
+	Rights []string `json:"rights,omitempty"`
+	// EngineCode, with sign_in_failed only: the driver's stable code for
+	// why the sign-in failed (an engine.Code).
+	EngineCode string `json:"engine_code,omitempty"`
 }
 
 type errorBody struct {
@@ -155,13 +200,21 @@ type limitsJSON struct {
 	MinLife            int64 `json:"min_life"`
 	MaxLife            int64 `json:"max_life"`
 	MaxBody            int   `json:"max_body"`
+	// The bounds of a sign-in's connections to the database server: the
+	// most a registration may ask for, what it gets when it asks for none,
+	// how long a request waits for one in use (in seconds), and the bound
+	// of the sign-in a registration makes (in seconds).
+	MaxConnections     int   `json:"max_connections"`
+	DefaultConnections int   `json:"default_connections"`
+	ConnectionWait     int64 `json:"connection_wait"`
+	SignInWait         int64 `json:"sign_in_wait"`
 }
 
 // The members of a registration, in the order they are decoded; the registry
 // then checks their values in its own order. The first nine are required.
 var registerMembers = []string{
 	"binding", "panel_session", "account", "origin", "return_link", "language", "idle", "life", "driver",
-	"name", "values", "secrets", "databases",
+	"name", "values", "secrets", "databases", "connections",
 }
 
 const requiredRegisterMembers = 9
@@ -451,12 +504,20 @@ func databases(f fields) ([]string, error) {
 //	  "name":          "<optional>",
 //	  "values":        {"<form key>": "<value>", ...},
 //	  "secrets":       {"<form key>": "<secret>", ...},
-//	  "databases":     ["<optional, for display>", ...]
+//	  "databases":     ["<optional, for display>", ...],
+//	  "connections":   1
 //	}
 //
-// The first nine members are required. idle and life are in seconds. The
+// The first nine members are required. idle and life are in seconds.
+// connections, optional, is the most connections to the database server the
+// sign-in holds at once: 1 (the default) or 2. Before it answers, the
+// registration signs in to the database within panel.SignInWait (when the
+// HTTP side is up), and the connection it opened is the sign-in's own. The
 // answer is 201 with registerAnswer; a refusal is invalid_field (422),
-// binding_in_use (409) or cap_reached (409).
+// binding_in_use (409) or cap_reached (409), or, when the sign-in to the
+// database failed, one of the sign-in's codes (password_refused,
+// no_password_check, privileged_user, connection_limit, unreachable,
+// tls_failed, time_limit, sign_in_failed, ended).
 func (h *Handler) register(f fields) (int, any) {
 	var in panel.Registration
 	// The registry clears the binding and the secrets it is handed; a
@@ -493,6 +554,16 @@ func (h *Handler) register(f fields) (int, any) {
 	if _, ok := f["databases"]; ok {
 		steps = append(steps, func() (e error) { in.Databases, e = databases(f); return })
 	}
+	if _, ok := f["connections"]; ok {
+		steps = append(steps, func() (e error) {
+			// 0 is no number of connections: the registry reads 0 as
+			// "not given", so a 0 sent is refused as out of bounds.
+			if in.Connections, e = whole(f, "connections"); e == nil && in.Connections == 0 {
+				in.Connections = -1
+			}
+			return
+		})
+	}
 	for _, step := range steps {
 		if err = step(); err != nil {
 			return answerOf(err)
@@ -513,8 +584,13 @@ func answerOf(err error) (int, any) {
 		ef     *errField
 		fe     *work.FieldError
 		capErr *panel.CapError
+		signIn *panel.SignInError
 	)
 	switch {
+	case errors.Is(err, panel.ErrEndedAtSignIn):
+		return http.StatusConflict, errorBody{errorJSON{Code: CodeEnded, Message: panel.ErrEndedAtSignIn.Error()}}
+	case errors.As(err, &signIn):
+		return signInAnswer(signIn)
 	case errors.As(err, &ef):
 		return fieldError(ef.field, "%s", ef.msg)
 	case errors.As(err, &fe):
@@ -590,7 +666,9 @@ func (h *Handler) about(fields) (int, any) {
 		Limits: limitsJSON{
 			MaxSignins: a.MaxSignins, MaxPerAccount: a.MaxPerAccount, MaxPerPanelSession: a.MaxPerPanelSession,
 			MinIdle: secs(a.MinIdle), MaxIdle: secs(a.MaxIdle), MinLife: secs(a.MinLife), MaxLife: secs(a.MaxLife),
-			MaxBody: MaxBody,
+			MaxBody:        MaxBody,
+			MaxConnections: panel.MaxConnectionsPerSignin, DefaultConnections: panel.DefaultConnections,
+			ConnectionWait: secs(engine.ConnectionWait), SignInWait: secs(panel.SignInWait),
 		},
 	}
 }

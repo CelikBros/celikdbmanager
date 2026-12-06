@@ -5,17 +5,20 @@
 //	panelcheck about -control SOCK
 //	panelcheck probe -socket SOCK -kind http|control
 //	panelcheck flow -control SOCK -http SOCK -binding-file F
+//	panelcheck load -control SOCK -http SOCK -signins N -rounds R
 //	panelcheck gone -http SOCK -binding-file F
 //
 // about asks the control socket for its counts; probe sends one request and
 // says what became of it (ANSWERED with the status line, or RESET or EPIPE for
 // a connection closed with the request unread); flow registers a sign-in for
-// each engine over its local socket (the lab's settings, CDM_LAB_*, come from
-// the environment), uses it through the HTTP socket as the panel's door does,
-// opens it, and leaves the last one alive with its binding in F (a file of the
-// panel's own); gone asks the HTTP socket with that binding and must be
-// refused. It prints what it does and what the program answered, never a
-// password or a binding.
+// each engine over loopback TCP with a password (the lab's settings, CDM_LAB_*,
+// come from the environment), uses it through the HTTP socket as the panel's
+// door does, opens it, tries the registrations the program refuses, and
+// leaves the last sign-in alive with its binding in F (a file of the panel's
+// own); load registers N sign-ins and has each run R rounds of the largest
+// answers the program's bounds allow, all at once; gone asks the HTTP socket
+// with that binding and must be refused. It prints what it does and what the
+// program answered, never a password or a binding.
 package main
 
 import (
@@ -33,6 +36,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -151,60 +155,209 @@ func newBinding() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func flow(control, httpSock, bindingFile string) {
+// target is a database the panel registers a sign-in for.
+type target struct {
+	name, driver, password string
+	values                 map[string]string
+	// big is a statement whose answer is as large as the program's bounds
+	// allow: rows of two values of 4,096 characters (the most of a value an
+	// answer holds) that each take six bytes written ("<" is written
+	// \u003c), past the 16 MiB an answer may hold, so the answer is cut
+	// there; huge is one row of one value of 15 MB, read whole from the
+	// server (under the panel way's bound of a row, 16 MiB) before it is cut.
+	big, huge string
+}
+
+// labTargets are the lab's databases over loopback TCP, as the panel reaches
+// a customer's: PostgreSQL as the lab's plain user (its test user may make
+// databases, and the panel way refuses it), MariaDB as the lab's test user,
+// whose rights are on its own databases only.
+func labTargets() []target {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok && strings.HasPrefix(k, "CDM_LAB_") {
 			env[strings.TrimPrefix(k, "CDM_LAB_")] = v
 		}
 	}
-	if env["USER"] == "" || env["PASSWORD"] == "" {
-		fail("the lab's settings are not in the environment")
+	for _, k := range []string{"USER", "PASSWORD", "PLAIN_USER", "PLAIN_PASSWORD", "PG_HOST", "PG_PORT", "MARIADB_HOST", "MARIADB_PORT"} {
+		if env[k] == "" {
+			fail("the lab's settings are not in the environment")
+		}
 	}
-	secrets = append(secrets, env["PASSWORD"])
+	secrets = append(secrets, env["PASSWORD"], env["PLAIN_PASSWORD"])
+	return []target{
+		{"PostgreSQL over loopback TCP", "postgresql", env["PLAIN_PASSWORD"], map[string]string{"via": "network",
+			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["PLAIN_USER"], "database": "postgres"},
+			"SELECT g, repeat('<', 4096) AS a, repeat('<', 4096) AS b FROM generate_series(1, 1000) g", "SELECT repeat('x', 15000000)"},
+		{"MariaDB over loopback TCP", "mariadb", env["PASSWORD"], map[string]string{"via": "network",
+			"host": env["MARIADB_HOST"], "port": env["MARIADB_PORT"], "tls": "off", "user": env["USER"]},
+			"WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n, REPEAT('<', 4096) AS a, REPEAT('<', 4096) AS b FROM s",
+			"SELECT REPEAT('x', 15000000)"},
+		// The lab's test user on PostgreSQL may make databases: refused.
+		{"PostgreSQL as a user that may make databases", "postgresql", env["PASSWORD"], map[string]string{"via": "network",
+			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["USER"], "database": "postgres"}, "", ""},
+	}
+}
+
+func registration(binding string, tg target, password string) map[string]any {
+	return map[string]any{
+		// A panel session of its own for each sign-in, as for people on
+		// several devices: the load may pass the sign-ins of one session.
+		"binding": binding, "panel_session": "check-session-" + binding[:8], "account": "check-account", "origin": origin,
+		"return_link": "https://panel.example/", "language": "en", "idle": 1800, "life": 3600,
+		"driver": tg.driver, "values": tg.values, "secrets": map[string]string{"password": password},
+	}
+}
+
+// register registers a sign-in and says its connection.
+func register(ctl *http.Client, tg target, binding string) string {
+	status, data := call(ctl, http.MethodPost, "http://control/v1/register", "", registration(binding, tg, tg.password))
+	var reg struct{ Connection string }
+	_ = json.Unmarshal(data, &reg)
+	if status != http.StatusCreated || reg.Connection == "" {
+		fail("%s: register: %d %s", tg.name, status, data)
+	}
+	return reg.Connection
+}
+
+// refused registers what the program must refuse, and says its answer.
+func refused(ctl *http.Client, tg target, password string, status int, code string) {
+	got, data := call(ctl, http.MethodPost, "http://control/v1/register", "", registration(newBinding(), tg, password))
+	var a struct {
+		Error struct {
+			Code    string
+			Message string
+			Rights  []string
+		}
+	}
+	_ = json.Unmarshal(data, &a)
+	say("%s: refused: %d %s %v: %s", tg.name, got, a.Error.Code, a.Error.Rights, a.Error.Message)
+	if got != status || a.Error.Code != code {
+		fail("%s: want %d %s", tg.name, status, code)
+	}
+}
+
+func flow(control, httpSock, bindingFile string) {
 	ctl, web := unixClient(control), unixClient(httpSock)
-	targets := []struct {
-		name, driver string
-		values       map[string]string
-	}{
-		{"PostgreSQL over its socket", "postgresql", map[string]string{"via": "socket", "socket_dir": env["PG_SOCKET"],
-			"port": env["PG_PORT"], "user": env["USER"], "database": "postgres"}},
-		{"MariaDB over its socket", "mariadb", map[string]string{"via": "socket", "socket": env["MARIADB_SOCKET"], "user": env["USER"]}},
-	}
+	targets := labTargets()
+	refused(ctl, targets[2], targets[2].password, http.StatusUnprocessableEntity, "privileged_user")
+	refused(ctl, targets[0], "not-"+targets[0].password, http.StatusUnprocessableEntity, "password_refused")
 	var last string
-	for _, tg := range targets {
+	for _, tg := range targets[:2] {
 		binding := newBinding()
 		secrets = append(secrets, binding)
-		status, data := call(ctl, http.MethodPost, "http://control/v1/register", "", map[string]any{
-			"binding": binding, "panel_session": "check-session", "account": "check-account", "origin": origin,
-			"return_link": "https://panel.example/", "language": "en", "idle": 1800, "life": 3600,
-			"driver": tg.driver, "values": tg.values, "secrets": map[string]string{"password": env["PASSWORD"]},
-		})
-		var reg struct{ Connection string }
-		_ = json.Unmarshal(data, &reg)
-		if status != http.StatusCreated || reg.Connection == "" {
-			fail("%s: register: %d %s", tg.name, status, data)
-		}
-		say("%s: registered over the control socket: %d", tg.name, status)
-		status, data = call(web, http.MethodGet, "http://127.0.0.1:9/api/v1/connections", binding, nil)
-		if status != http.StatusOK || !bytes.Contains(data, []byte(reg.Connection)) {
+		connection := register(ctl, tg, binding)
+		say("%s: registered over the control socket, signed in", tg.name)
+		status, data := call(web, http.MethodGet, "http://127.0.0.1:9/api/v1/connections", binding, nil)
+		if status != http.StatusOK || !bytes.Contains(data, []byte(connection)) {
 			fail("%s: the connections through the HTTP socket: %d %s", tg.name, status, data)
 		}
 		var opened struct {
 			Server struct{ Product, Version, User string }
 		}
-		status, data = call(web, http.MethodPost, "http://127.0.0.1:9/api/v1/connections/"+reg.Connection+"/open", binding, nil)
+		status, data = call(web, http.MethodPost, "http://127.0.0.1:9/api/v1/connections/"+connection+"/open", binding, nil)
 		_ = json.Unmarshal(data, &opened)
-		if status != http.StatusOK || opened.Server.User != env["USER"] {
+		if status != http.StatusOK || opened.Server.User != tg.values["user"] {
 			fail("%s: open: %d %.300s", tg.name, status, data)
 		}
-		say("%s: opened through the HTTP socket: server %s %s, signed in as the lab's user", tg.name, opened.Server.Product, opened.Server.Version)
+		say("%s: opened through the HTTP socket: server %s %s, signed in as %s", tg.name, opened.Server.Product, opened.Server.Version, opened.Server.User)
 		last = binding
 	}
 	if err := os.WriteFile(bindingFile, []byte(last), 0o600); err != nil {
 		fail("%v", err)
 	}
 	say("both sign-ins are left alive")
+}
+
+// load has n sign-ins, alternately on each engine, each run rounds of the
+// largest answers at once: a page of many rows past the bound of an answer,
+// and a row of one value of 15 MB. Every answer must come, whole; it says
+// how long the answers took and how large they were.
+func load(control, httpSock string, n, rounds int) {
+	ctl, web := unixClient(control), unixClient(httpSock)
+	targets := labTargets()[:2]
+	type signin struct {
+		tg                  target
+		binding, connection string
+	}
+	var signins []signin
+	for i := range n {
+		tg := targets[i%len(targets)]
+		binding := newBinding()
+		secrets = append(secrets, binding)
+		signins = append(signins, signin{tg, binding, register(ctl, tg, binding)})
+	}
+	say("load: %d sign-ins registered, %d rounds each, all at once", n, rounds)
+	var mu sync.Mutex
+	var sizes []int
+	samples := map[string]string{}
+	var failed []string
+	start := time.Now()
+	var wg sync.WaitGroup
+	for _, si := range signins {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn := "http://127.0.0.1:9/api/v1/connections/" + si.connection
+			if status, data := call(web, http.MethodPost, conn+"/open", si.binding, nil); status != http.StatusOK {
+				mu.Lock()
+				failed = append(failed, fmt.Sprintf("%s: open: %d %.200s", si.tg.name, status, data))
+				mu.Unlock()
+				return
+			}
+			for range rounds {
+				for _, script := range []string{si.tg.big, si.tg.huge} {
+					// A console of its own, closed after its answer: an open
+					// console holds the sign-in's one connection.
+					status, data := call(web, http.MethodPost, conn+"/consoles", si.binding, map[string]any{"path": nil})
+					var c struct{ Console string }
+					_ = json.Unmarshal(data, &c)
+					if status != http.StatusCreated {
+						mu.Lock()
+						failed = append(failed, fmt.Sprintf("%s: console: %d %.200s", si.tg.name, status, data))
+						mu.Unlock()
+						return
+					}
+					status, data = call(web, http.MethodPost, conn+"/consoles/"+c.Console+"/run", si.binding, map[string]string{"script": script})
+					mu.Lock()
+					if status != http.StatusOK || !bytes.Contains(data, []byte(`"results"`)) {
+						failed = append(failed, fmt.Sprintf("%s: run: %d %.200s", si.tg.name, status, data))
+					} else {
+						sizes = append(sizes, len(data))
+						if _, ok := samples[si.tg.name+script]; !ok {
+							failedAt := ""
+							if i := bytes.Index(data, []byte(`"error":{`)); i >= 0 {
+								failedAt = fmt.Sprintf(", the statement's error: %.160s", data[i:])
+							}
+							samples[si.tg.name+script] = fmt.Sprintf("%s, %.40s...: %d bytes, more: %v%s", si.tg.name, script, len(data),
+								bytes.Contains(data, []byte(`"more":true`)), failedAt)
+						}
+					}
+					mu.Unlock()
+					call(web, http.MethodDelete, conn+"/consoles/"+c.Console, si.binding, nil)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for _, si := range signins {
+		call(ctl, http.MethodPost, "http://control/v1/end", "", map[string]any{"binding": si.binding})
+	}
+	least, most, total := 0, 0, 0
+	for i, s := range sizes {
+		if i == 0 || s < least {
+			least = s
+		}
+		most = max(most, s)
+		total += s
+	}
+	say("load: %d answers in %v, %d to %d bytes each, %d MiB in all", len(sizes), time.Since(start).Round(100*time.Millisecond), least, most, total>>20)
+	for _, s := range samples {
+		say("load: %s", s)
+	}
+	if len(failed) > 0 {
+		fail("load: %d answers refused or lost: %s", len(failed), strings.Join(failed, "; "))
+	}
 }
 
 func gone(httpSock, bindingFile string) {
@@ -221,7 +374,7 @@ func gone(httpSock, bindingFile string) {
 
 func main() {
 	if len(os.Args) < 2 {
-		fail("usage: panelcheck about|probe|flow|gone ...")
+		fail("usage: panelcheck about|probe|flow|load|gone ...")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	control := fs.String("control", "", "the control socket")
@@ -229,6 +382,8 @@ func main() {
 	sock := fs.String("socket", "", "the socket to probe")
 	kind := fs.String("kind", "http", "http or control")
 	bindingFile := fs.String("binding-file", "", "where the live sign-in's binding is kept")
+	signins := fs.Int("signins", 4, "the sign-ins of the load")
+	rounds := fs.Int("rounds", 3, "the rounds of each sign-in's load")
 	_ = fs.Parse(os.Args[2:])
 	switch os.Args[1] {
 	case "about":
@@ -237,6 +392,8 @@ func main() {
 		probe(*sock, *kind)
 	case "flow":
 		flow(*control, *httpSock, *bindingFile)
+	case "load":
+		load(*control, *httpSock, *signins, *rounds)
 	case "gone":
 		gone(*httpSock, *bindingFile)
 	default:

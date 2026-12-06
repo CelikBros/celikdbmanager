@@ -51,7 +51,11 @@ The archive holds one folder, `celikdbmanager-V-OS-ARCH/`, with:
 - `LICENSE`, the GNU GPL version 3;
 - `RELEASE`, four lines `version=`, `commit=`, `os=`, `arch=`: what the archive is,
   readable by an installer without starting the program;
-- `systemd/celikdbmanager.service`, the service unit for stand-alone mode (Linux only).
+- `systemd/celikdbmanager.service`, the service unit for stand-alone mode, and
+  `systemd/celikdbmanager-panel.service`, `systemd/celikdbmanager-panel-http.socket` and
+  `systemd/celikdbmanager-panel-control.socket`, the units for panel mode (below); Linux
+  only. The archive check refuses a Linux archive without any of the four, or with one
+  whose mode is not 0644 or whose lines end in a carriage return.
 
 Its bytes depend on the commit and the toolchains only: entries in byte order of their
 names, folders and the program 0755 and every other file 0644, owner and group 0 with no
@@ -290,15 +294,24 @@ The panel's door connects to the HTTP socket as the panel's account and sends th
 binding header; the panel registers and ends sign-ins on the control socket (the
 routes are in `internal/core/control`).
 
-**The sandbox** is the stand-alone unit's, with these differences: no data folder; no
-network at all (`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`,
-`IPAddressDeny=any`), so the databases of the machine are reached through their local
-sockets; and never `PrivateUsers=`, with which the program would see every other
-account's connection under one id and refuses to start. The lines the program cannot
-live without: `-panel -panel-user`, the two socket units with their names, no
-capability and no root (it refuses both), no private user namespace, and sockets that
-are Unix stream sockets. To reach a database over the network, adapt the network lines
-as the service's comments say.
+**The sandbox** is the stand-alone unit's, with these differences: no data folder; the
+network of the machine itself and nothing else (`RestrictAddressFamilies=AF_UNIX AF_INET
+AF_INET6`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, no `PrivateNetwork=`, which
+would hide the machine's loopback), so the databases of the machine are reached over
+loopback TCP with a password, and their local sockets stay reachable too; and never
+`PrivateUsers=`, with which the program would see every other account's connection
+under one id and refuses to start. The lines the program cannot live without:
+`-panel -panel-user`, the two socket units with their names, no capability and no root
+(it refuses both), no private user namespace, and sockets that are Unix stream sockets.
+To reach a database on another machine, allow its address beside `localhost`.
+
+**Limits.** One instance per customer: `MemoryMax=256M`, `MemorySwapMax=0`,
+`TasksMax=64`, the template's defaults. The program reads `MemoryMax=` from its control
+group and keeps its collector's soft limit at three quarters of it; in panel mode it
+writes at most 2 answers whose size the data decide at once (another waits up to 30
+seconds for a place), reads rows of at most 16 MiB, and runs Go code on at most 4
+threads. What it needs at least, and what it came to under these limits, is under
+"Memory and tasks in panel mode" below.
 
 **Check on the lab machine** (with the lab's lock taken):
 
@@ -311,8 +324,36 @@ as the service's comments say.
 its own (`cdmtest_panel`) with two test accounts, starts the socket units, lets the first
 connection start the service, shows what its sandbox holds, tries both sockets from the
 panel's account, from another member of the panel's group and from root (only the
-first is answered), registers sign-ins and uses them against both engines over their
-local sockets, stops the service (the engines' sessions close; the sockets still listen
-and the next connection starts it again, with no sign-in), stops the socket units (the
-files go), prints what `systemd-analyze security` says, and removes everything it made.
-The release archive does not carry these three files yet.
+first is answered), shows that the program listens on the two sockets it was handed
+and on nothing else, registers sign-ins and uses them against both engines over
+loopback TCP with a password (and tries the registrations the program refuses: a
+privileged user, a wrong password), drives the largest answers from several sign-ins at
+once and prints the service's peak memory, its memory events and its peak of tasks,
+stops the service (the engines' sessions close; the sockets still listen and the next
+connection starts it again, with no sign-in), stops the socket units (the files go),
+prints what `systemd-analyze security` says, and removes everything it made.
+`CDM_LOAD_SIGNINS` and `CDM_LOAD_ROUNDS` in its environment make the load heavier
+(5 sign-ins and 3 rounds by default).
+
+**Memory and tasks in panel mode.** What bounds the memory: at most 2 answers whose size
+the data decide are made or written at once, each at most 16 MiB written and at most
+72 MiB at the instant its encoding ends (`internal/core/httpapi`, `server.go`); a row read
+from a database server is at most 16 MiB; at most 32 connections to the HTTP socket, each
+with a head of at most 64 KiB and a body of at most 1 MiB; small answers besides. By that
+arithmetic the program holds at most about 2 Ã— 72 + 2 Ã— 16 + 32 + 2 MiB, about 210 MiB,
+and the program itself. Measured on the lab machine on 6 December 2026, under the
+template's limits (`MemoryMax=256M`, `MemorySwapMax=0`, `TasksMax=64`), each sign-in
+running, in consoles of its own and all at once, rounds of a script whose answer is cut
+at 16 MiB (rows of two values of 4,096 characters written six bytes each) and of a row
+of one value of 15 MB:
+
+| sign-ins, rounds | answers | answered in | peak memory | tasks at the peak | memory events |
+|---|---|---|---|---|---|
+| 5, 3 | 30, every one whole | 1.5 s | 182.4 MiB | 10 | no `oom_kill`, no `max` |
+| 10, 4 | 80, every one whole | 3.3 s | 191.5 MiB | 10 | no `oom_kill`, no `max` |
+
+The program needs at least `MemoryMax=224M` by the arithmetic above; 256 MiB leaves room.
+It runs Go code on at most 4 threads and measured 10 tasks; give it at least
+`TasksMax=32`, since a thread blocked in a system call does not count against the 4.
+`MemorySwapMax=0` and `LimitCORE=0` are not limits of size but keep opened passwords off
+the disk.

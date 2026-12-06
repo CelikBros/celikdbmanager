@@ -60,7 +60,9 @@ func codeOfNumber(number uint16, state string) engine.Code {
 		return engine.CodeTimeLimit
 	case errConnectionKilled, errServerShutdown:
 		return engine.CodeConnectionLost
-	case errTooManyConnection, 1129: // too many connections; host blocked
+	case errTooManyConnection, errTooManyUserConnections: // too many connections, the server's or the user's (connectionLimited)
+		return engine.CodeConnectionLimit
+	case 1129: // host blocked
 		return engine.CodeUnreachable
 	}
 	if len(state) < 2 {
@@ -125,6 +127,9 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	out := &engine.Error{Code: engine.CodeEngine, Position: -1}
 
 	my, isEngine := engineError(err)
+	if isEngine && connectionLimited(my.Number, my.Message) {
+		return connectionLimit(strconv.Itoa(int(my.Number)), s.scrub(my.Message))
+	}
 	if isEngine {
 		state := string(my.SQLState[:])
 		out.Code = codeOfNumber(my.Number, state)

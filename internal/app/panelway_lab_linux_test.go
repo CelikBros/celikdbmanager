@@ -262,8 +262,8 @@ func checkOnlyThePanelIsServed(t *testing.T, fx *labFixture, httpSock, ctlSock s
 	}
 }
 
-// engineSessions counts the sessions of the lab's test user on each engine,
-// as the engines themselves list them.
+// engineSessions counts the sessions of the users the panel way signs in as
+// (panelEngines) on each engine, as the engines themselves list them.
 func engineSessions(t *testing.T, env map[string]string) (pg, maria int) {
 	t.Helper()
 	count := func(name string, args ...string) int {
@@ -281,7 +281,7 @@ func engineSessions(t *testing.T, env map[string]string) (pg, maria int) {
 	// (monitoring-stats.html, "pg_stat_activity"); MariaDB's
 	// information_schema.PROCESSLIST, one row per connection.
 	pg = count("runuser", "-u", "postgres", "--", "psql", "-p", env["PG_PORT"], "-qAt", "-c",
-		"SELECT count(*) FROM pg_stat_activity WHERE usename = '"+env["USER"]+"'")
+		"SELECT count(*) FROM pg_stat_activity WHERE usename = '"+plainUser()+"'")
 	maria = count("mariadb", "--protocol=socket", "-N", "-e",
 		"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '"+env["USER"]+"'")
 	return pg, maria
@@ -309,6 +309,7 @@ func TestThePanelWayOnTheRealSystem(t *testing.T) {
 	tool, pnl, other := labAccounts(t)
 	fx := newLabFixture(t, tool, pnl)
 	httpSock, ctlSock := filepath.Join(fx.sock, "http.sock"), filepath.Join(fx.sock, "control.sock")
+	makePanelDatabase(t, env)
 	pg0, maria0 := engineSessions(t, env)
 
 	srv := startLabChild(t, fx.exe, []string{"CDM_PANEL_CHILD=serve", "CDM_PANEL_ALLOWED=" + strconv.Itoa(int(pnl.uid)),
@@ -706,8 +707,8 @@ func panelBrowser(t *testing.T, sock, binding string) *browser {
 // with its binding must be refused.
 func childIdle(t *testing.T, env map[string]string) {
 	httpSock, ctlSock := os.Getenv("CDM_PANEL_HTTP"), os.Getenv("CDM_PANEL_CONTROL")
-	var pg engineCase
-	for _, e := range engines(env) {
+	var pg panelEngine
+	for _, e := range panelEngines(t, env) {
 		if e.driver == "postgresql" {
 			pg = e
 		}
@@ -715,7 +716,7 @@ func childIdle(t *testing.T, env map[string]string) {
 	binding := newBindingText(t)
 	reg := panelRegistration(binding, "lab")
 	reg["driver"], reg["values"], reg["idle"] = pg.driver, pg.values, 120
-	reg["secrets"] = map[string]string{"password": env["PASSWORD"]}
+	reg["secrets"] = map[string]string{"password": pg.password}
 	data, _ := json.Marshal(reg)
 	resp, err := unixClient(ctlSock).Post("http://control"+control.PathRegister, "application/json", bytes.NewReader(data))
 	if err != nil {
@@ -747,8 +748,11 @@ func childIdle(t *testing.T, env map[string]string) {
 
 // childFlow is the panel and its people: for each engine, a sign-in
 // registered over the control socket, used through the HTTP socket (open, a
-// database and a table made, listed, read, removed), and ended; then two
-// sign-ins held open, one with a statement running, until the program stops.
+// database and a table made, listed, read, removed), and ended; the
+// registrations the drivers refuse, with their codes; then two sign-ins held
+// open, one with a statement running, until the program stops. Each sign-in
+// has one connection to its server (the registration's default), so each
+// console is closed before the next piece of work: an open console holds it.
 func childFlow(t *testing.T, env map[string]string) {
 	httpSock, ctlSock := os.Getenv("CDM_PANEL_HTTP"), os.Getenv("CDM_PANEL_CONTROL")
 	ctl := unixClient(ctlSock)
@@ -769,11 +773,11 @@ func childFlow(t *testing.T, env map[string]string) {
 		}
 		return resp.StatusCode, out
 	}
-	register := func(e engineCase, binding string) string {
+	register := func(e panelEngine, binding string) string {
 		t.Helper()
 		reg := panelRegistration(binding, "lab")
 		reg["driver"], reg["values"] = e.driver, e.values
-		reg["secrets"] = map[string]string{"password": env["PASSWORD"]}
+		reg["secrets"] = map[string]string{"password": e.password}
 		status, out := post(control.PathRegister, reg)
 		if status != http.StatusCreated {
 			t.Fatalf("register %s: %d %v", e.name, status, out)
@@ -782,7 +786,14 @@ func childFlow(t *testing.T, env map[string]string) {
 	}
 	var browsers []*browser
 	var bindings []string
-	for _, e := range engines(env) {
+	// run runs a script in a console of its own, closed after it.
+	run := func(b *browser, id string, path []string, script string) {
+		t.Helper()
+		c := b.console(id, path)
+		b.run(c, script)
+		b.must("DELETE", c, nil, http.StatusNoContent, nil)
+	}
+	for _, e := range panelEngines(t, env) {
 		binding := newBindingText(t)
 		bindings = append(bindings, binding)
 		id := register(e, binding)
@@ -797,14 +808,13 @@ func childFlow(t *testing.T, env map[string]string) {
 			Server struct{ User string }
 		}
 		b.must("POST", conn+"/open", nil, http.StatusOK, &opened)
-		if opened.Server.User != env["USER"] {
+		if opened.Server.User != e.values["user"] {
 			t.Fatalf("%s: open: %+v", e.name, opened)
 		}
-		root := b.console(id, nil)
-		b.run(root, e.drop)
-		b.run(root, "CREATE DATABASE cdmtest_app")
-		scope := b.console(id, e.scope)
-		b.run(scope, e.table+";\nINSERT INTO items VALUES (1, 'alpha', NULL), (2, 'beta', 'b')")
+		if e.makes {
+			run(b, id, nil, e.drop+";\nCREATE DATABASE "+panelDatabase)
+		}
+		run(b, id, e.scope, e.table+";\nINSERT INTO items VALUES (1, 'alpha', NULL), (2, 'beta', 'b')")
 		var objects struct {
 			Objects []struct{ Name, Kind string }
 		}
@@ -824,7 +834,11 @@ func childFlow(t *testing.T, env map[string]string) {
 		if len(read.Rows) != 2 || read.Rows[1][1].Text != "beta" {
 			t.Fatalf("%s: read: %+v", e.name, read)
 		}
-		b.run(b.console(id, nil), e.drop)
+		if e.makes {
+			run(b, id, nil, e.drop)
+		} else {
+			run(b, id, e.scope, "DROP TABLE items")
+		}
 		if status, out := post(control.PathEnd, map[string]any{"binding": binding}); status != http.StatusOK || out["ended"] != float64(1) {
 			t.Fatalf("%s: end: %d %v", e.name, status, out)
 		}
@@ -833,10 +847,32 @@ func childFlow(t *testing.T, env map[string]string) {
 		}
 	}
 
+	// The registrations the drivers refuse register nothing and say why: a
+	// user that may make databases (the lab's test user on PostgreSQL), and a
+	// password the server does not accept.
+	pg := panelEngines(t, env)[0]
+	refused := pg
+	refused.values = engines(env)[0].values
+	refused.password = env["PASSWORD"]
+	reg := panelRegistration(newBindingText(t), "lab")
+	reg["driver"], reg["values"], reg["secrets"] = refused.driver, refused.values, map[string]string{"password": refused.password}
+	if status, out := post(control.PathRegister, reg); status != http.StatusUnprocessableEntity || out["error"].(map[string]any)["code"] != "privileged_user" ||
+		fmt.Sprint(out["error"].(map[string]any)["rights"]) != "[create_database]" {
+		t.Fatalf("a privileged user's registration: %d %v", status, out)
+	}
+	reg = panelRegistration(newBindingText(t), "lab")
+	reg["driver"], reg["values"], reg["secrets"] = pg.driver, pg.values, map[string]string{"password": "not-" + pg.password}
+	if status, out := post(control.PathRegister, reg); status != http.StatusUnprocessableEntity || out["error"].(map[string]any)["code"] != "password_refused" {
+		t.Fatalf("a refused password's registration: %d %v", status, out)
+	}
+	if status, out := post(control.PathAbout, map[string]any{}); status != http.StatusOK || out["signins"] != float64(0) {
+		t.Fatalf("refused registrations left sign-ins: %d %v", status, out)
+	}
+
 	// Held until the program stops: one sign-in on each engine, open, and a
 	// statement running on the first.
 	running := make(chan string, 1)
-	for i, e := range engines(env) {
+	for i, e := range panelEngines(t, env) {
 		binding := newBindingText(t)
 		bindings = append(bindings, binding)
 		id := register(e, binding)
@@ -886,7 +922,7 @@ func childFlow(t *testing.T, env map[string]string) {
 		all = append(all, b.bodies...)
 		b.mu.Unlock()
 	}
-	for _, secret := range append(bindings, env["PASSWORD"]) {
+	for _, secret := range append(bindings, env["PASSWORD"], env["PLAIN_PASSWORD"]) {
 		for _, text := range all {
 			if strings.Contains(text, secret) {
 				t.Fatal("a binding or a password appears in an answer")

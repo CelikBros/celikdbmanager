@@ -488,7 +488,8 @@ func TestAboutTellsCountsAndLimitsOnly(t *testing.T) {
 	decode(t, a, &got)
 	want := aboutAnswer{Product: product.Name, Version: product.Version, Signins: 3, Accounts: 2, PanelSessions: 2,
 		Limits: limitsJSON{MaxSignins: 9, MaxPerAccount: 5, MaxPerPanelSession: 4, MinIdle: 120, MaxIdle: 4 * 3600,
-			MinLife: 120, MaxLife: 24 * 3600, MaxBody: MaxBody}}
+			MinLife: 120, MaxLife: 24 * 3600, MaxBody: MaxBody,
+			MaxConnections: 2, DefaultConnections: 1, ConnectionWait: 10, SignInWait: 20}}
 	if got != want {
 		t.Fatalf("about: %+v, want %+v", got, want)
 	}

@@ -27,8 +27,11 @@ type Signin struct {
 	started      time.Time
 	conn         Connection
 	databases    []string
+	connections  int
 
-	// Guarded by reg.mu.
+	// Guarded by reg.mu. pending: the registration is signing in to the
+	// database (SetSignIn).
+	pending  bool
 	last     time.Time
 	ended    bool
 	secrets  map[string][]byte

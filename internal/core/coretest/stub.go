@@ -149,6 +149,8 @@ type State struct {
 	heldPlaces int
 	// changeRuns counts the runs of planned changes (see ChangeRuns).
 	changeRuns int
+	// openOptions are the options of every OpenWith (budget.go).
+	openOptions []engine.OpenOptions
 }
 
 // HoldPlace makes every Console.Place wait until release is called or its

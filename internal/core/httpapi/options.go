@@ -53,4 +53,13 @@ type Options struct {
 	// tell; then a plainly local request may set up without the setup code
 	// (see setupCodeNeeded). Nil, setup always needs the code.
 	SameAccount func(peer, local netip.AddrPort) bool
+	// MaxAnswers overrides maxAnswers, the bound on the answers whose size
+	// the data decide that are under way at once; zero keeps maxAnswers.
+	// The panel's way runs with fewer, to live within its memory
+	// (answers.go).
+	MaxAnswers int
+	// AnswerWait, when set, is how long a request for such an answer waits
+	// for one of those places before it is refused with too_many_answers;
+	// zero refuses it at once.
+	AnswerWait time.Duration
 }

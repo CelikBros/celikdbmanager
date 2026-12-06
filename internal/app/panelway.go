@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -98,6 +99,10 @@ type PanelApp struct {
 	controlServer   *http.Server
 	api             *httpapi.Server
 	reg             *panel.Registry
+	// procs and memoryLimit are the runtime's bounds the panel way set
+	// (panelRuntime), for Announce.
+	procs       int
+	memoryLimit int64
 }
 
 // panelSockets is what the system's own file opens: the two listening sockets
@@ -140,6 +145,7 @@ func NewPanel(cfg PanelConfig) (*PanelApp, error) {
 		socks.close()
 		return nil, err
 	}
+	a.procs, a.memoryLimit = panelRuntime(os.Getenv)
 	return a, nil
 }
 
@@ -159,11 +165,13 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 		RequestLog: cfg.RequestLog,
 		Web:        webui.FS(),
 		WriteWait:  writeWait,
+		MaxAnswers: panelAnswers,
+		AnswerWait: panelAnswerWait,
 	})
 	discard := log.New(io.Discard, "", 0)
 	return &PanelApp{
 		allowed:      socks.allowed,
-		httpL:        &peerListener{Listener: socks.http, allowed: socks.allowed, peerUID: socks.peerUID, slots: make(connSlots, MaxConnections)},
+		httpL:        &peerListener{Listener: socks.http, allowed: socks.allowed, peerUID: socks.peerUID, slots: make(connSlots, panelHTTPConnections)},
 		controlL:     &peerListener{Listener: socks.control, allowed: socks.allowed, peerUID: socks.peerUID, slots: make(connSlots, maxControlConnections)},
 		httpWhere:    socks.httpWhere,
 		controlWhere: socks.controlWhere,
@@ -175,7 +183,7 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 			Handler:           api,
 			ReadHeaderTimeout: headerTimeout,
 			IdleTimeout:       idleTimeout,
-			MaxHeaderBytes:    maxHeaderBytes,
+			MaxHeaderBytes:    panelMaxHeaderBytes,
 			ErrorLog:          discard,
 		},
 		controlServer: &http.Server{
@@ -196,6 +204,12 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 func (a *PanelApp) Announce(w io.Writer) {
 	fmt.Fprintf(w, "%s %s runs the panel way: the HTTP socket %s, the control socket %s; only user id %d may connect to them\n",
 		product.Name, product.Version, a.httpWhere, a.controlWhere, a.allowed)
+	limit := "none"
+	if a.memoryLimit > 0 {
+		limit = fmt.Sprintf("%d MiB", a.memoryLimit>>20)
+	}
+	fmt.Fprintf(w, "bounds: %d answers that may be large at once, %d connections to the HTTP socket, %d threads running Go code, collector's soft memory limit %s\n",
+		panelAnswers, panelHTTPConnections, a.procs, limit)
 }
 
 // Serve answers on both sockets until ctx ends or one of them fails, then

@@ -93,6 +93,11 @@ type Error struct {
 	// Caution is, with CodeCaution only, the caution that refused the read
 	// as it stands now; nil otherwise.
 	Caution *Caution
+	// Details are stable words that qualify the code, never the engine's
+	// text: with CodeConnectionBusy what holds the connections, with
+	// CodePrivileged each way the user's rights reach further (budget.go);
+	// nil otherwise.
+	Details []string
 }
 
 func (e *Error) Error() string {

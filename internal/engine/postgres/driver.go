@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn/ctxwatch"
 	"github.com/jackc/pgx/v5/pgproto3"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -175,6 +176,12 @@ type settings struct {
 	user     string
 	password engine.Secret
 	tls      *tls.Config
+	// The options of a sign-in (apply): the budget of connections, nil for
+	// none; whether a privileged user is refused; the bound of one message,
+	// 0 for maxMessage.
+	budget  *budget.Budget
+	refuse  bool
+	maxBody int
 }
 
 // protected reports whether nobody between the tool and the server can read
@@ -367,10 +374,11 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	cfg.BuildContextWatcherHandler = func(conn *pgconn.PgConn) ctxwatch.Handler {
 		return &pgconn.CancelRequestContextWatcherHandler{Conn: conn, DeadlineDelay: 5 * time.Second}
 	}
-	// Every message from the server is bounded (maxMessage).
+	// Every message from the server is bounded (maxMessage, or the
+	// sign-in's lower bound: bodyLimit).
 	cfg.BuildFrontend = func(r io.Reader, w io.Writer) *pgproto3.Frontend {
 		f := pgproto3.NewFrontend(r, w)
-		f.SetMaxBodyLen(maxMessage)
+		f.SetMaxBodyLen(st.bodyLimit())
 		return f
 	}
 }
@@ -422,10 +430,16 @@ func (st settings) connConfig(database, application string) (*pgx.ConnConfig, er
 
 // Open signs in to the server.
 func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
+	return d.open(ctx, target, secrets, engine.OpenOptions{})
+}
+
+// open signs in to the server under the options (OpenWith).
+func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.Secrets, o engine.OpenOptions) (engine.Session, error) {
 	st, err := readTarget(target, secrets)
 	if err != nil {
 		return nil, err
 	}
+	st.apply(o)
 	if st.password.Reveal() == "" {
 		// No connection is made: a sign-in without a password rests on no
 		// password whatever the server's rule (engine.Driver.Open).
@@ -438,6 +452,14 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	if err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	if st.refuse {
+		// The first question asked as the user (the pool's round trip,
+		// an empty statement, asks nothing).
+		if err := s.privileged(ctx, pool); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 	}
 	var user, version string
 	err = pool.QueryRow(ctx, "SELECT current_user::pg_catalog.text, pg_catalog.current_setting('server_version')").Scan(&user, &version)

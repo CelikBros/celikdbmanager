@@ -14,11 +14,15 @@
 # accounts: cdmtest_ppanel, the panel's, and cdmtest_pother, a member of the
 # panel's group whom only the program's peer check keeps out. It starts the
 # socket units, lets the first connection start the service, shows what the
-# sandbox holds, tries both sockets from three accounts, registers sign-ins
+# sandbox holds and that the program listens on nothing but the two sockets
+# it was handed, tries both sockets from three accounts, registers sign-ins
 # over the control socket and uses them through the HTTP socket against both
-# engines over their local sockets, stops the service and shows what the
-# sockets do then, stops the socket units, and removes everything it made,
-# also when a step fails. It refuses to run where any of it already exists.
+# engines over loopback TCP with a password (and the registrations the program
+# refuses), drives the largest answers from several sign-ins at once and says
+# what the service's memory and tasks came to under the unit's limits, stops
+# the service and shows what the sockets do then, stops the socket units, and
+# removes everything it made, also when a step fails. It refuses to run where
+# any of it already exists.
 set -eu
 
 [ "$(id -u)" -eq 0 ] || { echo "run this as root inside the lab machine" >&2; exit 1; }
@@ -122,14 +126,16 @@ say "what the sandbox holds"
 grep -E '^(Uid|Gid|NoNewPrivs|Seccomp|CapPrm|CapEff|CapBnd|CapAmb):' "/proc/$pid/status"
 cat "/proc/$pid/uid_map"
 systemctl show -p User -p DynamicUser -p PrivateNetwork -p PrivateUsers -p RestrictAddressFamilies -p ProtectSystem \
-	-p NoNewPrivileges -p MemoryDenyWriteExecute -p IPAddressDeny "$svc"
+	-p NoNewPrivileges -p MemoryDenyWriteExecute -p IPAddressDeny -p IPAddressAllow -p MemoryMax -p MemorySwapMax -p TasksMax "$svc"
 say "the descriptors the service was handed"
 ls -l "/proc/$pid/fd" | grep socket || true
 say "listening sockets of the process: the two handed over, no other"
 ss -Hlxp | grep "pid=$pid," || true
-say "its network, as the process sees it (PrivateNetwork=): no listener, and only the loopback device"
-if nsenter -t "$pid" -n ss -Hltnu | grep -q .; then say "FAILED: something listens in its network"; nsenter -t "$pid" -n ss -Hltnu; exit 1; fi
-ls "/proc/$pid/net/dev" >/dev/null && sed -n '3,$p' "/proc/$pid/net/dev" | cut -d: -f1 | tr -d ' '
+listening=$(ss -Hlxp | grep -c "pid=$pid,") || true
+[ "$listening" -eq 2 ] || { say "FAILED: the process listens on $listening Unix sockets"; exit 1; }
+say "TCP and UDP sockets the process listens on (none):"
+if ss -Hltunp | grep "pid=$pid,"; then say "FAILED: the process listens on the network"; exit 1; fi
+say "none"
 
 say "the peer check on both sockets"
 for s in http control; do
@@ -144,20 +150,33 @@ for s in http control; do
 	done
 done
 
+# The users the sign-ins are made for (panelcheck's flow): PostgreSQL's plain
+# user, MariaDB's test user.
 pg_sessions() {
-	runuser -u postgres -- psql -X -p "$CDM_LAB_PG_PORT" -qAt -c "SELECT count(*) FROM pg_stat_activity WHERE usename = '$CDM_LAB_USER'"
+	runuser -u postgres -- psql -X -p "$CDM_LAB_PG_PORT" -qAt -c "SELECT count(*) FROM pg_stat_activity WHERE usename = '$CDM_LAB_PLAIN_USER'"
 }
 maria_sessions() {
 	mariadb --protocol=socket -N -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '$CDM_LAB_USER'"
 }
 pg0=$(pg_sessions)
 maria0=$(maria_sessions)
-say "sign-ins through the two sockets, to both engines over their local sockets"
+say "sign-ins through the two sockets, to both engines over loopback TCP with a password"
 as $panel "$work/panelcheck" flow -control "$rundir/control.sock" -http "$rundir/http.sock" -binding-file "$work/panel/binding"
 pg1=$(pg_sessions)
 maria1=$(maria_sessions)
-say "engine sessions of the lab's user: PostgreSQL $pg0 -> $pg1, MariaDB $maria0 -> $maria1"
+say "engine sessions of the sign-ins' users: PostgreSQL $pg0 -> $pg1, MariaDB $maria0 -> $maria1"
 [ "$pg1" -gt "$pg0" ] && [ "$maria1" -gt "$maria0" ] || { say "FAILED: the sign-ins have no engine sessions"; exit 1; }
+
+say "the largest answers from several sign-ins at once, under the unit's limits"
+cg="/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$svc")"
+journalctl -u "$svc" -o cat --no-pager | grep -i 'bounds' | tail -n 1 || true
+as $panel "$work/panelcheck" load -control "$rundir/control.sock" -http "$rundir/http.sock" -signins "${CDM_LOAD_SIGNINS:-5}" -rounds "${CDM_LOAD_ROUNDS:-3}"
+say "memory: limit $(cat "$cg/memory.max"), swap limit $(cat "$cg/memory.swap.max"), now $(cat "$cg/memory.current"), peak $(cat "$cg/memory.peak" 2>/dev/null || echo unknown)"
+say "memory events: $(tr '\n' ' ' <"$cg/memory.events")"
+say "tasks: limit $(cat "$cg/pids.max"), now $(cat "$cg/pids.current"), peak $(cat "$cg/pids.peak" 2>/dev/null || echo unknown)"
+say "the service: $(systemctl is-active "$svc"), process $(systemctl show -p MainPID --value "$svc") (was $pid), restarts $(systemctl show -p NRestarts --value "$svc")"
+[ "$(systemctl show -p MainPID --value "$svc")" = "$pid" ] || { say "FAILED: the service was restarted under the load"; exit 1; }
+grep -q '^oom_kill 0$' "$cg/memory.events" || { say "FAILED: the service's memory ran out"; exit 1; }
 
 say "stopping the service (the socket units stay)"
 systemctl stop "$svc"

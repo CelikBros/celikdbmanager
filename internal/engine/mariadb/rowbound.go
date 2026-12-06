@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -42,10 +43,26 @@ var errRowTooLarge = &engine.Error{Code: engine.CodeConnectionLost, Position: -1
 	"the server sent a row larger than %d MiB, the most this tool takes in one row; the connection was closed and cannot be used again, and what the statement did is not known",
 	maxRow>>20)}
 
+// tooLarge is the error of a row over limit, the bound of one row.
+func tooLarge(limit int64) error {
+	if limit == maxRow {
+		return errRowTooLarge
+	}
+	return &engine.Error{Code: engine.CodeConnectionLost, Position: -1, Message: fmt.Sprintf(
+		"the server sent a row larger than %d MiB, the most this sign-in takes in one row; the connection was closed and cannot be used again, and what the statement did is not known",
+		limit>>20)}
+}
+
 // meter counts the bytes read on one connection since the last reset.
 type meter struct {
 	read    atomic.Int64
 	tripped atomic.Bool
+	// limit is the bound of one row on this connection: maxRow, or a
+	// sign-in's lower bound (engine.OpenOptions.MaxRow).
+	limit int64
+	// conn is the connection's hold on the budget of connections, nil
+	// without one: a console ties its place to it.
+	conn *budget.Conn
 }
 
 // reset starts the count again: after a row was taken whole.
@@ -67,7 +84,7 @@ type meteredConn struct {
 }
 
 func (c *meteredConn) Read(p []byte) (int, error) {
-	left := int64(maxRow+maxRowSlack) - c.m.read.Load()
+	left := c.m.limit + maxRowSlack - c.m.read.Load()
 	if left <= 0 {
 		c.m.tripped.Store(true)
 		return 0, errMeter
@@ -101,14 +118,20 @@ type dialed struct{ m *meter }
 
 type dialedKey struct{}
 
-// dial makes a connection to the server under a meter of its own.
-func dial(dialer *net.Dialer) func(ctx context.Context, network, address string) (net.Conn, error) {
+// dial makes a connection to the server under a meter of its own, bounding a
+// row at limit, and holding a slot of the budget b (nil for none) from before
+// it is dialled until it is closed. This engine has no request that is not a
+// session: a statement is stopped with KILL QUERY on a connection of its own
+// ("KILL"), which signs in and counts against every limit as any other, so
+// every connection is counted.
+func dial(dialer *net.Dialer, b *budget.Budget, limit int64) func(ctx context.Context, network, address string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		nc, err := dialer.DialContext(ctx, network, address)
+		nc, err := b.Dial(ctx, func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, network, address) })
 		if err != nil {
 			return nil, err
 		}
-		m := &meter{}
+		m := &meter{limit: limit}
+		m.conn, _ = nc.(*budget.Conn)
 		if d, ok := ctx.Value(dialedKey{}).(*dialed); ok {
 			d.m = m
 		}

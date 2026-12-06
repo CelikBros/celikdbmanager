@@ -24,6 +24,8 @@ func codeOfState(state string) engine.Code {
 		return engine.CodeDenied
 	case "42P01", "42703", "42883", "42704", "3D000", "3F000": // undefined table, column, function, object; invalid catalog, schema name
 		return engine.CodeNotFound
+	case stateTooManyConnections: // too_many_connections (wrap gives it words of its own: connectionLimit)
+		return engine.CodeConnectionLimit
 	case "57014": // query_canceled
 		return engine.CodeStopped
 	case "57P01", "57P02", "57P03": // admin_shutdown, crash_shutdown, cannot_connect_now
@@ -67,7 +69,7 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	}
 	var large *pgproto3.ExceededMaxBodyLenErr
 	if errors.As(err, &large) {
-		return errRowTooLarge
+		return s.settings.rowTooLarge()
 	}
 	if cleartextRefused(err) {
 		return errCleartext
@@ -79,6 +81,9 @@ func (s *session) wrap(ctx context.Context, err error) error {
 
 	var pgErr *pgconn.PgError
 	isPg := errors.As(err, &pgErr)
+	if isPg && pgErr.Code == stateTooManyConnections {
+		return connectionLimit(pgErr.Message)
+	}
 	if isPg {
 		out.Code = codeOfState(pgErr.Code)
 		out.Message = bound(pgErr.Message)

@@ -152,6 +152,9 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		LockedCalls: []string{"read", "count"},
 		Canary:      canaryOf(env),
 		Cautions:    cautionsOf(env),
+		// The budget's accounts sign in over TCP with their password, the
+		// way the panel's customers' do.
+		Budget: budgetFixture(env, tlsEncrypt),
 	}
 }
 

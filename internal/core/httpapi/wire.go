@@ -168,6 +168,12 @@ type apiError struct {
 	// of a change's plan (Field "rows" or "set"): its place in the list,
 	// from 0.
 	Index *int `json:"index,omitempty"`
+	// Details are set only with connection_busy (what holds the sign-in's
+	// connections: "console_transaction", "console", "request") and
+	// privileged_user (each way the database user's rights reach further,
+	// in the driver's words): stable words of lower-case letters and "_",
+	// never the engine's text (engine.Error.Details).
+	Details []string `json:"details,omitempty"`
 }
 
 // cautionJSON is an engine.Caution: reading the relation's rows may run, with
@@ -353,7 +359,12 @@ func fail(w http.ResponseWriter, err error) {
 		retryAfter(w, &e, 1)
 		writeError(w, http.StatusTooManyRequests, e)
 	case errors.Is(err, errTooManyAnswers):
-		e := coreError(codeTooManyAnswers, strconv.Itoa(maxAnswers)+" answers that may be large (runs, pages of a table, "+
+		n := maxAnswers
+		var full *answersFullError
+		if errors.As(err, &full) {
+			n = full.n
+		}
+		e := coreError(codeTooManyAnswers, strconv.Itoa(n)+" answers that may be large (runs, pages of a table, "+
 			"lists) are being made or sent already; wait for one of them, or stop a script that runs, and try again")
 		retryAfter(w, &e, 1)
 		writeError(w, http.StatusTooManyRequests, e)
@@ -389,6 +400,24 @@ func fail(w http.ResponseWriter, err error) {
 		// nothing was changed: a conflict with the present state, as busy
 		// is, under the engine's own code.
 		writeError(w, http.StatusConflict, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
+	case errors.As(err, &ee) && ee.Code == engine.CodeConnectionBusy:
+		// The sign-in's connections to the database server are all in use
+		// (the budget of the panel's way): a conflict with the present
+		// state, answered once what holds them is done. The driver's
+		// message says what holds them in plain words; details say it in
+		// words a screen can choose its guidance by.
+		writeError(w, http.StatusConflict, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
+			State: ee.State, Position: ee.Position, Details: stableWords(ee.Details)})
+	case errors.As(err, &ee) && ee.Code == engine.CodeConnectionLimit:
+		// The server refused a new connection at a limit on connections:
+		// the database user's (which another program of the same user may
+		// have spent), the database's or the server's. Not the person's
+		// request and not the password: the service is unavailable for now.
+		writeError(w, http.StatusServiceUnavailable, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
+			State: ee.State, Position: ee.Position})
+	case errors.As(err, &ee) && ee.Code == engine.CodePrivileged:
+		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
+			State: ee.State, Position: ee.Position, Details: stableWords(ee.Details)})
 	case errors.As(err, &ee) && ee.Code == engine.CodeCaution:
 		// Nothing was read: the request conflicts with what the relation
 		// reaches now, and is answered once it carries the present caution's

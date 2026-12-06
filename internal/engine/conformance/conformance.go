@@ -138,6 +138,9 @@ type Harness struct {
 	// Changes returns the fixture of the changes of rows (ChangeFixture),
 	// for an engine whose sessions offer them.
 	Changes func(t *testing.T) ChangeFixture
+	// Budget returns the fixture of a sign-in's options (BudgetFixture).
+	// Every driver gives one.
+	Budget func(t *testing.T) BudgetFixture
 }
 
 // Move is one way to change a console's place.
@@ -201,6 +204,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Denied", func(t *testing.T) { denied(t, h, scope) })
 	t.Run("Structure", func(t *testing.T) { structure(t, h, s, scope) })
 	t.Run("Changes", func(t *testing.T) { changes(t, h, s, scope) })
+	t.Run("Budget", func(t *testing.T) { budget(t, h) })
 }
 
 func signIn(t *testing.T, h Harness, s engine.Session) {

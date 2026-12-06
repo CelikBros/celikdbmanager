@@ -26,6 +26,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -175,6 +176,12 @@ type settings struct {
 	user     string
 	password engine.Secret
 	tls      *tls.Config
+	// The options of a sign-in (apply): the budget of connections, nil for
+	// none; whether a privileged user is refused; the bound of one row, 0
+	// for maxRow.
+	budget *budget.Budget
+	refuse bool
+	maxRow int
 }
 
 func invalid(format string, args ...any) error {
@@ -304,7 +311,7 @@ func (st settings) config() *mysql.Config {
 	// The dial is the driver's own, so that a dialer another part of the
 	// program registered with the library is never used. It reads every
 	// connection under the bound of one row (maxRow).
-	cfg.DialFunc = dial(&net.Dialer{KeepAlive: 30 * time.Second})
+	cfg.DialFunc = dial(&net.Dialer{KeepAlive: 30 * time.Second}, st.budget, st.rowLimit())
 	// Shown to the server's administrators beside the connection.
 	cfg.ConnectionAttributes = "program_name:celikdbmanager"
 	return cfg
@@ -312,10 +319,16 @@ func (st settings) config() *mysql.Config {
 
 // Open signs in to the server.
 func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
+	return d.open(ctx, target, secrets, engine.OpenOptions{})
+}
+
+// open signs in to the server under the options (OpenWith).
+func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.Secrets, o engine.OpenOptions) (engine.Session, error) {
 	st, err := readTarget(target, secrets)
 	if err != nil {
 		return nil, err
 	}
+	st.apply(o)
 	if st.password.Reveal() == "" {
 		// No connection is made: an account without a password signs in
 		// with the empty one, and the server would not tell
@@ -326,8 +339,17 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 	if err != nil {
 		return nil, err
 	}
+	ctx, done := s.bind(ctx)
+	defer done()
 	var version, user string
 	err = s.withConn(ctx, func(p *pinned) error {
+		if st.refuse {
+			// The first question asked as the user, after the checks
+			// every connection passes (checked).
+			if err := s.privileged(ctx, p); err != nil {
+				return err
+			}
+		}
 		// VERSION() names MariaDB in its text; MySQL's does not
 		// ("VERSION", both manuals). USER() is the name the sign-in was
 		// made with and the host it came from.

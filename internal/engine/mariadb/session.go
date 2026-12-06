@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -48,16 +49,31 @@ type session struct {
 }
 
 func newSession(st settings) (*session, error) {
-	db, err := newPool(st, 0, 4)
+	// Under a budget of connections (budget.go) the session's pool holds no
+	// more than the budget, and the control pool keeps no idle connection:
+	// every connection of both holds a slot of the budget while it is open.
+	dbOpen, dbIdle, controlIdle := 0, 4, 1
+	if n := st.budget.Max(); n > 0 {
+		dbOpen, dbIdle, controlIdle = n, n, 0
+	}
+	db, err := newPool(st, dbOpen, dbIdle)
 	if err != nil {
 		return nil, err
 	}
-	control, err := newPool(st, 2, 1)
+	control, err := newPool(st, 2, controlIdle)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	life, end := context.WithCancelCause(context.Background())
+	// A connection wanted while every slot of the budget is taken first
+	// closes the session's idle ones ("DB.SetMaxIdleConns", database/sql:
+	// lowering it closes the idle connections over the new number before it
+	// returns).
+	st.budget.SetEvict(func() {
+		db.SetMaxIdleConns(0)
+		db.SetMaxIdleConns(dbIdle)
+	})
 	return &session{
 		settings: st,
 		db:       db,
@@ -76,12 +92,18 @@ var closedCause = errors.New("the session is closed")
 
 // bind returns ctx, ended also when the session is closed, and the function
 // that lets it go.
+//
+// Under a budget of connections the call is one piece of work of the budget
+// (budget.Bind): the place it takes when it first asks for a connection (pin)
+// is given back when it is let go.
 func (s *session) bind(ctx context.Context) (context.Context, func()) {
+	ctx, leave := s.settings.budget.Bind(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(s.life, func() { cancel(closedCause) })
 	return ctx, func() {
 		stop()
 		cancel(context.Canceled)
+		leave()
 	}
 }
 
@@ -104,6 +126,11 @@ type known struct {
 }
 
 func (s *session) pin(ctx context.Context) (*pinned, error) {
+	// Under a budget, the call takes its place before it uses a connection
+	// (budget.Take); it waits for one at most the budget's wait.
+	if err := s.settings.budget.Take(ctx); err != nil {
+		return nil, s.wrap(ctx, err)
+	}
 	for range 3 {
 		s.mu.Lock()
 		closed := s.closed
@@ -171,7 +198,7 @@ func (s *session) connID(ctx context.Context, conn *sql.Conn) (uint64, error) {
 // says so when the row bound closed it (maxRow).
 func (p *pinned) wrap(ctx context.Context, err error) error {
 	if err != nil && p.meter.over() {
-		return errRowTooLarge
+		return tooLarge(p.meter.limit)
 	}
 	return p.s.wrap(ctx, err)
 }
@@ -227,8 +254,23 @@ func (s *session) watch(ctx context.Context, id uint64) (context.Context, *guard
 		defer giveUp.Stop()
 		again := time.NewTicker(time.Second)
 		defer again.Stop()
+		waiting := false
 		for {
-			_ = s.kill(id)
+			if err := s.kill(id); engine.CodeOf(err) == engine.CodeConnectionBusy && !waiting {
+				// Under a budget whose every connection is in use (one
+				// connection: the statement's own) no kill can be sent.
+				// Ending the connection would not end the statement
+				// either: the server goes on with it until it next
+				// writes to the connection or its time limit
+				// (max_statement_time, set for every statement) ends
+				// it, still counting the connection against the user's
+				// limit, and the transaction on it would be lost. So
+				// the connection is kept: the kill is sent again each
+				// second, in case a connection of the budget frees, and
+				// the statement otherwise ends at its time limit.
+				waiting = true
+				giveUp.Stop()
+			}
 			select {
 			case <-g.stop:
 				return
@@ -257,8 +299,12 @@ func (g *guard) end() {
 // (a connection id, or an Activity.ID already parsed as a number), written
 // into the statement as digits: KILL is not a statement every version
 // prepares.
+//
+// Under a budget the kill takes a connection only if one is free at once,
+// after the idle ones are closed (budget.NoWait): it never waits behind the
+// statement it is to stop.
 func (s *session) kill(id uint64) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(budget.NoWait(context.Background()), 5*time.Second)
 	defer cancel()
 	_, err := s.control.ExecContext(ctx, "KILL QUERY "+strconv.FormatUint(id, 10))
 	return err
@@ -992,6 +1038,10 @@ func (s *session) Stop(ctx context.Context, id string) error {
 		return notFound("there is no running statement %s", bound(id))
 	}
 	if err := ctx.Err(); err != nil {
+		return s.wrap(ctx, err)
+	}
+	// Stop is a piece of work of the budget, as every call (pin).
+	if err := s.settings.budget.Take(ctx); err != nil {
 		return s.wrap(ctx, err)
 	}
 	// KILL QUERY ends the statement and leaves the connection and its

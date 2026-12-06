@@ -68,6 +68,21 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if err != nil {
 		return nil, err
 	}
+	// Under a budget of connections the console holds a place of its own
+	// for as long as its connection stands (count ties it to the
+	// connection), waiting for one at most the budget's wait. What holds it
+	// is said with the console's transaction state.
+	place, err := s.settings.budget.Enter(ctx, engine.DetailConsole)
+	if err != nil {
+		return nil, s.wrap(ctx, err)
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			place.Leave()
+		}
+	}()
+	s.settings.count(&cfg.Config, place)
 	// A console sends and reads UTF-8, as every connection of the driver
 	// does (fill): neither a default of the database or the role nor a
 	// reload makes a console read the person's text in another encoding
@@ -120,6 +135,14 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 		return fail(res.Err)
 	}
 	c.note()
+	// Said from the state the console last saw (note), never by asking the
+	// connection, which a statement may be using.
+	place.Describe(func() string {
+		if c.InTransaction() {
+			return engine.DetailConsoleTransaction
+		}
+		return engine.DetailConsole
+	})
 
 	s.mu.Lock()
 	if s.closed {
@@ -129,6 +152,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	}
 	s.consoles[c] = struct{}{}
 	s.mu.Unlock()
+	opened = true
 	return c, nil
 }
 

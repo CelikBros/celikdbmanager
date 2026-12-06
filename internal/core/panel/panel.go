@@ -21,6 +21,7 @@
 package panel
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -90,6 +91,9 @@ type Registry struct {
 	// mu guards live and the changing state of every sign-in (see Signin).
 	mu   sync.Mutex
 	live map[Hash]*Signin
+	// signIn, when set, signs a registration in to its database before it
+	// is answered (SetSignIn).
+	signIn func(context.Context, *Signin) error
 }
 
 // New returns an empty registry.
@@ -155,6 +159,10 @@ type Registration struct {
 	Secrets map[string][]byte
 	// Databases is an optional list of database names, for display only.
 	Databases []string
+	// Connections is the most connections to the database server the
+	// sign-in may hold at once: 1 or 2 (MaxConnectionsPerSignin), and
+	// DefaultConnections when 0.
+	Connections int
 }
 
 // wipe clears what a registration holds that is secret: the binding and the
@@ -183,6 +191,7 @@ func (r *Registry) check(in *Registration) (Hash, error) {
 		func() error { return checkName(in.Name) },
 		func() error { return checkConnection(r.drivers, in.Driver, in.Values, in.Secrets) },
 		func() error { return checkDatabases(in.Databases) },
+		func() (err error) { in.Connections, err = checkConnections(in.Connections); return },
 	} {
 		if err := step(); err != nil {
 			return Hash{}, err
@@ -233,12 +242,25 @@ func (r *Registry) Register(in Registration) (*Signin, error) {
 			Driver: in.Driver,
 			Values: maps.Clone(in.Values),
 		},
-		databases: append([]string{}, in.Databases...),
+		databases:   append([]string{}, in.Databases...),
+		connections: in.Connections,
 	}
 	if s.conn.Values == nil {
 		s.conn.Values = map[string]string{}
 	}
+	s, signIn, err := r.add(in, s, h)
+	if err != nil || signIn == nil {
+		return s, err
+	}
+	if err := r.signInNow(signIn, s); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
 
+// add counts the caps and adds s, pending when the registry signs in at
+// registration (signIn is then returned).
+func (r *Registry) add(in Registration, s *Signin, h Hash) (*Signin, func(context.Context, *Signin) error, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.now()
@@ -258,13 +280,13 @@ func (r *Registry) Register(in Registration) (*Signin, error) {
 	}
 	switch {
 	case r.live[h] != nil:
-		return nil, ErrBindingInUse
+		return nil, nil, ErrBindingInUse
 	case all >= r.maxAll:
-		return nil, &CapError{Cap: CapAll, Limit: r.maxAll}
+		return nil, nil, &CapError{Cap: CapAll, Limit: r.maxAll}
 	case account >= r.maxAccount:
-		return nil, &CapError{Cap: CapAccount, Limit: r.maxAccount}
+		return nil, nil, &CapError{Cap: CapAccount, Limit: r.maxAccount}
 	case panel >= r.maxPanel:
-		return nil, &CapError{Cap: CapPanelSession, Limit: r.maxPanel}
+		return nil, nil, &CapError{Cap: CapPanelSession, Limit: r.maxPanel}
 	}
 	s.secrets = make(map[string][]byte, len(in.Secrets))
 	for k, v := range in.Secrets {
@@ -275,8 +297,9 @@ func (r *Registry) Register(in Registration) (*Signin, error) {
 	}
 	slices.Sort(s.conn.SecretsSet)
 	s.started, s.last = now, now
+	s.pending = r.signIn != nil
 	r.live[h] = s
-	return s, nil
+	return s, r.signIn, nil
 }
 
 // Lookup returns the sign-in a binding belongs to, or nil. It never counts as
@@ -293,7 +316,9 @@ func (r *Registry) Lookup(binding []byte) *Signin {
 	}
 	r.mu.Lock()
 	s := r.live[h]
-	if s == nil {
+	if s == nil || s.pending {
+		// A sign-in still signing in to its database is not found
+		// (SetSignIn): its registration has not been answered.
 		r.mu.Unlock()
 		return nil
 	}
@@ -396,7 +421,7 @@ func (r *Registry) About() About {
 		MinIdle: MinIdle, MaxIdle: MaxIdle, MinLife: MinLife, MaxLife: MaxLife,
 	}
 	for _, s := range r.live {
-		if s.over(now) {
+		if s.over(now) || s.pending {
 			continue
 		}
 		a.Signins++

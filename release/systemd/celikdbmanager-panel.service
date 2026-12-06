@@ -83,23 +83,29 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
 SystemCallErrorNumber=EPERM
 
-# Network: none. The program listens only on the two sockets it is handed and
-# reaches the databases of this machine through their local sockets (for
-# example /run/postgresql and /run/mysqld/mysqld.sock), which a network of its
-# own does not hide. adapt: to reach a database over the network, remove
-# PrivateNetwork=yes, add AF_INET AF_INET6 to RestrictAddressFamilies=, and
-# allow the database's address, for example
-#   IPAddressAllow=localhost
-PrivateNetwork=yes
-RestrictAddressFamilies=AF_UNIX
+# Network: this machine's own addresses and nothing else. The program listens
+# only on the two sockets it is handed (Unix sockets) and reaches the
+# databases of this machine over loopback TCP, signing in with a password; the
+# local sockets of the database servers stay reachable too. Unix and IP
+# sockets only (RestrictAddressFamilies=); every IP address is denied but the
+# loopback ones (IPAddressDeny= / IPAddressAllow=, systemd.resource-control(5):
+# "localhost" is 127.0.0.0/8 and ::1). No PrivateNetwork=: it would hide the
+# machine's loopback. adapt: to reach a database on another machine, allow its
+# address beside localhost.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=any
+IPAddressAllow=localhost
 
-# Limits. Memory: the program's answers are bounded to about 576 MiB at once;
-# no swap, so that opened passwords never reach the disk. No core files, for
-# the same reason. adapt: the limits, to the server.
-MemoryHigh=1G
-MemoryMax=1536M
+# Limits: one instance per customer. Memory: the panel mode bounds its large
+# answers to 2 at once and their rows, which keeps the program well under
+# 256 MiB (release/RELEASE.md says how); the Go runtime is told to keep its
+# heap under three quarters of MemoryMax=. No swap, so that opened passwords
+# never reach the disk; no core files, for the same reason. Tasks: the
+# program's threads, bounded by the runtime to a handful. adapt: the limits,
+# to the customer's plan, not below what release/RELEASE.md says the program
+# needs at least.
+MemoryMax=256M
 MemorySwapMax=0
-TasksMax=256
+TasksMax=64
 LimitNOFILE=4096
 LimitCORE=0

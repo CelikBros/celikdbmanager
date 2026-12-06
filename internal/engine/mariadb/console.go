@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -56,11 +57,27 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if len(scope) > 1 {
 		return nil, notFound("there is no container inside the database %s", scope[0])
 	}
-	p, err := s.pin(ctx)
+	// Under a budget of connections the console holds a place of its own
+	// for as long as its connection stands (tied to it below), waiting for
+	// one at most the budget's wait; the connection it takes is the place's
+	// (budget.Within).
+	place, err := s.settings.budget.Enter(ctx, engine.DetailConsole)
 	if err != nil {
+		return nil, s.wrap(ctx, err)
+	}
+	p, err := s.pin(budget.Within(ctx, place))
+	if err != nil {
+		place.Leave()
 		return nil, err
 	}
+	p.meter.conn.Tie(place)
 	c := &console{s: s, p: p, id: p.id, mode: modeOf("")}
+	place.Describe(func() string {
+		if c.InTransaction() {
+			return engine.DetailConsoleTransaction
+		}
+		return engine.DetailConsole
+	})
 	fail := func(err error) (engine.Console, error) {
 		c.discard()
 		return nil, err
