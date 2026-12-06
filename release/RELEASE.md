@@ -48,7 +48,7 @@ replaced; the build and the signing step refuse to overwrite one.
 The archive holds one folder, `celikdbmanager-V-OS-ARCH/`, with:
 
 - `celikdbmanager`, the program (mode 0755);
-- `LICENSE`, the GNU GPL version 3;
+- `LICENSE`, the terms the tool is used under;
 - `THIRD-PARTY-NOTICES`, the licences of the code of others in the program and its
   screens (below);
 - `RELEASE`, four lines `version=`, `commit=`, `os=`, `arch=`: what the archive is,

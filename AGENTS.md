@@ -13,6 +13,12 @@ The owner's word always comes first.
 - 2026-12-03: the project and its repository are named `celikdbmanager`
   (`github.com/CelikBros/celikdbmanager`); the product is written "CelikDBManager".
 - 2026-12-03: the repository was created public, with the GNU GPL version 3 as its licence.
+- 2026-12-06: the licence is changed to the owner's own terms (`LICENSE`). The source
+  stays public. The tool may be used free of charge for non-commercial purposes;
+  commercial use, changes, redistribution and forks need the owner's written permission.
+  These terms are not an open-source licence, so the product's pages say "the source is
+  public" and state the terms, and never call the tool open source. What was published
+  under the GPL before that day stays under it for those who took it.
 - 2026-12-03: the technologies are approved: the program in Go; the web screens in React
   and TypeScript, built into the program; no PHP.
 - 2026-12-03: the tool must be usable inside CelikPanel. Every design choice is checked

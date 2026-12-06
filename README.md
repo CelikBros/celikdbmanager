@@ -11,4 +11,6 @@ Türkçe: [README.tr.md](README.tr.md)
 
 ## Licence
 
-GNU General Public License, version 3. See [LICENSE](LICENSE).
+The source is public; it is not an open-source licence. The tool may be used free of
+charge for non-commercial purposes. Commercial use, changes, redistribution and forks
+need the owner's written permission. See [LICENSE](LICENSE) for the terms.

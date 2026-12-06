@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "description": "The web screens of CelikDBManager, built into the program (internal/webui/dist).",
-  "license": "GPL-3.0-only",
+  "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",
   "engines": {
     "node": ">=24"

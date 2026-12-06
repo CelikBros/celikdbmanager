@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	// Licence is the program's licence, the GNU GPL version 3.
+	// Licence is the file of the terms the program is used under.
 	Licence = "LICENSE"
 	// Notices is the file of the licences of the code of others the program
 	// links and the screens bundle (release-tool notices writes it).
