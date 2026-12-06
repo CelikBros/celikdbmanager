@@ -37,9 +37,12 @@ const (
 // sign-in, or the connection's open work was closed since.
 var ErrUnknownPlan = errors.New("there is no such plan")
 
-// heldPlan is a plan kept on a connection's entry.
+// heldPlan is a plan kept on a connection's entry: a change of rows, or a
+// change of a table's structure (tables.go). Both kinds share the entry's
+// bound (MaxPlans), and a plan is taken only as its own kind.
 type heldPlan struct {
 	change engine.Change
+	table  engine.TableChange
 	made   time.Time
 }
 
@@ -61,7 +64,16 @@ func (w *Workspace) PlanChange(call *Call, req engine.ChangeRequest) (Planned, e
 	if cut := call.Interrupted(); cut != nil {
 		return Planned{}, cut
 	}
+	id, expires := w.keep(call, &heldPlan{change: change})
+	return Planned{ID: id, Plan: change.Plan(), Expires: expires}, nil
+}
+
+// keep keeps a plan on the call's connection, after dropping the expired ones
+// and then the oldest beyond MaxPlans, and answers its identifier and when it
+// expires.
+func (w *Workspace) keep(call *Call, p *heldPlan) (string, time.Time) {
 	now := w.now()
+	p.made = now
 	id := randomID()
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -85,8 +97,8 @@ func (w *Workspace) PlanChange(call *Call, req engine.ChangeRequest) (Planned, e
 		}
 		delete(c.plans, oldest)
 	}
-	c.plans[id] = &heldPlan{change: change, made: now}
-	return Planned{ID: id, Plan: change.Plan(), Expires: now.Add(PlanLife)}, nil
+	c.plans[id] = p
+	return id, now.Add(PlanLife)
 }
 
 // TakePlan takes a kept plan out of the connection's entry and starts a call
@@ -95,6 +107,17 @@ func (w *Workspace) PlanChange(call *Call, req engine.ChangeRequest) (Planned, e
 // does not keep (see there), and ErrNotOpen when the connection is not open.
 // The caller runs the change under the call's context and ends the call.
 func (w *Workspace) TakePlan(ctx context.Context, connID, planID string) (*Call, engine.Change, error) {
+	call, p, err := w.take(ctx, connID, planID, func(p *heldPlan) bool { return p.change != nil })
+	if err != nil {
+		return nil, nil, err
+	}
+	return call, p.change, nil
+}
+
+// take takes a kept plan of the kind mine says out of the connection's entry
+// and starts a call for its run (TakePlan). A plan of the other kind is left
+// where it is and answered ErrUnknownPlan.
+func (w *Workspace) take(ctx context.Context, connID, planID string, mine func(*heldPlan) bool) (*Call, *heldPlan, error) {
 	now := w.now()
 	w.mu.Lock()
 	if w.closed {
@@ -107,6 +130,7 @@ func (w *Workspace) TakePlan(ctx context.Context, connID, planID string) (*Call,
 		return nil, nil, ErrUnknownPlan
 	}
 	p, ok := c.plans[planID]
+	ok = ok && mine(p)
 	if ok {
 		delete(c.plans, planID)
 	}
@@ -119,5 +143,5 @@ func (w *Workspace) TakePlan(ctx context.Context, connID, planID string) (*Call,
 	if err != nil {
 		return nil, nil, err
 	}
-	return call, p.change, nil
+	return call, p, nil
 }

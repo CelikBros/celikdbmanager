@@ -71,6 +71,13 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "Shown on MariaDB only, not on MySQL."},
 		engine.DataChange: {Support: engine.Differs,
 			Note: "On MariaDB only, not on MySQL; a table whose storage engine cannot roll back is changed one row at a time, and what a failed change did there stays."},
+		engine.StructureChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; a plan is one statement, which the engine makes whole or not at all, and which commits at once."},
+		engine.StructureColumnPlace: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.StructureIndexCondition: {Support: engine.NotSupported,
+			Note: "The engine indexes every row of a table."},
+		engine.StructureIndexPrefix: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.StructureIndexRename: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
 	}
 }
 
@@ -393,6 +400,12 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 		// MariaDB's (change.go), and no MySQL server was run.
 		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported,
 			Note: "This driver changes rows on MariaDB only."}
+		// A change of structure uses SET STATEMENT, which is MariaDB's
+		// (tables.go), and no MySQL server was run.
+		for _, f := range []engine.Feature{engine.StructureChange, engine.StructureColumnPlace,
+			engine.StructureIndexPrefix, engine.StructureIndexRename} {
+			answers[f] = engine.Answer{Support: engine.NotSupported, Note: "This driver changes structure on MariaDB only."}
+		}
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil

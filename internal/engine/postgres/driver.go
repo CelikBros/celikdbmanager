@@ -57,6 +57,14 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "A foreign key that points at a partitioned table is shown on that table, not again on each of its partitions."},
 		engine.StructureChecks: yes,
 		engine.DataChange:      yes,
+		engine.StructureChange: {Support: engine.Differs,
+			Note: "A plan runs in one transaction; an index is built without CONCURRENTLY, so writes to the table wait while it is built."},
+		engine.StructureColumnPlace: {Support: engine.NotSupported,
+			Note: "A new column always comes last; the engine has no way to choose a column's place."},
+		engine.StructureIndexCondition: yes,
+		engine.StructureIndexPrefix: {Support: engine.NotSupported,
+			Note: "The engine indexes whole values, or an expression of them."},
+		engine.StructureIndexRename: yes,
 	}
 }
 

@@ -62,6 +62,13 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 	var planned planJSON
 	e.want(e.do("POST", conn+"/changes/plan", wideInsert), http.StatusOK, "", &planned)
 
+	// A change of the stub's wide table: its plan holds 40 statements of 60
+	// KiB of such characters; its run's warnings are cut to a small answer.
+	wideComment := map[string]any{"table": table(coretest.Wide), "ops": []any{
+		map[string]any{"kind": "table_comment", "comment": "x"}}}
+	var tablePlanned tablePlanJSON
+	e.want(e.do("POST", conn+"/tables/plan", wideComment), http.StatusOK, "", &tablePlanned)
+
 	type recipe struct {
 		method, path string
 		body         any
@@ -108,6 +115,10 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		"POST " + v1 + "/connections/{id}/consoles/{cid}/stop": {"POST", console + "/stop", nil, 0},
 		"POST " + v1 + "/connections/{id}/changes/plan":        {"POST", conn + "/changes/plan", wideInsert, 0},
 		"POST " + v1 + "/connections/{id}/changes/run":         {"POST", conn + "/changes/run", map[string]string{"plan": planned.Plan}, 0},
+		"POST " + v1 + "/connections/{id}/tables/form":         {"POST", conn + "/tables/form", map[string]any{"path": []string{coretest.Wide}}, 0},
+		"POST " + v1 + "/connections/{id}/tables/describe":     {"POST", conn + "/tables/describe", table(coretest.Wide), 0},
+		"POST " + v1 + "/connections/{id}/tables/plan":         {"POST", conn + "/tables/plan", wideComment, 0},
+		"POST " + v1 + "/connections/{id}/tables/run":          {"POST", conn + "/tables/run", map[string]string{"plan": tablePlanned.Plan}, 0},
 	}
 	var patterns []string
 	for pattern := range e.srv.routeOf {

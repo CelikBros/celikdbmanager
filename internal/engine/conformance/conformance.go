@@ -141,6 +141,9 @@ type Harness struct {
 	// Budget returns the fixture of a sign-in's options (BudgetFixture).
 	// Every driver gives one.
 	Budget func(t *testing.T) BudgetFixture
+	// Tables returns the fixture of the changes of structure
+	// (TablesFixture), for an engine whose sessions offer them.
+	Tables func(t *testing.T) TablesFixture
 }
 
 // Move is one way to change a console's place.
@@ -205,6 +208,7 @@ func Run(t *testing.T, h Harness) {
 	t.Run("Structure", func(t *testing.T) { structure(t, h, s, scope) })
 	t.Run("Changes", func(t *testing.T) { changes(t, h, s, scope) })
 	t.Run("Budget", func(t *testing.T) { budget(t, h) })
+	t.Run("Tables", func(t *testing.T) { tablesSection(t, h, s, scope) })
 }
 
 func signIn(t *testing.T, h Harness, s engine.Session) {

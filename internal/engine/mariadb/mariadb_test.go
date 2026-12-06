@@ -138,9 +138,18 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 			conn, _, _ := strings.Cut(other, "-")
 			return conn + "-" + query
 		},
-		Moves:       moves,
-		Structure:   structureFixture,
-		Changes:     changeFixture,
+		Moves:     moves,
+		Structure: structureFixture,
+		Changes:   changeFixture,
+		Tables: func(*testing.T) conformance.TablesFixture {
+			return conformance.TablesFixture{
+				// A read in an open transaction holds the table's shared
+				// metadata lock until the transaction ends, which keeps
+				// ALTER TABLE waiting ("Metadata Locking").
+				Hold:       func(table string) []string { return []string{"START TRANSACTION", "SELECT * FROM " + quote(table)} },
+				Expression: "concat('x', 'y')",
+			}
+		},
 		SectionPage: lowerPage,
 		// LOCK TABLES ... WRITE takes the lock that keeps every other session
 		// from the table's rows ("LOCK TABLES": "Only the session that holds

@@ -151,6 +151,8 @@ type State struct {
 	changeRuns int
 	// openOptions are the options of every OpenWith (budget.go).
 	openOptions []engine.OpenOptions
+	// tableRuns counts the runs of structure changes (tables.go).
+	tableRuns int
 }
 
 // HoldPlace makes every Console.Place wait until release is called or its
@@ -452,7 +454,7 @@ func (Driver) Texts() engine.Texts {
 	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
 		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress",
 		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution",
-		"stub.edit.no_key", "stub.change.note"}
+		"stub.edit.no_key", "stub.change.note", "stub.table.fast", "stub.column.numbered", "stub.index.method"}
 	texts := engine.Texts{}
 	for _, lang := range engine.Languages {
 		texts[lang] = map[engine.Text]string{}
@@ -556,6 +558,7 @@ func (s *Session) Features() engine.Set {
 	if s.user == NarrowUser {
 		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
+		answers[engine.StructureChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 	}
 	return engine.NewSet(answers)
 }

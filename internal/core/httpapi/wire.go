@@ -395,7 +395,8 @@ func fail(w http.ResponseWriter, err error) {
 			e.Index = &index
 		}
 		writeError(w, http.StatusBadRequest, e)
-	case errors.As(err, &ee) && (ee.Code == engine.CodeNotNow || ee.Code == engine.CodeLocked || ee.Code == engine.CodeRowChanged):
+	case errors.As(err, &ee) && (ee.Code == engine.CodeNotNow || ee.Code == engine.CodeLocked || ee.Code == engine.CodeRowChanged ||
+		ee.Code == engine.CodeStructureChanged):
 		// The engine cannot answer at this moment, though it may later and
 		// nothing was changed: a conflict with the present state, as busy
 		// is, under the engine's own code.
@@ -781,9 +782,12 @@ func levelsJSON(d engine.Driver) []levelJSON {
 	return out
 }
 
-func formJSON(d engine.Driver) []fieldJSON {
+func formJSON(d engine.Driver) []fieldJSON { return fieldsJSON(d.ConnectionForm()) }
+
+// fieldsJSON writes the fields of a driver's form as the API gives them.
+func fieldsJSON(fields []engine.Field) []fieldJSON {
 	out := []fieldJSON{}
-	for _, f := range d.ConnectionForm() {
+	for _, f := range fields {
 		fj := fieldJSON{Key: f.Key, Kind: fieldKinds[f.Kind], Label: string(f.Label), Help: string(f.Help),
 			Required: f.Required, Default: f.Default, Choices: []choiceJSON{}}
 		for _, c := range f.Choices {

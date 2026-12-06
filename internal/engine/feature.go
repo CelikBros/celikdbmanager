@@ -102,6 +102,11 @@ var sharedFeatures = []FeatureInfo{
 	{StructureReferencing, Varying, "Show the foreign keys of other tables that point at a table"},
 	{StructureChecks, Varying, "Show a table's check constraints"},
 	{DataChange, Varying, "Insert, change and delete rows, each shown as SQL before it runs"},
+	{StructureChange, Varying, "Make, change and drop tables, columns, constraints and indexes, each shown as SQL before it runs"},
+	{StructureColumnPlace, Varying, "Choose a column's place among the table's columns"},
+	{StructureIndexCondition, Varying, "Make an index of only the rows that meet a condition"},
+	{StructureIndexPrefix, Varying, "Make an index of only the beginning of a column's values"},
+	{StructureIndexRename, Varying, "Rename an index"},
 }
 
 // Support is a driver's answer for one feature.

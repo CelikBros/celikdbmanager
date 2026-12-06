@@ -68,6 +68,11 @@ const (
 	// The change was rolled back; nothing was changed. Read again, the page
 	// shows the row as it is.
 	CodeRowChanged Code = "row_changed"
+	// CodeStructureChanged: a change of a table's structure names a part of
+	// the table (the table, a column, a constraint, an index) as the page read
+	// it, and the table is no longer so (TableOp): another session changed it
+	// since. Nothing was changed; read the table again and plan again.
+	CodeStructureChanged Code = "structure_changed"
 	// CodeWarning: the engine warned about a change (a value cut or
 	// converted, a trigger's warning). The change was rolled back, and the
 	// message holds the engine's warnings. Where the table cannot roll back,

@@ -80,6 +80,8 @@ func (s *Server) routes() {
 	// Changes of rows: a plan, shown, then run by its identifier.
 	s.handleLarge("POST "+v1+"/connections/{id}/changes/plan", s.planChange)
 	s.handleLarge("POST "+v1+"/connections/{id}/changes/run", s.runChange)
+	// Changes of a table's structure (tables.go).
+	s.tableRoutes(v1)
 
 	// Consoles.
 	s.handle("POST "+v1+"/connections/{id}/consoles", signedIn, s.newConsole)

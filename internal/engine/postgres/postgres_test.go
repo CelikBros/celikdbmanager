@@ -140,6 +140,16 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// The budget's roles sign in over TCP with their password, the
 		// way the panel's customers' do.
 		Budget: budgetFixture(env, tlsEncrypt),
+		Tables: func(*testing.T) conformance.TablesFixture {
+			return conformance.TablesFixture{
+				// ACCESS SHARE, a reader's lock, conflicts only with ACCESS
+				// EXCLUSIVE, which ALTER TABLE takes ("Explicit Locking").
+				Hold: func(table string) []string {
+					return []string{"BEGIN", "LOCK TABLE " + quote(table) + " IN ACCESS SHARE MODE"}
+				},
+				Expression: "'x' || 'y'",
+			}
+		},
 	}
 }
 

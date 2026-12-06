@@ -25,3 +25,8 @@ the drivers have been proven on is written in `docs/DRIVER-MODEL.md`.
 | Show the foreign keys of other tables that point at a table | differs: Only the foreign keys of tables in the same database are shown. | differs: A foreign key that points at a partitioned table is shown on that table, not again on each of its partitions. |
 | Show a table's check constraints | differs: Shown on MariaDB only, not on MySQL. | yes |
 | Insert, change and delete rows, each shown as SQL before it runs | differs: On MariaDB only, not on MySQL; a table whose storage engine cannot roll back is changed one row at a time, and what a failed change did there stays. | yes |
+| Make, change and drop tables, columns, constraints and indexes, each shown as SQL before it runs | differs: On MariaDB only, not on MySQL; a plan is one statement, which the engine makes whole or not at all, and which commits at once. | differs: A plan runs in one transaction; an index is built without CONCURRENTLY, so writes to the table wait while it is built. |
+| Choose a column's place among the table's columns | differs: On MariaDB only, not on MySQL. | no: A new column always comes last; the engine has no way to choose a column's place. |
+| Make an index of only the rows that meet a condition | no: The engine indexes every row of a table. | yes |
+| Make an index of only the beginning of a column's values | differs: On MariaDB only, not on MySQL. | no: The engine indexes whole values, or an expression of them. |
+| Rename an index | differs: On MariaDB only, not on MySQL. | yes |
