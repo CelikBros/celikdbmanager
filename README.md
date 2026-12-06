@@ -12,5 +12,5 @@ Türkçe: [README.tr.md](README.tr.md)
 ## Licence
 
 The source is public; it is not an open-source licence. The tool may be used free of
-charge for non-commercial purposes. Commercial use, changes, redistribution and forks
-need the owner's written permission. See [LICENSE](LICENSE) for the terms.
+charge by anyone, a business included. It may not be changed, sold, redistributed or
+forked without the owner's written permission. See [LICENSE](LICENSE) for the terms.

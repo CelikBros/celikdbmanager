@@ -14,8 +14,9 @@ The owner's word always comes first.
   (`github.com/CelikBros/celikdbmanager`); the product is written "CelikDBManager".
 - 2026-12-03: the repository was created public, with the GNU GPL version 3 as its licence.
 - 2026-12-06: the licence is changed to the owner's own terms (`LICENSE`). The source
-  stays public. The tool may be used free of charge for non-commercial purposes;
-  commercial use, changes, redistribution and forks need the owner's written permission.
+  stays public. Anyone, a business included, may use the tool free of charge; it may not
+  be changed, sold, redistributed or forked without the owner's written permission (the
+  owner's words that day: use is no problem; they cannot change it, they cannot sell it).
   These terms are not an open-source licence, so the product's pages say "the source is
   public" and state the terms, and never call the tool open source. What was published
   under the GPL before that day stays under it for those who took it.

@@ -11,6 +11,6 @@ English: [README.md](README.md)
 
 ## Lisans
 
-Kaynak kodu herkese açıktır; lisans bir açık kaynak lisansı değildir. Araç, ticari olmayan
-amaçlarla ücretsiz kullanılabilir. Ticari kullanım, değişiklik, yeniden dağıtım ve çatallama
-(fork) sahibin yazılı iznini gerektirir. Koşullar için bkz. [LICENSE](LICENSE) (İngilizce).
+Kaynak kodu herkese açıktır; lisans bir açık kaynak lisansı değildir. Aracı şirketler dahil
+herkes ücretsiz kullanabilir. Sahibin yazılı izni olmadan değiştirilemez, satılamaz, yeniden
+dağıtılamaz ve çatallanamaz (fork). Koşullar için bkz. [LICENSE](LICENSE) (İngilizce).
