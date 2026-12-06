@@ -51,8 +51,7 @@ for pkg in internal/app internal/core/control cmd/celikdbmanager; do
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$win_out/$(echo "$pkg" | tr '/' '-').test" "./$pkg"
 done
 
-export MSYS_NO_PATHCONV=1
 win_script="$(cd "$root/lab" && pwd -W)/panelway.sh"
-lab_out="$(wsl -d "$LAB" -u root --exec wslpath -a "$win_out")"
-lab_script="$(wsl -d "$LAB" -u root --exec wslpath -a "$win_script")"
-wsl -d "$LAB" -u root --exec bash "$lab_script" --inside "$lab_out" "$@"
+lab_out="$(MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec wslpath -a "$win_out")"
+lab_script="$(MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec wslpath -a "$win_script")"
+MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash "$lab_script" --inside "$lab_out" "$@"

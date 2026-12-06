@@ -50,10 +50,11 @@ func TestASignInIsFoundByItsBinding(t *testing.T) {
 	if s.Databases()[0] != "app" || s.Connection().Values["user"] != "app" || s.Connection().SecretsSet[0] != "password" {
 		t.Fatal("a copy handed out changed the sign-in")
 	}
-	// No databases: an empty list, never nil.
+	// The list as registered, required since the sign-in reaches only
+	// those databases (TestTheListOfDatabasesIsRequiredAndHoldsTheConnectionsDatabase).
 	s2, _ := e.register(valid("app"))
-	if s2.Databases() == nil || len(s2.Databases()) != 0 {
-		t.Fatal("no databases is not an empty list")
+	if got := s2.Databases(); len(got) != 1 || got[0] != "shop" {
+		t.Fatalf("the databases: %v", got)
 	}
 }
 
@@ -547,7 +548,7 @@ func TestAbout(t *testing.T) {
 	short.Account, short.PanelSession, short.Idle, short.Life = "c", "p4", 2*time.Minute, time.Hour
 	sShort, _ := e.register(short)
 	want := About{Signins: 5, Accounts: 3, PanelSessions: 4, MaxSignins: 50, MaxPerAccount: 10, MaxPerPanelSession: 5,
-		MinIdle: MinIdle, MaxIdle: MaxIdle, MinLife: MinLife, MaxLife: MaxLife}
+		MinIdle: MinIdle, MaxIdle: MaxIdle, MinLife: MinLife, MaxLife: MaxLife, EndRemembered: EndRemembered, MaxRemembered: MaxRemembered}
 	if got := e.reg.About(); got != want {
 		t.Fatalf("about: %+v, want %+v", got, want)
 	}

@@ -50,6 +50,9 @@ const (
 	PathEndAll = "/v1/end-all"
 	// PathAbout tells the product, its version, the counts and the limits.
 	PathAbout = "/v1/about"
+	// PathTouch is the presence of one sign-in, named by its binding, as the
+	// panel's door reports it.
+	PathTouch = "/v1/touch"
 )
 
 // MaxBody bounds a request's body. It holds the largest registration the
@@ -174,9 +177,21 @@ type registerAnswer struct {
 	Life       int64  `json:"life"`
 }
 
-// endAnswer answers each of the three ends: how many sign-ins it ended.
+// endAnswer answers each of the three ends: how many sign-ins it ended, and
+// whether every binding it named or ended is remembered (panel.EndRemembered),
+// so that a late registration with it is refused.
 type endAnswer struct {
-	Ended int `json:"ended"`
+	Ended      int  `json:"ended"`
+	Remembered bool `json:"remembered"`
+}
+
+// touchAnswer answers a presence: whether a live sign-in holds the binding
+// and, when one does, the seconds left of its idle limit (restarted) and of
+// its life, whole numbers rounded down.
+type touchAnswer struct {
+	Touched int    `json:"touched"`
+	Idle    *int64 `json:"idle,omitempty"`
+	Life    *int64 `json:"life,omitempty"`
 }
 
 // aboutAnswer answers about: no secret, only counts and limits.
@@ -208,6 +223,13 @@ type limitsJSON struct {
 	DefaultConnections int   `json:"default_connections"`
 	ConnectionWait     int64 `json:"connection_wait"`
 	SignInWait         int64 `json:"sign_in_wait"`
+	// How long an end's binding is remembered (in seconds), and how many
+	// bindings at most.
+	EndRemembered int64 `json:"end_remembered"`
+	MaxRemembered int   `json:"max_remembered"`
+	// LargeAnswers is how many answers that may be large the program makes
+	// or writes at once (its -large-answers), when it was given.
+	LargeAnswers int `json:"large_answers,omitempty"`
 }
 
 // The members of a registration, in the order they are decoded; the registry
@@ -239,12 +261,20 @@ var routes = map[string]route{
 	PathEndPanelSession: newRoute((*Handler).endPanelSession, "panel_session"),
 	PathEndAll:          newRoute((*Handler).endAll),
 	PathAbout:           newRoute((*Handler).about),
+	PathTouch:           newRoute((*Handler).touch, "binding"),
 }
 
 // Handler serves the control API over a registry.
 type Handler struct {
 	reg *panel.Registry
+	// largeAnswers is the program's bound on answers that may be large at
+	// once, for about (SetLargeAnswers); 0 when it was not said.
+	largeAnswers int
 }
+
+// SetLargeAnswers gives the bound on answers that may be large at once that
+// the program runs with, which about reports. Call it before serving.
+func (h *Handler) SetLargeAnswers(n int) { h.largeAnswers = n }
 
 // New returns the control API over reg, which must not be nil.
 func New(reg *panel.Registry) *Handler {
@@ -504,11 +534,14 @@ func databases(f fields) ([]string, error) {
 //	  "name":          "<optional>",
 //	  "values":        {"<form key>": "<value>", ...},
 //	  "secrets":       {"<form key>": "<secret>", ...},
-//	  "databases":     ["<optional, for display>", ...],
+//	  "databases":     ["<a database the sign-in may reach>", ...],
 //	  "connections":   1
 //	}
 //
-// The first nine members are required. idle and life are in seconds.
+// The first nine members are required, and databases as well: the only
+// databases the sign-in may reach, at least one, holding the database the
+// driver's form names the connection is made to where it names one
+// (invalid_field naming databases otherwise). idle and life are in seconds.
 // connections, optional, is the most connections to the database server the
 // sign-in holds at once: 1 (the default) or 2. Before it answers, the
 // registration signs in to the database within panel.SignInWait (when the
@@ -589,6 +622,8 @@ func answerOf(err error) (int, any) {
 	switch {
 	case errors.Is(err, panel.ErrEndedAtSignIn):
 		return http.StatusConflict, errorBody{errorJSON{Code: CodeEnded, Message: panel.ErrEndedAtSignIn.Error()}}
+	case errors.Is(err, panel.ErrEndedBefore):
+		return http.StatusConflict, errorBody{errorJSON{Code: CodeEnded, Message: panel.ErrEndedBefore.Error()}}
 	case errors.As(err, &signIn):
 		return signInAnswer(signIn)
 	case errors.As(err, &ef):
@@ -606,22 +641,59 @@ func answerOf(err error) (int, any) {
 }
 
 // end ends the sign-in a binding names. The body: {"binding": "..."}. The
-// answer is 200 with endAnswer: 1 when a sign-in was alive, 0 otherwise.
+// answer is 200 with endAnswer: ended 1 when a sign-in was alive or signing
+// in, 0 otherwise; remembered true when the binding's hash is kept for
+// panel.EndRemembered, whichever it was, so that a registration with it is
+// refused with ended (409), false only when the memory is full of ends within
+// their time (the panel reads that as not confirmed).
 func (h *Handler) end(f fields) (int, any) {
+	hash, status, refused := bindingHash(f)
+	if refused != nil {
+		return status, refused
+	}
+	ended, remembered := h.reg.EndBinding(hash)
+	n := 0
+	if ended {
+		n = 1
+	}
+	return http.StatusOK, endAnswer{Ended: n, Remembered: remembered}
+}
+
+// bindingHash decodes the required binding of a request into its hash, or the
+// answer refusing it.
+func bindingHash(f fields) (panel.Hash, int, any) {
 	if _, ok := f["binding"]; !ok {
-		return fieldError("binding", `the member "binding" is required`)
+		status, refused := fieldError("binding", `the member "binding" is required`)
+		return panel.Hash{}, status, refused
 	}
 	b, err := binding(f)
 	if err != nil {
-		return answerOf(err)
+		status, refused := answerOf(err)
+		return panel.Hash{}, status, refused
 	}
 	hash, _ := panel.HashOf(b)
 	clear(b)
-	n := 0
-	if h.reg.End(hash) {
-		n = 1
+	return hash, 0, nil
+}
+
+// touch is the presence of a sign-in as the panel's door reports it. The body:
+// {"binding": "..."}. A live sign-in that holds the binding has its idle
+// limit restarted, as the person's own presence report restarts it, and the
+// answer is 200 {"touched": 1, "idle": N, "life": M}, the seconds left of each;
+// when none does (ended, never registered, still signing in), 200
+// {"touched": 0}, and nothing is remembered or made. It answers at once: it
+// takes no place of a connection budget and waits for no work.
+func (h *Handler) touch(f fields) (int, any) {
+	hash, status, refused := bindingHash(f)
+	if refused != nil {
+		return status, refused
 	}
-	return http.StatusOK, endAnswer{Ended: n}
+	idle, life, ok := h.reg.TouchBinding(hash)
+	if !ok {
+		return http.StatusOK, touchAnswer{}
+	}
+	i, l := int64(idle/time.Second), int64(life/time.Second)
+	return http.StatusOK, touchAnswer{Touched: 1, Idle: &i, Life: &l}
 }
 
 // endPanelSession ends every sign-in of a panel session. The body:
@@ -647,12 +719,14 @@ func (h *Handler) endPanelSession(f fields) (int, any) {
 			return fieldError(field, `the member "panel_session" must be 1 to %d printable ASCII characters without spaces`, panel.MaxOpaqueBytes)
 		}
 	}
-	return http.StatusOK, endAnswer{Ended: h.reg.EndPanelSession(ps)}
+	n, remembered := h.reg.EndPanelSessionRemembered(ps)
+	return http.StatusOK, endAnswer{Ended: n, Remembered: remembered}
 }
 
 // endAll ends every sign-in. The body: {}. The answer is 200 with endAnswer.
 func (h *Handler) endAll(fields) (int, any) {
-	return http.StatusOK, endAnswer{Ended: h.reg.EndAll()}
+	n, remembered := h.reg.EndAllRemembered()
+	return http.StatusOK, endAnswer{Ended: n, Remembered: remembered}
 }
 
 // about tells the product, its version, the counts and the limits. The body:
@@ -669,6 +743,8 @@ func (h *Handler) about(fields) (int, any) {
 			MaxBody:        MaxBody,
 			MaxConnections: panel.MaxConnectionsPerSignin, DefaultConnections: panel.DefaultConnections,
 			ConnectionWait: secs(engine.ConnectionWait), SignInWait: secs(panel.SignInWait),
+			EndRemembered: secs(a.EndRemembered), MaxRemembered: a.MaxRemembered,
+			LargeAnswers: h.largeAnswers,
 		},
 	}
 }

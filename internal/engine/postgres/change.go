@@ -415,6 +415,10 @@ func maxCellOf(limits engine.Limits) int {
 }
 
 func (s *session) Plan(ctx context.Context, req engine.ChangeRequest) (engine.Change, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(req.Relation); err != nil {
+		return nil, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	if len(req.Relation.Path) != 2 {

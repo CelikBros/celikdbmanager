@@ -234,6 +234,9 @@ func (s *session) tableFormIn(ctx context.Context, tx pgx.Tx) (engine.TableForm,
 func (s *session) TableForm(ctx context.Context, container engine.Path) (engine.TableForm, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckPath(container); err != nil {
+		return engine.TableForm{}, err
+	}
 	if len(container) < 1 || len(container) > 2 {
 		return engine.TableForm{}, notFound("%s is not a database or a schema", strings.Join(container, "."))
 	}
@@ -541,6 +544,9 @@ func readType(typname, schema string, typmod int32, formatted string, array bool
 func (s *session) TableDef(ctx context.Context, ref engine.Ref) (engine.TableDef, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckRef(ref); err != nil {
+		return engine.TableDef{}, err
+	}
 	if len(ref.Path) != 2 {
 		return engine.TableDef{}, notFound("%s is not inside a schema", ref.Name)
 	}
@@ -1179,6 +1185,9 @@ func (s *session) planTableIn(ctx context.Context, tx pgx.Tx, req engine.TableRe
 func (s *session) PlanTable(ctx context.Context, req engine.TableRequest) (engine.TableChange, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckTable(req); err != nil {
+		return nil, err
+	}
 	if len(req.Table.Path) != 2 {
 		return nil, notFound("%s is not inside a schema", req.Table.Name)
 	}

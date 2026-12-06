@@ -87,6 +87,9 @@ type PanelConfig struct {
 	// RequestLog receives the HTTP side's request log (see Config); nil
 	// turns it off. The control API is never logged.
 	RequestLog io.Writer
+	// LargeAnswers is how many answers that may be large are made or written
+	// at once: 1 or 2 (CheckLargeAnswers), and 2 when 0.
+	LargeAnswers int
 }
 
 // PanelApp is the program running the panel way.
@@ -100,9 +103,11 @@ type PanelApp struct {
 	api             *httpapi.Server
 	reg             *panel.Registry
 	// procs and memoryLimit are the runtime's bounds the panel way set
-	// (panelRuntime), for Announce.
-	procs       int
-	memoryLimit int64
+	// (panelRuntime), for Announce; largeAnswers the bound on large answers
+	// in force.
+	procs        int
+	memoryLimit  int64
+	largeAnswers int
 }
 
 // panelSockets is what the system's own file opens: the two listening sockets
@@ -136,6 +141,11 @@ func NewPanel(cfg PanelConfig) (*PanelApp, error) {
 	if cfg.AllowedUser == "" {
 		return nil, errNoAllowedUser()
 	}
+	if cfg.LargeAnswers != 0 {
+		if err := CheckLargeAnswers(cfg.LargeAnswers); err != nil {
+			return nil, err
+		}
+	}
 	socks, err := openPanelSockets(cfg)
 	if err != nil {
 		return nil, err
@@ -159,13 +169,22 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 	if err != nil {
 		return nil, err
 	}
+	large := cfg.LargeAnswers
+	if large == 0 {
+		large = panelAnswers
+	}
+	if err := CheckLargeAnswers(large); err != nil {
+		return nil, err
+	}
+	ctl := control.New(reg)
+	ctl.SetLargeAnswers(large)
 	api := httpapi.New(httpapi.Options{
 		Registry:   drvs,
 		Panel:      reg,
 		RequestLog: cfg.RequestLog,
 		Web:        webui.FS(),
 		WriteWait:  writeWait,
-		MaxAnswers: panelAnswers,
+		MaxAnswers: large,
 		AnswerWait: panelAnswerWait,
 	})
 	discard := log.New(io.Discard, "", 0)
@@ -177,6 +196,7 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 		controlWhere: socks.controlWhere,
 		api:          api,
 		reg:          reg,
+		largeAnswers: large,
 		// The same server as the stand-alone way's (see New): no write or
 		// read timeout of the server's own, the API bounds both itself.
 		httpServer: &http.Server{
@@ -187,7 +207,7 @@ func newPanelApp(cfg PanelConfig, socks *panelSockets) (*PanelApp, error) {
 			ErrorLog:          discard,
 		},
 		controlServer: &http.Server{
-			Handler:           control.New(reg),
+			Handler:           ctl,
 			ReadHeaderTimeout: controlReadTimeout,
 			ReadTimeout:       controlReadTimeout,
 			WriteTimeout:      controlWriteTimeout,
@@ -209,7 +229,7 @@ func (a *PanelApp) Announce(w io.Writer) {
 		limit = fmt.Sprintf("%d MiB", a.memoryLimit>>20)
 	}
 	fmt.Fprintf(w, "bounds: %d answers that may be large at once, %d connections to the HTTP socket, %d threads running Go code, collector's soft memory limit %s\n",
-		panelAnswers, panelHTTPConnections, a.procs, limit)
+		a.largeAnswers, panelHTTPConnections, a.procs, limit)
 }
 
 // Serve answers on both sockets until ctx ends or one of them fails, then

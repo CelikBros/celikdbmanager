@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Text is the key of a product text. Every key has an English and a Turkish
@@ -31,6 +32,11 @@ type Field struct {
 	// ShownWhen, if set, shows the field only while another field has one of
 	// the given values (a socket path only for a socket connection).
 	ShownWhen *When
+	// Database marks the field whose value names the database the
+	// connection is made to (its default when empty): a sign-in bound to a
+	// list of databases (OpenOptions.Databases) must list it. At most one
+	// field of a form, a text field.
+	Database bool
 }
 
 // FieldKind is how a field is drawn.
@@ -64,6 +70,7 @@ var fieldKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 func checkForm(driver string, fields []Field) error {
 	keys := make(map[string]FieldKind, len(fields))
+	databaseKey := ""
 	for _, f := range fields {
 		if !fieldKey.MatchString(f.Key) {
 			return fmt.Errorf("driver %q has a form field with the malformed key %q", driver, f.Key)
@@ -82,6 +89,15 @@ func checkForm(driver string, fields []Field) error {
 		}
 		if f.Kind == FieldSecret && f.Default != "" {
 			return fmt.Errorf("driver %q gives the secret field %q a default value", driver, f.Key)
+		}
+		if f.Database {
+			if f.Kind != FieldText {
+				return fmt.Errorf("driver %q marks the field %q, which is not a text field, as the database's", driver, f.Key)
+			}
+			if databaseKey != "" {
+				return fmt.Errorf("driver %q marks two fields as the database's", driver)
+			}
+			databaseKey = f.Key
 		}
 		keys[f.Key] = f.Kind
 	}
@@ -148,3 +164,19 @@ func (Secret) MarshalText() ([]byte, error) { return nil, errSecretEncoded }
 
 // Secrets holds the values of a form's secret fields, by Field.Key.
 type Secrets map[string]Secret
+
+// DatabaseOf returns the database a target's values name through the form's
+// database field (Field.Database), its default when the value is empty, and
+// whether the form has such a field. "" with true: the form has the field and
+// neither a value nor a default names a database.
+func DatabaseOf(fields []Field, values map[string]string) (string, bool) {
+	for _, f := range fields {
+		if f.Database {
+			if v := strings.TrimSpace(values[f.Key]); v != "" {
+				return v, true
+			}
+			return f.Default, true
+		}
+	}
+	return "", false
+}

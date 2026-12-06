@@ -44,6 +44,7 @@ func (d Driver) OpenWith(ctx context.Context, target engine.Target, secrets engi
 func (st *settings) apply(o engine.OpenOptions) {
 	st.budget = budget.New(o)
 	st.refuse = o.RefusePrivileged
+	st.listed = engine.NewListed(o.Databases)
 	if o.MaxRow > 0 && o.MaxRow < maxMessage {
 		st.maxBody = o.MaxRow
 	}

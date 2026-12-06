@@ -298,6 +298,9 @@ func panelRegistration(binding, user string) map[string]any {
 		"idle": 600, "life": 3600, "driver": "postgresql",
 		"values":  map[string]string{"via": "network", "host": "127.0.0.1", "port": "5432", "tls": "encrypt", "user": user, "database": "postgres"},
 		"secrets": map[string]string{"password": "panel-test-Pw-5512"},
+		// The databases the sign-in may reach: the one the values name, and
+		// the one the lab's tests make (panelDatabase on the lab).
+		"databases": []string{"postgres", "cdmtest_app"},
 	}
 }
 

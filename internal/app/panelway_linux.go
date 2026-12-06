@@ -282,10 +282,20 @@ func openPanelSockets(cfg PanelConfig) (*panelSockets, error) {
 // (colon-separated). Each must be a listening Unix stream socket named "http"
 // or "control", each name once; anything else is a refusal, never passed over.
 // When LISTEN_PID is not set or names another process, nothing was handed to
-// this one.
+// this one, with one exception: a process that is process 1 of its process
+// namespace takes what LISTEN_PID names whatever its number. With
+// PrivatePIDs=yes the program is process 1 of a namespace of its own
+// (systemd.exec(5), PrivatePIDs=: "Each executed process is now PID 1"), and
+// the service manager, which sees it under its number outside, sets
+// LISTEN_PID to that number (seen on the lab's systemd 257: the program was
+// handed both sockets and found no LISTEN_PID of its own). LISTEN_PID keeps a
+// process the program starts from taking what was handed to the program
+// (sd_listen_fds(3)); no process the program starts can be process 1 of its
+// namespace, so the exception lets nothing pass down. What is taken is still
+// checked descriptor by descriptor (checkHandedFD).
 func handedSockets(getenv func(string) string, pid, start int) (out map[string]net.Listener, err error) {
 	out = map[string]net.Listener{}
-	if p := getenv("LISTEN_PID"); p == "" || p != strconv.Itoa(pid) {
+	if p := getenv("LISTEN_PID"); p == "" || (p != strconv.Itoa(pid) && pid != 1) {
 		return out, nil
 	}
 	defer func() {

@@ -344,3 +344,30 @@ func TestTheOptions(t *testing.T) {
 	}
 	r.EndAll()
 }
+
+// The databases a registration lists are the only ones its sign-in may reach:
+// at least one is required, and where the driver's form names the database
+// the connection is made to, the list must hold it.
+func TestTheListOfDatabasesIsRequiredAndHoldsTheConnectionsDatabase(t *testing.T) {
+	e := newEnv(t, Options{})
+	refused := func(name string, edit func(*Registration)) {
+		t.Helper()
+		r := valid("app")
+		edit(&r)
+		_, err := e.reg.Register(r)
+		var fe *work.FieldError
+		if !errors.As(err, &fe) || fe.Field != "databases" {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	refused("no list", func(r *Registration) { r.Databases = nil })
+	refused("an empty list", func(r *Registration) { r.Databases = []string{} })
+	refused("the connection's database outside the list", func(r *Registration) { r.Values["database"] = "other" })
+	r := valid("app")
+	r.Values["database"] = "shop"
+	s, _ := e.register(r)
+	if got := s.Databases(); len(got) != 1 || got[0] != "shop" {
+		t.Fatalf("databases: %v", got)
+	}
+	e.register(valid("app")) // no database named by the connection: the list alone
+}

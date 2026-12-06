@@ -20,10 +20,13 @@ const (
 )
 
 // SignInWait bounds the sign-in to the database that a registration makes
-// (SetSignIn). A driver gives up connecting after ten seconds of its own; the
-// rest leaves room for the questions asked once the server accepted the
-// password.
-const SignInWait = 20 * time.Second
+// (SetSignIn): the connection, the server's acceptance of the password and the
+// questions asked right after it, all together. The panel's door gives a
+// registration 20 seconds in all, a cold start of the program included, and
+// counts on this bound being the shorter. A driver's own bound on connecting
+// is ten seconds too; whichever passes first ends the sign-in, and a sign-in
+// this bound ends is answered as timed out.
+const SignInWait = 10 * time.Second
 
 // signInWait is SignInWait; tests shorten it.
 var signInWait = SignInWait
@@ -91,6 +94,11 @@ func (r *Registry) signInNow(fn func(context.Context, *Signin) error, s *Signin)
 
 	r.mu.Lock()
 	ended := s.ended
+	if err == nil && !ended && r.rememberedLocked(s.hash, r.now()) {
+		// An end named the binding while no sign-in was there to end
+		// (remember.go): the sign-in never becomes live.
+		ended = true
+	}
 	if err == nil && !ended {
 		s.pending = false
 		// The limits count from the moment the sign-in is found.

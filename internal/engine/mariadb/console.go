@@ -50,6 +50,10 @@ type console struct {
 }
 
 func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Console, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckPath(scope); err != nil {
+		return nil, err
+	}
 	// The console is made under the session's life (bind); once handed out
 	// it is closed by Close, as every console of the session.
 	ctx, done := s.bind(ctx)

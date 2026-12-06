@@ -274,6 +274,10 @@ func (p *pinned) endRead() {
 }
 
 func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(req.Relation); err != nil {
+		return nil, err
+	}
 	// The rows keep the session's life until they are closed (bind).
 	ctx, done := s.bind(ctx)
 	ctx, stop := withLimit(ctx, req.Limits)
@@ -559,6 +563,10 @@ func withLimit(ctx context.Context, limits engine.Limits) (context.Context, cont
 }
 
 func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(req.Relation); err != nil {
+		return engine.Count{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	ctx, cancel := withLimit(ctx, req.Limits)

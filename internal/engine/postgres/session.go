@@ -116,6 +116,12 @@ func notFound(format string, name string) error {
 // again. TestAPoolIsMadeOutsideTheLock shows both with a stand-in server that
 // stalls one database's sign-in.
 func (s *session) pool(ctx context.Context, database string) (*pgxpool.Pool, error) {
+	// A database outside the sign-in's list is refused before anything is
+	// sent: a connection belongs to one database, so no work of the
+	// session ever reaches another (engine.OpenOptions.Databases).
+	if err := s.settings.listed.Check(database); err != nil {
+		return nil, err
+	}
 	// Under a budget, the call takes its place before it uses a connection
 	// (budget.Take); it waits for one at most the budget's wait.
 	if err := s.settings.budget.Take(ctx); err != nil {
@@ -277,6 +283,10 @@ func wants(kinds []engine.Kind, kind engine.Kind) bool {
 }
 
 func (s *session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckPath(parent); err != nil {
+		return engine.Listing{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var out engine.Listing
@@ -303,13 +313,15 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 		// Catalog pg_database; has_database_privilege is in "Access
 		// Privilege Inquiry Functions".
 		kind = engine.KindDatabase
+		// A sign-in bound to a list of databases lists only those
+		// (listedOnly); $2 is the list, or NULL for none.
 		rows, err = pool.Query(ctx, `
 			SELECT d.datname::text, 'd', coalesce(left(shobj_description(d.oid, 'pg_database'), `+listCut+`), ''), 0::bigint
 			FROM pg_database d
 			WHERE d.datallowconn AND NOT d.datistemplate AND has_database_privilege(d.oid, 'CONNECT')
-			  AND `+nameKey("d.datname")+` > $1
+			  AND `+nameKey("d.datname")+` > $1 AND `+listedOnly("d.datname", "$2")+`
 			ORDER BY `+nameKey("d.datname")+`
-			LIMIT `+pageCut, afterKey(after))
+			LIMIT `+pageCut, afterKey(after), s.settings.listed.Names())
 
 	case 1:
 		if !wants(kinds, engine.KindSchema) {
@@ -542,6 +554,10 @@ var sortableType = `(` + defaultClass("b", "403") + ` AND (NOT ` + trueArray("b"
 // (editIn), and its caution for the session's user (cautionIn), from the same
 // transaction.
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(ref); err != nil {
+		return engine.Relation{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var rel relation
@@ -924,6 +940,9 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	}
 	// View pg_stat_activity, "The Cumulative Statistics System". A user who
 	// may not see another user's statement gets a fixed text in its place.
+	// The view shows every user the names of all databases and users with a
+	// running statement; a sign-in bound to a list of databases is shown the
+	// statements in its listed databases only (listedOnly).
 	rows, err := pool.Query(ctx, `
 		SELECT a.pid, (extract(epoch FROM a.backend_start) * 1000000)::bigint,
 		       (extract(epoch FROM a.query_start) * 1000000)::bigint,
@@ -933,8 +952,9 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 		FROM pg_stat_activity a
 		WHERE a.state = 'active' AND a.pid <> pg_backend_pid() AND a.backend_type = 'client backend'
 		  AND a.backend_start IS NOT NULL AND a.query_start IS NOT NULL
+		  AND `+listedOnly("a.datname", "$3")+`
 		ORDER BY a.query_start, a.pid
-		LIMIT $2`, s.application, maxActivity+1)
+		LIMIT $2`, s.application, maxActivity+1, s.settings.listed.Names())
 	if err != nil {
 		return out, s.wrap(ctx, err)
 	}

@@ -388,8 +388,15 @@ func checkName(name string) error {
 	return nil
 }
 
-func checkDatabases(names []string) error {
+// checkDatabases checks the databases a registration lists: the only ones the
+// sign-in may reach (engine.OpenOptions.Databases), at least one; where the
+// driver's form names the database the connection is made to (its database
+// field, engine.Field.Database), the list must hold it.
+func checkDatabases(drivers *engine.Registry, driver string, values map[string]string, names []string) error {
 	const field = "databases"
+	if len(names) == 0 {
+		return fieldError(field, `the field "databases" is required: the sign-in reaches only the databases it lists, at least one`)
+	}
 	if len(names) > MaxDatabases {
 		return &work.FieldError{Field: field, Message: fmt.Sprintf(`the field "databases" holds more than %d names`, MaxDatabases), Limit: MaxDatabases}
 	}
@@ -402,6 +409,12 @@ func checkDatabases(names []string) error {
 		}
 		if !utf8.ValidString(n) || strings.IndexFunc(n, unicode.IsControl) >= 0 {
 			return fieldError(field, `the field "databases" holds a name that is not text`)
+		}
+	}
+	// checkConnection has passed: the driver is known.
+	if d, ok := drivers.Driver(driver); ok {
+		if home, has := engine.DatabaseOf(d.ConnectionForm(), values); has && home != "" && !slices.Contains(names, home) {
+			return fieldError(field, `the field "databases" does not hold the database the connection is made to`)
 		}
 	}
 	return nil

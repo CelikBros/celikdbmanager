@@ -189,6 +189,9 @@ type settings struct {
 	budget *budget.Budget
 	refuse bool
 	maxRow int
+	// listed is the databases the sign-in may reach, nil for every one
+	// (engine.OpenOptions.Databases; see listed.go).
+	listed *engine.Listed
 }
 
 func invalid(format string, args ...any) error {

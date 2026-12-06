@@ -31,9 +31,8 @@ if [ "$built" -eq 0 ]; then
 	exit 1
 fi
 
-export MSYS_NO_PATHCONV=1
 win="$(cd "$out" && pwd -W)"
-wsl -d "$LAB" -u root --exec bash -c '
+MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash -c '
 set -euo pipefail
 dir="$(wslpath -a "$1")"; shift
 set -a; . /root/celikdbmanager-lab.env; set +a

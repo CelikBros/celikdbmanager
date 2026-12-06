@@ -30,7 +30,7 @@
 // Inside the hosting panel, which signs people in, the program runs the panel
 // way instead:
 //
-//	celikdbmanager -panel -panel-user USER [-http-socket PATH] [-control-socket PATH] [-log-requests]
+//	celikdbmanager -panel -panel-user USER [-http-socket PATH] [-control-socket PATH] [-large-answers 1|2] [-log-requests]
 //
 // It then listens on two Unix sockets and on nothing else: the HTTP socket, to
 // which the panel's door forwards the person's requests, and the control
@@ -38,7 +38,9 @@
 // -panel-user names (a user id, or a user name) may connect to either. Each
 // socket is handed over by the service manager, named "http" and "control", or
 // else made at the path its flag gives, in a folder only the program's account
-// or root can change. It keeps no data directory and nothing outlives it. It
+// or root can change. -large-answers bounds the answers that may be large made
+// at once, 1 or 2 (the default): the memory is measured for two and no more.
+// It keeps no data directory and nothing outlives it. It
 // runs on Linux only, and never as root. -listen and -data belong to the
 // stand-alone way and are refused with -panel.
 package main
@@ -65,6 +67,7 @@ func main() {
 	panelUser := flag.String("panel-user", "", "with -panel: the one account that may connect to the sockets, a user id or a user name")
 	httpSocket := flag.String("http-socket", "", "with -panel: where to make the HTTP socket, unless the service manager hands it over")
 	controlSocket := flag.String("control-socket", "", "with -panel: where to make the control socket, unless the service manager hands it over")
+	largeAnswers := flag.Int("large-answers", 2, "with -panel: how many answers that may be large are made at once, 1 or 2")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "%s takes no arguments besides its flags (-listen, -data, -log-requests; -panel and its own).\n", product.Name)
@@ -77,7 +80,11 @@ func main() {
 		os.Exit(2)
 	}
 	if *panelWay {
-		cfg := app.PanelConfig{AllowedUser: *panelUser, HTTPSocket: *httpSocket, ControlSocket: *controlSocket}
+		if err := app.CheckLargeAnswers(*largeAnswers); err != nil {
+			fmt.Fprintf(os.Stderr, "%s refuses to start: %v.\n", product.Name, err)
+			os.Exit(2)
+		}
+		cfg := app.PanelConfig{AllowedUser: *panelUser, HTTPSocket: *httpSocket, ControlSocket: *controlSocket, LargeAnswers: *largeAnswers}
 		if *logRequests {
 			cfg.RequestLog = os.Stderr
 		}
@@ -118,7 +125,7 @@ func flagsRefused(panelWay bool, given map[string]bool) string {
 		}
 		return ""
 	}
-	for _, name := range []string{"panel-user", "http-socket", "control-socket"} {
+	for _, name := range []string{"panel-user", "http-socket", "control-socket", "large-answers"} {
 		if given[name] {
 			return fmt.Sprintf("%s takes -%s only with -panel.", product.Name, name)
 		}

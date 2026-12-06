@@ -7,6 +7,9 @@
 //	panelcheck flow -control SOCK -http SOCK -binding-file F
 //	panelcheck load -control SOCK -http SOCK -signins N -rounds R
 //	panelcheck gone -http SOCK -binding-file F
+//	panelcheck listen -addr IP:0 -addr-file F -for D
+//	panelcheck reach -control SOCK -addr IP:PORT
+//	panelcheck socketflow -control SOCK -http SOCK
 //
 // about asks the control socket for its counts; probe sends one request and
 // says what became of it (ANSWERED with the status line, or RESET or EPIPE for
@@ -17,8 +20,14 @@
 // leaves the last sign-in alive with its binding in F (a file of the panel's
 // own); load registers N sign-ins and has each run R rounds of the largest
 // answers the program's bounds allow, all at once; gone asks the HTTP socket
-// with that binding and must be refused. It prints what it does and what the
-// program answered, never a password or a binding.
+// with that binding and must be refused. listen listens on a TCP address,
+// writes the address it got (the port chosen for it) to F, accepts and closes
+// every connection for D, and then says how many came; reach registers a
+// sign-in whose MariaDB server is at that address and says the answer;
+// socketflow registers a sign-in to MariaDB over the server's own Unix socket
+// (CDM_LAB_MARIADB_SOCKET), opens it and lists the databases, and ends it. It
+// prints what it does and what the program answered, never a password or a
+// binding.
 package main
 
 import (
@@ -206,7 +215,18 @@ func registration(binding string, tg target, password string) map[string]any {
 		"binding": binding, "panel_session": "check-session-" + binding[:8], "account": "check-account", "origin": origin,
 		"return_link": "https://panel.example/", "language": "en", "idle": 1800, "life": 3600,
 		"driver": tg.driver, "values": tg.values, "secrets": map[string]string{"password": password},
+		"databases": databasesOf(tg),
 	}
+}
+
+// databasesOf is the list a registration of tg sends, the only databases the
+// sign-in may reach: the database the values name, or else one of the test
+// user's own (MariaDB names none: its consoles here have no database).
+func databasesOf(tg target) []string {
+	if db := tg.values["database"]; db != "" {
+		return []string{db}
+	}
+	return []string{"cdmtest_check"}
 }
 
 // register registers a sign-in and says its connection.
@@ -372,9 +392,87 @@ func gone(httpSock, bindingFile string) {
 	}
 }
 
+// listen counts the connections that arrive at addr for d, closing each at
+// once.
+func listen(addr, addrFile string, d time.Duration) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		fail("listen: %v", err)
+	}
+	defer l.Close()
+	if err := os.WriteFile(addrFile, []byte(l.Addr().String()), 0o644); err != nil {
+		fail("%v", err)
+	}
+	_ = l.(*net.TCPListener).SetDeadline(time.Now().Add(d))
+	n := 0
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			break
+		}
+		n++
+		_ = c.Close()
+	}
+	fmt.Printf("listen: %s: %d connections\n", l.Addr(), n)
+}
+
+// reach registers a sign-in whose MariaDB server is at addr, and says the
+// answer: its status and its error's code.
+func reach(control, addr string) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fail("%v", err)
+	}
+	tg := labTargets()[1]
+	tg.name = "MariaDB at " + addr
+	tg.values = map[string]string{"via": "network", "host": host, "port": port, "tls": "off", "user": tg.values["user"]}
+	binding := newBinding()
+	secrets = append(secrets, binding)
+	status, data := call(unixClient(control), http.MethodPost, "http://control/v1/register", "", registration(binding, tg, tg.password))
+	var a struct {
+		Connection string
+		Error      struct{ Code, Message string }
+	}
+	_ = json.Unmarshal(data, &a)
+	if a.Connection != "" {
+		call(unixClient(control), http.MethodPost, "http://control/v1/end", "", map[string]any{"binding": binding})
+		fail("%s: registered: nothing listens there that is a database server", tg.name)
+	}
+	fmt.Printf("reach: %d %s: %s\n", status, a.Error.Code, a.Error.Message)
+}
+
+// socketflow signs in to MariaDB over its Unix socket and uses the sign-in.
+func socketflow(control, httpSock string) {
+	tg := labTargets()[1]
+	sock := os.Getenv("CDM_LAB_MARIADB_SOCKET")
+	if sock == "" {
+		fail("the lab's settings name no MariaDB socket")
+	}
+	tg.name = "MariaDB over its socket"
+	tg.values = map[string]string{"via": "socket", "socket": sock, "user": tg.values["user"]}
+	ctl, web := unixClient(control), unixClient(httpSock)
+	binding := newBinding()
+	secrets = append(secrets, binding)
+	connection := register(ctl, tg, binding)
+	var opened struct {
+		Server struct{ Product, Version, User string }
+	}
+	status, data := call(web, http.MethodPost, "http://127.0.0.1:9/api/v1/connections/"+connection+"/open", binding, nil)
+	_ = json.Unmarshal(data, &opened)
+	if status != http.StatusOK || opened.Server.User != tg.values["user"] {
+		fail("%s: open: %d %.300s", tg.name, status, data)
+	}
+	status, data = call(web, http.MethodPost, "http://127.0.0.1:9/api/v1/connections/"+connection+"/list", binding, map[string]any{"path": []string{}})
+	if status != http.StatusOK {
+		fail("%s: list: %d %.300s", tg.name, status, data)
+	}
+	say("%s: registered, opened (server %s %s, signed in as %s) and listed", tg.name, opened.Server.Product, opened.Server.Version, opened.Server.User)
+	call(ctl, http.MethodPost, "http://control/v1/end", "", map[string]any{"binding": binding})
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		fail("usage: panelcheck about|probe|flow|load|gone ...")
+		fail("usage: panelcheck about|probe|flow|load|gone|listen|reach|socketflow ...")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	control := fs.String("control", "", "the control socket")
@@ -384,6 +482,9 @@ func main() {
 	bindingFile := fs.String("binding-file", "", "where the live sign-in's binding is kept")
 	signins := fs.Int("signins", 4, "the sign-ins of the load")
 	rounds := fs.Int("rounds", 3, "the rounds of each sign-in's load")
+	addr := fs.String("addr", "", "the TCP address to listen on or to reach")
+	addrFile := fs.String("addr-file", "", "where the address listened on is written")
+	listenFor := fs.Duration("for", 20*time.Second, "how long to listen")
 	_ = fs.Parse(os.Args[2:])
 	switch os.Args[1] {
 	case "about":
@@ -396,6 +497,12 @@ func main() {
 		load(*control, *httpSock, *signins, *rounds)
 	case "gone":
 		gone(*httpSock, *bindingFile)
+	case "listen":
+		listen(*addr, *addrFile, *listenFor)
+	case "reach":
+		reach(*control, *addr)
+	case "socketflow":
+		socketflow(*control, *httpSock)
 	default:
 		fail("unknown command %q", os.Args[1])
 	}

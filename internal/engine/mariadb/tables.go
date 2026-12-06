@@ -219,6 +219,9 @@ func (s *session) tableFormIn(ctx context.Context, p *pinned) (engine.TableForm,
 func (s *session) TableForm(ctx context.Context, container engine.Path) (engine.TableForm, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckPath(container); err != nil {
+		return engine.TableForm{}, err
+	}
 	if !s.mariadb {
 		return engine.TableForm{}, errNoStructure
 	}
@@ -559,6 +562,9 @@ func isPlainNumber(text string) bool {
 func (s *session) TableDef(ctx context.Context, ref engine.Ref) (engine.TableDef, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckRef(ref); err != nil {
+		return engine.TableDef{}, err
+	}
 	if !s.mariadb {
 		return engine.TableDef{}, errNoStructure
 	}
@@ -1162,6 +1168,9 @@ func (s *session) planTableIn(ctx context.Context, p *pinned, req engine.TableRe
 func (s *session) PlanTable(ctx context.Context, req engine.TableRequest) (engine.TableChange, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
+	if err := s.settings.listed.CheckTable(req); err != nil {
+		return nil, err
+	}
 	if !s.mariadb {
 		return nil, errNoStructure
 	}

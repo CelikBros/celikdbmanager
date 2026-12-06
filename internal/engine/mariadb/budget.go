@@ -3,7 +3,9 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -48,6 +50,7 @@ func (d Driver) OpenWith(ctx context.Context, target engine.Target, secrets engi
 func (st *settings) apply(o engine.OpenOptions) {
 	st.budget = budget.New(o)
 	st.refuse = o.RefusePrivileged
+	st.listed = engine.NewListed(o.Databases)
 	if o.MaxRow > 0 && o.MaxRow < maxRow {
 		st.maxRow = o.MaxRow
 	}
@@ -210,4 +213,31 @@ func connectionLimit(state, serverText string) *engine.Error {
 	return &engine.Error{Code: engine.CodeConnectionLimit, State: state, Position: -1, Message: bound(
 		"the database server refused a new connection because a limit on connections is reached (the database user's or the server's own); " +
 			"nothing is wrong with the password, and nothing was done. The server said: " + serverText)}
+}
+
+// pinBeyond is what the acquisition of a pinned connection may take past the
+// budget's wait: a new connection's dial (driver.go, cfg.Timeout, 10 seconds)
+// and its sign-in.
+const pinBeyond = 15 * time.Second
+
+// acquire takes a connection of the session's pool for one piece of work.
+// Under a budget the pool holds no more connections than the budget
+// (newSession), and the library waits for one of them to be given back with
+// no bound but ctx's ("DB.Conn", database/sql). Work that holds a place never
+// finds them all taken for long, as every connection in use is held by a
+// place; should one be held otherwise, the wait ends at the budget's wait and
+// a dial's time, and is answered as busy rather than kept for ever. Only the
+// acquisition is bounded: the connection it gives is not tied to that bound.
+func (s *session) acquire(ctx context.Context) (*sql.Conn, error) {
+	b := s.settings.budget
+	if b == nil {
+		return s.db.Conn(ctx)
+	}
+	actx, cancel := context.WithTimeout(ctx, b.Wait()+pinBeyond)
+	defer cancel()
+	conn, err := s.db.Conn(actx)
+	if err != nil && ctx.Err() == nil && errors.Is(actx.Err(), context.DeadlineExceeded) {
+		return nil, b.Busy()
+	}
+	return conn, err
 }

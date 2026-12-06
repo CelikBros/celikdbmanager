@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -170,5 +171,27 @@ func budgetFixture(env map[string]string, tls string) func(t *testing.T) conform
 			time.Sleep(50 * time.Millisecond)
 		}
 		return f
+	}
+}
+
+// A connection the server refuses at a limit on connections (SQLSTATE 53300,
+// "too_many_connections", PostgreSQL: "Appendix A. PostgreSQL Error Codes") is
+// answered as connection_limit, in words that say the password is not at
+// fault: the person must not be sent to change a password that is right.
+func TestARefusalAtALimitSaysThePasswordIsNotAtFault(t *testing.T) {
+	server := `too many connections for role "cdmtest_budget"`
+	refused := fmt.Errorf("failed to connect: %w", &pgconn.PgError{Severity: "FATAL", Code: "53300", Message: server})
+	err := (&session{}).wrap(context.Background(), refused)
+	var ee *engine.Error
+	if !errors.As(err, &ee) {
+		t.Fatalf("want an engine error, got %v", err)
+	}
+	if ee.Code != engine.CodeConnectionLimit || ee.State != "53300" {
+		t.Fatalf("want connection_limit with 53300, got %s %s", ee.Code, ee.State)
+	}
+	for _, words := range []string{"nothing is wrong with the password", "nothing was done", server} {
+		if !strings.Contains(ee.Message, words) {
+			t.Errorf("the answer does not say %q: %s", words, ee.Message)
+		}
 	}
 }

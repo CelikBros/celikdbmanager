@@ -216,6 +216,10 @@ func (s *session) find(ctx context.Context, p *pinned, ref engine.Ref) (object, 
 // without objects with 0. Counting the tables reads each table's definition
 // file but no table (66 ms for 5,000 tables on the lab, §13).
 func (s *session) Kinds(ctx context.Context, parent engine.Path) ([]engine.KindCount, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckPath(parent); err != nil {
+		return nil, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	if len(parent) > 1 {
@@ -225,8 +229,9 @@ func (s *session) Kinds(ctx context.Context, parent engine.Path) ([]engine.KindC
 	err := s.withConn(ctx, func(p *pinned) error {
 		var n int64
 		if len(parent) == 0 {
-			_, err := p.read(ctx, `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?)`,
-				systemSchemas, &n)
+			only, onlyArgs := s.listedOnly("SCHEMA_NAME")
+			_, err := p.read(ctx, `SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?)`+only,
+				append(append([]any(nil), systemSchemas...), onlyArgs...), &n)
 			out = []engine.KindCount{{Kind: engine.KindDatabase, Count: n}}
 			return err
 		}
@@ -300,6 +305,10 @@ func (s *session) sectionsOf(kind engine.Kind) []engine.Feature {
 // REFERENCED_TABLE_NAME is no lookup key, and the server opens every table of
 // the database to answer it (214 ms with 5,000 tables).
 func (s *session) Outline(ctx context.Context, obj engine.Ref) (engine.Outline, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return engine.Outline{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	out := engine.Outline{Parts: []engine.OutlinePart{}}
@@ -357,6 +366,10 @@ func (s *session) Outline(ctx context.Context, obj engine.Ref) (engine.Outline, 
 // time zone, "UNIX_TIMESTAMP"). The engine keeps no owner of an object: a view
 // or a routine has a definer, the account it runs as.
 func (s *session) Facts(ctx context.Context, obj engine.Ref) ([]engine.Fact, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return nil, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var out []engine.Fact
@@ -538,6 +551,10 @@ func appendName(c engine.Cell, name string) engine.Cell {
 
 // Section reads one page of a section of a table, in the order of its key.
 func (s *session) Section(ctx context.Context, obj engine.Ref, section engine.Feature, after string) (engine.SectionPage, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return engine.SectionPage{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var page engine.SectionPage

@@ -245,7 +245,21 @@ func TestHandedSocketsAreTakenByTheirNames(t *testing.T) {
 		}
 	}
 
-	got, err := call(map[string]string{"LISTEN_PID": me, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "control:http"}, h.start)
+	// Process 1 of its own process namespace (PrivatePIDs=yes) takes what
+	// the service manager handed it under its number outside.
+	h.place()
+	_ = unix.Close(absent)
+	got, err := handedSockets(func(k string) string {
+		return map[string]string{"LISTEN_PID": "153672", "LISTEN_FDS": "2", "LISTEN_FDNAMES": "control:http"}[k]
+	}, 1, h.start)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("process 1 of its namespace: %v %v", got, err)
+	}
+	for _, l := range got {
+		_ = l.Close()
+	}
+
+	got, err = call(map[string]string{"LISTEN_PID": me, "LISTEN_FDS": "2", "LISTEN_FDNAMES": "control:http"}, h.start)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("%v %v", got, err)
 	}

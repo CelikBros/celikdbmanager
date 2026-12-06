@@ -120,6 +120,26 @@ func (b *Budget) Enter(ctx context.Context, word string) (*Place, error) {
 	}
 }
 
+// Wait is how long work waits for a place or a slot of the budget; 0 for no
+// budget.
+func (b *Budget) Wait() time.Duration {
+	if b == nil {
+		return 0
+	}
+	return b.wait
+}
+
+// Busy is the refusal of work that waited for a connection past its bound,
+// saying what holds the budget's places now: for a driver whose client
+// library keeps a wait of its own (a pool's bound), which the driver bounds
+// and answers so. Nil for no budget.
+func (b *Budget) Busy() error {
+	if b == nil {
+		return nil
+	}
+	return b.busy()
+}
+
 // Describe gives the place a word that may change, asked whenever the budget
 // says what holds it (a console with or without an open transaction).
 func (p *Place) Describe(state func() string) {

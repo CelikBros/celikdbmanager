@@ -379,6 +379,10 @@ func budget(t *testing.T, h Harness) {
 		}
 	})
 
+	t.Run("a sign-in bound to a list of databases reaches, lists and opens only those", func(t *testing.T) {
+		listedDatabases(t, h, f)
+	})
+
 	t.Run("options out of their bounds are refused before anything is opened", func(t *testing.T) {
 		for _, o := range []engine.OpenOptions{{Connections: -1}, {Wait: -time.Second}, {MaxRow: 1024}} {
 			if _, err := engine.OpenWith(ctx, h.Driver, f.Limited.Target, f.Limited.Secrets, o); !errors.Is(err, engine.ErrOpenOptions) {
@@ -386,4 +390,154 @@ func budget(t *testing.T, h Harness) {
 			}
 		}
 	})
+}
+
+// listedDatabases proves engine.OpenOptions.Databases: a sign-in bound to Scope's
+// database lists only it among the server's databases, counts only it, works
+// in it, and refuses a place, a plan or a console in Other's database with
+// engine.CodeDatabaseNotListed without a connection more; a list that does not
+// hold the database the target's values name refuses the sign-in.
+func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
+	ctx := context.Background()
+	scopeDB, otherDB := f.Scope[0], f.Other[0]
+	if scopeDB == otherDB {
+		t.Fatal("the fixture's Scope and Other are in the same database")
+	}
+	o := engine.OpenOptions{Connections: 1, Wait: budgetWait, Databases: []string{scopeDB}}
+	if home, has := engine.DatabaseOf(h.Driver.ConnectionForm(), f.Limited.Target.Values); has && home != "" {
+		bad := o
+		bad.Databases = []string{otherDB}
+		_, err := engine.OpenWith(ctx, h.Driver, f.Limited.Target, f.Limited.Secrets, bad)
+		wantCode(t, "a list without the target's database", err, engine.CodeDatabaseNotListed)
+	}
+	s := openWith(t, h, f.Limited, o)
+	watch := sample(f.Sessions)
+
+	var names []string
+	for after := ""; ; {
+		page, err := s.List(ctx, nil, after, engine.KindDatabase)
+		if err != nil {
+			t.Fatalf("the server's databases: %v", err)
+		}
+		for _, obj := range page.Objects {
+			names = append(names, obj.Ref.Name)
+		}
+		if !page.More || len(page.Objects) == 0 {
+			break
+		}
+		after = page.Objects[len(page.Objects)-1].Ref.Name
+	}
+	if !slices.Equal(names, []string{scopeDB}) {
+		t.Fatalf("the server's databases under a list of %q: %q", scopeDB, names)
+	}
+	counts, err := s.Kinds(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range counts {
+		if c.Kind == engine.KindDatabase && c.Count != 1 {
+			t.Fatalf("the databases counted under a list of one: %d", c.Count)
+		}
+	}
+	if _, err := s.List(ctx, f.Scope, ""); err != nil {
+		t.Fatalf("a listing in the listed database: %v", err)
+	}
+
+	inOther := engine.Ref{Path: f.Other, Kind: engine.KindTable, Name: "budget_rows"}
+	otherObj := engine.Ref{Kind: engine.KindDatabase, Name: otherDB}
+	for name, call := range map[string]func() error{
+		"list":     func() error { _, err := s.List(ctx, f.Other, ""); return err },
+		"kinds":    func() error { _, err := s.Kinds(ctx, f.Other); return err },
+		"describe": func() error { _, err := s.Describe(ctx, inOther); return err },
+		"read":     func() error { _, err := s.Read(ctx, engine.ReadRequest{Relation: inOther}); return err },
+		"count":    func() error { _, err := s.Count(ctx, engine.CountRequest{Relation: inOther}); return err },
+		"outline":  func() error { _, err := s.Outline(ctx, otherObj); return err },
+		"facts":    func() error { _, err := s.Facts(ctx, otherObj); return err },
+		"plan": func() error {
+			_, err := s.Plan(ctx, engine.ChangeRequest{Relation: inOther, Kind: engine.ChangeInsert})
+			return err
+		},
+		"console": func() error {
+			c, err := s.Console(ctx, f.Other)
+			if err == nil {
+				_ = c.Close()
+			}
+			return err
+		},
+	} {
+		err := call()
+		wantCode(t, name+" in a database outside the list", err, engine.CodeDatabaseNotListed)
+	}
+	if tables, ok := s.(engine.Tables); ok {
+		inScope := engine.Ref{Path: f.Scope, Kind: engine.KindTable, Name: "budget_rows"}
+		rename := []engine.TableOp{{Kind: engine.OpRenameTable, Name: "budget_rows_named"}}
+		pointsOut := []engine.TableOp{{Kind: engine.OpAddConstraint, Constraint: &engine.ConstraintDef{
+			Kind: "foreign", Columns: []string{"id"}, Target: &inOther, TargetColumns: []string{"id"},
+		}}}
+		madeOut := []engine.TableOp{{Kind: engine.OpMakeTable, Table: &engine.TableDef{Name: "budget_rows", Constraints: []engine.ConstraintDef{
+			{Kind: "foreign", Columns: []string{"id"}, Target: &inOther, TargetColumns: []string{"id"}},
+		}}}}
+		for name, call := range map[string]func() error{
+			"table form": func() error { _, err := tables.TableForm(ctx, f.Other); return err },
+			"table def":  func() error { _, err := tables.TableDef(ctx, inOther); return err },
+			"table plan": func() error {
+				_, err := tables.PlanTable(ctx, engine.TableRequest{Table: inOther, Ops: rename})
+				return err
+			},
+			"table plan with a foreign key that points outside": func() error {
+				_, err := tables.PlanTable(ctx, engine.TableRequest{Table: inScope, Ops: pointsOut})
+				return err
+			},
+			"table made with a foreign key that points outside": func() error {
+				_, err := tables.PlanTable(ctx, engine.TableRequest{Table: inScope, Ops: madeOut})
+				return err
+			},
+		} {
+			err := call()
+			wantCode(t, name+" in a database outside the list", err, engine.CodeDatabaseNotListed)
+		}
+	}
+	c, err := s.Console(ctx, f.Scope)
+	if err != nil {
+		t.Fatalf("a console in the listed database: %v", err)
+	}
+	_ = c.Close()
+	if most := watch.end(); most > 1 {
+		t.Fatalf("the user held %d sessions: a connection was made beside the listed database's", most)
+	}
+
+	// The activity names no database outside the list: a statement the same
+	// user runs in Other's database, through a sign-in without a list, is not
+	// shown to the listed sign-in. The user may hold two connections for this:
+	// one runs the statement, the other reads the activity. (That leaves no
+	// room to read the activity without a list as well; that the statement was
+	// running when the list was read is checked below.)
+	restore := f.Lift(t)
+	defer restore()
+	free := openWith(t, h, f.Limited, engine.OpenOptions{Connections: 1, Wait: budgetWait})
+	fc, err := free.Console(ctx, f.Other)
+	if err != nil {
+		t.Fatalf("a console in the other database, without a list: %v", err)
+	}
+	defer fc.Close()
+	stmtCtx, stop := context.WithCancel(ctx)
+	ran := make(chan error, 1)
+	go func() { _, err := run(fc, stmtCtx, f.Sleep(6), Limits); ran <- err }()
+	defer func() { stop(); <-ran }()
+	time.Sleep(time.Second)
+	running, err := s.Activity(ctx)
+	if err != nil {
+		t.Fatalf("the activity under a list: %v", err)
+	}
+	for _, a := range running.Entries {
+		if a.Container != "" && a.Container != scopeDB {
+			t.Fatalf("the activity under a list of %q names the database %q", scopeDB, a.Container)
+		}
+	}
+	select {
+	case err := <-ran:
+		ran <- err
+		t.Fatalf("the statement in the other database was not running when the activity was read: %v", err)
+	default:
+	}
 }

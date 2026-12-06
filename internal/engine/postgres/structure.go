@@ -230,6 +230,10 @@ func (s *session) find(ctx context.Context, tx pgx.Tx, ref engine.Ref) (object, 
 // conditions; at the innermost level every kind of the engine is answered,
 // those without objects with 0.
 func (s *session) Kinds(ctx context.Context, parent engine.Path) ([]engine.KindCount, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckPath(parent); err != nil {
+		return nil, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	if len(parent) > 2 {
@@ -241,7 +245,8 @@ func (s *session) Kinds(ctx context.Context, parent engine.Path) ([]engine.KindC
 		switch len(parent) {
 		case 0:
 			err := tx.QueryRow(ctx, `SELECT count(*) FROM pg_database d
-				WHERE d.datallowconn AND NOT d.datistemplate AND has_database_privilege(d.oid, 'CONNECT')`).Scan(&n)
+				WHERE d.datallowconn AND NOT d.datistemplate AND has_database_privilege(d.oid, 'CONNECT')
+				  AND `+listedOnly("d.datname", "$1"), s.settings.listed.Names()).Scan(&n)
 			out = []engine.KindCount{{Kind: engine.KindDatabase, Count: n}}
 			return err
 		case 1:
@@ -313,6 +318,10 @@ func (s *session) sectionsOf(kind engine.Kind) []engine.Feature {
 // keys reads the whole catalogue (11 ms for 15,000 constraints on the lab, the
 // structure design's §9).
 func (s *session) Outline(ctx context.Context, obj engine.Ref) (engine.Outline, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return engine.Outline{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	out := engine.Outline{Parts: []engine.OutlinePart{}}
@@ -360,6 +369,10 @@ func (s *session) Outline(ctx context.Context, obj engine.Ref) (engine.Outline, 
 // vacuumed ("pg_class": "If the table has never yet been vacuumed or analyzed,
 // reltuples contains -1").
 func (s *session) Facts(ctx context.Context, obj engine.Ref) ([]engine.Fact, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return nil, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	if len(obj.Path) != 2 {
@@ -532,6 +545,10 @@ func columnList(nums, rel string) string {
 // pg_catalog, in the order of its key, after the given key, one row over the
 // page (sectionPage).
 func (s *session) Section(ctx context.Context, obj engine.Ref, section engine.Feature, after string) (engine.SectionPage, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(obj); err != nil {
+		return engine.SectionPage{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var page engine.SectionPage

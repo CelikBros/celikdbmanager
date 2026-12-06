@@ -1,6 +1,8 @@
 package app
 
 import (
+	"fmt"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -16,7 +18,9 @@ import (
 //   - panelAnswers: at most two answers whose size the data decide are made
 //     or written at once (httpapi.Options.MaxAnswers; the stand-alone way
 //     keeps eight), at most 2 × 72 MiB at the instant both end their encoding
-//     (httpapi's server.go and answers.go); one more waits for a place at most
+//     (httpapi's server.go and answers.go); the panel may lower it to one
+//     (-large-answers, PanelConfig.LargeAnswers), never raise it, since the
+//     memory is measured for two; one more waits for a place at most
 //     panelAnswerWait before it is refused with too_many_answers, so that
 //     several sign-ins asking at once are answered in turn rather than
 //     refused;
@@ -41,6 +45,7 @@ import (
 // (load), whose figures release/RELEASE.md reports.
 const (
 	panelAnswers         = 2
+	panelAnswersLeast    = 1
 	panelAnswerWait      = 30 * time.Second
 	panelHTTPConnections = 32
 	panelMaxHeaderBytes  = 64 << 10
@@ -49,7 +54,8 @@ const (
 
 // panelRuntime sets the runtime's bounds for the panel way (see above) and
 // returns what holds: the threads that run Go code at once and the
-// collector's soft limit in bytes (0 when none was set).
+// collector's soft limit in bytes, the one set here or the environment's
+// GOMEMLIMIT (0 when there is none).
 func panelRuntime(getenv func(string) string) (procs int, memoryLimit int64) {
 	if getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > panelMaxProcs {
 		runtime.GOMAXPROCS(panelMaxProcs)
@@ -57,8 +63,12 @@ func panelRuntime(getenv func(string) string) (procs int, memoryLimit int64) {
 	if getenv("GOMEMLIMIT") == "" {
 		if limit, ok := unitMemory(); ok {
 			debug.SetMemoryLimit(limit / 4 * 3)
-			memoryLimit = limit / 4 * 3
 		}
+	}
+	// A negative value only reads the limit that holds (runtime/debug,
+	// SetMemoryLimit); math.MaxInt64 is the runtime's "no limit".
+	if l := debug.SetMemoryLimit(-1); l != math.MaxInt64 {
+		memoryLimit = l
 	}
 	return runtime.GOMAXPROCS(0), memoryLimit
 }
@@ -82,4 +92,14 @@ func memoryOf(cgroup string, read func(string) ([]byte, error)) (int64, bool) {
 		return n, true
 	}
 	return 0, false
+}
+
+// CheckLargeAnswers refuses a bound on large answers other than 1 or 2
+// (panelAnswersLeast, panelAnswers), in words for the person who starts the
+// program.
+func CheckLargeAnswers(n int) error {
+	if n < panelAnswersLeast || n > panelAnswers {
+		return fmt.Errorf("-large-answers must be %d or %d, the answers that may be large at once: the panel way's memory is measured for %d and no more", panelAnswersLeast, panelAnswers, panelAnswers)
+	}
+	return nil
 }

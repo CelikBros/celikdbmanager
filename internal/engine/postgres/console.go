@@ -64,6 +64,16 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if len(scope) > 2 {
 		return nil, notFound("there is no container inside the schema %s", scope[1])
 	}
+	// A console's connection belongs to its scope's database, and its
+	// statements reach that database only ("Connection Strings", libpq,
+	// dbname: a connection is to one database; a statement cannot name an
+	// object of another, "Managing Databases": "a client connection to the
+	// server can only access the data in a single database"). So the
+	// sign-in's list holds by refusing a scope outside it here; what the
+	// person writes is never parsed.
+	if err := s.settings.listed.Check(s.database(scope)); err != nil {
+		return nil, err
+	}
 	cfg, err := s.settings.connConfig(s.database(scope), s.application)
 	if err != nil {
 		return nil, err

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -27,10 +28,10 @@ func TestARegistrationSignsInAndTheFirstRequestUsesItsSession(t *testing.T) {
 		t.Fatalf("sessions at registration: %d, %d, %d opens", e.openSessions("app_one"), e.openSessions("app_two"), e.drv.Opens())
 	}
 	want := []engine.OpenOptions{
-		{Connections: 1, Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow},
-		{Connections: 2, Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow},
+		{Connections: 1, Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow, Databases: []string{"shop"}},
+		{Connections: 2, Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow, Databases: []string{"shop"}},
 	}
-	if got := e.drv.OpenOptions(); !slices.Equal(got, want) {
+	if got := e.drv.OpenOptions(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("opened with %+v, want %+v", got, want)
 	}
 	e.want(e.do(one, "POST", one.conn+"/open", nil), http.StatusOK, "", nil)
@@ -48,7 +49,7 @@ func TestARegistrationThatCannotSignInLeavesNothing(t *testing.T) {
 			Binding: make([]byte, panel.BindingSize), PanelSession: "ps", Account: "acct", Origin: "https://one.example",
 			ReturnLink: "https://panel.example/", Language: "en", Idle: 15 * time.Minute, Life: time.Hour, Driver: coretest.ID,
 			Values:  map[string]string{"via": "network", "host": "db", "port": "5432", "user": user},
-			Secrets: map[string][]byte{"password": []byte(coretest.Password)},
+			Secrets: map[string][]byte{"password": []byte(coretest.Password)}, Databases: []string{"shop"},
 		}
 		r.Binding[0] = 7
 		_, err := e.reg.Register(r)
@@ -79,6 +80,7 @@ func TestTheBudgetsCodesHaveTheirAnswers(t *testing.T) {
 		{&engine.Error{Code: engine.CodeConnectionLimit, Message: "limit", State: "53300", Position: -1}, http.StatusServiceUnavailable, nil},
 		{&engine.Error{Code: engine.CodePrivileged, Message: "rights", Position: -1, Details: []string{"superuser"}},
 			http.StatusUnprocessableEntity, []string{"superuser"}},
+		{&engine.Error{Code: engine.CodeDatabaseNotListed, Message: "not listed", Position: -1}, http.StatusForbidden, nil},
 	} {
 		rec := httptest.NewRecorder()
 		fail(rec, c.err)

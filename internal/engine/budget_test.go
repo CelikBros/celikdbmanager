@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -25,7 +26,7 @@ func TestOpenWithChecksAndRoutesTheOptions(t *testing.T) {
 	ctx := context.Background()
 	var asked []OpenOptions
 	d := optionsDriver{stubDriver: stubDriver{}, asked: &asked}
-	for _, bad := range []OpenOptions{{Connections: -1}, {Wait: -time.Second}, {MaxRow: -1}, {MaxRow: MaxRowLimit - 1}} {
+	for _, bad := range []OpenOptions{{Connections: -1}, {Wait: -time.Second}, {MaxRow: -1}, {MaxRow: MaxRowLimit - 1}, {Databases: []string{}}} {
 		if _, err := OpenWith(ctx, d, Target{}, nil, bad); !errors.Is(err, ErrOpenOptions) {
 			t.Fatalf("%+v: %v", bad, err)
 		}
@@ -37,7 +38,13 @@ func TestOpenWithChecksAndRoutesTheOptions(t *testing.T) {
 		t.Fatalf("the zero options did not open through Open: %v %+v", err, asked)
 	}
 	good := OpenOptions{Connections: 2, RefusePrivileged: true, MaxRow: MaxRowLimit}
-	if _, err := OpenWith(ctx, d, Target{}, nil, good); err != nil || len(asked) != 1 || asked[0] != good {
+	if _, err := OpenWith(ctx, d, Target{}, nil, good); err != nil || len(asked) != 1 || !reflect.DeepEqual(asked[0], good) {
+		t.Fatalf("%v %+v", err, asked)
+	}
+	// A list of databases alone is an option too: it does not open through
+	// Open.
+	listed := OpenOptions{Databases: []string{"shop"}}
+	if _, err := OpenWith(ctx, d, Target{}, nil, listed); err != nil || len(asked) != 2 || !reflect.DeepEqual(asked[1], listed) {
 		t.Fatalf("%v %+v", err, asked)
 	}
 	_, err := OpenWith(ctx, stubDriver{}, Target{}, nil, good)

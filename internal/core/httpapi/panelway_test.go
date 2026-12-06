@@ -129,6 +129,7 @@ func (e *panelEnv) addWith(binding []byte, user, origin string, idle, life time.
 		Driver:       coretest.ID,
 		Values:       map[string]string{"via": "network", "host": "db", "port": "5432", "user": user},
 		Secrets:      map[string][]byte{"password": []byte(coretest.Password)},
+		Databases:    []string{"shop"},
 	}
 	for _, f := range edit {
 		f(&r)
@@ -837,13 +838,15 @@ func TestTheStandAloneStateAnswerKeepsItsKeys(t *testing.T) {
 }
 
 // The panel's way's state answer: the stand-alone way's keys and "panel",
-// which holds the return link, the sign-in's language and its databases for
-// a request that names a live sign-in, and nothing for any other.
+// which holds the return link, the sign-in's language, its databases and its
+// number of connections (the registration's, 1 when it gave none) for a
+// request that names a live sign-in, and nothing for any other.
 func TestThePanelWaysStateAnswer(t *testing.T) {
 	e := newPanelEnv(t)
 	one := e.add("app_one", "https://one.example", 15*time.Minute, time.Hour, func(r *panel.Registration) {
 		r.Language = "tr"
 		r.Databases = []string{"shop", "blog"}
+		r.Connections = 2
 	})
 	bare := e.add("app_bare", "https://two.example", 15*time.Minute, time.Hour)
 	want := append(slices.Clone(standAloneStateKeys), "panel")
@@ -855,7 +858,7 @@ func TestThePanelWaysStateAnswer(t *testing.T) {
 	if !slices.Equal(keys, want) {
 		t.Fatalf("the keys: %v", keys)
 	}
-	if got := string(m["panel"]); got != `{"return_link":"https://panel.example/sites/app_one","language":"tr","databases":["shop","blog"]}` {
+	if got := string(m["panel"]); got != `{"return_link":"https://panel.example/sites/app_one","language":"tr","databases":["shop","blog"],"connections":2}` {
 		t.Fatalf("panel: %s", got)
 	}
 	if string(m["languages"]) != `["en","tr"]` || string(m["signed_in"]) != "true" || string(m["setup_required"]) != "false" {
@@ -863,8 +866,8 @@ func TestThePanelWaysStateAnswer(t *testing.T) {
 	}
 	rec = e.do(bare, "GET", "/api/v1/state", nil)
 	_, m = keysOf(t, rec.Body.Bytes())
-	if got := string(m["panel"]); got != `{"return_link":"https://panel.example/sites/app_bare","language":"en","databases":[]}` {
-		t.Fatalf("panel without databases: %s", got)
+	if got := string(m["panel"]); got != `{"return_link":"https://panel.example/sites/app_bare","language":"en","databases":["shop"],"connections":1}` {
+		t.Fatalf("panel with the default number of connections: %s", got)
 	}
 
 	// Without a live sign-in: an empty object, the rest as signed out.

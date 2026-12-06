@@ -38,7 +38,7 @@ func busyOf(t *testing.T, err error) *engine.Error {
 // No budget takes nothing and refuses nothing.
 func TestNoBudgetDoesNothing(t *testing.T) {
 	var b *Budget
-	if New(engine.OpenOptions{}) != nil || b.Max() != 0 || b.Held() != 0 {
+	if New(engine.OpenOptions{}) != nil || b.Max() != 0 || b.Held() != 0 || b.Wait() != 0 || b.Busy() != nil {
 		t.Fatal("options without connections make a budget")
 	}
 	ctx := context.Background()
@@ -116,6 +116,28 @@ func TestPlacesAreBoundedAndBusySaysWhatHoldsThem(t *testing.T) {
 	cancel()
 	if _, err := one.Enter(cctx, engine.DetailRequest); !errors.Is(err, context.Canceled) {
 		t.Fatalf("an ended request: %v", err)
+	}
+}
+
+// Busy is the refusal a driver gives work that its client library kept past
+// the budget's wait (Wait): the same words as the budget's own refusal,
+// naming what holds the places now, and the request's words when nothing does.
+func TestBusyIsTheBudgetsOwnRefusal(t *testing.T) {
+	b := newBudget(t, 1)
+	if b.Wait() != wait {
+		t.Fatalf("wait %v, want %v", b.Wait(), wait)
+	}
+	ee := busyOf(t, b.Busy())
+	if !slices.Equal(ee.Details, []string{engine.DetailRequest}) || !strings.Contains(ee.Message, "may hold 1 connection to") {
+		t.Fatalf("busy with nothing held: %v %q", ee.Details, ee.Message)
+	}
+	console, err := b.Enter(context.Background(), engine.DetailConsole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer console.Leave()
+	if ee := busyOf(t, b.Busy()); !slices.Equal(ee.Details, []string{engine.DetailConsole}) {
+		t.Fatalf("busy with a console held: %v", ee.Details)
 	}
 }
 

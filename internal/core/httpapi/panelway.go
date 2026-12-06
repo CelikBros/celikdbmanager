@@ -174,13 +174,17 @@ func (m *panelMode) origin(r *http.Request) string {
 
 // panelState is what the state answer adds in this way, under the key
 // "panel": to a request that names a live sign-in, the link back to the panel,
-// the sign-in's language and the databases registered for display; to any
-// other, an empty object, so that the screens know the way they run in and
-// show "open the tool from the panel again" rather than a sign-in form.
+// the sign-in's language, the databases the sign-in may reach and the most
+// connections to the database server the sign-in holds at once (1 or 2: the
+// screens can say, before anything is refused, that an open console holds
+// one of them); to any other, an empty object, so that the screens know the
+// way they run in and show "open the tool from the panel again" rather than a
+// sign-in form.
 type panelState struct {
-	ReturnLink string   `json:"return_link"`
-	Language   string   `json:"language"`
-	Databases  []string `json:"databases"`
+	ReturnLink  string   `json:"return_link"`
+	Language    string   `json:"language"`
+	Databases   []string `json:"databases"`
+	Connections int      `json:"connections"`
 }
 
 func (m *panelMode) state(si signin) any {
@@ -188,7 +192,8 @@ func (m *panelMode) state(si signin) any {
 	if !ok {
 		return struct{}{}
 	}
-	return panelState{ReturnLink: ps.si.ReturnLink(), Language: ps.si.Language(), Databases: ps.si.Databases()}
+	return panelState{ReturnLink: ps.si.ReturnLink(), Language: ps.si.Language(), Databases: ps.si.Databases(),
+		Connections: ps.si.Connections()}
 }
 
 // connectionOf is the sign-in's one connection as the API writes it. Its name

@@ -94,6 +94,10 @@ type Registry struct {
 	// signIn, when set, signs a registration in to its database before it
 	// is answered (SetSignIn).
 	signIn func(context.Context, *Signin) error
+	// ended holds the hashes of the bindings ends named, with when
+	// (remember.go); at most maxRemembered (MaxRemembered; tests lower it).
+	ended         map[Hash]time.Time
+	maxRemembered int
 }
 
 // New returns an empty registry.
@@ -101,7 +105,7 @@ func New(o Options) (*Registry, error) {
 	if o.Drivers == nil {
 		return nil, ErrOptions
 	}
-	r := &Registry{drivers: o.Drivers, now: o.Now, live: map[Hash]*Signin{}}
+	r := &Registry{drivers: o.Drivers, now: o.Now, live: map[Hash]*Signin{}, ended: map[Hash]time.Time{}, maxRemembered: MaxRemembered}
 	if r.now == nil {
 		r.now = time.Now
 	}
@@ -157,7 +161,10 @@ type Registration struct {
 	Driver  string
 	Values  map[string]string
 	Secrets map[string][]byte
-	// Databases is an optional list of database names, for display only.
+	// Databases are the only databases the sign-in may reach, at least one
+	// (engine.OpenOptions.Databases); where the driver's form names the
+	// database the connection is made to, the list holds it. The screens
+	// show them as well.
 	Databases []string
 	// Connections is the most connections to the database server the
 	// sign-in may hold at once: 1 or 2 (MaxConnectionsPerSignin), and
@@ -190,7 +197,7 @@ func (r *Registry) check(in *Registration) (Hash, error) {
 		func() error { return checkLimits(in.Idle, in.Life) },
 		func() error { return checkName(in.Name) },
 		func() error { return checkConnection(r.drivers, in.Driver, in.Values, in.Secrets) },
-		func() error { return checkDatabases(in.Databases) },
+		func() error { return checkDatabases(r.drivers, in.Driver, in.Values, in.Databases) },
 		func() (err error) { in.Connections, err = checkConnections(in.Connections); return },
 	} {
 		if err := step(); err != nil {
@@ -214,8 +221,10 @@ func newConnectionID() string {
 // Register checks a registration and, when every field passes and no cap is
 // reached, adds the sign-in. Its errors are a *work.FieldError for a field
 // that is refused, ErrBindingInUse while a sign-in with the same binding is
-// alive, and a *CapError when a cap is reached. Whatever the outcome, the
-// caller's binding and secret bytes are cleared before it returns.
+// alive, a *CapError when a cap is reached, and ErrEndedBefore when an end
+// named the binding within EndRemembered (checked before any sign-in to the
+// database, and again when the sign-in would become live). Whatever the
+// outcome, the caller's binding and secret bytes are cleared before it returns.
 //
 // A sign-in past its limits that Register meets while it counts is ended (as
 // Sweep would), and does not count; a sign-in within its limits is never ended
@@ -279,6 +288,8 @@ func (r *Registry) add(in Registration, s *Signin, h Hash) (*Signin, func(contex
 		}
 	}
 	switch {
+	case r.rememberedLocked(h, now):
+		return nil, nil, ErrEndedBefore
 	case r.live[h] != nil:
 		return nil, nil, ErrBindingInUse
 	case all >= r.maxAll:
@@ -333,45 +344,50 @@ func (r *Registry) Lookup(binding []byte) *Signin {
 }
 
 // End ends the sign-in whose binding has the hash h, and waits for its work
-// to close, at most endWait. It reports whether there was one alive.
+// to close, at most endWait. It reports whether there was one alive. It
+// remembers h as EndBinding does.
 func (r *Registry) End(h Hash) bool {
-	r.mu.Lock()
-	s := r.live[h]
-	if s == nil {
-		r.mu.Unlock()
-		return false
-	}
-	done := r.endLocked(h, s)
-	r.mu.Unlock()
-	waitAll(done)
-	return true
+	ended, _ := r.EndBinding(h)
+	return ended
 }
 
 // EndPanelSession ends every sign-in of a panel session, waits for their work
-// to close (at most endWait in all), and returns how many it ended.
+// to close (at most endWait in all), and returns how many it ended. It
+// remembers the bindings it ended (EndPanelSessionRemembered).
 func (r *Registry) EndPanelSession(panelSession string) int {
-	return r.endWhere(func(s *Signin) bool {
-		return subtle.ConstantTimeCompare([]byte(s.panelSession), []byte(panelSession)) == 1
-	})
+	n, _ := r.EndPanelSessionRemembered(panelSession)
+	return n
+}
+
+func samePanelSession(s *Signin, panelSession string) bool {
+	return subtle.ConstantTimeCompare([]byte(s.panelSession), []byte(panelSession)) == 1
 }
 
 // EndAll ends every sign-in, waits for their work to close (at most endWait in
-// all), and returns how many it ended. The program calls it when it stops.
+// all), and returns how many it ended. The program calls it when it stops. It
+// remembers the bindings it ended (EndAllRemembered).
 func (r *Registry) EndAll() int {
-	return r.endWhere(func(*Signin) bool { return true })
+	n, _ := r.EndAllRemembered()
+	return n
 }
 
-func (r *Registry) endWhere(match func(*Signin) bool) int {
+// endWhere ends every sign-in that matches, remembers their bindings, waits
+// for their work to close, and returns how many it ended and whether every
+// binding is remembered.
+func (r *Registry) endWhere(match func(*Signin) bool) (int, bool) {
 	var done []<-chan struct{}
+	all := true
 	r.mu.Lock()
+	now := r.now()
 	for h, s := range r.live {
 		if match(s) {
+			all = r.rememberLocked(h, now) && all
 			done = append(done, r.endLocked(h, s))
 		}
 	}
 	r.mu.Unlock()
 	waitAll(done...)
-	return len(done)
+	return len(done), all
 }
 
 // Sweep ends every sign-in past one of its limits, without waiting for their
@@ -407,6 +423,11 @@ type About struct {
 
 	MinIdle, MaxIdle time.Duration
 	MinLife, MaxLife time.Duration
+
+	// EndRemembered is how long an end's binding is remembered, and
+	// MaxRemembered how many at most (remember.go).
+	EndRemembered time.Duration
+	MaxRemembered int
 }
 
 // About returns the counts and the limits. It ends nothing.
@@ -419,6 +440,7 @@ func (r *Registry) About() About {
 	a := About{
 		MaxSignins: r.maxAll, MaxPerAccount: r.maxAccount, MaxPerPanelSession: r.maxPanel,
 		MinIdle: MinIdle, MaxIdle: MaxIdle, MinLife: MinLife, MaxLife: MaxLife,
+		EndRemembered: EndRemembered, MaxRemembered: r.maxRemembered,
 	}
 	for _, s := range r.live {
 		if s.over(now) || s.pending {

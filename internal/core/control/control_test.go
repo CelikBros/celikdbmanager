@@ -96,6 +96,7 @@ func (e *env) registration(user string) map[string]any {
 		"driver":        coretest.ID,
 		"values":        map[string]string{"via": "network", "host": "db", "port": "5432", "user": user},
 		"secrets":       map[string]string{"password": coretest.Password},
+		"databases":     []string{"shop"},
 	}
 }
 
@@ -461,6 +462,9 @@ func TestTheThreeEnds(t *testing.T) {
 		{PathEnd, map[string]any{}, "binding"},
 		{PathEnd, map[string]any{"binding": "short"}, "binding"},
 		{PathEnd, map[string]any{"binding": nil}, "binding"},
+		{PathTouch, map[string]any{}, "binding"},
+		{PathTouch, map[string]any{"binding": "short"}, "binding"},
+		{PathTouch, map[string]any{"binding": 5}, "binding"},
 		{PathEndPanelSession, map[string]any{}, "panel_session"},
 		{PathEndPanelSession, map[string]any{"panel_session": ""}, "panel_session"},
 		{PathEndPanelSession, map[string]any{"panel_session": "a b"}, "panel_session"},
@@ -489,9 +493,15 @@ func TestAboutTellsCountsAndLimitsOnly(t *testing.T) {
 	want := aboutAnswer{Product: product.Name, Version: product.Version, Signins: 3, Accounts: 2, PanelSessions: 2,
 		Limits: limitsJSON{MaxSignins: 9, MaxPerAccount: 5, MaxPerPanelSession: 4, MinIdle: 120, MaxIdle: 4 * 3600,
 			MinLife: 120, MaxLife: 24 * 3600, MaxBody: MaxBody,
-			MaxConnections: 2, DefaultConnections: 1, ConnectionWait: 10, SignInWait: 20}}
+			MaxConnections: 2, DefaultConnections: 1, ConnectionWait: 10, SignInWait: 10, EndRemembered: 300, MaxRemembered: 4096}}
 	if got != want {
 		t.Fatalf("about: %+v, want %+v", got, want)
+	}
+	// The bound on large answers the program runs with, once it is said.
+	e.h.SetLargeAnswers(1)
+	decode(t, e.post(PathAbout, map[string]any{}), &got)
+	if got.Limits.LargeAnswers != 1 {
+		t.Fatalf("about with the bound on large answers: %+v", got.Limits)
 	}
 	// A sign-in past its limit is not counted.
 	e.clock.Add(31 * time.Minute)
@@ -838,5 +848,79 @@ func TestAnErrorOfNoKnownKindIsAnsweredWithoutItsText(t *testing.T) {
 		if strings.Contains(string(data), "panel-test-Pw-5512") || strings.Contains(string(data), "dial") {
 			t.Fatalf("the error's own text is answered: %s", data)
 		}
+	}
+}
+
+// Every end answers whether the bindings it named or ended are remembered;
+// a registration whose binding an end named, before or after it arrived, is
+// refused as ended until the time passes; about says the time.
+func TestAnEndIsRememberedAndRefusesALateRegistration(t *testing.T) {
+	e := newEnv(t, panel.Options{})
+	endOf := func(path string, body any) string {
+		t.Helper()
+		a := e.post(path, body)
+		e.mustStatus(a, http.StatusOK)
+		return strings.TrimSpace(a.body)
+	}
+	early := e.registration("early")
+	if got := endOf(PathEnd, map[string]any{"binding": early["binding"]}); got != `{"ended":0,"remembered":true}` {
+		t.Fatalf("an end before its registration: %s", got)
+	}
+	a := e.post(PathRegister, early)
+	e.mustStatus(a, http.StatusConflict)
+	if got := a.errorOf(t); got.Code != CodeEnded {
+		t.Fatalf("a registration after its end: %+v", got)
+	}
+	live := e.registration("live")
+	e.mustStatus(e.post(PathRegister, live), http.StatusCreated)
+	if got := endOf(PathEnd, map[string]any{"binding": live["binding"]}); got != `{"ended":1,"remembered":true}` {
+		t.Fatalf("the end of a live sign-in: %s", got)
+	}
+	e.mustStatus(e.post(PathRegister, live), http.StatusConflict)
+	one := e.registration("one")
+	e.mustStatus(e.post(PathRegister, one), http.StatusCreated)
+	if got := endOf(PathEndPanelSession, map[string]any{"panel_session": "ps-one"}); got != `{"ended":1,"remembered":true}` {
+		t.Fatalf("the end of a panel session: %s", got)
+	}
+	e.mustStatus(e.post(PathRegister, one), http.StatusConflict)
+	if got := endOf(PathEndAll, map[string]any{}); got != `{"ended":0,"remembered":true}` {
+		t.Fatalf("the end of all: %s", got)
+	}
+	e.clock.Add(panel.EndRemembered)
+	early["binding"] = early["binding"].(string) // the same binding, past its time
+	e.mustStatus(e.post(PathRegister, early), http.StatusCreated)
+}
+
+// The door's presence: a live sign-in's idle limit restarts and the seconds
+// left are said; a binding no live sign-in holds is answered touched 0, and
+// nothing is made.
+func TestTheDoorsPresenceOnTheControlSocket(t *testing.T) {
+	e := newEnv(t, panel.Options{})
+	r := e.registration("app") // idle 1800, life 43200
+	e.mustStatus(e.post(PathRegister, r), http.StatusCreated)
+	e.clock.Add(20 * time.Minute)
+	touch := func(binding any) string {
+		t.Helper()
+		a := e.post(PathTouch, map[string]any{"binding": binding})
+		e.mustStatus(a, http.StatusOK)
+		return strings.TrimSpace(a.body)
+	}
+	if got := touch(r["binding"]); got != `{"touched":1,"idle":1800,"life":42000}` {
+		t.Fatalf("a live sign-in: %s", got)
+	}
+	e.clock.Add(20 * time.Minute) // 40 minutes since the start, 20 since the touch
+	b, _ := base64.RawURLEncoding.DecodeString(r["binding"].(string))
+	if e.reg.Lookup(b) == nil {
+		t.Fatal("the presence did not restart the idle limit")
+	}
+	if got := touch(e.newBinding()); got != `{"touched":0}` {
+		t.Fatalf("an unknown binding: %s", got)
+	}
+	if e.reg.About().Signins != 1 {
+		t.Fatalf("about: %+v", e.reg.About())
+	}
+	e.mustStatus(e.post(PathEnd, map[string]any{"binding": r["binding"]}), http.StatusOK)
+	if got := touch(r["binding"]); got != `{"touched":0}` {
+		t.Fatalf("an ended sign-in: %s", got)
 	}
 }

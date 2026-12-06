@@ -144,7 +144,7 @@ func (s *session) pin(ctx context.Context) (*pinned, error) {
 		// A connection the library makes for this request leaves its meter
 		// in d (dial).
 		d := &dialed{}
-		conn, err := s.db.Conn(context.WithValue(ctx, dialedKey{}, d))
+		conn, err := s.acquire(context.WithValue(ctx, dialedKey{}, d))
 		if err != nil {
 			return nil, s.wrap(ctx, err)
 		}
@@ -457,6 +457,10 @@ var mixed = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
 	Message: "functions, procedures and tables are listed apart: their names are kept apart"}
 
 func (s *session) List(ctx context.Context, parent engine.Path, after string, kinds ...engine.Kind) (engine.Listing, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckPath(parent); err != nil {
+		return engine.Listing{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var out engine.Listing
@@ -484,9 +488,12 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 			// SCHEMATA lists the databases the user has some right in, or
 			// all of them with SHOW DATABASES ("Information Schema
 			// SCHEMATA Table").
+			// A sign-in bound to a list of databases lists only those
+			// (listedOnly).
+			only, onlyArgs := s.listedOnly("SCHEMA_NAME")
 			return p.eachRead(ctx, `SELECT SCHEMA_NAME FROM information_schema.SCHEMATA
-				WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?) AND `+nameKey("SCHEMA_NAME")+` > ?
-				ORDER BY `+nameKey("SCHEMA_NAME")+` LIMIT `+pageCut, append(append([]any(nil), systemSchemas...), afterKey(after)),
+				WHERE SCHEMA_NAME NOT IN (?, ?, ?, ?) AND `+nameKey("SCHEMA_NAME")+` > ?`+only+`
+				ORDER BY `+nameKey("SCHEMA_NAME")+` LIMIT `+pageCut, append(append(append([]any(nil), systemSchemas...), afterKey(after)), onlyArgs...),
 				func(rows *sql.Rows) error {
 					var name string
 					if err := rows.Scan(&name); err != nil {
@@ -581,6 +588,10 @@ type relation struct {
 }
 
 func (s *session) Describe(ctx context.Context, ref engine.Ref) (engine.Relation, error) {
+	// The sign-in's list of databases (listed.go).
+	if err := s.settings.listed.CheckRef(ref); err != nil {
+		return engine.Relation{}, err
+	}
 	ctx, done := s.bind(ctx)
 	defer done()
 	var rel relation
@@ -962,16 +973,22 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	// process list holds the whole text (INFO, "Information Schema
 	// PROCESSLIST Table"). At most maxActivity statements and one more are
 	// asked for, the longest running first.
+	// A sign-in bound to a list of databases is shown the statements whose
+	// default database is listed, or that have none (listedOnly).
+	listed, listedArgs := "", []any(nil)
+	if only, args := s.listedOnly("DB"); only != "" {
+		listed, listedArgs = " AND (COALESCE(DB, '') = ''"+strings.Replace(only, " AND ", " OR ", 1)+")", args
+	}
 	query := `SELECT ID, QUERY_ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + activityCut + `), ''),
 			CAST(@@timestamp * 1000000 AS SIGNED) - CAST(TIME_MS * 1000 AS SIGNED)
 		FROM information_schema.PROCESSLIST
-		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
+		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()` + listed + `
 		ORDER BY 6, ID LIMIT ` + strconv.Itoa(maxActivity+1)
 	if !s.mariadb {
 		query = `SELECT ID, UNIX_TIMESTAMP() - TIME, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + activityCut + `), ''),
 			(UNIX_TIMESTAMP() - TIME) * 1000000
 		FROM information_schema.PROCESSLIST
-		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()
+		WHERE COMMAND NOT IN ('Sleep', 'Daemon') AND ID <> CONNECTION_ID()` + listed + `
 		ORDER BY 6, ID LIMIT ` + strconv.Itoa(maxActivity+1)
 	}
 	own := make(map[uint64]bool)
@@ -987,7 +1004,7 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	var out []engine.Activity
 	more := false
 	err := s.withConn(ctx, func(p *pinned) error {
-		return p.each(ctx, query, nil,
+		return p.each(ctx, query, listedArgs,
 			func(rows *sql.Rows) error {
 				var (
 					a              engine.Activity

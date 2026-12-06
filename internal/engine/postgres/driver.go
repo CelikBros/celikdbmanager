@@ -172,7 +172,7 @@ func (Driver) ConnectionForm() []engine.Field {
 		{Key: fieldUser, Kind: engine.FieldText, Label: "postgresql.form.user", Required: true},
 		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "postgresql.form.password", Required: true},
 		{Key: fieldDatabase, Kind: engine.FieldText, Label: "postgresql.form.database", Help: "postgresql.form.database.help",
-			Required: true, Default: "postgres"},
+			Required: true, Default: "postgres", Database: true},
 	}
 }
 
@@ -190,6 +190,9 @@ type settings struct {
 	budget  *budget.Budget
 	refuse  bool
 	maxBody int
+	// listed is the databases the sign-in may reach, nil for every one
+	// (engine.OpenOptions.Databases; see listed.go of the contract).
+	listed *engine.Listed
 }
 
 // protected reports whether nobody between the tool and the server can read
@@ -448,6 +451,13 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 		return nil, err
 	}
 	st.apply(o)
+	// A sign-in bound to a list of databases is made only to one of them:
+	// each connection belongs to the one database it names ("Connection
+	// Strings", libpq documentation, parameter dbname), so the bound is
+	// held by never opening one to another (pool, Console).
+	if err := st.listed.Check(st.database); err != nil {
+		return nil, err
+	}
 	if st.password.Reveal() == "" {
 		// No connection is made: a sign-in without a password rests on no
 		// password whatever the server's rule (engine.Driver.Open).

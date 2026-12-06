@@ -24,9 +24,11 @@ func newPanelMode(s *Server, reg *panel.Registry) *panelMode {
 
 // openOptions are what every session of a sign-in is opened with: the
 // sign-in's budget of connections, with the contract's wait for one; the
-// refusal of a privileged database user; the bound of one row.
+// refusal of a privileged database user; the bound of one row; the databases
+// the registration lists, the only ones the session may reach.
 func openOptions(si *panel.Signin) engine.OpenOptions {
-	return engine.OpenOptions{Connections: si.Connections(), Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow}
+	return engine.OpenOptions{Connections: si.Connections(), Wait: engine.ConnectionWait, RefusePrivileged: true, MaxRow: PanelMaxRow,
+		Databases: si.Databases()}
 }
 
 // signIn is the registry's sign-in at registration (panel.Registry.SetSignIn):

@@ -597,6 +597,8 @@ func TestPanelLabChild(t *testing.T) {
 		childFlow(t, lab(t))
 	case "idle":
 		childIdle(t, lab(t))
+	case "register":
+		childRegister(t)
 	default:
 		t.Skip("only run by the panel way's lab tests")
 	}
@@ -668,6 +670,32 @@ func childClient() {
 	default:
 		fmt.Println("RESULT READ", err)
 	}
+}
+
+// childRegister sends one registration (CDM_PANEL_REGISTRATION, JSON) over the
+// control socket and says its answer, then how many sign-ins the program holds.
+func childRegister(t *testing.T) {
+	ctl := unixClient(os.Getenv("CDM_PANEL_CONTROL"))
+	post := func(path, body string) (int, map[string]any) {
+		resp, err := ctl.Post("http://control"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return resp.StatusCode, out
+	}
+	status, out := post(control.PathRegister, os.Getenv("CDM_PANEL_REGISTRATION"))
+	code := ""
+	if e, ok := out["error"].(map[string]any); ok {
+		code, _ = e["code"].(string)
+	}
+	fmt.Println("REGISTERED", status, code)
+	_, about := post(control.PathAbout, "{}")
+	fmt.Println("SIGNINS", about["signins"])
 }
 
 // unixClient is an HTTP client whose every connection goes to sock.

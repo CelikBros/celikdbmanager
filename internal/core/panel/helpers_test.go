@@ -59,6 +59,7 @@ func valid(user string) Registration {
 		Driver:       coretest.ID,
 		Values:       map[string]string{"via": "network", "host": "db", "port": "1", "user": user},
 		Secrets:      map[string][]byte{"password": []byte(coretest.Password)},
+		Databases:    []string{"shop"},
 	}
 }
 

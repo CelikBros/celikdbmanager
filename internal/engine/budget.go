@@ -86,6 +86,20 @@ type OpenOptions struct {
 	// one message, in bytes, where it is less than the driver's own bound;
 	// zero leaves the driver's own. At least MaxRowLimit.
 	MaxRow int
+	// Databases are the only databases the session may reach (listed.go):
+	// nil for no bound. A driver whose connections each belong to one
+	// database opens none outside them; every driver lists only these when
+	// it lists the server's databases, and refuses a place, a plan or a
+	// console in another with CodeDatabaseNotListed before anything is sent
+	// to the server. Where the target names a database the connection is
+	// made to first, the list must hold it (a driver refuses the sign-in
+	// otherwise).
+	Databases []string
+}
+
+// zero reports whether the options ask nothing.
+func (o OpenOptions) zero() bool {
+	return o.Connections == 0 && o.Wait == 0 && !o.RefusePrivileged && o.MaxRow == 0 && o.Databases == nil
 }
 
 // ErrOpenOptions refuses options no driver may be opened with.
@@ -94,6 +108,10 @@ var ErrOpenOptions = errors.New("the options of a sign-in are not valid")
 // Check refuses options out of their bounds.
 func (o OpenOptions) Check() error {
 	if o.Connections < 0 || o.Wait < 0 || o.MaxRow < 0 || (o.MaxRow > 0 && o.MaxRow < MaxRowLimit) {
+		return ErrOpenOptions
+	}
+	if o.Databases != nil && len(o.Databases) == 0 {
+		// An empty list would reach nothing: it is no bound anyone asks for.
 		return ErrOpenOptions
 	}
 	return nil
@@ -122,7 +140,7 @@ func OpenWith(ctx context.Context, d Driver, target Target, secrets Secrets, o O
 	if err := o.Check(); err != nil {
 		return nil, err
 	}
-	if o == (OpenOptions{}) {
+	if o.zero() {
 		return d.Open(ctx, target, secrets)
 	}
 	oo, ok := d.(OptionsOpener)

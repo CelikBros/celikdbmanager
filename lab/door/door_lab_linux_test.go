@@ -162,9 +162,14 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	}
 	before := sessions(t, env, driver, user)
 	valuesJSON, _ := json.Marshal(values)
+	// Two databases, the one the values name among them where they name one.
+	databases := "one,two"
+	if db := values["database"]; db != "" {
+		databases = db + ",two"
+	}
 	cmd := exec.Command("bash", os.Getenv("CDM_DOOR_START"), os.Getenv("CDM_DOOR_BIN"))
 	cmd.Env = append(os.Environ(), "CDM_DOOR_DRIVER="+driver, "CDM_DOOR_VALUES="+string(valuesJSON),
-		"CDM_DOOR_SECRET="+password, "CDM_DOOR_LISTEN=127.0.0.1:0", "CDM_DOOR_DATABASES=one,two")
+		"CDM_DOOR_SECRET="+password, "CDM_DOOR_LISTEN=127.0.0.1:0", "CDM_DOOR_DATABASES="+databases)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

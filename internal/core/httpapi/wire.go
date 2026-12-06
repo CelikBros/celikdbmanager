@@ -416,6 +416,11 @@ func fail(w http.ResponseWriter, err error) {
 		// request and not the password: the service is unavailable for now.
 		writeError(w, http.StatusServiceUnavailable, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
 			State: ee.State, Position: ee.Position})
+	case errors.As(err, &ee) && ee.Code == engine.CodeDatabaseNotListed:
+		// A database outside the ones the sign-in may reach: forbidden to
+		// this sign-in, whatever the database user's grants, and nothing was
+		// sent to the server.
+		writeError(w, http.StatusForbidden, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), Position: ee.Position})
 	case errors.As(err, &ee) && ee.Code == engine.CodePrivileged:
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
 			State: ee.State, Position: ee.Position, Details: stableWords(ee.Details)})

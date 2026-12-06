@@ -51,6 +51,9 @@ func TestTheWaysFlagsDoNotMix(t *testing.T) {
 		"-panel-user 1000":                                "takes -panel-user only with -panel",
 		"-http-socket /run/x/h.sock":                      "takes -http-socket only with -panel",
 		"-listen 127.0.0.1:0 -control-socket /run/c.sock": "takes -control-socket only with -panel",
+		"-large-answers 1":                                "takes -large-answers only with -panel",
+		"-panel -panel-user 1000 -large-answers 3":        "-large-answers must be 1 or 2",
+		"-panel -panel-user 1000 -large-answers 0":        "-large-answers must be 1 or 2",
 	} {
 		code, stdout, stderr := runToEnd(t, args)
 		if code != 2 || stdout != "" || !strings.Contains(stderr, want) || strings.Count(strings.TrimSpace(stderr), "\n") != 0 {

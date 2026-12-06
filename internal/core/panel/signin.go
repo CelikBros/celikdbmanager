@@ -178,7 +178,8 @@ func (s *Signin) Connection() Connection {
 	return c
 }
 
-// Databases returns the database names registered for display; never nil.
+// Databases returns the databases the sign-in may reach, as registered; never
+// nil.
 func (s *Signin) Databases() []string { return append([]string{}, s.databases...) }
 
 // Origin returns the one origin the person's browser uses for the sign-in.

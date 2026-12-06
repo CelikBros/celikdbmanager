@@ -368,7 +368,8 @@ To reach a database on another machine, allow its address beside `localhost`.
 `TasksMax=64`, the template's defaults. The program reads `MemoryMax=` from its control
 group and keeps its collector's soft limit at three quarters of it; in panel mode it
 writes at most 2 answers whose size the data decide at once (another waits up to 30
-seconds for a place), reads rows of at most 16 MiB, and runs Go code on at most 4
+seconds for a place; `-large-answers 1` makes it one, and the control socket's about
+says which), reads rows of at most 16 MiB, and runs Go code on at most 4
 threads. What it needs at least, and what it came to under these limits, is under
 "Memory and tasks in panel mode" below.
 
@@ -399,7 +400,7 @@ the data decide are made or written at once, each at most 16 MiB written and at 
 72 MiB at the instant its encoding ends (`internal/core/httpapi`, `server.go`); a row read
 from a database server is at most 16 MiB; at most 32 connections to the HTTP socket, each
 with a head of at most 64 KiB and a body of at most 1 MiB; small answers besides. By that
-arithmetic the program holds at most about 2 Ã— 72 + 2 Ã— 16 + 32 + 2 MiB, about 210 MiB,
+arithmetic the program holds at most about 2 × 72 + 2 × 16 + 32 + 2 MiB, about 210 MiB,
 and the program itself. Measured on the lab machine on 6 December 2026, under the
 template's limits (`MemoryMax=256M`, `MemorySwapMax=0`, `TasksMax=64`), each sign-in
 running, in consoles of its own and all at once, rounds of a script whose answer is cut
@@ -416,3 +417,45 @@ It runs Go code on at most 4 threads and measured 10 tasks; give it at least
 `TasksMax=32`, since a thread blocked in a system call does not count against the 4.
 `MemorySwapMax=0` and `LimitCORE=0` are not limits of size but keep opened passwords off
 the disk.
+
+**Under the hosting panel's own settings.** `panel-service-check.sh DIR VARIANT` lays
+the panel's settings over the templates as drop-ins (the templates stay as they are) and
+runs the same check under them. Measured on the lab machine (systemd 257) on 6 December
+2026:
+
+- `pids` (`PrivatePIDs=yes`, `ProtectControlGroups=strict`): the program is process 1
+  of a process namespace of its own and takes both sockets the service manager hands
+  over, although the service manager names it in `LISTEN_PID` by its number outside
+  (the program takes what is handed to it when it is process 1 of its namespace:
+  no process it starts can be). The collector's limit is read from the unit's memory
+  limit (192 MiB), and sign-ins to both engines work. A stop under `PrivatePIDs=yes`
+  kills the program at once (`Result=signal`), while a SIGTERM sent to its main
+  process alone ends it cleanly; after the kill the engines' sessions are gone, closed
+  with the program's connections. The cause was looked for on the lab's systemd 257
+  with a unit of one process that ends a third of a second after SIGTERM: without
+  `PrivatePIDs=yes` the service manager waits for it; with it the service manager
+  sends SIGTERM and SIGKILL at once, unless the unit holds a second process (then it
+  waits). With `SendSIGKILL=no` beside `PrivatePIDs=yes` the process ended by itself,
+  cleanly, after the unit was already reported stopped. So it is the service
+  manager's handling of a one-process unit in a process namespace of its own, not
+  the program. A carrier that sets `PrivatePIDs=yes` on this systemd either accepts
+  the kill (nothing is stored; the idle sessions were gone in the check, and a
+  statement under way may run on at the server until it ends there) or leaves the
+  setting out.
+- `owned` (the sockets owned by the panel's account, mode 0600, in a folder of mode
+  0711): the panel's account is answered; another account, a member of the panel's
+  group too, is refused by the system before the program sees it; root is cut off by
+  the program's peer check.
+- `unixonly` (`RestrictAddressFamilies=AF_UNIX`, `PrivateNetwork=yes`): a sign-in to
+  MariaDB over its Unix socket works; a registration naming either engine's TCP port
+  on 127.0.0.1 is answered `unreachable`.
+- `memory` (`GOMAXPROCS=1`, `GOMEMLIMIT` at 0.8 of `MemoryMax=256M`, `-large-answers
+  2`): eight sign-ins asking the largest answers at once: 16 answers, every one whole, in 0.8 s
+  (127 MiB in all); peak memory 163.8 MiB, and at the most memory sampled (161 MiB)
+  6 tasks; a peak of 6 tasks; no `oom_kill`, no `max`; the service the same process
+  throughout, never restarted.
+
+A sign-in to a database on an address the unit does not allow (`IPAddressDeny=`) gets
+no answer at all, so the registration ends at whichever bound passes first, both ten
+seconds: the driver's on connecting (`502 unreachable`) or the registration's own
+(`504 time_limit`); on the lab it was the latter. Nothing reaches the address either way.

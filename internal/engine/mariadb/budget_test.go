@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -71,6 +72,13 @@ func budgetFixture(env map[string]string, tls string) func(t *testing.T) conform
 			{"cdmtest_priv_table", "GRANT SELECT ON mysql.db TO %s", []string{rightSystem}},
 			{"cdmtest_priv_column", "GRANT SELECT (Host) ON mysql.db TO %s", []string{rightSystem}},
 			{"cdmtest_priv_sys", "GRANT SELECT ON sys.* TO %s", []string{rightSystem}},
+			// A database pattern that matches sys only ("_" matches one
+			// character): it reaches no accounts' table, so nothing but
+			// the pattern's match says it.
+			{"cdmtest_priv_like", "GRANT SELECT ON `s_s`.* TO %s", []string{rightSystem}},
+			// A routine of a server's own database, which only SHOW GRANTS
+			// shows.
+			{"cdmtest_priv_routine", "GRANT EXECUTE ON FUNCTION sys.format_bytes TO %s", []string{rightSystem}},
 			{"cdmtest_priv_role", "GRANT " + budgetRole + " TO %s", []string{rightRole}},
 			{"cdmtest_priv_proxy", "GRANT PROXY ON '" + budgetUser + "'@'%' TO %s", []string{rightProxy}},
 			// SELECT on every database reads the server's own as well.
@@ -193,5 +201,67 @@ func TestTheGrantsOnlyShowGrantsShowsAreRead(t *testing.T) {
 		if proxy, routine := privilegedGrant(line); proxy != want[0] || routine != want[1] {
 			t.Fatalf("%q: %v %v", line, proxy, routine)
 		}
+	}
+}
+
+// An account whose grants are on database patterns that match none of the
+// server's own databases is let in under the refusal of privileged users: a
+// pattern counts only when it matches mysql, performance_schema or sys.
+func TestAPatternThatMatchesNoServerDatabaseIsLetIn(t *testing.T) {
+	env := lab(t)
+	const user = "cdmtest_pattern_ok"
+	account := "'" + user + "'@'%'"
+	drop := func() { asRoot(t, env, "DROP USER IF EXISTS "+account) }
+	drop()
+	t.Cleanup(drop)
+	pw := newPassword(t)
+	asRoot(t, env, "CREATE USER "+account+" IDENTIFIED BY '"+pw+"'",
+		"GRANT ALL ON `cdmtest"+`\_pattern\_`+"%`.* TO "+account,
+		"GRANT SELECT ON `my_ql_`.* TO "+account,
+		"GRANT SELECT ON `sy`.* TO "+account)
+	s, err := Driver{}.OpenWith(context.Background(), network(env, user, tlsEncrypt), password(pw), engine.OpenOptions{RefusePrivileged: true})
+	if err != nil {
+		t.Fatalf("an account of patterns that match no server database: %v", err)
+	}
+	_ = s.Close()
+}
+
+// The library's own pool bound (as many connections as the budget) is a wait
+// of its own: work that finds every connection of the pool held otherwise
+// than by a place waits at most the budget's wait and a dial's time, and is
+// answered as busy, never kept for ever.
+func TestAConnectionHeldOutsideTheBudgetIsWaitedForBoundedly(t *testing.T) {
+	env := lab(t)
+	ctx := context.Background()
+	const wait = 2 * time.Second
+	opened, err := Driver{}.OpenWith(ctx, network(env, env["USER"], tlsEncrypt), password(env["PASSWORD"]),
+		engine.OpenOptions{Connections: 1, Wait: wait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*session)
+	held, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := make(chan error, 1)
+	start := time.Now()
+	go func() { _, err := s.List(ctx, nil, ""); listed <- err }()
+	select {
+	case err := <-listed:
+		var ee *engine.Error
+		if !errors.As(err, &ee) || ee.Code != engine.CodeConnectionBusy {
+			t.Fatalf("want connection_busy, got %v", err)
+		}
+		if took := time.Since(start); took < wait || took > wait+pinBeyond+5*time.Second {
+			t.Fatalf("answered after %v", took)
+		}
+	case <-time.After(wait + pinBeyond + 15*time.Second):
+		t.Fatal("the wait for the pool's connection has no bound")
+	}
+	_ = held.Close()
+	if _, err := s.List(ctx, nil, ""); err != nil {
+		t.Fatalf("once the connection was given back: %v", err)
 	}
 }

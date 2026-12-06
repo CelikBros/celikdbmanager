@@ -447,12 +447,14 @@ func (Driver) ConnectionForm() []engine.Field {
 		// conformance suite holds it): Open refuses a sign-in without it.
 		{Key: "password", Kind: engine.FieldSecret, Label: "stub.password", Required: true},
 		{Key: "compress", Kind: engine.FieldToggle, Label: "stub.compress"},
+		// The database the connection is made to, optional (no default).
+		{Key: "database", Kind: engine.FieldText, Label: "stub.database", Database: true},
 	}
 }
 
 func (Driver) Texts() engine.Texts {
 	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
-		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress",
+		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress", "stub.database",
 		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution",
 		"stub.edit.no_key", "stub.change.note", "stub.table.fast", "stub.column.numbered", "stub.index.method"}
 	texts := engine.Texts{}
