@@ -12,5 +12,6 @@ Türkçe: [README.tr.md](README.tr.md)
 ## Licence
 
 The source is public; it is not an open-source licence. The tool may be used free of
-charge by anyone, a business included. It may not be changed, sold, redistributed or
-forked without the owner's written permission. See [LICENSE](LICENSE) for the terms.
+charge by anyone, a business included. It may be given free of charge beside a paid
+service. It may not be changed, sold or forked without the owner's written permission.
+See [LICENSE](LICENSE) for the terms.
