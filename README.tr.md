@@ -12,5 +12,6 @@ English: [README.md](README.md)
 ## Lisans
 
 Kaynak kodu herkese açıktır; lisans bir açık kaynak lisansı değildir. Aracı şirketler dahil
-herkes ücretsiz kullanabilir. Sahibin yazılı izni olmadan değiştirilemez, satılamaz, yeniden
-dağıtılamaz ve çatallanamaz (fork). Koşullar için bkz. [LICENSE](LICENSE) (İngilizce).
+herkes ücretsiz kullanabilir. Ücretli bir hizmetin yanında ücretsiz olarak verilebilir.
+Sahibin yazılı izni olmadan değiştirilemez, satılamaz ve çatallanamaz (fork). Koşullar için
+bkz. [LICENSE](LICENSE) (İngilizce).
