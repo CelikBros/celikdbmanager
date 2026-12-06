@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 
+import { bundleAccount } from './build/bundleAccount.ts';
+
 // The screens are built into internal/webui/dist, which the program embeds
 // (internal/webui/webui.go). The folder's placeholder .gitkeep is tracked by
 // git; the build empties the folder and puts the placeholder back.
@@ -18,7 +20,9 @@ const keepPlaceholder: Plugin = {
 };
 
 export default defineConfig({
-  plugins: [react(), keepPlaceholder],
+  // The release build names a file for the bundle's account
+  // (build/bundleAccount.ts); other builds write none.
+  plugins: [react(), keepPlaceholder, bundleAccount(process.env.CDM_BUNDLE_ACCOUNT)],
   base: '/',
   build: {
     outDir,

@@ -3,12 +3,14 @@
 //
 //	release-tool pack -mtime UNIX-SECONDS -exec NAME[,NAME...] -o ARCHIVE.tar.gz DIR
 //	release-tool manifest -version V -commit C -os OS -arch ARCH ARCHIVE.tar.gz
+//	release-tool notices -program P -goroot G -modcache M -web W -bundle B -o OUT
 //	release-tool keygen -private PRIVATE.pem -public PUBLIC.pem
 //	release-tool sign -key PRIVATE.pem -public-key PUBLIC.pem MANIFEST ARCHIVE.tar.gz
 //
-// release/build.sh runs pack and manifest; the owner runs keygen once and sign
-// for every release (release/RELEASE.md). No command takes a key's content as
-// an argument or prints it, and no command replaces a file that exists.
+// release/build.sh runs notices, pack and manifest; the owner runs keygen
+// once and sign for every release (release/RELEASE.md). No command takes a
+// key's content as an argument or prints it, and no command replaces a file
+// that exists.
 package main
 
 import (
@@ -26,6 +28,8 @@ func main() {
 		err = pack(os.Args[2:])
 	case "manifest":
 		err = writeManifest(os.Args[2:])
+	case "notices":
+		err = noticesCmd(os.Args[2:])
 	case "keygen":
 		err = keygen(os.Args[2:])
 	case "sign":
@@ -43,6 +47,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   release-tool pack -mtime UNIX-SECONDS -exec NAME[,NAME...] -o ARCHIVE.tar.gz DIR
   release-tool manifest -version V -commit C -os OS -arch ARCH ARCHIVE.tar.gz
+  release-tool notices -program P -goroot G -modcache M -web W -bundle B -o OUT
   release-tool keygen -private PRIVATE.pem -public PUBLIC.pem
   release-tool sign -key PRIVATE.pem -public-key PUBLIC.pem MANIFEST ARCHIVE.tar.gz`)
 	os.Exit(2)

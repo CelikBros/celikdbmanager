@@ -1,24 +1,20 @@
 package main
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"debug/buildinfo"
 	"debug/elf"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"github.com/CelikBros/celikdbmanager/release/layout"
 	"github.com/CelikBros/celikdbmanager/release/manifest"
 )
 
@@ -28,149 +24,70 @@ const (
 	mainPackage = "github.com/CelikBros/celikdbmanager/cmd/celikdbmanager"
 	// versionVar is the variable the build stamps with the version.
 	versionVar = "github.com/CelikBros/celikdbmanager/internal/product.Version"
-	// maxProgram bounds the program read from an archive (256 MiB).
-	maxProgram = 256 << 20
 )
-
-// rootName is the archive's top folder.
-func rootName(version, goos, goarch string) string {
-	return strings.TrimSuffix(manifest.ArchiveName(version, goos, goarch), ".tar.gz")
-}
-
-// programName is the program's file name in the archive.
-func programName(goos string) string {
-	if goos == "windows" {
-		return manifest.Program + ".exe"
-	}
-	return manifest.Program
-}
-
-// releaseFile is the archive's RELEASE member: what the archive is, readable
-// without starting the program.
-func releaseFile(version, commit, goos, goarch string) string {
-	return "version=" + version + "\ncommit=" + commit + "\nos=" + goos + "\narch=" + goarch + "\n"
-}
 
 // stamp is the version the program reports: the release version without
 // its leading v.
 func stamp(version string) string { return strings.TrimPrefix(version, "v") }
 
 // inspectArchive refuses an archive that is not a release of exactly this
-// version, commit and platform: every entry a folder or a regular file under
-// the one top folder, no name twice, no "..", the program, the licence and
-// the RELEASE file present, and on Linux the service units (units.go); the
-// program built by the toolchain running this
-// check, for this platform, without cgo, with trimmed paths, without a
-// version-control stamp, and with the version stamped.
+// version, commit and platform: what it holds must pass layout.Read (the
+// entries, the program, the licence, the notices, the RELEASE file, the
+// screens and on Linux the service units); the program must be built by the
+// toolchain running this check, for this platform, without cgo, with trimmed
+// paths, without a version-control stamp, and with the version stamped; it
+// must embed exactly the archive's screens; and the notices must name every
+// module its build information lists.
 func inspectArchive(data []byte, m manifest.Manifest) error {
-	root := rootName(m.Version, m.OS, m.Arch)
-	gz, err := gzip.NewReader(bytes.NewReader(data))
+	c, err := layout.Read(bytes.NewReader(data), m)
 	if err != nil {
-		return fmt.Errorf("the archive is not gzip-compressed: %w", err)
+		return err
 	}
-	tr := tar.NewReader(gz)
-	seen := map[string]bool{}
-	var program, release []byte
-	licence := false
-	units := unitCheck{}
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("the archive is not a tar archive: %w", err)
-		}
-		name := strings.TrimSuffix(hdr.Name, "/")
-		if name != root && !strings.HasPrefix(name, root+"/") {
-			return fmt.Errorf("the entry %q is outside the top folder %s", hdr.Name, root)
-		}
-		if path.Clean(name) != name || strings.Contains(name, "..") {
-			return fmt.Errorf("the entry %q is not a plain path", hdr.Name)
-		}
-		if seen[name] {
-			return fmt.Errorf("the entry %q appears twice", hdr.Name)
-		}
-		seen[name] = true
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			continue
-		case tar.TypeReg:
-		default:
-			return fmt.Errorf("the entry %q is neither a folder nor a regular file", hdr.Name)
-		}
-		switch strings.TrimPrefix(name, root+"/") {
-		case programName(m.OS):
-			if hdr.Mode != 0o755 {
-				return fmt.Errorf("the program's mode is %o, not 755", hdr.Mode)
-			}
-			if hdr.Size > maxProgram {
-				return errors.New("the program is larger than 256 MiB")
-			}
-			if program, err = io.ReadAll(tr); err != nil {
-				return err
-			}
-		case "RELEASE":
-			if release, err = io.ReadAll(io.LimitReader(tr, 4096)); err != nil {
-				return err
-			}
-		case "LICENSE":
-			licence = true
-		default:
-			if rel := strings.TrimPrefix(name, root+"/"); isUnit(rel) {
-				if err := units.take(rel, hdr, tr); err != nil {
-					return err
-				}
-			}
-		}
+	f, err := inspectProgram(c.Program, m)
+	if err != nil {
+		return err
 	}
-	if lack := units.missing(m.OS); len(lack) > 0 {
-		return fmt.Errorf("the archive holds no %s/%s", root, strings.Join(lack, ", "))
+	if err := sameScreens(f, c.ScreenFiles, c.ScreenDirs); err != nil {
+		return err
 	}
-	switch {
-	case program == nil:
-		return fmt.Errorf("the archive holds no %s/%s", root, programName(m.OS))
-	case !licence:
-		return fmt.Errorf("the archive holds no %s/LICENSE", root)
-	case string(release) != releaseFile(m.Version, m.Commit, m.OS, m.Arch):
-		return fmt.Errorf("the archive's RELEASE file does not say %s, %s, %s/%s", m.Version, m.Commit, m.OS, m.Arch)
-	}
-	return inspectProgram(program, m)
+	return noticesCover(c.Program, c.Notices)
 }
 
-func inspectProgram(program []byte, m manifest.Manifest) error {
+// inspectProgram checks the program's build information and stamped version,
+// and returns it as an ELF file for the checks that read it further.
+func inspectProgram(program []byte, m manifest.Manifest) (*elf.File, error) {
 	bi, err := buildinfo.Read(bytes.NewReader(program))
 	if err != nil {
-		return fmt.Errorf("the program carries no Go build information: %w", err)
+		return nil, fmt.Errorf("the program carries no Go build information: %w", err)
 	}
 	if bi.GoVersion != runtime.Version() {
-		return fmt.Errorf("the program was built by %s, this check runs on %s; use the release's toolchain", bi.GoVersion, runtime.Version())
+		return nil, fmt.Errorf("the program was built by %s, this check runs on %s; use the release's toolchain", bi.GoVersion, runtime.Version())
 	}
 	if bi.Path != mainPackage {
-		return fmt.Errorf("the program is %s, not %s", bi.Path, mainPackage)
+		return nil, fmt.Errorf("the program is %s, not %s", bi.Path, mainPackage)
 	}
 	settings := map[string]string{}
 	for _, s := range bi.Settings {
 		settings[s.Key] = s.Value
 		if strings.HasPrefix(s.Key, "vcs") {
-			return fmt.Errorf("the program carries a version-control stamp (%s)", s.Key)
+			return nil, fmt.Errorf("the program carries a version-control stamp (%s)", s.Key)
 		}
 	}
 	for key, value := range map[string]string{"GOOS": m.OS, "GOARCH": m.Arch, "CGO_ENABLED": "0", "-trimpath": "true"} {
 		if settings[key] != value {
-			return fmt.Errorf("the program was built with %s=%q, not %q", key, settings[key], value)
+			return nil, fmt.Errorf("the program was built with %s=%q, not %q", key, settings[key], value)
 		}
 	}
 	if m.OS != "linux" {
-		return fmt.Errorf("the archive check reads Linux programs only; %s needs its own reader of the version", m.OS)
+		return nil, fmt.Errorf("the archive check reads Linux programs only; %s needs its own reader of the version", m.OS)
 	}
 	f, err := elf.NewFile(bytes.NewReader(program))
 	if err != nil {
-		return fmt.Errorf("the program is not an ELF file: %w", err)
+		return nil, fmt.Errorf("the program is not an ELF file: %w", err)
 	}
 	machine := map[string]elf.Machine{"amd64": elf.EM_X86_64, "arm64": elf.EM_AARCH64}[m.Arch]
 	if f.Class != elf.ELFCLASS64 || f.Data != elf.ELFDATA2LSB || machine == 0 || f.Machine != machine {
-		return fmt.Errorf("the program is %v %v, not a 64-bit program for %s", f.Class, f.Machine, m.Arch)
+		return nil, fmt.Errorf("the program is %v %v, not a 64-bit program for %s", f.Class, f.Machine, m.Arch)
 	}
 	// With -trimpath the build information leaves -ldflags out, so the
 	// stamp is read where it took effect: the variable's value in the
@@ -178,38 +95,32 @@ func inspectProgram(program []byte, m manifest.Manifest) error {
 	// not used; -w drops only the debugging information).
 	got, err := elfString(f, versionVar)
 	if err != nil {
-		return fmt.Errorf("the program's version cannot be read: %w", err)
+		return nil, fmt.Errorf("the program's version cannot be read: %w", err)
 	}
 	if got != stamp(m.Version) {
-		return fmt.Errorf("the program's version is %q, not %q", got, stamp(m.Version))
+		return nil, fmt.Errorf("the program's version is %q, not %q", got, stamp(m.Version))
 	}
-	return nil
+	return f, nil
 }
 
 // elfString reads the value of a Go string variable of a 64-bit
 // little-endian ELF program: its symbol locates the string header (a data
 // pointer and a length, 8 bytes each), and the pointer the bytes.
 func elfString(f *elf.File, name string) (string, error) {
-	syms, err := f.Symbols()
+	addr, err := elfSymbol(f, name)
 	if err != nil {
-		return "", fmt.Errorf("no symbol table: %w", err)
+		return "", err
 	}
-	for _, s := range syms {
-		if s.Name != name {
-			continue
-		}
-		header, err := elfRead(f, s.Value, 16)
-		if err != nil {
-			return "", err
-		}
-		ptr, n := binary.LittleEndian.Uint64(header[:8]), binary.LittleEndian.Uint64(header[8:])
-		if n > 256 {
-			return "", fmt.Errorf("the string is %d bytes long", n)
-		}
-		data, err := elfRead(f, ptr, n)
-		return string(data), err
+	header, err := elfRead(f, addr, 16)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("no symbol %s", name)
+	ptr, n := binary.LittleEndian.Uint64(header[:8]), binary.LittleEndian.Uint64(header[8:])
+	if n > 256 {
+		return "", fmt.Errorf("the string is %d bytes long", n)
+	}
+	data, err := elfRead(f, ptr, n)
+	return string(data), err
 }
 
 // elfRead reads n bytes at a virtual address from the section that holds it.

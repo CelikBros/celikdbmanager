@@ -99,9 +99,15 @@ say "building the screens from the lockfile"
 (
 	cd web
 	npm ci --no-audit --no-fund --ignore-scripts
-	npm run build
+	# The bundler's account of the modules it bundled, which the notices
+	# read (web/build/bundleAccount.ts).
+	CDM_BUNDLE_ACCOUNT="$tmp/bundle.json" npm run build
 )
 [ -f internal/webui/dist/index.html ] || die "the screens' build left no internal/webui/dist/index.html"
+[ -s "$tmp/bundle.json" ] || die "the screens' build wrote no account of what it bundled"
+# The placeholder the screens' build puts back is the repository's, not a
+# file of the screens: neither the program nor the archive carries it.
+rm -f internal/webui/dist/.gitkeep
 
 say "building the release tool"
 tool="$tmp/release-tool$(go env GOEXE)"
@@ -121,6 +127,14 @@ for target in $TARGETS; do
 		-ldflags "-w -X $VERSION_VAR=${version#v}" \
 		-o "$stage/$PROGRAM$exe" ./cmd/celikdbmanager
 	cp LICENSE "$stage/LICENSE"
+	# The licences of the code of others in the program and the screens:
+	# the modules the program's build information lists, the packages the
+	# bundler's account names.
+	"$tool" notices -program "$stage/$PROGRAM$exe" -goroot "$(go env GOROOT)" -modcache "$(go env GOMODCACHE)" \
+		-web web -bundle "$tmp/bundle.json" -o "$stage/THIRD-PARTY-NOTICES"
+	# The screens as the program embeds them, for a door that serves them
+	# itself (the archive check compares the two).
+	cp -R internal/webui/dist "$stage/screens"
 	printf 'version=%s\ncommit=%s\nos=%s\narch=%s\n' "$version" "$commit" "$os" "$arch" >"$stage/RELEASE"
 	if [ "$os" = linux ]; then
 		# The service units: stand-alone mode's, and panel mode's service

@@ -49,18 +49,69 @@ The archive holds one folder, `celikdbmanager-V-OS-ARCH/`, with:
 
 - `celikdbmanager`, the program (mode 0755);
 - `LICENSE`, the GNU GPL version 3;
+- `THIRD-PARTY-NOTICES`, the licences of the code of others in the program and its
+  screens (below);
 - `RELEASE`, four lines `version=`, `commit=`, `os=`, `arch=`: what the archive is,
   readable by an installer without starting the program;
+- `screens/`, the screens: exactly the files the program embeds, with the same paths
+  and the same bytes, `screens/index.html` their first page, for a door that serves the
+  screens itself (the program keeps its own copy and serves it in stand-alone mode);
 - `systemd/celikdbmanager.service`, the service unit for stand-alone mode, and
   `systemd/celikdbmanager-panel.service`, `systemd/celikdbmanager-panel-http.socket` and
   `systemd/celikdbmanager-panel-control.socket`, the units for panel mode (below); Linux
   only. The archive check refuses a Linux archive without any of the four, or with one
   whose mode is not 0644 or whose lines end in a carriage return.
 
+The archive check (`release-tool manifest` and `sign`, and `release-verify`) refuses an
+archive without `THIRD-PARTY-NOTICES` or with an empty one, and one without
+`screens/index.html`, with a file under `screens/` whose mode is not 0644, a folder there
+whose mode is not 0755, a file before the folder it is in, a name there that begins with
+a dot (the placeholder the repository keeps in the screens' build folder is not part of
+the screens), or anything there that is not a folder or a regular file (a link, a
+device). `release-tool` also reads, from the program itself and without starting it,
+the files it embeds (the toolchain's own layout of an embedded file system, read
+through the program's symbol table), and refuses an archive whose `screens/` is not
+exactly those files and folders, byte for byte; and it refuses notices that do not name
+every module the program's build information lists, at the version linked.
+`release-verify` makes the checks of the archive's entries, not those that read the
+program: they need the release's toolchain.
+
 Its bytes depend on the commit and the toolchains only: entries in byte order of their
 names, folders and the program 0755 and every other file 0644, owner and group 0 with no
 names, every time the commit's time, no extended headers, and a gzip header with no name
-and no time (`release/cmd/release-tool pack`).
+and no time (`release/cmd/release-tool pack`). The screens' build is part of that: the
+same lockfile and toolchains give the same files.
+
+## The third-party notices
+
+`THIRD-PARTY-NOTICES` is made by the build (`release-tool notices`), never by hand, and
+is not in the repository. For every Go module whose code is linked into the program, and
+for every package bundled into the screens, it gives the name, the version, the licence
+and the full text of the licence file as that version ships it; for one under MPL-2.0,
+also where the source of exactly that version is (for a module: its path, version and
+checksum, which `go mod download PATH@VERSION` fetches; for a package: the archive and
+integrity the lockfile records).
+
+- **The modules** are read from the built program itself, from the build information
+  the toolchain puts in it (the modules that contributed packages to the build), not
+  from `go.mod`; and the standard library of the toolchain that built it. Each licence
+  is read in the module cache, in the folder of exactly that version; the standard
+  library's in the toolchain's own folder, whose version must be the one that built the
+  program.
+- **The packages** are those the bundler put into the screens: the screens' build writes
+  the bundler's own account of the modules in its output (`web/build/bundleAccount.ts`),
+  and a module in a package's folder belongs to that package; a module the bundler made
+  itself (its runtime helper) belongs to the package it is named after. A package only
+  the build runs (the bundler, a plugin, the type checker) puts nothing into the output
+  and is not listed. Each licence is read in the installed package.
+- **Nothing is guessed.** A module or package with no licence file, with licence files
+  that differ, with a licence not recognised from its text, or whose declared licence is
+  not the one its file says, fails the build and is named. The licences recognised are
+  MIT, BSD-2-Clause, BSD-3-Clause, ISC (by their terms, with the holders' names in their
+  places, and nothing beside them but a title, copyright lines or a short pointer),
+  Apache-2.0 and MPL-2.0 (by the exact text, as they ship); anything else fails.
+- **The same input gives the same bytes:** each list in byte order of the names, LF line
+  ends, no time, no path of the building computer.
 
 ## The manifest
 
@@ -111,6 +162,10 @@ usage error). A carrier may port it; the rules, in their order, are:
    being taken for the one asked for.
 6. The archive's file name is the manifest's `archive`.
 7. The archive is exactly `archive_size` bytes and its SHA-256 is `archive_sha256`.
+8. The archive holds a release: the entries the archive check reads (above: the top
+   folder, the program, `LICENSE`, `THIRD-PARTY-NOTICES`, `RELEASE` saying this
+   release, `screens/`, and on Linux the units), each a folder or a regular file of its
+   mode.
 
 Only after `yes` does the carrier unpack the archive. It reads the version from
 `RELEASE`, never by starting the program.
@@ -131,7 +186,9 @@ Only after `yes` does the carrier unpack the archive. It reads the version from
 
 The build reads no settings of the builder's Go (`GOENV=off`, no workspace, no cgo,
 `GOAMD64=v1`) and exports the commit with LF line ends whatever the builder's git
-settings say. The screens are built with `npm ci --ignore-scripts` from the lockfile.
+settings say. The screens are built with `npm ci --ignore-scripts` from the lockfile;
+their build writes the bundler's account of what it bundled, for the notices, and the
+placeholder file of the screens' build folder is removed before the program is built.
 
 ## The owner's signing key
 
@@ -175,10 +232,12 @@ written down.
    It refuses a tree that is not exactly the commit (a changed or an untracked file), a
    tag that does not name the commit, any other toolchain, and existing output files. It
    exports the commit into a new temporary folder, builds the screens and the program
-   there, packs each target, checks each archive (`release-tool manifest`: the program's
-   build information says this system and architecture, no cgo, trimmed paths, no
-   version-control stamp, the toolchain of the check; the version stamped in the program
-   is this version; `RELEASE` and `LICENSE` are present) and writes the checksum and the
+   there, writes the notices, packs each target, checks each archive (`release-tool
+   manifest`: the program's build information says this system and architecture, no
+   cgo, trimmed paths, no version-control stamp, the toolchain of the check; the version
+   stamped in the program is this version; `RELEASE`, `LICENSE` and the notices are
+   present, and the notices name every module linked; `screens/` is what the program
+   embeds) and writes the checksum and the
    manifest.
 5. **Build again.** A second build in another fresh clone, in another folder (on another
    computer when there is one), must give byte-identical archives: compare the `.sha256`

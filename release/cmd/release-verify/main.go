@@ -6,7 +6,8 @@
 //
 // It prints one line, "yes: ..." with the release's identity and exits 0, or
 // "no: ..." with the reason and exits 1. A usage error exits 2. The rules are
-// those of manifest.Verify.
+// those of manifest.Verify, and then, on the archive that passed them, those
+// of layout.Read: what a release archive holds.
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/CelikBros/celikdbmanager/release/layout"
 	"github.com/CelikBros/celikdbmanager/release/manifest"
 )
 
@@ -64,7 +66,19 @@ func verify(pubPath, manPath, sigPath, archPath string, want manifest.Expect) (m
 		return manifest.Manifest{}, err
 	}
 	defer f.Close()
-	return manifest.Verify(text, sig, pub, filepath.Base(archPath), f, want)
+	m, err := manifest.Verify(text, sig, pub, filepath.Base(archPath), f, want)
+	if err != nil {
+		return manifest.Manifest{}, err
+	}
+	// The archive is signed and whole; what it holds is read from the start
+	// again, from the same open file.
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return manifest.Manifest{}, fmt.Errorf("the archive could not be read again: %w", err)
+	}
+	if _, err := layout.Read(io.LimitReader(f, m.Size), m); err != nil {
+		return manifest.Manifest{}, fmt.Errorf("the archive is signed but does not hold a release: %w", err)
+	}
+	return m, nil
 }
 
 // openRegular opens a regular file, never a device, a pipe or a directory.
