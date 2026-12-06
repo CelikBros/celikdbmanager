@@ -1,0 +1,336 @@
+/* The table designer (screens/Designer.tsx, screens/DesignGrid.tsx), the
+   plan of a change of structure (screens/TablePlan.tsx) and the tree's menu
+   of actions on tables (screens/TreeMenu.tsx). Dense by default; the roomy
+   layout follows the tokens (--row, --pad, --btn). */
+
+/* --- the designer ------------------------------------------------------------ */
+
+.designer {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+.design-main-tb {
+  gap: 6px;
+}
+
+.design-namefield {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.design-namefield input {
+  width: 16rem;
+  height: calc(var(--row) - 2px);
+  padding: 0 4px;
+  font: inherit;
+  font-family: var(--font-mono);
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid var(--border-strong);
+}
+
+.design-namefield input.changed,
+.design-field.changed input,
+.design-field.changed select,
+.design-field.changed textarea {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+
+.design-namefield input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.design-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.design-tb {
+  gap: 2px;
+}
+
+.design-tb .grow {
+  flex: 1;
+}
+
+.design-keys-hint {
+  font-size: var(--fs-s);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.tab .c.staged {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.design-problems ul,
+.design-lost ul,
+.design-strip ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}
+
+.design-lost {
+  align-items: flex-start;
+}
+
+.design-lost > div {
+  flex: 1;
+  min-width: 0;
+}
+
+/* --- the grids ----------------------------------------------------------------- */
+
+.design-gridwrap {
+  flex: 1;
+  min-height: 4rem;
+}
+
+.design-grid td {
+  cursor: default;
+}
+
+.design-grid td.cur {
+  outline: 1px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.design-grid td:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.design-grid td.bad {
+  box-shadow: inset 0 0 0 1px var(--danger);
+  background: var(--danger-soft);
+}
+
+.design-grid td.c {
+  text-align: center;
+}
+
+.design-grid td .chip {
+  margin-left: 6px;
+}
+
+.design-grid tr.added td {
+  background: var(--ok-soft);
+}
+
+.design-grid tr.added td.rn {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+
+.design-grid tr.changed td {
+  background: var(--warn-soft);
+}
+
+.design-grid tr.changed td.rn {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+
+.design-grid tr.dropped td {
+  background: var(--danger-soft);
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.design-grid tr.dropped td.rn {
+  box-shadow: inset 3px 0 0 var(--danger);
+  text-decoration: none;
+}
+
+.design-grid tr.sel td {
+  color: var(--text);
+}
+
+.design-cell-editor {
+  min-width: 10rem;
+}
+
+.design-cell-editor select {
+  flex: 1;
+  height: calc(var(--row) - 4px);
+  font: inherit;
+}
+
+.design-cell-editor input.plain {
+  font-family: var(--font);
+}
+
+/* --- the detail ---------------------------------------------------------------- */
+
+.design-detail {
+  max-height: 45%;
+}
+
+.design-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 14px;
+  padding: 6px 10px;
+  overflow: auto;
+}
+
+.design-field {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 10rem;
+}
+
+.design-field.small {
+  min-width: 6rem;
+}
+
+.design-field.wide {
+  flex: 1 1 22rem;
+}
+
+.design-field.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-top: 14px;
+}
+
+.design-field.inline {
+  flex-direction: row;
+  align-items: center;
+  padding-top: 0;
+}
+
+.design-field input[type='text'],
+.design-field select,
+.design-field textarea {
+  height: calc(var(--row) + 2px);
+  padding: 0 4px;
+  font: inherit;
+  color: var(--text);
+  background: var(--field);
+  border: 1px solid var(--border-strong);
+}
+
+.design-field textarea {
+  height: auto;
+  padding: 2px 4px;
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+
+.design-field .mono,
+.design-field input.mono {
+  font-family: var(--font-mono);
+}
+
+.design-field [aria-invalid='true'] {
+  border-color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger);
+}
+
+.design-field .hint,
+.design-fields .err {
+  font-size: var(--fs-s);
+}
+
+.design-fields .err {
+  color: var(--danger);
+}
+
+.design-options-row,
+.design-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.design-picker ol {
+  margin: 0 0 4px;
+  padding-left: 20px;
+}
+
+.design-picker li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.design-picker li .btn {
+  height: 20px;
+  width: 22px;
+}
+
+.design-table {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+}
+
+.design-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+}
+
+/* --- the tree's menu ----------------------------------------------------------- */
+
+.tree-menu {
+  display: flex;
+  flex-direction: column;
+  margin: 0 6px 2px 28px;
+  padding: 2px 0;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 18%);
+}
+
+.tree-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--row);
+  padding: 0 10px;
+  font: inherit;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.tree-menu-item:hover,
+.tree-menu-item:focus {
+  background: var(--hover);
+  outline: none;
+}
+
+.tree-menu-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.tree-menu-item.danger .ic {
+  color: var(--danger);
+}
+
+/* --- the plan's window ------------------------------------------------------------ */
+
+.plan-window ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+}

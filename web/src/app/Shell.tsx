@@ -29,6 +29,11 @@ import { Say, Shown } from '../ui/Shown.tsx';
 import { ScopeText } from '../screens/SqlConsole.tsx';
 import { ConnProblem } from '../screens/ConnProblem.tsx';
 import { TopBar } from './TopBar.tsx';
+import { afterRun } from '../lib/afterRun.ts';
+import type { TreeAct } from '../lib/design.ts';
+import type { TableResult } from '../lib/tableWire.ts';
+import { Designer } from '../screens/Designer.tsx';
+import { TableActHost, type TableAct } from '../screens/TablePlan.tsx';
 
 // The signed-in window: the top bar, the explorer on the left (its width
 // set by the splitter in steps), the strip of open documents, the document
@@ -180,6 +185,33 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   );
   const askFor = (doc: Extract<Doc, { kind: 'object' }>) =>
     tabAsk && findDoc({ list: [doc], active: null, made: 0 }, { kind: 'object', connId: tabAsk.connId, ref: tabAsk.ref }) ? { n: tabAsk.n, tab: tabAsk.tab } : null;
+
+  // A change of a table's structure (screens/Designer.tsx, screens/TablePlan.tsx):
+  // what the tree asks for a table, and what reads again after a run
+  // (lib/afterRun.ts). Each document of the table reads again by itself: an
+  // object document is made again (rounds), a designer is told (outside).
+  const [tableAct, setTableAct] = useState<TableAct | null>(null);
+  const tableActs = useRef(0);
+  const [rounds, setRounds] = useState<Record<string, number>>({});
+  const [redescribe, setRedescribe] = useState<{ connId: string; refs: Ref[]; n: number } | null>(null);
+  const [dropped, setDropped] = useState<string | null>(null);
+  const onTableAct = useCallback(
+    (act: TreeAct, connId: string, path: string[], ref: Ref | null) => {
+      setDropped(null);
+      if (act === 'new') open({ kind: 'design', connId, ref: { path, kind: 'table', name: '' }, fresh: true });
+      else if (ref && act === 'design') open({ kind: 'design', connId, ref, fresh: false });
+      else if (ref && act !== 'design') setTableAct({ kind: act, connId, ref, n: ++tableActs.current });
+    },
+    [open],
+  );
+  const onTableRun = (connId: string, was: Ref, result: TableResult, from: string | null) => {
+    const out = afterRun(docs, connId, was, result, from);
+    setDocs(out.docs);
+    if (out.reread.length > 0) setRounds((all) => Object.fromEntries([...Object.entries(all), ...out.reread.map((id) => [id, (all[id] ?? 0) + 1])]));
+    bumpVersion(connId);
+    setRedescribe((r) => ({ connId, refs: out.tree, n: (r?.n ?? 0) + 1 }));
+    setDropped(out.dropped);
+  };
 
   const dropDocs = useCallback((ids: string[]) => {
     for (const id of ids) {
@@ -350,6 +382,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     if (doc.kind === 'connections') return { icon: 'plug', name: t('conn.title'), where: [] };
     if (doc.kind === 'activity') return { icon: 'activity', name: t('activity.title'), where: [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'sql') return { icon: 'sql', name: t('doc.sql', { n: doc.n }), where: doc.place.length > 0 ? doc.place : [identityOf(doc.connId)?.name ?? ''] };
+    if (doc.kind === 'design') return { icon: 'edit', name: doc.fresh ? t('design.new_table') : doc.ref.name, where: doc.ref.path };
     return { icon: kindIcon(doc.ref.kind), name: doc.ref.name, where: doc.ref.path };
   };
 
@@ -393,6 +426,18 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     </div>
   );
 
+  const droppedNote = dropped !== null && (
+    <div className="note ok strip side-note" data-testid="design-dropped-note">
+      <Icon name="ok" size="s" />
+      <p role="status">
+        <Say k="design.dropped" data={{ name: dropped }} />
+      </p>
+      <button type="button" className="btn btn-icon" onClick={() => setDropped(null)} aria-label={t('note.dismiss')} title={t('note.dismiss')} data-testid="design-dropped-close">
+        <Icon name="x" size="s" />
+      </button>
+    </div>
+  );
+
   const currentIdentity = currentConnId ? identityOf(currentConnId) : null;
   const currentMark = currentIdentity ? engineMark(drivers, currentIdentity.driver) : null;
 
@@ -416,7 +461,14 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           onOpenObject={openObject}
           onPicked={setPicked}
           shownRef={activeDoc?.kind === 'object' ? { connId: activeDoc.connId, ref: activeDoc.ref } : null}
-          note={note?.where === 'side' ? noteShown : null}
+          note={
+            <>
+              {note?.where === 'side' ? noteShown : null}
+              {droppedNote}
+            </>
+          }
+          onTableAct={onTableAct}
+          redescribe={redescribe}
         />
       </aside>
       <div
@@ -526,7 +578,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
                   {away}
                   {!away && ctl && phase?.kind === 'open' && doc.kind === 'object' && (
                     <ObjectDoc
-                      key={doc.id}
+                      key={`${doc.id}:${rounds[doc.id] ?? 0}`}
                       work={ctl.work}
                       connId={doc.connId}
                       identity={ctl.state.identity}
@@ -544,6 +596,19 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
                     </div>
                   )}
                   {!away && ctl && phase?.kind === 'open' && doc.kind === 'activity' && <Activity client={ctl.work} connId={doc.connId} active={on} />}
+                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'design' && (
+                    <Designer
+                      key={doc.id}
+                      work={ctl.work}
+                      connId={doc.connId}
+                      connName={ctl.state.identity.name}
+                      doc={doc}
+                      features={phase.opened.features}
+                      active={on}
+                      outside={rounds[doc.id] ?? 0}
+                      onRun={(id, was, result) => onTableRun(doc.connId, was, result, id)}
+                    />
+                  )}
                 </section>
               );
             })}
@@ -637,6 +702,18 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           </ConfirmDialog>
         );
       })()}
+      {tableAct && ctlOf(tableAct.connId) && (
+        <TableActHost
+          key={tableAct.n}
+          act={tableAct}
+          client={ctlOf(tableAct.connId)!.work}
+          onDone={(connId, was, result) => {
+            setTableAct(null);
+            onTableRun(connId, was, result, null);
+          }}
+          onClose={() => setTableAct(null)}
+        />
+      )}
       {form && (
         <ConnectionDialog
           key={form.kind === 'edit' ? `${form.connection.id} ${form.round}` : 'new'}

@@ -1,18 +1,21 @@
 // The open documents of the workspace without the screen: which are open, in
 // which order, which one is shown, and what opening or closing one does. A
 // document is a table or view of a connection, an SQL console, the running
-// statements of a connection, or the list of saved connections.
+// statements of a connection, the list of saved connections, or a table's
+// designer.
 
 import type { Ref } from './wire.ts';
 
-export type DocKind = 'object' | 'sql' | 'activity' | 'connections';
+export type DocKind = 'object' | 'sql' | 'activity' | 'connections' | 'design';
 
 export type Doc =
   | { id: string; kind: 'object'; connId: string; ref: Ref }
   /** n: the console's number among the consoles of its connection, from 1. place: where its session opens. */
   | { id: string; kind: 'sql'; connId: string; place: string[]; n: number }
   | { id: string; kind: 'activity'; connId: string }
-  | { id: string; kind: 'connections' };
+  | { id: string; kind: 'connections' }
+  /** A table's designer (screens/Designer.tsx); fresh: a new table, ref its container and the name ''. */
+  | { id: string; kind: 'design'; connId: string; ref: Ref; fresh: boolean };
 
 export interface Docs {
   list: Doc[];
@@ -28,7 +31,8 @@ export type DocWish =
   | { kind: 'object'; connId: string; ref: Ref }
   | { kind: 'sql'; connId: string; place: string[] }
   | { kind: 'activity'; connId: string }
-  | { kind: 'connections' };
+  | { kind: 'connections' }
+  | { kind: 'design'; connId: string; ref: Ref; fresh: boolean };
 
 const samePath = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
@@ -38,6 +42,8 @@ export function findDoc(docs: Docs, wish: DocWish): Doc | null {
     if (wish.kind === 'object' && d.kind === 'object' && d.connId === wish.connId && d.ref.kind === wish.ref.kind && d.ref.name === wish.ref.name && samePath(d.ref.path, wish.ref.path)) return d;
     if (wish.kind === 'activity' && d.kind === 'activity' && d.connId === wish.connId) return d;
     if (wish.kind === 'connections' && d.kind === 'connections') return d;
+    // One designer per table; a new table's designer is never shared.
+    if (wish.kind === 'design' && !wish.fresh && d.kind === 'design' && !d.fresh && d.connId === wish.connId && d.ref.name === wish.ref.name && samePath(d.ref.path, wish.ref.path)) return d;
   }
   return null;
 }
@@ -56,6 +62,8 @@ export function openDoc(docs: Docs, wish: DocWish): Docs {
     doc = { id, kind: 'sql', connId: wish.connId, place: [...wish.place], n };
   } else if (wish.kind === 'object') {
     doc = { id, kind: 'object', connId: wish.connId, ref: { path: [...wish.ref.path], kind: wish.ref.kind, name: wish.ref.name } };
+  } else if (wish.kind === 'design') {
+    doc = { id, kind: 'design', connId: wish.connId, ref: { path: [...wish.ref.path], kind: wish.ref.kind, name: wish.ref.name }, fresh: wish.fresh };
   } else if (wish.kind === 'activity') {
     doc = { id, kind: 'activity', connId: wish.connId };
   } else {

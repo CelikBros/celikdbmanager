@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 
 import type { ConnList } from '../app/Shell.tsx';
 import { useI18n } from '../i18n/context.tsx';
@@ -19,6 +19,8 @@ import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnProblem } from './ConnProblem.tsx';
+import { treeActs, type TreeAct } from '../lib/design.ts';
+import { TreeMenu, TreeMenuButton } from './TreeMenu.tsx';
 
 // The explorer: every saved connection, and below an open one what its
 // driver lists (lib/explorer.ts), loaded when a node is opened (POST
@@ -74,7 +76,7 @@ export function kindIcon(kind: string): IconName {
 
 const DEFAULT_OPEN = new Set(['group', 'part']);
 
-export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen, onClose, onEdit, onAdd, onReloadList, onOpenObject, onPicked, shownRef, note }: {
+export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen, onClose, onEdit, onAdd, onReloadList, onOpenObject, onPicked, shownRef, note, onTableAct, redescribe }: {
   client: Client;
   drivers: Driver[];
   conns: ConnList;
@@ -95,8 +97,13 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   shownRef: { connId: string; ref: Ref } | null;
   /** What a connection saved from here (the + above the tree, the start page) came to: shown under the toolbar. */
   note?: ReactNode;
+  /** An action on a group of tables (its container's path) or a table, where the connection changes tables (lib/design.ts). */
+  onTableAct?: (act: TreeAct, connId: string, path: string[], ref: Ref | null) => void;
+  /** Tables whose parts the tree describes again (after a change of their structure), where it shows them. */
+  redescribe?: { connId: string; refs: Ref[]; n: number } | null;
 }) {
   const { t, dt, lang, locale } = useI18n();
+  const [menuFor, setMenuFor] = useState<string | null>(null);
   const [lists, setLists] = useState<Record<string, ListState>>({});
   const [descs, setDescs] = useState<Record<string, DescState>>({});
   const [kinds, setKinds] = useState<Record<string, Answered<KindsAnswer>>>({});
@@ -378,6 +385,11 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       refreshRef.current(connId);
     }
   }, [versions]);
+  // After a change of a table's structure, its parts shown in the tree are described again.
+  useEffect(() => {
+    if (!redescribe) return;
+    for (const ref of redescribe.refs) if (descs[refKey(redescribe.connId, ref)]) void describe(redescribe.connId, ref);
+  }, [redescribe?.n]);
 
   // --- the rows -------------------------------------------------------------
   const texts = useMemo<Texts>(() => ({ t, dt, lang, locale }), [t, dt, lang, locale]);
@@ -463,6 +475,24 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     rowRefs.current.get(key)?.focus();
   };
 
+  /** What the tree offers on a row (nothing where the connection does not change tables). */
+  const actsOf = (row: Row<Item> | undefined): TreeAct[] => {
+    if (!row || !onTableAct) return [];
+    const d = row.node.data;
+    const phase = ctlOf(d.connId)?.state.phase;
+    if (phase?.kind !== 'open') return [];
+    if (d.t === 'group') return treeActs(phase.opened.features, { t: 'group', kind: d.kind });
+    if (d.t === 'object') return treeActs(phase.opened.features, { t: 'object', kind: d.ref.kind });
+    return [];
+  };
+  const doAct = (row: Row<Item>, act: TreeAct) => {
+    const d = row.node.data;
+    setMenuFor(null);
+    rowRefs.current.get(row.node.key)?.focus();
+    if (d.t === 'group') onTableAct?.(act, d.connId, d.path, null);
+    else if (d.t === 'object') onTableAct?.(act, d.connId, d.ref.path, d.ref);
+  };
+
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.target instanceof HTMLElement && e.target.closest('button, input, select, textarea') && e.target.getAttribute('role') !== 'treeitem') return;
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
@@ -474,6 +504,11 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         e.preventDefault();
         focusRow(to);
       }
+      return;
+    }
+    if ((e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) && focusKey && actsOf(rows.find((r) => r.node.key === focusKey)).length > 0) {
+      e.preventDefault();
+      setMenuFor(focusKey);
       return;
     }
     const action = treeKey(rows, focusKey, e.key);
@@ -552,9 +587,11 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         </p>
       )}
       <div className="tree" role="tree" aria-label={t('tree.label')} onKeyDown={onKey} data-testid="tree">
-        {rows.map((row) => (
+        {rows.map((row) => {
+          const acts = actsOf(row);
+          return (
+          <Fragment key={row.node.key}>
           <TreeRow
-            key={row.node.key}
             row={row}
             focusable={row.node.key === focusKey}
             selected={row.node.key === selected}
@@ -565,6 +602,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
             onPick={() => pick(row)}
             onToggle={() => toggle(row)}
             onActivate={() => activate(row)}
+            onMenu={acts.length > 0 ? () => setMenuFor(row.node.key) : undefined}
           >
             <RowBody
               row={row}
@@ -577,9 +615,22 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
               listOf={(connId, path, kind) => (kind ? groupLists[groupKey(connId, path, kind)] : lists[listKey(connId, path)])}
               onMore={(connId, path, kind) => void (kind ? loadGroup(connId, path, kind, 'more') : loadMore(connId, path))}
               onOpenByName={(connId, path, name) => onOpenObject(connId, { path, kind: '', name })}
+              act={acts.length > 0 ? <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} /> : null}
             />
           </TreeRow>
-        ))}
+          {menuFor === row.node.key && acts.length > 0 && (
+            <TreeMenu
+              acts={acts}
+              onAct={(a) => doAct(row, a)}
+              onClose={() => {
+                setMenuFor(null);
+                rowRefs.current.get(row.node.key)?.focus();
+              }}
+            />
+          )}
+          </Fragment>
+          );
+        })}
       </div>
       {/* Said once for the whole tree, whichever open lists were refused. */}
       {Object.values(refusals).some(saysBusy) && (
@@ -592,7 +643,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   );
 }
 
-function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate, children }: {
+function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate, onMenu, children }: {
   row: Row<Item>;
   focusable: boolean;
   selected: boolean;
@@ -600,6 +651,8 @@ function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate
   onPick: () => void;
   onToggle: () => void;
   onActivate: () => void;
+  /** Opens the row's menu of actions, where it has one: the other mouse button opens it as its button does. */
+  onMenu?: () => void;
   children: ReactNode;
 }) {
   const d = row.node.data;
@@ -631,6 +684,15 @@ function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate
       onFocus={(e) => {
         if (e.target === e.currentTarget && !selected) onPick();
       }}
+      onContextMenu={
+        onMenu
+          ? (e) => {
+              // A row without actions keeps the browser's own menu.
+              e.preventDefault();
+              onMenu();
+            }
+          : undefined
+      }
       data-testid={testId}
       data-name={name}
       data-kind={d.t === 'group' ? d.kind : d.t === 'object' ? d.ref.kind : undefined}
@@ -658,7 +720,7 @@ function TreeRow({ row, focusable, selected, refFn, onPick, onToggle, onActivate
   );
 }
 
-function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, listOf, onMore, onOpenByName }: {
+function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, listOf, onMore, onOpenByName, act }: {
   row: Row<Item>;
   drivers: Driver[];
   ctlOf: (id: string) => OpenConnection | undefined;
@@ -669,6 +731,8 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
   listOf: (connId: string, path: string[], kind?: string) => ListState | undefined;
   onMore: (connId: string, path: string[], kind?: string) => void;
   onOpenByName: (connId: string, path: string[], name: string) => void;
+  /** The button of the row's actions on tables, where there are any. */
+  act: ReactNode;
 }) {
   const { t, lang } = useI18n();
   const d = row.node.data;
@@ -731,6 +795,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
           <span className={`ct${d.count === 0 ? ' dim' : ''}`} data-testid="tree-group-count">
             {d.count !== null ? numberText(d.count, lang) : `${numberText(d.listed, lang)}${d.more ? '+' : ''}`}
           </span>
+          {act}
         </>
       );
     case 'object':
@@ -741,6 +806,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
             <Shown text={d.obj.name} oneLine className="name" />
             {!d.opens && <small>{kindName(d.ref.kind, d.connId)}</small>}
           </span>
+          {act}
         </>
       );
     case 'part':
