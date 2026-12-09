@@ -235,7 +235,7 @@ func (cl *nopwCluster) rules(t *testing.T, first string) {
 	if err := os.WriteFile(filepath.Join(cl.data, "pg_hba.conf"), []byte(first+nopwRules), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("runuser", "-u", "postgres", "--", "/usr/lib/postgresql/17/bin/pg_ctl", "-D", cl.data,
+	cmd := exec.Command("runuser", "-u", "postgres", "--", cl.bin+"/pg_ctl", "-D", cl.data,
 		"-l", cl.log, "-m", "fast", "-w", "restart")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("restart: %v\n%s", err, out)
@@ -414,9 +414,16 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		}
 		methods := cl.nothingRan(t, from, cs.user, "cdmtest_nopw_a")
 		t.Logf("%s: the server authorized the connection (authenticated by %q); the driver answered %v", cs.name, methods, err)
+		// Before 17 the server logs no line of how a trust connection was
+		// authenticated (PostgreSQL 17 release notes: "Add log_connections
+		// log line for trust connections").
+		want := cs.method
+		if want == "trust" && cl.major < 17 {
+			want = ""
+		}
 		for _, m := range methods {
-			if m != cs.method {
-				t.Errorf("%s: the server authenticated by %q, want %q", cs.name, m, cs.method)
+			if m != want {
+				t.Errorf("%s: the server authenticated by %q, want %q", cs.name, m, want)
 			}
 		}
 	}

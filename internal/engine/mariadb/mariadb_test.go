@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,30 @@ func lab(t *testing.T) map[string]string {
 		}
 	}
 	return env
+}
+
+// serverAtLeast says whether the session's server is MariaDB of the given
+// version or newer, read from VERSION() as the session reports it
+// ("10.11.14-MariaDB-0ubuntu0.24.04.1").
+func serverAtLeast(t *testing.T, s engine.Session, major, minor int) bool {
+	t.Helper()
+	return versionAtLeast(t, s.Server().Version, major, minor)
+}
+
+// versionAtLeast says whether a version VERSION() answered is the given one or
+// newer.
+func versionAtLeast(t *testing.T, version string, major, minor int) bool {
+	t.Helper()
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) < 2 {
+		t.Fatalf("the server's version %q has no major and minor version", version)
+	}
+	gotMajor, err1 := strconv.Atoi(parts[0])
+	gotMinor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		t.Fatalf("the server's version %q has no major and minor version", version)
+	}
+	return gotMajor > major || gotMajor == major && gotMinor >= minor
 }
 
 func network(env map[string]string, user, tls string) engine.Target {
@@ -97,6 +122,46 @@ func prepare(t *testing.T, s engine.Session) engine.Path {
 	return scope
 }
 
+// typedFixture is the harness's Typed table. VECTOR came with MariaDB 11.7
+// ("Vector Overview"): its column and value are in executed comments that a
+// server older than 11.7.0 skips ("Comment Syntax": /*M!###### runs on
+// MariaDB of that version or newer); TestTheTypedFixtureHoldsAVectorFrom117
+// shows which servers make it.
+var typedFixture = []string{"DROP TABLE IF EXISTS typed",
+	`CREATE TABLE typed (id int PRIMARY KEY, e ENUM('calm', 'bright'), s SET('a', 'b'), j JSON, b BIT(4),
+		y YEAR, u UUID, i6 INET6, i4 INET4, p POINT, g GEOMETRY, d DATE, bl BLOB /*M!110700 , v VECTOR(2) */)`,
+	`INSERT INTO typed VALUES (1, 'calm', 'a,b', '{"a": 1}', b'1010', 2024, '00000000-0000-0000-0000-000000000001',
+		'::1', '1.2.3.4', ST_GeomFromText('POINT(1 2)'), ST_GeomFromText('POINT(1 2)'), '2024-02-29', 'x'
+		/*M!110700 , VEC_FromText('[1,2]') */)`}
+
+// TestTheTypedFixtureHoldsAVectorFrom117 proves the executed comments of
+// typedFixture: the table has its VECTOR column, holding the value, on
+// MariaDB 11.7 or newer, and is made without it before.
+func TestTheTypedFixtureHoldsAVectorFrom117(t *testing.T) {
+	const db = "cdmtest_typed_vector"
+	s := throwaway(t, db)
+	execIn(t, s, engine.Path{db}, typedFixture...)
+	rel, err := s.Describe(context.Background(), engine.Ref{Path: engine.Path{db}, Kind: engine.KindTable, Name: "typed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	has := false
+	for _, c := range rel.Columns {
+		has = has || c.Name == "v"
+	}
+	want := serverAtLeast(t, s, 11, 7)
+	if has != want {
+		t.Fatalf("on %s the typed table has a VECTOR column: %v, want %v", s.Server().Version, has, want)
+	}
+	if want {
+		c := openIn(t, s, db)
+		if got := result(t, c, "SELECT VEC_ToText(v) FROM typed"); len(got) != 1 || len(got[0]) != 1 || got[0][0] != "[1,2]" {
+			t.Errorf("the VECTOR value: %v", got)
+		}
+	}
+	t.Logf("%s: %d columns, a VECTOR column: %v", s.Server().Version, len(rel.Columns), has)
+}
+
 func harness(env map[string]string, login engine.Target) conformance.Harness {
 	unreachable := network(env, env["USER"], tlsOff)
 	unreachable.Values[fieldPort] = "1"
@@ -126,12 +191,7 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		},
 		// Every type takes every comparison and sorts (filterPart); the
 		// table holds the types where that is least obvious.
-		Typed: []string{"DROP TABLE IF EXISTS typed",
-			`CREATE TABLE typed (id int PRIMARY KEY, e ENUM('calm', 'bright'), s SET('a', 'b'), j JSON, b BIT(4),
-				y YEAR, u UUID, i6 INET6, i4 INET4, p POINT, g GEOMETRY, d DATE, bl BLOB, v VECTOR(2))`,
-			`INSERT INTO typed VALUES (1, 'calm', 'a,b', '{"a": 1}', b'1010', 2024, '00000000-0000-0000-0000-000000000001',
-				'::1', '1.2.3.4', ST_GeomFromText('POINT(1 2)'), ST_GeomFromText('POINT(1 2)'), '2024-02-29', 'x',
-				VEC_FromText('[1,2]'))`},
+		Typed: typedFixture,
 		// "<connection>-<query id>" (activityID).
 		Forge: func(running, other string) string {
 			_, query, _ := strings.Cut(running, "-")

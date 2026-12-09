@@ -9,6 +9,7 @@ import (
 	gotoken "go/token"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -555,14 +556,19 @@ func TestFALostConsoleSaysSo(t *testing.T) {
 
 // TestGASQLASCIIDatabase proves the sixth review's G on a private cluster whose
 // databases are SQL_ASCII: the position of an error counts bytes there; it is
-// -1 when the client encoding is not UTF8; Place answers for a search path that
-// names a schema whose name is not UTF-8, inside a transaction, and the
-// transaction is not ended by it.
+// -1 when the client encoding is not UTF8. Before PostgreSQL 18, Place answers
+// for a search path that names a schema whose name is not UTF-8, inside a
+// transaction, and the transaction is not ended by it; a console opened in
+// that schema is sent to the server, which answers. From 18 such a search path
+// is never set (the server cannot report it to the client and loops,
+// placeable): a console opened in that schema is refused with not_supported
+// before any connection is made, which the cluster's log of connections
+// shows.
 func TestGASQLASCIIDatabase(t *testing.T) {
 	if os.Getenv("CDM_LAB_PG_HOST") == "" && os.Getenv("CDM_LAB_REQUIRED") == "" {
 		t.Skip("no lab engine: run lab/conformance.sh")
 	}
-	cl := startCluster(t, "cdmtest_fix6e_", fix6Port, "SQL_ASCII")
+	cl := startCluster(t, "cdmtest_fix6e_", fix6Port, "SQL_ASCII", "log_connections=on")
 	s := cl.open(t)
 	c := openIn(t, s, nil)
 	if got := must(t, c, "SHOW server_encoding"); got[0] != "SQL_ASCII" {
@@ -575,6 +581,56 @@ func TestGASQLASCIIDatabase(t *testing.T) {
 	}
 
 	must(t, c, `DO $$ BEGIN EXECUTE 'CREATE SCHEMA ' || quote_ident(convert_from('\xff41'::bytea, 'SQL_ASCII')); END $$`)
+	if got := must(t, c, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE '%A' AND octet_length(nspname) = 2"); got[0] != "1" {
+		t.Fatalf("the schema whose name is not UTF-8: %q", got)
+	}
+	received := func() int {
+		time.Sleep(300 * time.Millisecond)
+		b, err := os.ReadFile(filepath.Join(cl.dir, "log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(b), "connection received")
+	}
+	before := received()
+	if before == 0 {
+		t.Fatal("the cluster logs no connection")
+	}
+	in, err := s.Console(context.Background(), engine.Path{"postgres", "\xffA"})
+	if in != nil {
+		_ = in.Close()
+	}
+	if cl.major >= 18 {
+		if engine.CodeOf(err) != engine.CodeNotSupported {
+			t.Fatalf("a console in the schema whose name is not UTF-8 on %d: %v, want code %q", cl.major, err,
+				engine.CodeNotSupported)
+		}
+		if after := received(); after != before {
+			t.Errorf("the refusal made %d connections", after-before)
+		}
+		t.Logf("on %d the console in the schema was refused before connecting: %v", cl.major, err)
+	} else {
+		if err == nil || engine.CodeOf(err) == engine.CodeNotSupported {
+			t.Errorf("a console in the schema whose name is not UTF-8 on %d: %v, want the server's answer", cl.major, err)
+		}
+		if after := received(); after == before {
+			t.Error("no connection was made")
+		}
+		t.Logf("on %d the console in the schema was sent to the server, which answered: %v", cl.major, err)
+		placeNotUTF8(t, c)
+	}
+
+	must(t, c, "SET client_encoding = 'LATIN1'")
+	if err := try(c, "SELECT nosuchcol"); !errors.As(err, &e) || e.Position != -1 {
+		t.Errorf("an error under client_encoding LATIN1: %v, want the position -1", err)
+	}
+}
+
+// placeNotUTF8 sets a search path that names the schema whose name is not
+// UTF-8 and proves that Place answers for it inside a transaction, which is
+// not ended by it. It is never run on a server of 18 or later (placeable).
+func placeNotUTF8(t *testing.T, c engine.Console) {
+	t.Helper()
 	// The value is not sent back: the server would convert its byte 0xff to
 	// the client's UTF8, and refuse.
 	must(t, c, "SELECT octet_length(set_config('search_path', (SELECT quote_ident(nspname) FROM pg_namespace "+
@@ -595,11 +651,6 @@ func TestGASQLASCIIDatabase(t *testing.T) {
 		t.Errorf("the transaction after Place: %v", err)
 	}
 	must(t, c, "COMMIT")
-
-	must(t, c, "SET client_encoding = 'LATIN1'")
-	if err := try(c, "SELECT nosuchcol"); !errors.As(err, &e) || e.Position != -1 {
-		t.Errorf("an error under client_encoding LATIN1: %v, want the position -1", err)
-	}
 }
 
 // TestEAPlaceIsTheTransactionsFirstQuery pins the sixth review's E: inside a

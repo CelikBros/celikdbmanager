@@ -74,6 +74,11 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if err := s.settings.listed.Check(s.database(scope)); err != nil {
 		return nil, err
 	}
+	if len(scope) == 2 {
+		if err := placeable(s.server.Version, scope[1]); err != nil {
+			return nil, err
+		}
+	}
 	cfg, err := s.settings.connConfig(s.database(scope), s.application)
 	if err != nil {
 		return nil, err

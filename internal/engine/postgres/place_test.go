@@ -225,3 +225,30 @@ func TestAPlaceNamesTheRole(t *testing.T) {
 		}
 	}
 }
+
+// TestAPlaceNotInUTF8IsRefusedFrom18 proves placeable: from PostgreSQL 18, or
+// when the version cannot be read, a schema whose name is not valid UTF-8 is
+// refused with not_supported; a valid name is never refused, and before 18
+// nothing is refused.
+func TestAPlaceNotInUTF8IsRefusedFrom18(t *testing.T) {
+	for _, cs := range []struct {
+		version, schema string
+		refused         bool
+	}{
+		{"18.7 (Ubuntu 18.7-1.pgdg24.04+1)", "\xffA", true},
+		{"19devel", "\xffA", true},
+		{"19.0", "a\xc3", true},
+		{"", "\xffA", true},
+		{"devel", "\xffA", true},
+		{"18.7 (Ubuntu 18.7-1.pgdg24.04+1)", "öffentlich", false},
+		{"18.7", "public", false},
+		{"17.12 (Debian 17.12-1.pgdg13+1)", "\xffA", false},
+		{"16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)", "\xffA", false},
+		{"16.15", "public", false},
+	} {
+		err := placeable(cs.version, cs.schema)
+		if cs.refused != (err != nil) || err != nil && engine.CodeOf(err) != engine.CodeNotSupported {
+			t.Errorf("%q in %q: %v, want refused %v", cs.version, cs.schema, err, cs.refused)
+		}
+	}
+}

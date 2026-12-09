@@ -105,7 +105,8 @@ func tablesSection(t *testing.T, h Harness, s engine.Session, scope engine.Path)
 		}
 	}
 	main := tableName + "_main"
-	for _, n := range []string{main, main + "_renamed"} {
+	nn := tableName + "_nn"
+	for _, n := range []string{main, main + "_renamed", nn, nn + "_moved", nn + "_again"} {
 		drop(n)
 		t.Cleanup(func() { drop(n) })
 	}
@@ -450,6 +451,82 @@ func tablesSection(t *testing.T, h Harness, s engine.Session, scope engine.Path)
 		}
 		if _, err := tables.TableDef(ctx, table(scope, main+"_renamed")); engine.CodeOf(err) != engine.CodeNotFound {
 			t.Errorf("the table dropped is described: %v", err)
+		}
+	})
+
+	// A column's NOT NULL is the column's: an engine that keeps it as a
+	// constraint of its own too (PostgreSQL from 18) reads it as the
+	// column's Nullable, not as a constraint of another kind that could be
+	// dropped, also after the table and the column were renamed (the
+	// engine keeps the name it gave the NOT NULL). And a table as read,
+	// without the engine's own texts of its parts, is made again as it was:
+	// every constraint read is one a request takes.
+	t.Run("a NOT NULL is the column's, and a table read back is made again as it was", func(t *testing.T) {
+		made := engine.TableDef{Name: nn, Columns: []engine.ColumnDef{
+			{Name: "id", Type: engine.ColumnType{Name: key.Name}},
+			{Name: "must", Type: engine.ColumnType{Name: text.Name, Length: n(10)}},
+			{Name: "may", Type: engine.ColumnType{Name: text.Name, Length: n(10)}, Nullable: true},
+		}, Constraints: []engine.ConstraintDef{{Kind: engine.ConstraintPrimary, Columns: []string{"id"}}}}
+		apply(t, nn, engine.TableOp{Kind: engine.OpMakeTable, Table: &made})
+		check := func(when string, def engine.TableDef) {
+			t.Helper()
+			for i, c := range def.Columns {
+				if c.Nullable != made.Columns[i].Nullable {
+					t.Errorf("%s: column %s reads back nullable %v, made %v", when, c.Name, c.Nullable, made.Columns[i].Nullable)
+				}
+			}
+			for _, k := range def.Constraints {
+				if k.Kind != engine.ConstraintPrimary {
+					t.Errorf("%s: a table made with a primary key alone reads back with a constraint of kind %q: %+v", when, k.Kind, k)
+				}
+			}
+		}
+		check("made", read(t, nn))
+		must, _ := read(t, nn).Find("must")
+		apply(t, nn, engine.TableOp{Kind: engine.OpRenameColumn, WasColumn: &must, Name: "kept"})
+		apply(t, nn, engine.TableOp{Kind: engine.OpRenameTable, Name: nn + "_moved"})
+		def := read(t, nn+"_moved")
+		if _, ok := def.Find("kept"); !ok {
+			t.Fatalf("the column renamed is not read: %+v", def.Columns)
+		}
+		check("renamed", def)
+
+		again := def
+		again.Name = nn + "_again"
+		again.Constraints = nil
+		for _, k := range def.Constraints {
+			// The engine names the key of the table made again itself;
+			// its own text of a constraint is read only.
+			k.Name, k.Definition = "", ""
+			again.Constraints = append(again.Constraints, k)
+		}
+		again.Indexes = nil
+		for _, ix := range def.Indexes {
+			ix.Name += "_again"
+			ix.Definition = ""
+			again.Indexes = append(again.Indexes, ix)
+		}
+		c, err := plan(t, again.Name, engine.TableOp{Kind: engine.OpMakeTable, Table: &again})
+		if err != nil {
+			t.Fatalf("the table as read is not made again: %v", err)
+		}
+		if _, err := c.Run(ctx); err != nil {
+			t.Fatalf("making the table as read: %v\n%v", err, c.Plan().Statements)
+		}
+		got := read(t, again.Name)
+		if len(got.Columns) != len(def.Columns) || len(got.Constraints) != len(def.Constraints) || len(got.Indexes) != len(def.Indexes) {
+			t.Fatalf("made again from what was read: %+v, read %+v", got, def)
+		}
+		for i, c := range def.Columns {
+			g := got.Columns[i]
+			if g.Name != c.Name || !engine.SameType(g.Type, c.Type) || g.Nullable != c.Nullable || g.Comment != c.Comment {
+				t.Errorf("column %d made again as %+v, read %+v", i, g, c)
+			}
+		}
+		for i, k := range def.Constraints {
+			if g := got.Constraints[i]; g.Kind != k.Kind || !slices.Equal(g.Columns, k.Columns) {
+				t.Errorf("constraint %d made again as %+v, read %+v", i, g, k)
+			}
 		}
 	})
 }

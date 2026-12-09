@@ -283,3 +283,25 @@ func TestFixedLengthsAreRequired(t *testing.T) {
 		}
 	}
 }
+
+// Which NOT NULL constraints are the column's own (columnsNotNull): every
+// validated one that children inherit, whatever its name; not a NOT VALID or a
+// NO INHERIT one.
+func TestColumnsNotNull(t *testing.T) {
+	for _, cs := range []struct {
+		columns              []string
+		validated, noInherit bool
+		own                  bool
+	}{
+		{[]string{"a"}, true, false, true},
+		{[]string{"a"}, false, false, false},
+		{[]string{"a"}, true, true, false},
+		{[]string{"a"}, false, true, false},
+		{nil, true, false, false},
+		{[]string{"a", "b"}, true, false, false},
+	} {
+		if got := columnsNotNull(cs.columns, cs.validated, cs.noInherit); got != cs.own {
+			t.Errorf("%+v: %v", cs, got)
+		}
+	}
+}

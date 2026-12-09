@@ -12,15 +12,17 @@
 #
 # The tests make the accounts they need (named cdmtest_p...) and remove them;
 # this script checks afterwards that none is left. The lab is shared: take the
-# lab's lock before running it.
+# lab's lock before running it. CDM_LAB names another lab machine and
+# CDM_LAB_ENV another settings file inside it (see lab/conformance.sh).
 set -euo pipefail
 
 if [ "${1:-}" = "--inside" ]; then
 	dir="$2"
-	shift 2
+	env="$3"
+	shift 3
 	set -a
-	# shellcheck disable=SC1091
-	. /root/celikdbmanager-lab.env
+	# shellcheck disable=SC1090
+	. "$env"
 	set +a
 	export CDM_LAB_REQUIRED=1
 	status=0
@@ -39,6 +41,14 @@ if [ "${1:-}" = "--inside" ]; then
 fi
 
 LAB="${CDM_LAB:-CelikDBManager-Lab}"
+LAB_ENV="${CDM_LAB_ENV:-/root/celikdbmanager-lab.env}"
+case "$LAB_ENV" in
+/*) ;;
+*)
+	echo "CDM_LAB_ENV must be an absolute path inside the lab machine." >&2
+	exit 1
+	;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/bin/lab-panelway"
 rm -rf "$out"
@@ -54,4 +64,4 @@ done
 win_script="$(cd "$root/lab" && pwd -W)/panelway.sh"
 lab_out="$(MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec wslpath -a "$win_out")"
 lab_script="$(MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec wslpath -a "$win_script")"
-MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash "$lab_script" --inside "$lab_out" "$@"
+MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash "$lab_script" --inside "$lab_out" "$LAB_ENV" "$@"

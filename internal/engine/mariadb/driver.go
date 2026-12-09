@@ -428,7 +428,7 @@ func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 	if err != nil {
 		return nil, invalid("the connection settings could not be prepared")
 	}
-	db := sql.OpenDB(checked{connector})
+	db := sql.OpenDB(checked{Connector: connector, network: st.network})
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxIdleTime(2 * time.Minute)
@@ -455,14 +455,21 @@ func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 // Before that, each connection must rest on the person's password
 // (passwordChecked); one that does not is closed before anything else runs
 // on it.
-type checked struct{ driver.Connector }
+type checked struct {
+	driver.Connector
+	// network is "tcp" or "unix", the way every connection is made.
+	network string
+}
 
 func (c checked) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := c.Connector.Connect(ctx)
+	// The connection made here leaves its meter in d (dial), which read the
+	// server's version in its first packet.
+	d := &dialed{}
+	conn, err := c.Connector.Connect(context.WithValue(ctx, checkedKey{}, d))
 	if err != nil {
 		return nil, err
 	}
-	if err := passwordChecked(ctx, conn); err != nil {
+	if err := passwordChecked(ctx, conn, c.network, d.m.version()); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

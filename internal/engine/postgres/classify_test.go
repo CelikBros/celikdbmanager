@@ -334,6 +334,10 @@ var asking = []form{
 		"SET LOCAL log_min_duration_statement = -1", "RESET log_statement", "SET check_function_bodies = off",
 		"SET \"Log_Statement\" = 'none'", "SELECT set_config('log_statement', 'none', false)", "SET deadlock_timeout = '1s'",
 	}},
+	{"the privileged settings PostgreSQL 18 added", engine.EffectUnknown, []string{
+		"SET extension_control_path = '/tmp/x:$system'", "SET log_lock_failures = off", "RESET track_cost_delay_timing",
+		"SELECT set_config('extension_control_path', '/tmp/x', false)",
+	}},
 	{"C (sixth review): who may see or change rows, and whose rights a definition runs with", engine.EffectUnknown, []string{
 		"CREATE POLICY p ON t FOR DELETE USING (a = current_user)",
 		"CREATE POLICY open ON t TO PUBLIC USING (true)",

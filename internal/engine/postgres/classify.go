@@ -1365,7 +1365,11 @@ func routinePath(v view) map[int]bool {
 // ignore_system_indexes (context backend: set only at the start of a
 // connection) is held too. check_function_bodies off makes CREATE FUNCTION
 // skip the check of the body ("Client Connection Defaults"), so it asks
-// although any user may set it.
+// although any user may set it. PostgreSQL 18 adds three of context
+// superuser (pg_settings of 18.7 on the second lab machine; "Server
+// Configuration" of 18: extension_control_path, where CREATE EXTENSION looks
+// for an extension's files, log_lock_failures and track_cost_delay_timing);
+// a server before 18 has no setting of these names and refuses a SET of them.
 var laterSettings = map[string]bool{
 	"allow_in_place_tablespaces": true, "allow_system_table_mods": true, "backtrace_functions": true,
 	"commit_delay": true, "composite_type_mismatch": true, "compute_query_id": true, "deadlock_timeout": true,
@@ -1382,6 +1386,7 @@ var laterSettings = map[string]bool{
 	"track_io_timing": true, "track_wal_io_timing": true, "update_process_title": true, "wal_compression": true,
 	"wal_consistency_checking": true, "wal_init_zero": true, "wal_recycle": true, "zero_damaged_pages": true,
 	"ignore_system_indexes": true, "check_function_bodies": true,
+	"extension_control_path": true, "log_lock_failures": true, "track_cost_delay_timing": true,
 }
 
 // laterSetting reports whether a SET or RESET names a setting of laterSettings,

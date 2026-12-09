@@ -322,3 +322,47 @@ func (c *console) placeWrap(ctx context.Context, err error) error {
 func notNow(message string) error {
 	return &engine.Error{Code: engine.CodeNotNow, Message: message, Position: -1}
 }
+
+// errPlaceNotUTF8 refuses to open a console in a schema whose name is not
+// valid UTF-8, on a server of PostgreSQL 18 or later (placeable).
+var errPlaceNotUTF8 = &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: "the console cannot be " +
+	"opened in this schema: its name is not valid UTF-8, the encoding the console reads and sends, and from " +
+	"PostgreSQL 18 the server reports the search path to the client, which it cannot do for this name. Open the " +
+	"console in the database and name the schema in the statements"}
+
+// placeable refuses, before anything is sent, a schema a console would put
+// first in its search path (searchPathText) when the server, by its version
+// as Open read it (server_version), reports search_path to the client and the
+// name is not valid in the client's encoding, which is UTF-8 on every console
+// when it opens (fill).
+//
+// "Report search_path changes to the client" (PostgreSQL 18 release notes,
+// libpq): the server sends the new value in a ParameterStatus message and
+// converts it to the client's encoding ("Message Flow", "Asynchronous
+// Operations"). A name that is not valid UTF-8 exists only in a SQL_ASCII
+// database, where the server converts nothing but checks what it sends
+// ("Character Set Support", SQL_ASCII). On the lab's 18.7 a search path that
+// held such a name, set by an expression the server built, sent the server
+// into an error it reported without end, each report failing the same check
+// again: the backend could not be stopped but by killing it, and the cluster
+// went through a crash recovery. The statement is never sent to a server of
+// 18 or later.
+//
+// This driver sends the name as a parameter in the client's encoding, which
+// the server checks before it is used (pg_any_to_server in
+// src/backend/utils/mb/mbutils.c: from a client of UTF8 to a SQL_ASCII
+// database the text is verified as UTF-8), so by that reading the server
+// would refuse it with "invalid byte sequence" before setting anything; the
+// refusal here does not rest on that. A version that cannot be read is taken
+// to be 18 or later. Before 18 the console does what it did: the name is sent,
+// and the server answers.
+func placeable(version, schema string) error {
+	if utf8.ValidString(schema) {
+		return nil
+	}
+	first, _, _ := strings.Cut(version, ".")
+	if major, err := strconv.Atoi(first); err == nil && major < 18 {
+		return nil
+	}
+	return errPlaceNotUTF8
+}

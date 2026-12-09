@@ -1,6 +1,7 @@
 package mariadb
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -63,6 +64,58 @@ type meter struct {
 	// conn is the connection's hold on the budget of connections, nil
 	// without one: a console ties its place to it.
 	conn *budget.Conn
+	// greeting holds the first bytes the server sent, until the version it
+	// names in them was read (greeting).
+	greeting greeting
+}
+
+// greeting is the server's first packet, read for the version it names. The
+// packet comes before any encryption ("Connection Phase", "Initial
+// Handshake Packet", MariaDB: int<1> protocol version, always 10, then
+// string<NUL> server version), and the meter is below TLS, so it is read as
+// the server sent it. Only the reads of the library go into it, up to
+// greetingMax bytes; it is read before the sign-in ends, on the goroutine that
+// connects, and not touched afterwards.
+type greeting struct {
+	buf  []byte
+	done bool
+	// version is the server's version as the packet names it, "" when it
+	// was not read.
+	version string
+}
+
+// greetingMax bounds what is kept of the first packet: its header, the
+// protocol byte and the version, which a server keeps short.
+const greetingMax = 256
+
+// take keeps the bytes of a read until the version is complete.
+func (g *greeting) take(p []byte) {
+	if g.done {
+		return
+	}
+	g.buf = append(g.buf, p[:min(len(p), greetingMax-len(g.buf))]...)
+	// The packet's header is four bytes: its length and its number.
+	if len(g.buf) >= 5 && g.buf[4] != 10 {
+		g.done = true
+		return
+	}
+	if len(g.buf) > 5 {
+		if i := bytes.IndexByte(g.buf[5:], 0); i >= 0 {
+			g.version = string(g.buf[5 : 5+i])
+			g.done = true
+			return
+		}
+	}
+	g.done = len(g.buf) >= greetingMax
+}
+
+// version is the server's version as its first packet named it, "" when it
+// could not be read.
+func (m *meter) version() string {
+	if m == nil || !m.greeting.done {
+		return ""
+	}
+	return m.greeting.version
 }
 
 // reset starts the count again: after a row was taken whole.
@@ -94,6 +147,7 @@ func (c *meteredConn) Read(p []byte) (int, error) {
 	}
 	n, err := c.Conn.Read(p)
 	c.m.read.Add(int64(n))
+	c.m.greeting.take(p[:n])
 	return n, err
 }
 
@@ -118,6 +172,11 @@ type dialed struct{ m *meter }
 
 type dialedKey struct{}
 
+// checkedKey carries, in the context of a connection the checked connector
+// asks for, the meter of that connection: it tells the check the server's
+// version (passwordChecked).
+type checkedKey struct{}
+
 // dial makes a connection to the server under a meter of its own, bounding a
 // row at limit, and holding a slot of the budget b (nil for none) from before
 // it is dialled until it is closed. This engine has no request that is not a
@@ -133,6 +192,9 @@ func dial(dialer *net.Dialer, b *budget.Budget, limit int64) func(ctx context.Co
 		m := &meter{limit: limit}
 		m.conn, _ = nc.(*budget.Conn)
 		if d, ok := ctx.Value(dialedKey{}).(*dialed); ok {
+			d.m = m
+		}
+		if d, ok := ctx.Value(checkedKey{}).(*dialed); ok {
 			d.m = m
 		}
 		return &meteredConn{Conn: nc, m: m}, nil

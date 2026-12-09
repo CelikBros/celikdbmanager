@@ -260,6 +260,32 @@ type tableRead struct {
 var errTooLong = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
 	Message: "the table holds a default, an expression or a comment longer than the tool edits (64 KiB); change it in the console"}
 
+// columnsNotNull reports whether a NOT NULL constraint of the table (contype
+// n) is the column's own NOT NULL, which the column says (attnotnull,
+// ColumnDef.Nullable), and so not a constraint of its own in TableDef.
+//
+// From PostgreSQL 18 every NOT NULL of a table's column is a row of
+// pg_constraint too ("Store column NOT NULL specifications in pg_constraint
+// ... This allows names to be specified for NOT NULL constraint. This also
+// adds ... NOT NULL inheritance control to local tables", and "Allow ALTER
+// TABLE to set the NOT VALID attribute of NOT NULL constraints", PostgreSQL 18
+// release notes; "pg_constraint": contype n, "not-null constraint"). Before
+// 18 there is no such row for a table's column, and nothing here applies.
+//
+// One is the column's own when it does what the column's NOT NULL says:
+// validated and inherited by children (not NO INHERIT), whatever its name and
+// whether the table has it of its own or from a parent. The name does not
+// decide: the server names it after the table and the column when it makes
+// it and keeps that name when either is renamed (on the lab's 18.7). A NOT
+// VALID or a NO INHERIT one stays in TableDef as a constraint of another kind,
+// in the server's own words (pg_get_constraintdef), so that what makes it
+// differ is shown; the column says attnotnull beside it (true for both on
+// 18.7). Known: a name a person gave a NOT NULL is not shown; the name is all
+// that is lost, as the column says NOT NULL.
+func columnsNotNull(columns []string, validated, noInherit bool) bool {
+	return validated && !noInherit && len(columns) == 1
+}
+
 // tableDefIn reads a table in tx from the catalogue (pg_class, pg_attribute,
 // pg_attrdef, pg_constraint, pg_index, pg_description; "System Catalogs"),
 // with the server's own texts of expressions (pg_get_expr), constraints
@@ -381,7 +407,7 @@ func (s *session) tableDefIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (ta
 		ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY u(n, o)
 		      JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.n ORDER BY u.o),
 		k.confupdtype::text, k.confdeltype::text, coalesce(pg_get_expr(k.conbin, k.conrelid), ''),
-		pg_get_constraintdef(k.oid)
+		pg_get_constraintdef(k.oid), k.convalidated, k.connoinherit
 		FROM pg_constraint k
 		LEFT JOIN pg_class fc ON fc.oid = k.confrelid
 		LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace
@@ -394,16 +420,20 @@ func (s *session) tableDefIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (ta
 		"n": engine.ActionSetNull, "d": engine.ActionSetDefault}
 	for rows.Next() {
 		var (
-			k                  engine.ConstraintDef
-			contype            string
-			fschema, ftable    string
-			onUpdate, onDelete string
-			expr               string
+			k                    engine.ConstraintDef
+			contype              string
+			fschema, ftable      string
+			onUpdate, onDelete   string
+			expr                 string
+			validated, noInherit bool
 		)
 		if err := rows.Scan(&k.Name, &contype, &k.Columns, &fschema, &ftable, &k.TargetColumns, &onUpdate, &onDelete,
-			&expr, &k.Definition); err != nil {
+			&expr, &k.Definition, &validated, &noInherit); err != nil {
 			rows.Close()
 			return t, true, err
+		}
+		if contype == "n" && columnsNotNull(k.Columns, validated, noInherit) {
+			continue
 		}
 		switch contype {
 		case "p":

@@ -433,12 +433,16 @@ func TestBytesThatAreNotUTF8AreMarked(t *testing.T) {
 type cluster struct {
 	dir, user, password string
 	port                int
+	// bin holds the programs the cluster was made and started with, those
+	// of the major version major.
+	bin   string
+	major int
 }
 
 // privateCluster starts a throwaway cluster under /tmp/cdmtest_fix2_*, with a
 // superuser of its own, reachable only through a socket in its directory, and
-// removes it when the test ends. It needs the lab machine's root and its
-// PostgreSQL 17 programs.
+// removes it when the test ends. It needs the lab machine's root and the
+// programs of the lab server's own major version (labMajor).
 func privateCluster(t *testing.T) cluster {
 	t.Helper()
 	return startCluster(t, "cdmtest_fix2_", 55499, "UTF8")
@@ -450,8 +454,8 @@ func privateCluster(t *testing.T) cluster {
 // at its start as well.
 func startCluster(t *testing.T, prefix string, port int, encoding string, settings ...string) cluster {
 	t.Helper()
-	lab(t)
-	bin := "/usr/lib/postgresql/17/bin"
+	major := labMajor(t)
+	bin := fmt.Sprintf("/usr/lib/postgresql/%d/bin", major)
 	if _, err := os.Stat(bin + "/initdb"); err != nil || os.Geteuid() != 0 {
 		if os.Getenv("CDM_LAB_REQUIRED") != "" {
 			t.Fatalf("a private cluster needs root and %s/initdb", bin)
@@ -474,7 +478,7 @@ func startCluster(t *testing.T, prefix string, port int, encoding string, settin
 	}
 	secret := make([]byte, 24)
 	_, _ = rand.Read(secret)
-	c := cluster{dir: dir, user: prefix + "admin", password: hex.EncodeToString(secret), port: port}
+	c := cluster{dir: dir, user: prefix + "admin", password: hex.EncodeToString(secret), port: port, bin: bin, major: major}
 	pwfile := filepath.Join(dir, "pw")
 	if err := os.WriteFile(pwfile, []byte(c.password+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -504,6 +508,29 @@ func startCluster(t *testing.T, prefix string, port int, encoding string, settin
 		_ = cmd.Run()
 	})
 	return c
+}
+
+// labMajor is the lab server's major version, so that a private cluster runs
+// the version the suite is run on, with the programs Debian and Ubuntu
+// install for each major version side by side under
+// /usr/lib/postgresql/<major>/bin (the postgresql-common package's layout).
+// The major version is the server's own server_version up to its first dot
+// ("Versioning Policy": since 10 the first number is the major version).
+func labMajor(t *testing.T) int {
+	t.Helper()
+	env := lab(t)
+	s, err := New().Open(context.Background(), network(env, env["USER"], tlsEncrypt), password(env["PASSWORD"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := s.Server().Version
+	_ = s.Close()
+	first, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(first)
+	if err != nil {
+		t.Fatalf("the lab server's version %q has no major version", version)
+	}
+	return major
 }
 
 func (c cluster) open(t *testing.T) engine.Session {

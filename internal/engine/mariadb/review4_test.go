@@ -130,10 +130,13 @@ func TestANumberHidesNoWord(t *testing.T) {
 	execIn(t, s, engine.Path{db}, "CREATE TABLE t (id int PRIMARY KEY, a decimal(4,1) NOT NULL) ENGINE=InnoDB",
 		"INSERT INTO t VALUES (1, 0), (2, 0)")
 	c := openIn(t, s, db)
+	// A user variable never set is a binary string on 10.11 (and so is
+	// CONCAT_WS of it), so the console shows it as bytes; the state is
+	// converted to text, which reads the same on every version.
 	state := func() string {
 		t.Helper()
-		return result(t, c, "SELECT CONCAT_WS(' ', (SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't'), "+
-			"COALESCE(@p, 'null'), (SELECT GROUP_CONCAT(a ORDER BY id) FROM t))")[0][0]
+		return result(t, c, "SELECT CONVERT(CONCAT_WS(' ', (SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't'), "+
+			"COALESCE(@p, 'null'), (SELECT GROUP_CONCAT(a ORDER BY id) FROM t)) USING utf8mb4)")[0][0]
 	}
 	const before = "InnoDB null 0.0,0.0"
 	if got := state(); got != before {

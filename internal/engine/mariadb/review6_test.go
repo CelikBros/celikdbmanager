@@ -79,6 +79,13 @@ func TestHSettingsDoNotChangeTheDriversAnswers(t *testing.T) {
 	s := throwaway(t, db)
 	execIn(t, s, engine.Path{db}, "CREATE TABLE t (n int) ENGINE=InnoDB")
 	ctx := context.Background()
+	// The session's read-only setting is transaction_read_only from MariaDB
+	// 11.1 and tx_read_only before it ("transaction_read_only": introduced
+	// in 11.1.1, replacing tx_read_only).
+	readOnly := "transaction_read_only"
+	if !serverAtLeast(t, s, 11, 1) {
+		readOnly = "tx_read_only"
+	}
 	for _, cs := range []struct {
 		set   string
 		chain bool // COMMIT starts the next transaction
@@ -98,7 +105,7 @@ func TestHSettingsDoNotChangeTheDriversAnswers(t *testing.T) {
 		{set: "SET optimizer_switch = 'derived_merge=off,derived_with_keys=off'"},
 		{set: "SET max_error_count = 0"}, {set: "SET autocommit = 0"}, {set: "SET completion_type = 'CHAIN'", chain: true},
 		{set: "SET sql_safe_updates = 1"}, {set: "SET sql_auto_is_null = 1"}, {set: "SET lc_messages = 'de_DE'"},
-		{set: "SET transaction_read_only = 1"}, {set: "SET sql_notes = 0"}, {set: "SET sql_warnings = 1"},
+		{set: "SET " + readOnly + " = 1"}, {set: "SET sql_notes = 0"}, {set: "SET sql_warnings = 1"},
 		{set: "SET div_precision_increment = 0"}, {set: "SET group_concat_max_len = 4"},
 		{set: "SET max_sort_length = 8"}, {set: "SET tmp_table_size = 1024"}, {set: "SET max_heap_table_size = 16384"},
 		{set: "SET big_tables = 1"}, {set: "SET sql_buffer_result = 1"}, {set: "SET profiling = 1"},

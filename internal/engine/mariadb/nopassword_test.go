@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,6 +27,10 @@ const nopwPort = 53371
 type nopwServer struct {
 	server
 	general string
+	// before116 is true on a server before MariaDB 11.6, whose unix_socket
+	// does not set @@external_user and ignores the name after AS
+	// (externalUserTells).
+	before116 bool
 }
 
 func throwawayPassword() string {
@@ -49,6 +54,7 @@ func startNoPasswordServer(t *testing.T) *nopwServer {
 		t.Fatal(sv.openErr)
 	}
 	sv.general = filepath.Join(sv.dir, "general")
+	sv.before116 = !versionAtLeast(t, sv.root(t, "SELECT VERSION()"), 11, 6)
 	sv.root(t, "SET GLOBAL log_output = 'FILE'", "SET GLOBAL general_log_file = '"+sv.general+"'",
 		"SET GLOBAL general_log = ON")
 	// mariadb-install-db may make anonymous accounts; a sign-in by a name
@@ -84,7 +90,8 @@ var generalLine = regexp.MustCompile(`^(?:\d{6}\s+\d{1,2}:\d{2}:\d{2})?\s+(\d+) 
 
 // nothingRan fails the test unless at least one connection was made since
 // mark, and every connection made since then received nothing but the
-// driver's question of how it was signed in. It returns the Connect lines.
+// driver's questions of how it was signed in (passwordChecked: the second one
+// only on a server before 11.6, on its socket). It returns the Connect lines.
 func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 	t.Helper()
 	time.Sleep(300 * time.Millisecond)
@@ -112,6 +119,7 @@ func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 		switch {
 		case m[2] == "Connect", m[2] == "Quit":
 		case m[2] == "Query" && m[3] == "SELECT @@external_user, CURRENT_USER()":
+		case m[2] == "Query" && m[3] == "SHOW CREATE USER CURRENT_USER" && sv.before116:
 		default:
 			t.Errorf("connection %s received %s %q", m[1], m[2], m[3])
 		}
@@ -120,12 +128,20 @@ func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 }
 
 // TestASignInWithoutAPasswordIsRefused proves, on a private server of the
-// lab's MariaDB 11.8, that a sign-in the server let through without checking
-// the password is refused with CodeNoPasswordCheck (unix_socket, an anonymous
-// account, a server started with skip-grant-tables), at Open and on every later
-// connection, that nothing but the driver's question ran on it (the server's
-// general log), and that the methods that check the password
-// (mysql_native_password, ed25519) sign in.
+// lab's MariaDB (11.8 on the first machine, 10.11 on the second), that a
+// sign-in the server let through without checking the password is refused
+// with CodeNoPasswordCheck (unix_socket, an anonymous account, a server started
+// with skip-grant-tables), at Open and on every later connection, that nothing
+// but the driver's questions ran on it (the server's general log), and that
+// the methods that check the password (mysql_native_password, ed25519) sign
+// in.
+//
+// Before 11.6, unix_socket ignores the name after AS: the system user (root,
+// as the tests run) passes it only for an account of its own name, so the
+// server itself refuses the accounts named otherwise where only unix_socket
+// would let them in; and an account whose methods include unix_socket is
+// refused on the socket even when its password was right, as the server does
+// not say which method signed it in (identifiedByPasswords).
 func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 	sv := startNoPasswordServer(t)
 	ctx := context.Background()
@@ -153,6 +169,13 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		refused
 		wrongPassword
 	)
+	// on116 is the answer from 11.6, before116 the one before.
+	by := func(on116, before116 int) int {
+		if sv.before116 {
+			return before116
+		}
+		return on116
+	}
 	for _, cs := range []struct {
 		name   string
 		target engine.Target
@@ -163,14 +186,14 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		{"mysql_native_password on 127.0.0.1", sv.networkAs("cdmtest_nopw_native"), pw["native"], allowed},
 		{"ed25519 on the socket", sv.socketAs("cdmtest_nopw_ed"), pw["ed"], allowed},
 		{"ed25519 on 127.0.0.1", sv.networkAs("cdmtest_nopw_ed"), pw["ed"], allowed},
-		{"unix_socket on the socket", sv.socketAs("cdmtest_nopw_sock"), throwawayPassword(), refused},
+		{"unix_socket on the socket", sv.socketAs("cdmtest_nopw_sock"), throwawayPassword(), by(refused, wrongPassword)},
 		{"unix_socket on 127.0.0.1", sv.networkAs("cdmtest_nopw_sock"), throwawayPassword(), wrongPassword},
 		{"root (mysql_native_password 'invalid' OR unix_socket) on the socket", sv.socketAs("root"), throwawayPassword(), refused},
 		{"unix_socket OR mysql_native_password on the socket, the right password", sv.socketAs("cdmtest_nopw_either"), pw["either"], refused},
 		{"unix_socket OR mysql_native_password on 127.0.0.1, the right password", sv.networkAs("cdmtest_nopw_either"), pw["either"], allowed},
 		{"unix_socket OR mysql_native_password on 127.0.0.1, a wrong password", sv.networkAs("cdmtest_nopw_either"), throwawayPassword(), wrongPassword},
-		{"mysql_native_password OR unix_socket on the socket, the right password", sv.socketAs("cdmtest_nopw_rev"), pw["rev"], allowed},
-		{"mysql_native_password OR unix_socket on the socket, a wrong password", sv.socketAs("cdmtest_nopw_rev"), throwawayPassword(), refused},
+		{"mysql_native_password OR unix_socket on the socket, the right password", sv.socketAs("cdmtest_nopw_rev"), pw["rev"], by(allowed, refused)},
+		{"mysql_native_password OR unix_socket on the socket, a wrong password", sv.socketAs("cdmtest_nopw_rev"), throwawayPassword(), by(refused, wrongPassword)},
 		{"an account without a password, a password given", sv.socketAs("cdmtest_nopw_empty"), throwawayPassword(), wrongPassword},
 	} {
 		from := sv.mark(t)
@@ -248,7 +271,14 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		if _, err := s.Activity(ctx); err != nil {
 			t.Fatal(err)
 		}
-		sv.root(t, "ALTER USER cdmtest_nopw_switch@'%' IDENTIFIED VIA unix_socket AS 'root'")
+		if sv.before116 {
+			// The name after AS is ignored: the account keeps its
+			// password and gains unix_socket, which it cannot pass.
+			sv.root(t, "ALTER USER cdmtest_nopw_switch@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('"+
+				pw["switch"]+"') OR unix_socket")
+		} else {
+			sv.root(t, "ALTER USER cdmtest_nopw_switch@'%' IDENTIFIED VIA unix_socket AS 'root'")
+		}
 		for _, id := range strings.Fields(sv.root(t, "SELECT ID FROM information_schema.PROCESSLIST WHERE USER = 'cdmtest_nopw_switch'")) {
 			sv.root(t, "KILL CONNECTION "+id)
 		}
@@ -347,4 +377,135 @@ func noPasswordLogins(env map[string]string, login engine.Target) func(t *testin
 			{Target: socket(env, "root"), Secrets: password(throwawayPassword())},
 		}
 	}
+}
+
+// TestTheSystemAccountsOwnAccountIsRefused proves, on a private server, that
+// the database account of the system user the tests run as (root) is refused
+// on the socket where unix_socket is one of its methods: alone, after a
+// password that is right or wrong, and before it. Before 11.6 the server does
+// not say which method signed the connection in, and the driver asks how the
+// account is identified (identifiedByPasswords): every one is refused. From
+// 11.6 @@external_user tells, and a password tried first and right signs in,
+// as the password was checked. It proves too that an account of a password alone signs in over the
+// socket and over 127.0.0.1, that unix_socket does not sign in over TCP, and
+// it counts the statements a sign-in sends before the session's own: each one
+// is time inside the panel's deadline of a registration.
+func TestTheSystemAccountsOwnAccountIsRefused(t *testing.T) {
+	sv := startNoPasswordServer(t)
+	ctx := context.Background()
+	d := New()
+	original := sv.root(t, "SHOW CREATE USER root@localhost")
+	if !strings.HasPrefix(original, "CREATE USER ") {
+		t.Fatalf("root's account reads %q", original)
+	}
+	t.Logf("root's account: %s", hashes.ReplaceAllString(original, "'<hash>'"))
+	t.Cleanup(func() { sv.root(t, "ALTER USER "+strings.TrimPrefix(original, "CREATE USER ")) })
+	pw := throwawayPassword()
+
+	for _, cs := range []struct {
+		name, identified, pw string
+		// allowed: from 11.6 a password tried first and right signs in,
+		// as @@external_user tells that it, not unix_socket, did.
+		allowed bool
+	}{
+		{"unix_socket alone", "VIA unix_socket", throwawayPassword(), false},
+		{"a password OR unix_socket, the right password", "VIA mysql_native_password USING PASSWORD('" + pw + "') OR unix_socket", pw, !sv.before116},
+		{"a password OR unix_socket, a wrong password", "VIA mysql_native_password USING PASSWORD('" + pw + "') OR unix_socket", throwawayPassword(), false},
+		{"unix_socket OR a password, the right password", "VIA unix_socket OR mysql_native_password USING PASSWORD('" + pw + "')", pw, false},
+		{"unix_socket OR a password, a wrong password", "VIA unix_socket OR mysql_native_password USING PASSWORD('" + pw + "')", throwawayPassword(), false},
+	} {
+		sv.root(t, "ALTER USER root@localhost IDENTIFIED "+cs.identified)
+		from := sv.mark(t)
+		s, err := d.Open(ctx, sv.socketAs("root"), password(cs.pw))
+		if cs.allowed {
+			if err != nil {
+				t.Errorf("%s: %v", cs.name, err)
+			} else {
+				_ = s.Close()
+				t.Logf("%s: signed in", cs.name)
+			}
+			continue
+		}
+		if s != nil {
+			_ = s.Close()
+			t.Errorf("%s: a session came back", cs.name)
+		}
+		if engine.CodeOf(err) != engine.CodeNoPasswordCheck {
+			t.Errorf("%s: %v, want code %q", cs.name, err, engine.CodeNoPasswordCheck)
+		}
+		t.Logf("%s: the server let %q in; the driver answered %v", cs.name, sv.nothingRan(t, from), err)
+	}
+
+	t.Run("unix_socket does not sign in over TCP", func(t *testing.T) {
+		sv.root(t, "CREATE USER root@'127.0.0.1' IDENTIFIED VIA unix_socket")
+		defer sv.root(t, "DROP USER root@'127.0.0.1'")
+		s, err := d.Open(ctx, sv.networkAs("root"), password(throwawayPassword()))
+		if s != nil {
+			_ = s.Close()
+			t.Fatal("a session came back")
+		}
+		if engine.CodeOf(err) != engine.CodeSignIn {
+			t.Errorf("%v, want code %q", err, engine.CodeSignIn)
+		}
+		t.Logf("the server answered %v", err)
+	})
+
+	t.Run("a password alone signs in, and the statements of a sign-in", func(t *testing.T) {
+		sv.root(t, "CREATE USER cdmtest_nopw_plain@'%' IDENTIFIED BY '"+pw+"'")
+		defer sv.root(t, "DROP USER cdmtest_nopw_plain@'%'")
+		for _, target := range []engine.Target{sv.socketAs("cdmtest_nopw_plain"), sv.networkAs("cdmtest_nopw_plain")} {
+			via := target.Values[fieldVia]
+			from := sv.mark(t)
+			s, err := d.Open(ctx, target, password(pw))
+			if err != nil {
+				t.Errorf("%s: %v", via, err)
+				continue
+			}
+			_ = s.Close()
+			checks := sv.signInStatements(t, from)
+			want := []string{"SELECT @@external_user, CURRENT_USER()"}
+			if via == viaSocket && sv.before116 {
+				want = append(want, "SHOW CREATE USER CURRENT_USER")
+			}
+			want = append(want, "SELECT @@character_set_client, @@character_set_connection, @@character_set_results")
+			if !slices.Equal(checks, want) {
+				t.Errorf("%s: the sign-in sent %q, want %q", via, checks, want)
+			}
+			t.Logf("%s: the checks of a new connection sent %d statements: %q", via, len(checks), checks)
+		}
+	})
+}
+
+// hashes matches a password's hash in an account's statement.
+var hashes = regexp.MustCompile(`'[*][0-9A-F]{40}'|'[A-Za-z0-9+/]{43}'`)
+
+// signInStatements returns the statements the first connection made since
+// mark received before the session's own (passwordChecked and charsets, which
+// every new connection sends before the pool hands it out).
+func (sv *nopwServer) signInStatements(t *testing.T, from int) []string {
+	t.Helper()
+	time.Sleep(300 * time.Millisecond)
+	b, err := os.ReadFile(sv.general)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := ""
+	var statements []string
+	for _, line := range strings.Split(string(b[from:]), "\n") {
+		m := generalLine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		if first == "" && m[2] == "Connect" {
+			first = m[1]
+		}
+		if m[1] != first || m[2] != "Query" {
+			continue
+		}
+		statements = append(statements, m[3])
+		if strings.HasPrefix(m[3], "SELECT @@character_set_client") {
+			break
+		}
+	}
+	return statements
 }

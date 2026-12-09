@@ -2,12 +2,15 @@ package postgres
 
 import (
 	"context"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
+	"github.com/CelikBros/celikdbmanager/internal/engine/conformance"
 )
 
 // What the shared suite cannot name, on the lab's PostgreSQL: an unlogged
@@ -162,4 +165,104 @@ func TestARunOfATableDroppedOrMadeSinceThePlan(t *testing.T) {
 		t.Fatalf("a run of a table dropped since the plan: %v", err)
 	}
 	t.Logf("the answer: %v", err)
+}
+
+// TestTheNotNullConstraintsOf18 proves, on PostgreSQL 18 and later, what the
+// driver reads of the NOT NULL constraints the server keeps in pg_constraint
+// (columnsNotNull): one the server named by itself, also on a table and a
+// column whose names it shortens and after both were renamed, one a person
+// named, and one a child table inherits, are the column's NOT NULL only; one
+// NOT VALID and one NO INHERIT stay constraints of another kind, in the
+// server's own words, with the column read as attnotnull says. Before 18 there are no such rows: the
+// shared suite proves that a table's NOT NULL reads as the column's there.
+func TestTheNotNullConstraintsOf18(t *testing.T) {
+	const db = "cdmtest_tables_nn"
+	s, c := throwaway(t, db)
+	if !versionAtLeast18(s.Server().Version) {
+		t.Skip("NOT NULL constraints are kept in pg_constraint from PostgreSQL 18; this server is " + s.Server().Version)
+	}
+	tables := s.(engine.Tables)
+	ctx := context.Background()
+	long := strings.Repeat("t", 60)
+	longCol := strings.Repeat("ö", 30)
+	conformance.Exec(t, c,
+		"CREATE TABLE nn (a int NOT NULL, b int CONSTRAINT b_named NOT NULL, d int, e int NOT NULL NO INHERIT, f int)",
+		"ALTER TABLE nn ADD CONSTRAINT d_not_valid NOT NULL d NOT VALID",
+		"CREATE TABLE \""+long+"\" (\""+longCol+"\" int NOT NULL, x int NOT NULL)",
+		"CREATE TABLE parent (p int CONSTRAINT p_from_parent NOT NULL)",
+		"CREATE TABLE child () INHERITS (parent)",
+		"CREATE TABLE before (a int NOT NULL)",
+		"ALTER TABLE before RENAME a TO renamed",
+		"ALTER TABLE before RENAME TO after",
+	)
+	def := func(name string) engine.TableDef {
+		t.Helper()
+		d, err := tables.TableDef(ctx, engine.Ref{Path: engine.Path{db, "public"}, Kind: engine.KindTable, Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	nullable := func(d engine.TableDef) map[string]bool {
+		out := map[string]bool{}
+		for _, c := range d.Columns {
+			out[c.Name] = c.Nullable
+		}
+		return out
+	}
+	others := func(d engine.TableDef) map[string]string {
+		out := map[string]string{}
+		for _, k := range d.Constraints {
+			if k.Kind != engine.ConstraintOther {
+				t.Errorf("%s: a constraint of kind %q: %+v", d.Name, k.Kind, k)
+				continue
+			}
+			out[k.Name] = k.Definition
+		}
+		return out
+	}
+
+	nnDef := def("nn")
+	t.Logf("nn: columns nullable %v; constraints %+v", nullable(nnDef), nnDef.Constraints)
+	if got, want := nullable(nnDef), map[string]bool{"a": false, "b": false, "d": false, "e": false, "f": true}; !maps.Equal(got, want) {
+		t.Errorf("nullable: %v, want %v", got, want)
+	}
+	got := others(nnDef)
+	for name, words := range map[string]string{"d_not_valid": "NOT VALID", "nn_e_not_null": "NO INHERIT"} {
+		if !strings.Contains(got[name], words) {
+			t.Errorf("constraint %s reads %q, want it to say %q", name, got[name], words)
+		}
+	}
+	if len(got) != 2 {
+		t.Errorf("constraints of another kind: %v, want d_not_valid and nn_e_not_null", got)
+	}
+
+	after := def("after")
+	if got := others(after); len(got) != 0 {
+		t.Errorf("the NOT NULL of a table and a column renamed read as constraints: %v", got)
+	}
+	if got := nullable(after); len(got) != 1 || got["renamed"] {
+		t.Errorf("nullable after the renames: %v", got)
+	}
+
+	longDef := def(long)
+	if got := others(longDef); len(got) != 0 {
+		t.Errorf("the NOT NULL the server named by itself on a long name read as constraints: %v", got)
+	}
+	if got := nullable(longDef); got[longCol] || got["x"] {
+		t.Errorf("nullable: %v", got)
+	}
+	if got := others(def("child")); len(got) != 0 {
+		t.Errorf("the NOT NULL a child inherits read as a constraint: %v", got)
+	}
+	if got := others(def("parent")); len(got) != 0 {
+		t.Errorf("the NOT NULL a person named read as a constraint: %v", got)
+	}
+}
+
+// versionAtLeast18 says whether server_version names 18 or later.
+func versionAtLeast18(version string) bool {
+	first, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(first)
+	return err == nil && major >= 18
 }
