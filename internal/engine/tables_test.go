@@ -217,6 +217,37 @@ func TestSameTableSeesEveryField(t *testing.T) {
 	}
 }
 
+// A default of NULL is the same as none (ColumnDef.Default); every other
+// default is the same only as itself.
+func TestADefaultOfNullIsTheSameAsNone(t *testing.T) {
+	null := &ColumnDefault{Kind: DefaultNull}
+	value := &ColumnDefault{Kind: DefaultValue, Text: "NULL"}
+	expr := &ColumnDefault{Kind: DefaultExpression, Text: "NULL"}
+	for _, c := range []struct {
+		a, b *ColumnDefault
+		same bool
+	}{
+		{nil, nil, true},
+		{null, nil, true},
+		{nil, null, true},
+		{null, &ColumnDefault{Kind: DefaultNull}, true},
+		{value, nil, false},
+		{value, null, false},
+		{expr, null, false},
+		{value, expr, false},
+		{value, &ColumnDefault{Kind: DefaultValue, Text: "NULL"}, true},
+	} {
+		if got := SameDefault(c.a, c.b); got != c.same {
+			t.Errorf("SameDefault(%+v, %+v) = %v", c.a, c.b, got)
+		}
+	}
+	a, b := testTable(), testTable()
+	a.Columns[1].Default, b.Columns[1].Default = nil, null
+	if !SameTable(a, b) {
+		t.Errorf("a column with a default of NULL is not the same as one with none")
+	}
+}
+
 // A form breaks the contract with a field of another kind, a label not
 // shipped, a type twice, reversed bounds, an unknown action, a class limit for
 // no field.

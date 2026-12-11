@@ -331,7 +331,7 @@ func (s *session) Read(ctx context.Context, req engine.ReadRequest) (engine.Rows
 	if len(req.Relation.Path) != 2 {
 		return fail(notFound("%s is not inside a schema", req.Relation.Name))
 	}
-	pool, err := s.pool(ctx, req.Relation.Path[0])
+	pool, err := s.conns(ctx, req.Relation.Path[0])
 	if err != nil {
 		return fail(err)
 	}
@@ -609,7 +609,7 @@ func (s *session) count(ctx context.Context, req engine.CountRequest) (engine.Co
 	if len(req.Relation.Path) != 2 {
 		return engine.Count{}, notFound("%s is not inside a schema", req.Relation.Name)
 	}
-	pool, err := s.pool(ctx, req.Relation.Path[0])
+	pool, err := s.conns(ctx, req.Relation.Path[0])
 	if err != nil {
 		return engine.Count{}, err
 	}

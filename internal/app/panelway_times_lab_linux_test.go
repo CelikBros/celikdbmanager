@@ -145,7 +145,12 @@ func TestThePanelsTimesOnTheRealEngines(t *testing.T) {
 	}
 	took = time.Since(start)
 	t.Logf("TIME stop of a running statement, MariaDB, one connection: %v, answered %s", took.Round(time.Millisecond), summary(answer))
-	if took < (seconds-2)*time.Second {
+	// The server's SLEEP ends by the wall clock, this test measures by the
+	// steady one: a computer whose wall clock is set forward while the
+	// statement sleeps (the lab's is, about a second every half minute) ends
+	// it that much earlier. A stopped statement answers at once, so three
+	// seconds of margin still tell the two apart.
+	if took < (seconds-3)*time.Second {
 		t.Errorf("MariaDB, one connection: answered after %v with %s; the statement should have run to its end", took, summary(answer))
 	}
 	b.run(console, "SELECT 1")

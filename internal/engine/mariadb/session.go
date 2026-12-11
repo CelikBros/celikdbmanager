@@ -226,10 +226,15 @@ func (p *pinned) release() { _ = p.conn.Close() }
 // statement has not ended five seconds later is the library's context ended, and
 // with it the connection.
 type guard struct {
-	stop   chan struct{}
-	done   chan struct{}
-	once   sync.Once
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+	// killed is set when the request ended while the statement ran; busy
+	// when a kill could not be sent for want of a connection of the budget,
+	// sent once a kill reached the server (answer).
 	killed atomic.Bool
+	busy   atomic.Bool
+	sent   atomic.Bool
 	hard   context.CancelFunc
 }
 
@@ -256,7 +261,14 @@ func (s *session) watch(ctx context.Context, id uint64) (context.Context, *guard
 		defer again.Stop()
 		waiting := false
 		for {
-			if err := s.kill(id); engine.CodeOf(err) == engine.CodeConnectionBusy && !waiting {
+			err := s.kill(id)
+			if err == nil {
+				g.sent.Store(true)
+			}
+			if engine.CodeOf(err) == engine.CodeConnectionBusy {
+				g.busy.Store(true)
+			}
+			if engine.CodeOf(err) == engine.CodeConnectionBusy && !waiting {
 				// Under a budget whose every connection is in use (one
 				// connection: the statement's own) no kill can be sent.
 				// Ending the connection would not end the statement
@@ -294,6 +306,54 @@ func (g *guard) end() {
 	<-g.done
 	g.hard()
 }
+
+// answer ends the guard (end) and classes what the statement it watched
+// answered, err as the library gave it; wrap is the caller's wrap.
+//
+//   - The request did not end while the statement ran: err, wrapped.
+//   - It ended and a kill reached the server: the statement was stopped, or
+//     ended before the kill reached it; either way what came back may be
+//     incomplete, so a statement that ended well answers the context's
+//     error (CodeStopped, CodeTimeLimit).
+//   - It ended and no kill could be sent, for want of a connection of the
+//     budget (watch): the statement was not stopped and ran on. An error it
+//     ended with is its own and is answered so, not as a stop: its time
+//     limit (max_statement_time, error 1969) is CodeTimeLimit, a lock it
+//     waited for past lock_wait_timeout CodeLocked or the engine's error. A
+//     statement that ended well answers errNotStopped: what it did stands.
+//     (Seen on the lab's 11.8: TestAStatementThatCouldNotBeStoppedSaysSo.)
+func (g *guard) answer(ctx context.Context, err error, wrap func(context.Context, error) error) error {
+	g.end()
+	switch {
+	case !g.killed.Load():
+		return wrap(ctx, err)
+	case !g.unsent(ctx):
+		// Close's end of the work is answered as Close's (wrap).
+		if err == nil {
+			err = ctx.Err()
+		}
+		return wrap(ctx, err)
+	case err == nil:
+		return errNotStopped
+	}
+	return wrap(context.WithoutCancel(ctx), err)
+}
+
+// unsent reports that the request ended while the statement ran and no kill
+// could be sent for want of a connection of the budget (watch), Close not
+// having ended the work: an error the statement then ends with is its own,
+// and is classed as if the request were still going (answer; a console's
+// error read with its rows, rowsErr).
+func (g *guard) unsent(ctx context.Context) bool {
+	return g.killed.Load() && g.busy.Load() && !g.sent.Load() && !errors.Is(context.Cause(ctx), closedCause)
+}
+
+// errNotStopped answers a statement that ran to its end after its request
+// ended, because no kill could be sent (answer).
+var errNotStopped = &engine.Error{Code: engine.CodeNotStopped, Position: -1,
+	Message: "the statement could not be stopped: every connection this sign-in may use was in use, the statement's own " +
+		"among them, so the stop could not be sent to the server. The statement ran on to its end, and what it did stands; " +
+		"what it returned may not all have been read"}
 
 // kill sends KILL QUERY for a connection. The number is the driver's own
 // (a connection id, or an Activity.ID already parsed as a number), written
@@ -333,14 +393,9 @@ func (p *pinned) each(ctx context.Context, text string, args []any, fn func(*sql
 			}
 		}
 	}
-	if err == nil && g.killed.Load() {
-		// The request ended while the statement ran: whatever came back
-		// may be incomplete.
-		err = ctx.Err()
-	}
-	err = p.wrap(ctx, err)
-	g.end()
-	return err
+	// The request may have ended while the statement ran: whatever came
+	// back may be incomplete (answer).
+	return g.answer(ctx, err, p.wrap)
 }
 
 // one runs a query that returns at most one row and scans it.

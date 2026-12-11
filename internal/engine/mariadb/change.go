@@ -494,12 +494,20 @@ func (c *change) Run(ctx context.Context) (engine.ChangeResult, error) {
 		return none, s.readWrap(err)
 	}
 	result, err := c.runIn(ctx, p)
+	inside := err != nil
 	if err == nil {
 		err = p.exec(ctx, "COMMIT")
 	}
 	if err != nil {
 		p.endChange()
 		err = s.readWrap(err)
+		if inside && c.plan.AllOrNothing && engine.CodeOf(err) == engine.CodeNotStopped {
+			// A statement of the transaction ran on after the request
+			// ended, but the transaction is rolled back (endChange): the
+			// change is not made. A COMMIT that ran on is: not_stopped
+			// stands for it.
+			return none, errUndone
+		}
 		var e *engine.Error
 		if !c.plan.AllOrNothing && errors.As(err, &e) && e.Code != engine.CodeRowChanged {
 			out := *e
@@ -511,6 +519,12 @@ func (c *change) Run(ctx context.Context) (engine.ChangeResult, error) {
 	return result, nil
 }
 
+// errUndone answers a change whose request ended while a statement of its
+// transaction ran on, unstopped, and whose transaction was then rolled back.
+var errUndone = &engine.Error{Code: engine.CodeStopped, Position: -1,
+	Message: "the change was stopped: its statement could not be stopped on the server (every connection this sign-in " +
+		"may use was in use) and ran on, but its transaction was rolled back; nothing was changed"}
+
 // exec runs a statement without rows on p under a guard.
 func (p *pinned) exec(ctx context.Context, text string, args ...any) error {
 	if err := ctx.Err(); err != nil {
@@ -518,12 +532,7 @@ func (p *pinned) exec(ctx context.Context, text string, args ...any) error {
 	}
 	lib, g := p.s.watch(ctx, p.id)
 	_, err := p.conn.ExecContext(lib, text, args...)
-	if err == nil && g.killed.Load() {
-		err = ctx.Err()
-	}
-	err = p.wrap(ctx, err)
-	g.end()
-	return err
+	return g.answer(ctx, err, p.wrap)
 }
 
 // endChange rolls a change's transaction back, under a time of its own, as
@@ -593,12 +602,7 @@ func (c *change) runIn(ctx context.Context, p *pinned) (engine.ChangeResult, err
 		case c.req.Kind == engine.ChangeDelete:
 			lib, g := s.watch(ctx, p.id)
 			res, err := p.conn.ExecContext(lib, st.Text, args...)
-			if err == nil && g.killed.Load() {
-				err = ctx.Err()
-			}
-			err = p.wrap(ctx, err)
-			g.end()
-			if err != nil {
+			if err = g.answer(ctx, err, p.wrap); err != nil {
 				return none, err
 			}
 			n, err := res.RowsAffected()

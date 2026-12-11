@@ -626,15 +626,10 @@ func (o *outcome) finish(err error) error {
 	if o.stopped && isNumber(err, errQueryInterrupted) {
 		err = nil
 	}
-	if err == nil && o.g.killed.Load() {
-		// The request ended while the statement ran; what came back may be
-		// incomplete (MySQL answers a killed SLEEP() with a row).
-		err = o.ctx.Err()
-	}
-	if err != nil {
-		err = o.c.p.wrap(o.ctx, err)
-	}
-	o.g.end()
+	// The request may have ended while the statement ran; what came back
+	// may be incomplete (MySQL answers a killed SLEEP() with a row), or, when
+	// no kill could be sent, the statement ran on to its end (answer).
+	err = o.g.answer(o.ctx, err, o.c.p.wrap)
 	o.cancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -784,7 +779,7 @@ func (r *consoleRows) Next(context.Context) bool {
 	if !o.rows.Next() {
 		r.closed = true
 		if err := o.rows.Err(); err != nil && !(o.stopped && isNumber(err, errQueryInterrupted)) {
-			r.err = o.c.p.wrap(o.ctx, err)
+			r.err = o.rowsErr(err)
 		}
 		return false
 	}
@@ -881,9 +876,21 @@ func (r *consoleRows) Close() error {
 			r.o.c.p.meter.reset()
 			r.cut()
 		} else if err := r.o.rows.Err(); err != nil && !(r.o.stopped && isNumber(err, errQueryInterrupted)) {
-			r.err = r.o.c.p.wrap(r.o.ctx, err)
+			r.err = r.o.rowsErr(err)
 		}
 	}
 	r.closed = true
 	return r.err
+}
+
+// rowsErr classes an error read with the statement's rows: under the
+// request's context, unless the request ended while the statement ran and no
+// kill could be sent (guard.unsent), when the error is the statement's own,
+// its time limit among them.
+func (o *outcome) rowsErr(err error) error {
+	ctx := o.ctx
+	if o.g.unsent(ctx) {
+		ctx = context.WithoutCancel(ctx)
+	}
+	return o.c.p.wrap(ctx, err)
 }

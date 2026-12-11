@@ -302,7 +302,9 @@ written down.
    stamped in the program is this version; `RELEASE`, `LICENSE` and the notices are
    present, and the notices name every module linked; `screens/` is what the program
    embeds) and writes the checksum and the
-   manifest.
+   manifest. A run that is refused or fails removes the files it had written in the
+   output folder, and the folder when the run made it, so the same folder serves the next
+   run; files that were there before the run are left as they are.
 5. **Build again.** A second build in another fresh clone, in another folder (on another
    computer when there is one), must give byte-identical archives: compare the `.sha256`
    lines. A difference stops the release until its cause is found. (The signing step

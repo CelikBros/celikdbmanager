@@ -861,7 +861,7 @@ func TestHTinyTimeLimitsInATransaction(t *testing.T) {
 				}
 			case code == engine.CodeNotNow && whole:
 				notNow++
-			case code == engine.CodeTimeLimit && !whole && (e.State == "57014" || e.State == ""):
+			case code == engine.CodeTimeLimit && !whole && (e.State == "57014" || e.State == "") && e.Message != "":
 				stopped++
 			default:
 				t.Errorf("%s: Place under the time limit answered %v with the transaction whole %v; want not-now with it whole, or %q with it failed",
@@ -902,6 +902,12 @@ func TestAPlaceStoppedByTheLimitAnswersTimeLimit(t *testing.T) {
 	other := &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied"}
 	if code := engine.CodeOf(c.placeWrap(context.Background(), other)); code != engine.CodeDenied {
 		t.Errorf("another error: %q, want %q", code, engine.CodeDenied)
+	}
+	// The limit's cancel raised on Place's own lone Sync after the answer
+	// has no server error to take words from: the driver gives its own.
+	if errPlaceTimeLimit.Code != engine.CodeTimeLimit || !strings.Contains(errPlaceTimeLimit.Message, "statement_timeout") ||
+		!strings.Contains(errPlaceTimeLimit.Message, "failed") {
+		t.Errorf("the time limit raised after the answer: %#v", errPlaceTimeLimit)
 	}
 }
 

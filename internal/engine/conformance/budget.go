@@ -316,6 +316,7 @@ func budget(t *testing.T, h Harness) {
 		ran := make(chan error, 1)
 		short := Limits
 		short.Timeout = 3 * time.Second
+		start := time.Now()
 		go func() { _, err := run(c, stmtCtx, f.Sleep(30), short); ran <- err }()
 		time.Sleep(500 * time.Millisecond)
 		stop()
@@ -323,6 +324,11 @@ func budget(t *testing.T, h Harness) {
 		case err := <-ran:
 			if err == nil {
 				t.Fatal("the stopped statement ran to its end")
+			}
+			// A statement that ran on to its time limit was not stopped,
+			// and is not said to be (engine.CodeNotStopped).
+			if took := time.Since(start); engine.CodeOf(err) == engine.CodeStopped && took >= short.Timeout {
+				t.Fatalf("answered %v after %v: the statement ended at its time limit, not by the stop", err, took)
 			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("the stopped statement did not end")

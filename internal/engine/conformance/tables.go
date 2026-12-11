@@ -191,8 +191,8 @@ func tablesSection(t *testing.T, h Harness, s engine.Session, scope engine.Path)
 				t.Errorf("column %d read back as %+v, made as %+v", i, got, c)
 			}
 		}
-		if lab := def.Columns[1].Default; lab == nil || !strings.Contains(lab.Text, "it") {
-			t.Errorf("the default of label reads back as %+v", lab)
+		if lab := def.Columns[1].Default; lab == nil || *lab != *label.Default {
+			t.Errorf("the default of label reads back as %+v, made as %+v", lab, label.Default)
 		}
 		if !slices.ContainsFunc(def.Constraints, func(k engine.ConstraintDef) bool {
 			return k.Kind == engine.ConstraintPrimary && slices.Equal(k.Columns, []string{"id"})
@@ -221,6 +221,71 @@ func tablesSection(t *testing.T, h Harness, s engine.Session, scope engine.Path)
 		if !slices.ContainsFunc(page.Rows, func(r engine.SectionRow) bool { return r.Cells["name"].Text == main+"_label" }) {
 			t.Errorf("the indexes section does not show the index made")
 		}
+	})
+
+	// A value default is read back as the value it was made with, a default
+	// of NULL as none (engine.ColumnDef.Default), and the column as read,
+	// asked for again, plans nothing. A change of a column's comment, default
+	// or name alone touches no value and is not planned as destructive. (Taking
+	// a default away is the engine's: a driver's classifier may count the
+	// statement that removes a part of a column's definition as destructive.)
+	t.Run("defaults read back as made, the same again plans nothing, and a change of no value destroys nothing", func(t *testing.T) {
+		nothing := func(t *testing.T, what string, was, now engine.ColumnDef) {
+			t.Helper()
+			_, err := plan(t, main, engine.TableOp{Kind: engine.OpChangeColumn, WasColumn: &was, Column: &now})
+			var in *engine.InputError
+			if !errors.As(err, &in) || !strings.Contains(in.Message, "changes nothing") {
+				t.Errorf("%s planned again: %v, want that it changes nothing", what, err)
+			}
+		}
+		def := read(t, main)
+		lab, _ := def.Find("label")
+		nothing(t, "label as read", lab, lab)
+		// A column of the text type made with no default (a date or time
+		// type may be given one by the engine itself).
+		at := slices.IndexFunc(def.Columns[2:], func(c engine.ColumnDef) bool { return c.Type.Name == text.Name })
+		if at < 0 {
+			t.Fatalf("no column of the type %s was made", text.Name)
+		}
+		plain := def.Columns[2+at]
+		if plain.Default != nil {
+			t.Errorf("a column made with no default reads back with %+v", plain.Default)
+		}
+		nulled := plain
+		nulled.Default = &engine.ColumnDefault{Kind: engine.DefaultNull}
+		nothing(t, "a column without a default given NULL as its default", plain, nulled)
+
+		added := engine.ColumnDef{Name: "nulled", Type: engine.ColumnType{Name: text.Name, Length: n(10)}, Nullable: true,
+			Default: &engine.ColumnDefault{Kind: engine.DefaultNull}}
+		apply(t, main, engine.TableOp{Kind: engine.OpAddColumn, Column: &added})
+		got, _ := read(t, main).Find("nulled")
+		if got.Default != nil {
+			t.Errorf("a column made with DEFAULT NULL reads back with %+v, want none", got.Default)
+		}
+		nothing(t, "a column made with DEFAULT NULL as read", got, got)
+
+		for _, c := range []struct {
+			what   string
+			change func(*engine.ColumnDef)
+		}{
+			{"the comment", func(c *engine.ColumnDef) { c.Comment = "another comment" }},
+			{"the default", func(c *engine.ColumnDef) { c.Default = &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "other"} }},
+			{"the name", func(c *engine.ColumnDef) { c.Name = "relabelled" }},
+		} {
+			now := lab
+			c.change(&now)
+			p, err := plan(t, main, engine.TableOp{Kind: engine.OpChangeColumn, WasColumn: &lab, Column: &now})
+			if err != nil {
+				t.Errorf("a change of %s: %v", c.what, err)
+				continue
+			}
+			for _, st := range p.Plan().Statements {
+				if st.Effect == engine.EffectDestructive || st.Effect == engine.EffectUnknown {
+					t.Errorf("a change of %s alone is planned as %v: %s", c.what, st.Effect, st.Text)
+				}
+			}
+		}
+		apply(t, main, engine.TableOp{Kind: engine.OpDropColumn, WasColumn: &got})
 	})
 
 	t.Run("each part is changed and dropped", func(t *testing.T) {
@@ -256,9 +321,10 @@ func tablesSection(t *testing.T, h Harness, s engine.Session, scope engine.Path)
 		was, _ = def.Find("renamed")
 
 		// A wider type keeps every value. Whether its plan confirms is the
-		// engine's: a driver's statement is never milder than its own
-		// classifier, which may count every change of type as a rewrite
-		// of the column's values.
+		// engine's: a driver plans it as structure where it knows from the
+		// engine's documentation that the type holds every value of the
+		// old one, and as destructive where its statement changes the
+		// type in a way it cannot vouch for (a rewrite of the values).
 		wider := was
 		wider.Type.Length = n(20)
 		wider.Nullable = false

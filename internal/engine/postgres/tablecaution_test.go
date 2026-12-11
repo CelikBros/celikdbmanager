@@ -139,6 +139,57 @@ func TestTheCautionForASuperusersStructureChange(t *testing.T) {
 		}
 	})
 
+	// A plan made under a caution whose cause is gone at run is made again:
+	// the run answers structure_changed (the plan no longer fits what the
+	// server says now), not a caution with nothing in it; a caution of other
+	// accounts at run is answered with that caution. Neither run changes the
+	// column.
+	t.Run("a caution that is gone or another at run refuses the run", func(t *testing.T) {
+		planned := func() (engine.TableChange, string) {
+			t.Helper()
+			conformance.Exec(t, admin, "CREATE TRIGGER brief BEFORE INSERT ON s.plain FOR EACH ROW EXECUTE FUNCTION a.trg()")
+			req := widen(tables, at("s", "plain"))
+			_, err := tables.PlanTable(ctx, req)
+			var e *engine.Error
+			if !errors.As(err, &e) || e.Code != engine.CodeCaution || e.Caution == nil {
+				t.Fatalf("a plan without the token: %v", err)
+			}
+			req.Acknowledged = e.Caution.Token
+			change, err := tables.PlanTable(ctx, req)
+			if err != nil {
+				t.Fatalf("a plan with the token: %v", err)
+			}
+			return change, e.Caution.Token
+		}
+		change, _ := planned()
+		conformance.Exec(t, admin, "DROP TRIGGER brief ON s.plain")
+		_, err := change.Run(ctx)
+		var e *engine.Error
+		if !errors.As(err, &e) || e.Code != engine.CodeStructureChanged || e.Caution != nil || e.Message == "" {
+			t.Errorf("the run after the caution's cause is gone: %#v, want %s with words", err, engine.CodeStructureChanged)
+		}
+		if got := idType(at("s", "plain")); got != "integer" {
+			t.Errorf("the refused run changed the column to %s", got)
+		}
+
+		conformance.Exec(t, admin,
+			"CREATE ROLE ownerb NOLOGIN",
+			`CREATE FUNCTION s.btrg() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END$$`,
+			"ALTER FUNCTION s.btrg() OWNER TO ownerb")
+		change, token := planned()
+		conformance.Exec(t, admin, "DROP TRIGGER brief ON s.plain",
+			"CREATE TRIGGER brief BEFORE INSERT ON s.plain FOR EACH ROW EXECUTE FUNCTION s.btrg()")
+		defer conformance.Exec(t, admin, "DROP TRIGGER brief ON s.plain")
+		_, err = change.Run(ctx)
+		if !errors.As(err, &e) || e.Code != engine.CodeCaution || e.Caution == nil || e.Caution.Token == token ||
+			fmt.Sprint(e.Caution.Owners) != "[ownerb]" {
+			t.Errorf("the run under another account's caution: %#v", err)
+		}
+		if got := idType(at("s", "plain")); got != "integer" {
+			t.Errorf("the refused run changed the column to %s", got)
+		}
+	})
+
 	t.Run("an account that is not a superuser gets none", func(t *testing.T) {
 		as := cl.openAs(t, "ownera", plainPassword).(engine.Tables)
 		req := widen(as, at("a", "own"))

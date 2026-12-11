@@ -284,6 +284,63 @@ func TestFixedLengthsAreRequired(t *testing.T) {
 	}
 }
 
+// A default is read as a value only where the server's text of it is exactly
+// a constant of the column's own type, as get_const_expr in ruleutils.c
+// writes one (readDefault); anything else stays an expression of that text.
+func TestADefaultIsReadAsAValueOnlyWhereItIsOne(t *testing.T) {
+	text := []string{"character varying(20)", "character varying"}
+	for _, c := range []struct {
+		expr   string
+		class  engine.TypeClass
+		labels []string
+		value  string // "" reads as an expression
+	}{
+		{"'plain'::character varying", engine.ClassText, text, "plain"},
+		{"'it''s'::character varying(20)", engine.ClassText, text, "it's"},
+		{"''::character varying", engine.ClassText, text, ""},
+		{`'a\b'::character varying`, engine.ClassText, text, `a\b`},
+		{"42", engine.ClassInteger, []string{"integer"}, "42"},
+		{"'-42'::integer", engine.ClassInteger, []string{"integer"}, "-42"},
+		{"'5'::bigint", engine.ClassInteger, []string{"bigint"}, "5"},
+		{"1.50", engine.ClassDecimal, []string{"numeric(10,2)", "numeric"}, "1.50"},
+		{"1.50::numeric(10,2)", engine.ClassDecimal, []string{"numeric(10,2)", "numeric"}, "1.50"},
+		{"true", engine.ClassBoolean, []string{"boolean"}, "true"},
+		{"'x'::text", engine.ClassText, text, ""},
+		{"'plain'::character varying || 'x'::text", engine.ClassText, text, ""},
+		{"'plain'", engine.ClassText, text, ""},
+		{"42", engine.ClassText, text, ""},
+		{"true", engine.ClassInteger, []string{"integer"}, ""},
+		{"now()", engine.ClassDateTimeZone, []string{"timestamp with time zone"}, ""},
+		{"NULL::s.dom", engine.ClassText, []string{"s.dom"}, ""},
+		{"nextval('t_id_seq'::regclass)", engine.ClassInteger, []string{"integer"}, ""},
+		{"'unterminated", engine.ClassText, text, ""},
+		{"(42 + 1)", engine.ClassInteger, []string{"integer"}, ""},
+	} {
+		got := readDefault(c.expr, c.class, strings.HasPrefix(c.expr, "NULL::s."), c.labels...)
+		switch {
+		case got == nil:
+			t.Errorf("%s reads as no default", c.expr)
+		case c.value == "" && c.expr != "''::character varying":
+			if got.Kind != engine.DefaultExpression || got.Text != c.expr {
+				t.Errorf("%s reads as %+v, want the expression", c.expr, *got)
+			}
+		case got.Kind != engine.DefaultValue || got.Text != c.value:
+			t.Errorf("%s reads as %+v, want the value %q", c.expr, *got, c.value)
+		}
+	}
+	// NULL cast to the column's own type is no default; to a domain, which
+	// it overrides, or to another type, an expression.
+	if got := readDefault("NULL::character varying", engine.ClassText, false, text...); got != nil {
+		t.Errorf("NULL cast to the column's own type reads as %+v", *got)
+	}
+	if got := readDefault("NULL::s.dom", engine.ClassText, true, "s.dom"); got == nil || got.Kind != engine.DefaultExpression {
+		t.Errorf("NULL cast to a domain reads as %+v", got)
+	}
+	if got := readDefault("NULL::text", engine.ClassText, false, text...); got == nil || got.Kind != engine.DefaultExpression {
+		t.Errorf("NULL cast to another type reads as %+v", got)
+	}
+}
+
 // Which NOT NULL constraints are the column's own (columnsNotNull): every
 // validated one that children inherit, whatever its name; not a NOT VALID or a
 // NO INHERIT one.

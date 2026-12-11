@@ -32,8 +32,9 @@ import (
 // with itself and every stronger mode, so no other change of the table's
 // structure, and no VACUUM, can run while the plan runs; reads and writes of
 // rows go on), reads the form and the table again and refuses where the table
-// is no longer what the plan was made from or the statements written again
-// are not the plan's (CodeStructureChanged). Then the plan's statements run,
+// is no longer what the plan was made from, the statements written again
+// are not the plan's, or the caution the plan was made under no longer holds
+// (CodeStructureChanged). Then the plan's statements run,
 // each as sent, under the request's time limit (statement_timeout) and the
 // lock limit (lock_timeout, StructureLockWait: a statement that needs a lock
 // another session holds waits that long and is then answered CodeLocked), and
@@ -329,7 +330,7 @@ func (s *session) tableDefIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (ta
 	rows, err := tx.Query(ctx, `SELECT a.attname, a.atttypmod, a.attnotnull, a.attidentity::text, a.attgenerated::text,
 		t.typname, tn.nspname, t.typtype::text, t.typcategory::text,
 		coalesce(et.typname, ''), coalesce(etn.nspname, ''), coalesce(et.typtype::text, ''), coalesce(et.typcategory::text, ''),
-		format_type(a.atttypid, a.atttypmod), pg_get_expr(d.adbin, d.adrelid),
+		format_type(a.atttypid, a.atttypmod), format_type(a.atttypid, NULL), pg_get_expr(d.adbin, d.adrelid),
 		(SELECT description FROM pg_description WHERE objoid = a.attrelid AND classoid = 'pg_catalog.pg_class'::pg_catalog.regclass AND objsubid = a.attnum),
 		CASE WHEN a.attcollation <> 0 AND a.attcollation <> coalesce(nullif(et.typcollation, 0), t.typcollation)
 		     THEN quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
@@ -354,11 +355,11 @@ func (s *session) tableDefIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (ta
 			identity, generated                    string
 			typname, typschema, typtype, category  string
 			etypname, etypschema, etyptype, ecateg string
-			formatted                              string
+			formatted, bare                        string
 			expr, colComment, collation            *string
 		)
 		if err := rows.Scan(&c.Name, &typmod, &notNull, &identity, &generated, &typname, &typschema, &typtype, &category,
-			&etypname, &etypschema, &etyptype, &ecateg, &formatted, &expr, &colComment, &collation); err != nil {
+			&etypname, &etypschema, &etyptype, &ecateg, &formatted, &bare, &expr, &colComment, &collation); err != nil {
 			rows.Close()
 			return t, true, err
 		}
@@ -381,7 +382,7 @@ func (s *session) tableDefIn(ctx context.Context, tx pgx.Tx, ref engine.Ref) (ta
 			g := *expr
 			c.Generated = &g
 		case expr != nil:
-			c.Default = &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: *expr}
+			c.Default = readDefault(*expr, class, typtype == "d", formatted, bare)
 		}
 		if colComment != nil {
 			c.Comment = *colComment
@@ -1077,11 +1078,114 @@ func (w *tableWriter) changeColumn(i int, was, now engine.ColumnDef) error {
 	return nil
 }
 
-func sameDefault(a, b *engine.ColumnDefault) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+func sameDefault(a, b *engine.ColumnDefault) bool { return engine.SameDefault(a, b) }
+
+// readDefault describes a column's default from the server's own text of it
+// (pg_get_expr): a value (engine.DefaultValue) where the text is exactly a
+// constant of the column's own type, and an expression otherwise.
+//
+// The server writes a constant as get_const_expr in ruleutils.c does: a
+// string constant, its quotes doubled (simple_quote_literal; E'...' when it
+// holds a backslash and standard_conforming_strings is off, which is not
+// read here), followed by ::type, its type's name as format_type writes it;
+// an integer, or a numeric with a decimal point, bare unless it is negative;
+// true and false bare. The column's default is that constant when its type
+// is the column's own: format_type of the column's type with or without its
+// modifier, written in the same session, so with the same search path. A
+// bare number is taken on a column of a numeric class and true or false on
+// a boolean one only. Such a value, written back as the driver writes a
+// value (a string constant the server reads as a value of the column's type,
+// "Type Conversion", "Value Storage"), gives the same constant again: the
+// round trip plans nothing (the conformance case). Anything else (a cast to
+// another type, a function, an operator, NULL cast to a domain, which
+// overrides the domain's default and is not the same as none) stays an
+// expression. A default of plain NULL is not stored by the server (heap.c,
+// AddRelationNewConstraints: "If the expression is just a NULL constant, we
+// do not bother to make an explicit pg_attrdef entry"), so such a column is
+// read as having none. On a type with a modifier (varchar(20), numeric(10,2))
+// DEFAULT NULL is stored as the modifier's coercion of NULL, which is not a
+// bare constant and is written NULL::type (seen on the lab's 17.12: the
+// conformance case); NULL cast to the column's own type is NULL, so it too is
+// read as no default, except on a domain (domain), where it overrides the
+// domain's default.
+func readDefault(expr string, class engine.TypeClass, domain bool, labels ...string) *engine.ColumnDefault {
+	if label, ok := strings.CutPrefix(expr, "NULL::"); ok && !domain && slices.Contains(labels, label) {
+		return nil
 	}
-	return *a == *b
+	asExpression := &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: expr}
+	value, rest, quoted := "", "", false
+	switch {
+	case strings.HasPrefix(expr, "'"):
+		var b strings.Builder
+		i := 1
+		for {
+			j := strings.IndexByte(expr[i:], '\'')
+			if j < 0 {
+				return asExpression
+			}
+			b.WriteString(expr[i : i+j])
+			i += j + 1
+			if i < len(expr) && expr[i] == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			break
+		}
+		value, rest, quoted = b.String(), expr[i:], true
+	case expr == "true" || expr == "false":
+		if class != engine.ClassBoolean {
+			return asExpression
+		}
+		return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: expr}
+	default:
+		n := plainNumber(expr)
+		if n == 0 || (class != engine.ClassInteger && class != engine.ClassDecimal && class != engine.ClassFloat) {
+			return asExpression
+		}
+		value, rest = expr[:n], expr[n:]
+	}
+	if rest != "" {
+		label, ok := strings.CutPrefix(rest, "::")
+		if !ok || !slices.Contains(labels, label) {
+			return asExpression
+		}
+	} else if quoted {
+		// A string constant without a type is of type unknown, which a
+		// stored default never is.
+		return asExpression
+	}
+	return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: value}
+}
+
+// plainNumber is the length of the unsigned number at the start of s (digits,
+// a fraction, an exponent), or 0.
+func plainNumber(s string) int {
+	digits := func(i int) int {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return i
+	}
+	i := digits(0)
+	if i == 0 {
+		return 0
+	}
+	if i < len(s) && s[i] == '.' {
+		if j := digits(i + 1); j > i+1 {
+			i = j
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if k := digits(j); k > j {
+			i = k
+		}
+	}
+	return i
 }
 
 // ownRules holds a request to what this engine adds to the contract: every
@@ -1268,7 +1372,7 @@ func (c *tableChange) Run(ctx context.Context) (engine.TableResult, error) {
 	// later, is the guard of the whole run.
 	ctx, cancel := context.WithTimeout(ctx, limit+engine.StructureTimeout+5*time.Second)
 	defer cancel()
-	pool, err := s.pool(ctx, c.req.Table.Path[0])
+	pool, err := s.conns(ctx, c.req.Table.Path[0])
 	if err != nil {
 		return none, err
 	}
@@ -1306,6 +1410,9 @@ func (c *tableChange) Run(ctx context.Context) (engine.TableResult, error) {
 
 var errTableChanged = engine.StructureChanged("the table is no longer what the plan was made from; nothing was changed")
 
+var errCautionGone = engine.StructureChanged("the caution the plan was made under no longer holds, so the plan " +
+	"no longer fits what the server says now; nothing was changed")
+
 var errTableGone = engine.StructureChanged("the table no longer exists, or no longer under its name; nothing was changed")
 
 // runIn runs the plan in tx (Run): the table locked against another change
@@ -1342,6 +1449,12 @@ func (c *tableChange) runIn(ctx context.Context, tx pgx.Tx, limit time.Duration)
 	if err != nil {
 		return err
 	}
+	// A caution that holds now with another token than the plan's was refused
+	// by planTableIn above, with that caution: the request acknowledges the
+	// plan's token only. What is left is a plan made under a caution that no
+	// longer holds (the code of another account it named is gone, or the
+	// session user is no longer a superuser): the plan was shown with a
+	// caution that is no longer true, so it is made again, not run.
 	switch {
 	// No test reaches this comparison: the statements are written from the
 	// request and the table, which are those of the plan once the table
@@ -1349,7 +1462,11 @@ func (c *tableChange) runIn(ctx context.Context, tx pgx.Tx, limit time.Duration)
 	// catalogue between the two (none in one process) would differ.
 	case !samePlan(p.statements, c.plan.Statements):
 		return errTableReplanned
-	case (p.caution == nil) != (c.plan.Caution == nil), p.caution != nil && p.caution.Token != c.plan.Caution.Token:
+	case p.caution == nil && c.plan.Caution != nil:
+		return errCautionGone
+	case p.caution != nil && (c.plan.Caution == nil || p.caution.Token != c.plan.Caution.Token):
+		// Not reached: planTableIn refuses a caution whose token is not the
+		// request's, and the request's is the plan's.
 		return errWriteCaution(p.caution)
 	}
 	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = "+strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {

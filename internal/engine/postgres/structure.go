@@ -44,7 +44,7 @@ var readBegin = "BEGIN READ ONLY; SET LOCAL lock_timeout = " +
 
 // inRead runs fn in a structure read's transaction on the pool of database.
 func (s *session) inRead(ctx context.Context, database string, fn func(pgx.Tx) error) error {
-	pool, err := s.pool(ctx, database)
+	pool, err := s.conns(ctx, database)
 	if err != nil {
 		return err
 	}

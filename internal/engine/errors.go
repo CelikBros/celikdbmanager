@@ -38,6 +38,15 @@ const (
 	CodeTimeLimit Code = "time_limit"
 	// CodeStopped: the work was stopped on request.
 	CodeStopped Code = "stopped"
+	// CodeNotStopped: the request ended (it was stopped, or its time ran out)
+	// while a statement ran, and the statement could not be stopped: the
+	// engine stops a statement only from another connection, and none was
+	// free (a budget whose every connection was in use). The statement ran
+	// on to its end, and what it did stands: a change it made outside a
+	// transaction is made. Where the driver could undo it (a transaction it
+	// rolled back) it answers CodeStopped instead, saying so. A statement
+	// that ended in an error of its own (its time limit) answers that error.
+	CodeNotStopped Code = "not_stopped"
 	// CodeConnectionLost: the connection ended while the work ran, so its
 	// result is unknown.
 	CodeConnectionLost Code = "connection_lost"
@@ -71,7 +80,9 @@ const (
 	// CodeStructureChanged: a change of a table's structure names a part of
 	// the table (the table, a column, a constraint, an index) as the page read
 	// it, and the table is no longer so (TableOp): another session changed it
-	// since. Nothing was changed; read the table again and plan again.
+	// since. Nothing was changed; read the table again and plan again. A run
+	// whose plan was made under a caution that no longer holds answers it too
+	// (TableChange.Run): the plan no longer fits what the server says now.
 	CodeStructureChanged Code = "structure_changed"
 	// CodeTextRefused: a text the person wrote for a change of a definition
 	// (Definitions) is not one the driver runs as the change asked: not

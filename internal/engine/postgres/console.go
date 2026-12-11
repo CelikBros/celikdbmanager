@@ -39,6 +39,18 @@ type console struct {
 	// reports may change while a statement runs, so Split and InTransaction
 	// read this copy, which is taken only while run is held.
 	known known
+
+	// The person's statement as Activity and Stop see it (activity.go):
+	// seq counts the statements sent, running is true from just before one
+	// is sent until the server has answered its end, and stamp is the start
+	// the activity list first gave the running one (stamped); text is the
+	// text of the one sent last.
+	stampMu sync.Mutex
+	seq     uint64
+	running bool
+	stamped bool
+	stamp   int64
+	text    string
 }
 
 // known is what the console last saw of the connection's state.
@@ -460,6 +472,7 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
 	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
+	c.started(stmt.Text)
 	o.reader = send(ctx, c.conn, stmt.Text)
 	return o, nil
 }
@@ -685,6 +698,9 @@ func (o *outcome) finish() error {
 	}
 	o.done = true
 	_, err := o.reader.Close()
+	// The server has answered the statement's end (ReadyForQuery): nothing
+	// of it runs any more, and nothing else is sent before this.
+	o.c.ended()
 	if err != nil && o.stopped {
 		var pg *pgconn.PgError
 		if errors.As(err, &pg) && pg.Code == "57014" {

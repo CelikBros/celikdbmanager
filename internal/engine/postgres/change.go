@@ -486,7 +486,7 @@ func (c *change) Run(ctx context.Context) (engine.ChangeResult, error) {
 	defer done()
 	ctx, stop := withLimit(ctx, c.req.Limits)
 	defer stop()
-	pool, err := s.pool(ctx, c.req.Relation.Path[0])
+	pool, err := s.conns(ctx, c.req.Relation.Path[0])
 	if err != nil {
 		return none, err
 	}

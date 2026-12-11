@@ -3,6 +3,7 @@ package mariadb
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -83,13 +84,50 @@ func TestTableOptionsAndTheRunLimitOnTheServer(t *testing.T) {
 	if plain.Options[optCollation] != "utf8mb4_bin" || sorted.Options[optCollation] != "utf8mb4_uca1400_ai_ci" {
 		t.Errorf("the columns' collations read back as %q and %q", plain.Options[optCollation], sorted.Options[optCollation])
 	}
-	// COLUMN_DEFAULT writes a quote and a backslash its own way: the default
-	// is then read as an expression of that text, which writes it again
-	// as it is.
-	if sorted.Default == nil || sorted.Default.Kind != engine.DefaultExpression {
+	// A default holding a quote and a backslash reads back as the value made
+	// (readDefault), and the same again plans nothing.
+	if sorted.Default == nil || *sorted.Default != *made.Columns[2].Default {
 		t.Errorf("the default with a quote and a backslash reads back as %+v", sorted.Default)
-	} else {
-		t.Logf("COLUMN_DEFAULT of it's \\ here: %s", sorted.Default.Text)
+	}
+	if _, err := tables.PlanTable(ctx, engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn,
+		WasColumn: &sorted, Column: &sorted}}}); err == nil {
+		t.Errorf("the default read back, given again, plans a change")
+	}
+	// Each escape a literal may hold reads back as the value made, or, where
+	// the server's text of it does not say the value for certain, as an
+	// expression of that text: never as another value.
+	for i, v := range []string{`a\nb`, "nl\nx", "tab\tx", "cr\rx", "cz\x1ax", "bs\bx", `dq"x`, `%_x`, `\%\_`, `it''s`, `'`, `\`} {
+		name := "esc" + strconv.Itoa(i)
+		col := engine.ColumnDef{Name: name, Type: text, Nullable: true, Default: &engine.ColumnDefault{Kind: engine.DefaultValue, Text: v}}
+		add, err := tables.PlanTable(ctx, engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpAddColumn, Column: &col}}})
+		if err == nil {
+			_, err = add.Run(ctx)
+		}
+		if err != nil {
+			t.Errorf("add %q: %v", v, err)
+			continue
+		}
+		def, err := tables.TableDef(ctx, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := def.Find(name)
+		switch {
+		case got.Default == nil:
+			t.Errorf("the default %q reads back as none", v)
+		case got.Default.Kind == engine.DefaultExpression:
+			t.Logf("the default %q reads back as the expression %s", v, got.Default.Text)
+		case *got.Default != *col.Default:
+			t.Errorf("the default %q reads back as %+v", v, *got.Default)
+		}
+		if _, err := tables.PlanTable(ctx, engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn,
+			WasColumn: &got, Column: &got}}}); err == nil {
+			t.Errorf("the default %q read back, given again, plans a change", v)
+		}
+		was := got
+		if _, err := run(engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpDropColumn, WasColumn: &was}}}); err != nil {
+			t.Fatalf("drop %s: %v", name, err)
+		}
 	}
 
 	// Enough rows that copying the table outlasts a run limit of a

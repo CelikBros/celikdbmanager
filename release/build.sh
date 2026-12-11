@@ -100,6 +100,27 @@ have_npm=$(npm --version) || die "npm is not found"
 [ "$have_npm" = "$want_npm" ] || die "npm $want_npm is required (release/toolchain); found $have_npm"
 say "Go $have_go, Node $have_node, npm $have_npm"
 
+# What this run makes in the output folder, removed again when the run is
+# refused or fails after it began making it: a refused archive is not left
+# beside the good ones, and the same folder serves the next run. Only names
+# that did not exist when the run began are listed (checked below), and the
+# folder itself only when this run made it and it is empty again.
+made=''
+made_out=''
+cleanup() {
+	status=$?
+	[ -z "$tmp" ] || rm -rf "$tmp"
+	if [ "$status" -ne 0 ]; then
+		for f in $made; do
+			rm -f "$out/$f"
+		done
+		[ -z "$made_out" ] || rmdir "$out" 2>/dev/null || true
+	fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+[ -d "$out" ] || made_out=yes
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 for target in $TARGETS; do
@@ -169,6 +190,7 @@ for target in $TARGETS; do
 			"$stage/systemd/"
 	fi
 	say "packing $name.tar.gz"
+	made="$made $name.tar.gz $name.tar.gz.sha256 $name.manifest"
 	"$tool" pack -mtime "$epoch" -exec "$PROGRAM$exe" -o "$out/$name.tar.gz" "$stage"
 	say "checking the archive and writing its checksum and manifest"
 	"$tool" manifest -version "$version" -commit "$commit" -os "$os" -arch "$arch" "$out/$name.tar.gz"

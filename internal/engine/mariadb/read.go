@@ -562,6 +562,27 @@ func withLimit(ctx context.Context, limits engine.Limits) (context.Context, cont
 	return context.WithCancel(ctx)
 }
 
+// estimate reads the storage engine's own figure of a table's rows,
+// TABLES.TABLE_ROWS: exact for MyISAM and Aria, an estimate for InnoDB, NULL
+// for a view ("Information Schema TABLES Table"); MySQL may answer from a cache
+// up to information_schema_stats_expiry old. It is read as a structure read
+// is (read: lock_wait_timeout and max_statement_time set for the statement, and
+// the warning 1205 of a wait for a table's metadata lock past it answered
+// engine.CodeLocked), so a table another session holds an exclusive lock on is
+// waited for at most the contract's lock limit, not the server's own
+// lock_wait_timeout (a day, unless the server is set otherwise: "Server System
+// Variables"). Not found, or NULL, is an invalid figure.
+func (p *pinned) estimate(ctx context.Context, db, table string) (sql.NullInt64, error) {
+	var estimate sql.NullInt64
+	found, err := p.read(ctx, `SELECT TABLE_ROWS FROM information_schema.TABLES
+		WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME"),
+		[]any{db, db, table, table}, &estimate)
+	if err != nil || !found {
+		return sql.NullInt64{}, err
+	}
+	return estimate, nil
+}
+
 func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Count, error) {
 	// The sign-in's list of databases (listed.go).
 	if err := s.settings.listed.CheckRef(req.Relation); err != nil {
@@ -584,18 +605,11 @@ func (s *session) Count(ctx context.Context, req engine.CountRequest) (engine.Co
 			return errCaution(rel.Caution)
 		}
 		if req.Estimate && len(req.Filter) == 0 && rel.Ref.Kind != engine.KindView {
-			// TABLES.TABLE_ROWS is the storage engine's own figure: exact
-			// for MyISAM and Aria, an estimate for InnoDB, NULL for a view
-			// ("Information Schema TABLES Table"). MySQL may answer from a
-			// cache up to information_schema_stats_expiry old.
-			var estimate sql.NullInt64
-			found, err := p.one(ctx, `SELECT TABLE_ROWS FROM information_schema.TABLES
-				WHERE `+sameName("TABLE_SCHEMA")+` AND `+sameName("TABLE_NAME"),
-				[]any{db, db, rel.Ref.Name, rel.Ref.Name}, &estimate)
+			estimate, err := p.estimate(ctx, db, rel.Ref.Name)
 			if err != nil {
 				return err
 			}
-			if found && estimate.Valid {
+			if estimate.Valid {
 				out = engine.Count{Rows: estimate.Int64, Estimated: true}
 				return nil
 			}

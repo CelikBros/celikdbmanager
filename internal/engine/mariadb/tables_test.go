@@ -80,31 +80,45 @@ func TestReadType(t *testing.T) {
 	}
 }
 
-// COLUMN_DEFAULT: SQL NULL is no default, the word NULL a NULL default where
-// the column may not be NULL, a simple quoted literal and a plain number a
-// value, anything else an expression.
+// COLUMN_DEFAULT: SQL NULL and the word NULL are no default (a default of
+// NULL is the same as none, and a description never gives DefaultNull); a
+// quoted literal whose escapes each stand for one character and a plain
+// number are values; anything else is an expression.
 func TestReadDefault(t *testing.T) {
+	value := func(v string) *engine.ColumnDefault { return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: v} }
+	expr := func(v string) *engine.ColumnDefault {
+		return &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: v}
+	}
 	cases := []struct {
-		text     string
-		nullable bool
-		want     *engine.ColumnDefault
+		text string
+		want *engine.ColumnDefault
 	}{
-		{"NULL", true, nil},
-		{"NULL", false, &engine.ColumnDefault{Kind: engine.DefaultNull}},
-		{"'abc'", false, &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "abc"}},
-		{"''", false, &engine.ColumnDefault{Kind: engine.DefaultValue, Text: ""}},
-		{"'it''s'", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: "'it''s'"}},
-		{`'a\\b'`, false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: `'a\\b'`}},
-		{"12", false, &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "12"}},
-		{"-1.5", false, &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "-1.5"}},
-		{"1.", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: "1."}},
-		{".5", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: ".5"}},
-		{"1.2.3", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: "1.2.3"}},
-		{"-", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: "-"}},
-		{"current_timestamp()", false, &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: "current_timestamp()"}},
+		{"NULL", nil},
+		{"'NULL'", value("NULL")},
+		{"'abc'", value("abc")},
+		{"''", value("")},
+		{"'it''s'", value("it's")},
+		{`'it\'s'`, value("it's")},
+		{`'a\\b'`, value(`a\b`)},
+		{`'n\nt\tr\rz\0b\bq\"c\Z'`, value("n\nt\tr\rz\x00b\bq\"c\x1a")},
+		{`'%\_x'`, expr(`'%\_x'`)},
+		{`'\%x'`, expr(`'\%x'`)},
+		{`'a\'`, expr(`'a\'`)},
+		{"'a'b'", expr("'a'b'")},
+		{"'a''", expr("'a''")},
+		{"'", expr("'")},
+		{"_utf8mb4'x'", expr("_utf8mb4'x'")},
+		{"'x' 'y'", expr("'x' 'y'")},
+		{"12", value("12")},
+		{"-1.5", value("-1.5")},
+		{"1.", expr("1.")},
+		{".5", expr(".5")},
+		{"1.2.3", expr("1.2.3")},
+		{"-", expr("-")},
+		{"current_timestamp()", expr("current_timestamp()")},
 	}
 	for _, c := range cases {
-		got := readDefault(c.text, c.nullable)
+		got := readDefault(c.text)
 		if (got == nil) != (c.want == nil) || got != nil && *got != *c.want {
 			t.Errorf("%q: got %+v, want %+v", c.text, got, c.want)
 		}
@@ -320,5 +334,156 @@ func TestWritingMode(t *testing.T) {
 		if _, err := writingMode(c.sqlMode, c.charset); engine.CodeOf(err) != engine.CodeNotSupported {
 			t.Errorf("%s under %s: %v", c.sqlMode, c.charset, err)
 		}
+	}
+}
+
+// A column changed in nothing but its place is moved: the CHANGE COLUMN is
+// written with its place, as a change of structure.
+func TestAColumnIsMovedByItsPlaceAloneInText(t *testing.T) {
+	ref := engine.Ref{Path: engine.Path{"app"}, Kind: engine.KindTable, Name: "t"}
+	col := engine.ColumnDef{Name: "b", Type: engine.ColumnType{Name: "int"}, Nullable: true,
+		Options: map[string]string{optUnsigned: "false", optAuto: "false"}}
+	for _, c := range []struct {
+		place *engine.ColumnPlace
+		want  string
+	}{
+		{&engine.ColumnPlace{First: true}, "ALTER TABLE `app`.`t` CHANGE COLUMN `b` `b` int NULL FIRST"},
+		{&engine.ColumnPlace{After: "a"}, "ALTER TABLE `app`.`t` CHANGE COLUMN `b` `b` int NULL AFTER `a`"},
+	} {
+		was, now := col, col
+		w := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &was, Column: &now, Place: c.place}}},
+			m: modeOf("STRICT_ALL_TABLES")}
+		text, err := w.write()
+		if err != nil || text != c.want {
+			t.Errorf("a move is written as %q (%v), want %q", text, err, c.want)
+			continue
+		}
+		effect := w.effect
+		if got := classifyText(w.check, whole(w.check, modeOf("STRICT_ALL_TABLES")), modeOf("STRICT_ALL_TABLES")); effect != engine.EffectDestructive &&
+			(got == engine.EffectUnknown || got == engine.EffectDestructive) {
+			effect = got
+		}
+		if effect != engine.EffectStructure {
+			t.Errorf("%s is %v, want structure", text, effect)
+		}
+	}
+}
+
+// A check written with its column is told in the Extra of the column it
+// bears the name of, and of every column its clause names (after a RENAME
+// COLUMN the constraint keeps the old name); a table's own check is not; a
+// change of such a column is refused.
+func TestAColumnTellsItsOwnCheck(t *testing.T) {
+	columns := []engine.ColumnDef{{Name: "n"}, {Name: "M", Extra: "zerofill"}, {Name: "x"}, {Name: "m2"}, {Name: "nn"}, {Name: "y"}}
+	withColumnCheck(columns, "N", "Column", "`n` > 0")
+	withColumnCheck(columns, "m", "Column", "`m` < 9")
+	withColumnCheck(columns, "x", "Table", "`x` > 0")
+	withColumnCheck(columns, "old", "Column", "`M2` > 0")
+	withColumnCheck(columns, "y", "Column", "1 > 0")
+	for i, want := range []string{"CHECK (`n` > 0)", "zerofill CHECK (`m` < 9)", "", "CHECK (`M2` > 0)", "", "CHECK (1 > 0)"} {
+		if columns[i].Extra != want {
+			t.Errorf("%s: extra %q, want %q", columns[i].Name, columns[i].Extra, want)
+		}
+	}
+	ref := engine.Ref{Path: engine.Path{"app"}, Kind: engine.KindTable, Name: "t"}
+	was := engine.ColumnDef{Name: "n", Type: engine.ColumnType{Name: "int"}, Nullable: true, Extra: columns[0].Extra}
+	col := was
+	col.Extra, col.Comment = "", "new"
+	w := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &was, Column: &col}}},
+		m: modeOf("STRICT_ALL_TABLES")}
+	if text, err := w.write(); err == nil {
+		t.Errorf("a change of a column with its own check is written: %s", text)
+	}
+}
+
+// A column change is classed by what changes (tableWriter, OpChangeColumn):
+// its name, its default or its comment alone destroy nothing, and the
+// classifier, asked of the statement it checks, says so too; a narrower type
+// destroys; a change that changes nothing writes nothing.
+func TestAColumnChangeIsClassedByWhatChangesInText(t *testing.T) {
+	ref := engine.Ref{Path: engine.Path{"app"}, Kind: engine.KindTable, Name: "t"}
+	m := modeOf("STRICT_ALL_TABLES")
+	was := engine.ColumnDef{Name: "name", Type: engine.ColumnType{Name: "varchar", Length: iptr(10)}, Nullable: true,
+		Default: &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "a"}, Comment: "old"}
+	change := func(f func(*engine.ColumnDef)) engine.ColumnDef {
+		c := was
+		f(&c)
+		return c
+	}
+	cases := []struct {
+		about string
+		col   engine.ColumnDef
+		want  engine.Effect
+	}{
+		{"the comment", change(func(c *engine.ColumnDef) { c.Comment = "DROP it; CHANGE it" }), engine.EffectStructure},
+		{"the default", change(func(c *engine.ColumnDef) { c.Default = &engine.ColumnDefault{Kind: engine.DefaultValue, Text: "b"} }), engine.EffectStructure},
+		{"no default", change(func(c *engine.ColumnDef) { c.Default = nil }), engine.EffectStructure},
+		{"the name", change(func(c *engine.ColumnDef) { c.Name = "label" }), engine.EffectStructure},
+		{"NOT NULL", change(func(c *engine.ColumnDef) { c.Nullable = false }), engine.EffectStructure},
+		{"a narrower type", change(func(c *engine.ColumnDef) { c.Type.Length = iptr(5) }), engine.EffectDestructive},
+		{"a wider type", change(func(c *engine.ColumnDef) { c.Type.Length = iptr(20) }), engine.EffectStructure},
+	}
+	for _, c := range cases {
+		col := c.col
+		w := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &was, Column: &col}}}, m: m}
+		text, err := w.write()
+		if err != nil {
+			t.Fatalf("%s: %v", c.about, err)
+		}
+		effect := w.effect
+		if got := classifyText(w.check, whole(w.check, m), m); effect != engine.EffectDestructive &&
+			(got == engine.EffectUnknown || got == engine.EffectDestructive) {
+			effect = got
+		}
+		if effect != c.want || !strings.HasPrefix(text, "ALTER TABLE `app`.`t` CHANGE COLUMN `name` ") {
+			t.Errorf("%s: %s is %v, want %v", c.about, text, effect, c.want)
+		}
+	}
+	// AUTO_INCREMENT turned on numbers the rows of 0 anew: the classifier's
+	// word stands; turned off, or kept on while the comment changes, it
+	// changes no value.
+	plain := engine.ColumnDef{Name: "n", Type: engine.ColumnType{Name: "int"}, Options: map[string]string{optUnsigned: "false", optAuto: "false"}}
+	auto := plain
+	auto.Options = map[string]string{optUnsigned: "false", optAuto: "true"}
+	noted := auto
+	noted.Comment = "noted"
+	for _, c := range []struct {
+		about    string
+		was, now engine.ColumnDef
+		want     engine.Effect
+	}{
+		{"AUTO_INCREMENT turned on", plain, auto, engine.EffectDestructive},
+		{"AUTO_INCREMENT turned off", auto, plain, engine.EffectStructure},
+		{"an AUTO_INCREMENT column's comment", auto, noted, engine.EffectStructure},
+	} {
+		w := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &c.was, Column: &c.now}}}, m: m}
+		text, err := w.write()
+		if err != nil {
+			t.Fatalf("%s: %v", c.about, err)
+		}
+		effect := w.effect
+		if got := classifyText(w.check, whole(w.check, m), m); effect != engine.EffectDestructive &&
+			(got == engine.EffectUnknown || got == engine.EffectDestructive) {
+			effect = got
+		}
+		if effect != c.want {
+			t.Errorf("%s: %s is %v, want %v", c.about, text, effect, c.want)
+		}
+	}
+	// FLOAT made DOUBLE: the classifier's word stands.
+	single := engine.ColumnDef{Name: "f", Type: engine.ColumnType{Name: "float"}, Nullable: true}
+	double := single
+	double.Type.Name = "double"
+	fw := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &single, Column: &double}}}, m: m}
+	if _, err := fw.write(); err != nil {
+		t.Fatal(err)
+	}
+	if got := classifyText(fw.check, whole(fw.check, m), m); got != engine.EffectDestructive {
+		t.Errorf("FLOAT made DOUBLE is checked as %v", got)
+	}
+	same := was
+	w := &tableWriter{req: engine.TableRequest{Table: ref, Ops: []engine.TableOp{{Kind: engine.OpChangeColumn, WasColumn: &was, Column: &same}}}, m: m}
+	if text, err := w.write(); err == nil {
+		t.Errorf("a change that changes nothing wrote %s", text)
 	}
 }

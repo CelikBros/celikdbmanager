@@ -468,7 +468,7 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 	s := newSession(st)
 	ctx, done := s.bind(ctx)
 	defer done()
-	pool, err := s.pool(ctx, st.database)
+	pool, err := s.conns(ctx, st.database)
 	if err != nil {
 		_ = s.Close()
 		return nil, err

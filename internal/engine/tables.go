@@ -131,7 +131,10 @@ type TableChange interface {
 	// it is no longer what the plan was made from; it writes the statements
 	// again and refuses with CodeStructureChanged where they are not exactly
 	// the plan's; where a caution may apply it computes it again and refuses
-	// with CodeCaution unless it is the plan's. Then it sends exactly
+	// with CodeCaution (the caution of now) where one holds that is not the
+	// plan's, and with CodeStructureChanged where the plan's caution no
+	// longer holds (the plan was shown under a caution that is no longer
+	// true, so it is made again). Then it sends exactly
 	// Plan().Statements, in order, each waiting at most StructureLockWait
 	// for a lock another session holds (CodeLocked) and the whole within the
 	// request's Timeout (CodeTimeLimit). Run runs at most once: a second call
@@ -273,6 +276,21 @@ type ColumnDef struct {
 	Type     ColumnType
 	Nullable bool
 	// Default is the column's default, or nil when it has none.
+	//
+	// A column without a default takes NULL where a row gives it no value,
+	// so no default and a default of NULL are the same thing (PostgreSQL,
+	// "CREATE TABLE", DEFAULT: "If there is no default for a column, then the
+	// default is null"; MariaDB, "CREATE TABLE", DEFAULT: a column that may
+	// be NULL and is given no default has DEFAULT NULL). As read, a driver
+	// describes both with nil, never with DefaultNull. A request may give
+	// either; they compare the same (SameDefault), so a request that gives
+	// DefaultNull where the table has no default changes nothing.
+	//
+	// As read, a default is DefaultValue where the driver reads it with
+	// certainty as a literal of the column's own type (the text the driver
+	// would write for that value gives the same default back), and
+	// DefaultExpression otherwise. A round trip (make, describe, plan the same
+	// again) plans nothing.
 	Default *ColumnDefault
 	Comment string
 	// Options are the column's own choices, by the keys of
@@ -313,7 +331,8 @@ const (
 	// DefaultExpression is an expression in the engine's SQL, which the
 	// driver reads and takes only as one expression.
 	DefaultExpression = "expression"
-	// DefaultNull is NULL.
+	// DefaultNull is NULL, the same as no default (ColumnDef.Default): a
+	// request may give it, a description never does.
 	DefaultNull = "null"
 )
 
@@ -539,7 +558,20 @@ func samePtr[T comparable](a, b *T) bool {
 	return *a == *b
 }
 
-func sameDefault(a, b *ColumnDefault) bool { return samePtr(a, b) }
+func sameDefault(a, b *ColumnDefault) bool { return SameDefault(a, b) }
+
+// SameDefault reports whether two defaults are the same, a default of NULL
+// (DefaultNull) being the same as none (ColumnDef.Default).
+func SameDefault(a, b *ColumnDefault) bool {
+	return samePtr(effectiveDefault(a), effectiveDefault(b))
+}
+
+func effectiveDefault(d *ColumnDefault) *ColumnDefault {
+	if d != nil && d.Kind == DefaultNull {
+		return nil
+	}
+	return d
+}
 
 func sameRef(a, b *Ref) bool {
 	if a == nil || b == nil {

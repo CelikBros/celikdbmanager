@@ -321,6 +321,10 @@ func (s *session) tableDefIn(ctx context.Context, p *pinned, ref engine.Ref) (en
 		// What the tool does not edit stays in Extra: the attributes EXTRA
 		// names (ON UPDATE, INVISIBLE, ...) but those the description holds
 		// otherwise, and ZEROFILL ("Information Schema COLUMNS Table").
+		// COMPRESSED is not among them: COLUMN_TYPE carries it
+		// ("varchar(100) /*M!100301 COMPRESSED*/"), so the type is read whole
+		// (readType) and a CHANGE COLUMN restates it, seen on the lab's 10.11
+		// and 11.8 (TestAColumnChangeKeepsWhatItCannotRestate).
 		var rest []string
 		for _, word := range []string{"auto_increment", "VIRTUAL GENERATED", "STORED GENERATED", "PERSISTENT GENERATED"} {
 			extra = strings.ReplaceAll(extra, word, "")
@@ -336,7 +340,7 @@ func (s *session) tableDefIn(ctx context.Context, p *pinned, ref engine.Ref) (en
 			g := generation.String
 			c.Generated = &g
 		} else if deflt.Valid {
-			c.Default = readDefault(deflt.String, c.Nullable)
+			c.Default = readDefault(deflt.String)
 		}
 		long(deflt.String, generation.String, c.Comment)
 		def.Columns = append(def.Columns, c)
@@ -429,14 +433,18 @@ func (s *session) tableDefIn(ctx context.Context, p *pinned, ref engine.Ref) (en
 	if err != nil {
 		return def, true, err
 	}
-	err = p.eachRead(ctx, `SELECT CONSTRAINT_NAME, LEFT(CHECK_CLAUSE, `+structureCut+`) FROM information_schema.CHECK_CONSTRAINTS
+	// A check written with its column is also told in its Extra
+	// (withColumnCheck).
+	err = p.eachRead(ctx, `SELECT CONSTRAINT_NAME, LEFT(CHECK_CLAUSE, `+structureCut+`), LEVEL FROM information_schema.CHECK_CONSTRAINTS
 		WHERE `+sameName("CONSTRAINT_SCHEMA")+` AND `+sameName("TABLE_NAME")+`
 		ORDER BY CAST(CONSTRAINT_NAME AS BINARY)`, args, func(rows *sql.Rows) error {
 		k := engine.ConstraintDef{Kind: engine.ConstraintCheck}
-		if err := rows.Scan(&k.Name, &k.Expression); err != nil {
+		var level string
+		if err := rows.Scan(&k.Name, &k.Expression, &level); err != nil {
 			return err
 		}
 		long(k.Expression)
+		withColumnCheck(def.Columns, k.Name, level, k.Expression)
 		constraints = append(constraints, k)
 		return nil
 	})
@@ -449,6 +457,29 @@ func (s *session) tableDefIn(ctx context.Context, p *pinned, ref engine.Ref) (en
 		return def, true, errTooLong
 	}
 	return def, true, nil
+}
+
+// withColumnCheck tells a check written with its column ("CONSTRAINT":
+// "CHECK(expression) given as part of a column definition"; "Information
+// Schema CHECK_CONSTRAINTS Table": LEVEL Column, the constraint bearing the
+// column's name) in that column's Extra as well: it belongs to the column's
+// definition, which a CHANGE COLUMN restates without it, dropping the check
+// without a word, so such a change is refused. After a RENAME COLUMN the
+// constraint keeps the old name while its clause reads the new one, so every
+// column the clause names is told too. Seen on the lab's 10.11 and 11.8
+// (TestAColumnChangeKeepsWhatItCannotRestate). Column names are not case
+// sensitive ("Identifier Case Sensitivity"); the clause quotes them.
+func withColumnCheck(columns []engine.ColumnDef, name, level, clause string) {
+	if !strings.EqualFold(level, "Column") {
+		return
+	}
+	lower := strings.ToLower(clause)
+	for i := range columns {
+		c := &columns[i]
+		if strings.EqualFold(c.Name, name) || strings.Contains(lower, strings.ToLower(quote(c.Name))) {
+			c.Extra = strings.TrimSpace(c.Extra + " CHECK (" + clause + ")")
+		}
+	}
 }
 
 // partText writes one part of a key for its definition.
@@ -522,23 +553,69 @@ func isIntegerName(name string) bool {
 	return false
 }
 
-// readDefault reads COLUMN_DEFAULT: SQL NULL is no default; the word NULL is a
-// NULL default, which on a column that may be NULL is the same as none and is
-// read so; a quoted literal (MariaDB quotes a literal since 10.2.7,
-// "Information Schema COLUMNS Table") without a quote or a backslash inside,
-// and a plain number, are values; anything else is an expression.
-func readDefault(text string, nullable bool) *engine.ColumnDefault {
+// readDefault reads COLUMN_DEFAULT ("Information Schema COLUMNS Table": SQL
+// NULL "means that the column has no default"; since 10.2.7 "literals are
+// quoted to distinguish them from expressions"). SQL NULL is no default, and
+// so is the word NULL: a default of NULL is the same as none
+// (engine.ColumnDef.Default), and a column that may not be NULL cannot have
+// it. A quoted literal is a value when every quote and backslash in it is one
+// of the escapes of "String Literals" that stand for one character (two
+// quotes, and a backslash before ' " \ 0 b n r t Z); a plain number is a
+// value; anything else, a literal with another escape among them (\% and \_
+// keep their backslash, so the text does not say the value for certain),
+// stays an expression of the text, which writes it again as it is. (Seen on
+// the lab's 11.8: the server doubles a quote and writes a backslash, a line
+// feed, a carriage return and a NUL as \\, \n, \r and \0, every other
+// character as it is; TestTableOptionsAndTheRunLimitOnTheServer reads each
+// back as made.)
+func readDefault(text string) *engine.ColumnDefault {
 	switch {
-	case text == "NULL" && nullable:
-		return nil
 	case text == "NULL":
-		return &engine.ColumnDefault{Kind: engine.DefaultNull}
-	case len(text) >= 2 && text[0] == '\'' && text[len(text)-1] == '\'' && !strings.ContainsAny(text[1:len(text)-1], `'\`):
-		return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: text[1 : len(text)-1]}
+		return nil
 	case isPlainNumber(text):
 		return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: text}
 	}
+	if v, ok := unquoteLiteral(text); ok {
+		return &engine.ColumnDefault{Kind: engine.DefaultValue, Text: v}
+	}
 	return &engine.ColumnDefault{Kind: engine.DefaultExpression, Text: text}
+}
+
+// literalEscapes are the escapes of "String Literals" that stand for one
+// character.
+var literalEscapes = map[byte]byte{'\'': '\'', '"': '"', '\\': '\\', '0': 0, 'b': '\b', 'n': '\n', 'r': '\r', 't': '\t', 'Z': 0x1a}
+
+// unquoteLiteral reads a string literal in quotes, with no prefix and nothing
+// after it, whose every quote and backslash is an escape of literalEscapes.
+func unquoteLiteral(text string) (string, bool) {
+	if len(text) < 2 || text[0] != '\'' || text[len(text)-1] != '\'' {
+		return "", false
+	}
+	inner := text[1 : len(text)-1]
+	var b strings.Builder
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\'':
+			if i+1 >= len(inner) || inner[i+1] != '\'' {
+				return "", false
+			}
+			b.WriteByte('\'')
+			i++
+		case '\\':
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			c, ok := literalEscapes[inner[i+1]]
+			if !ok {
+				return "", false
+			}
+			b.WriteByte(c)
+			i++
+		default:
+			b.WriteByte(inner[i])
+		}
+	}
+	return b.String(), true
 }
 
 func isPlainNumber(text string) bool {
@@ -695,6 +772,12 @@ type tableWriter struct {
 	effect engine.Effect
 	notes  []engine.Text
 	specs  []string
+	// quiet holds, by the place of its spec, what the classifier is asked
+	// of a column change that keeps the column's type, and check the
+	// statement it is asked of (write; "" for a statement other than ALTER
+	// TABLE, which it is asked of as written).
+	quiet map[int]string
+	check string
 }
 
 func (w *tableWriter) note(notes ...engine.Text) {
@@ -887,6 +970,7 @@ func widens(was, now engine.ColumnDef) bool {
 func (w *tableWriter) write() (string, error) {
 	t := qualified(w.req.Table)
 	w.effect = engine.EffectStructure
+	w.quiet, w.check = map[int]string{}, ""
 	for i, op := range w.req.Ops {
 		switch op.Kind {
 		case engine.OpMakeTable:
@@ -962,8 +1046,26 @@ func (w *tableWriter) write() (string, error) {
 					"does not edit (its description's extra), which the change would lose; change it in the console"}
 			}
 			was, col := *op.WasColumn, *op.Column
-			if !engine.SameType(was.Type, col.Type) || was.Options[optUnsigned] != col.Options[optUnsigned] ||
-				was.Options[optCollation] != col.Options[optCollation] {
+			if engine.SameColumn(was, col) && op.Place == nil {
+				// Nothing of the column changes: nothing is written for it.
+				continue
+			}
+			// CHANGE COLUMN restates the column's whole definition ("ALTER
+			// TABLE", MariaDB: CHANGE COLUMN "works like MODIFY COLUMN except
+			// that you can also change the name"; MODIFY COLUMN: "you should
+			// specify all attributes for the new column"), so what it may lose
+			// is told by what differs. A new type, signedness or collation may
+			// change or lose a value unless it widens (widens). A new name, a
+			// default or a comment touch no value. NOT NULL where NULL was
+			// allowed runs under STRICT_ALL_TABLES (changeMode; "SQL_MODE":
+			// "Statements with invalid or missing data are aborted and rolled
+			// back"; without strict mode MariaDB "will automatically adjust
+			// invalid values"), so a NULL in the column makes the server refuse
+			// the change, and no value is changed: seen on the lab's 11.8 for
+			// InnoDB and Aria (TestAColumnChangeIsClassedByWhatChanges).
+			typed := !engine.SameType(was.Type, col.Type) || was.Options[optUnsigned] != col.Options[optUnsigned] ||
+				was.Options[optCollation] != col.Options[optCollation]
+			if typed {
 				w.note(noteCopies)
 				if !widens(was, col) {
 					w.destroys()
@@ -976,6 +1078,28 @@ func (w *tableWriter) write() (string, error) {
 			text, err := w.columnSQL(i, col)
 			if err != nil {
 				return "", err
+			}
+			// AUTO_INCREMENT turned on gives every row whose value in the
+			// column is 0 (or NULL) a new number ("AUTO_INCREMENT"; "SQL_MODE",
+			// NO_AUTO_VALUE_ON_ZERO, which changeMode does not set: "Normally
+			// both zero and NULL generate new AUTO_INCREMENT values", also
+			// "when adding an AUTO_INCREMENT attribute with the ALTER TABLE
+			// statement"): a value changes, so the classifier's word stands.
+			// Turned off, or kept on while something else changes (a 0
+			// stored under NO_AUTO_VALUE_ON_ZERO stays 0), it changes no
+			// value. Seen on the lab's 11.8 for InnoDB and Aria
+			// (TestAColumnChangeIsClassedByWhatChanges).
+			numbers := was.Options[optAuto] != "true" && col.Options[optAuto] == "true"
+			if !numbers && (!typed || (widens(was, col) && was.Type.Name != "float")) {
+				// The classifier, which takes any CHANGE for destructive,
+				// is asked of the same definition as an added column
+				// (check): every text of the person's in it is read all the
+				// same. A wider type keeps every value as it is; FLOAT made
+				// DOUBLE keeps the stored number, but the server shows it
+				// with other digits (a FLOAT 0.1 reads back as a DOUBLE
+				// 0.10000000149011612), so the classifier's word stands
+				// there.
+				w.quiet[len(w.specs)] = "ADD COLUMN " + text + place(op.Place)
 			}
 			w.specs = append(w.specs, "CHANGE COLUMN "+quote(was.Name)+" "+text+place(op.Place))
 		case engine.OpAddConstraint:
@@ -1013,6 +1137,11 @@ func (w *tableWriter) write() (string, error) {
 	if len(w.specs) == 0 {
 		return "", &engine.InputError{Field: "ops", Index: -1, Message: "changes nothing of the table"}
 	}
+	check := slices.Clone(w.specs)
+	for at, spec := range w.quiet {
+		check[at] = spec
+	}
+	w.check = "ALTER TABLE " + t + " " + strings.Join(check, ", ")
 	return "ALTER TABLE " + t + " " + strings.Join(w.specs, ", "), nil
 }
 
@@ -1152,9 +1281,16 @@ func (s *session) planTableIn(ctx context.Context, p *pinned, req engine.TableRe
 	// under the connection's mode as the server reads it: the prefix only
 	// bounds its time and sets the mode it runs in, which the classifier
 	// asks about wherever a person writes it (classifyText, SET STATEMENT),
-	// but which here is the driver's own (changeMode).
+	// but which here is the driver's own (changeMode). A column change that
+	// keeps the column's type is asked of as the same definition added
+	// (tableWriter.check): the classifier takes every CHANGE for destructive,
+	// while the driver knows what such a change keeps.
 	effect := w.effect
-	if got := classifyText(text, whole(text, m), m); effect != engine.EffectDestructive &&
+	check := text
+	if w.check != "" {
+		check = w.check
+	}
+	if got := classifyText(check, whole(check, m), m); effect != engine.EffectDestructive &&
 		(got == engine.EffectUnknown || got == engine.EffectDestructive) {
 		effect = got
 	}

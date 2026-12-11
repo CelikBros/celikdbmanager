@@ -195,3 +195,156 @@ func TestARefusalAtALimitSaysThePasswordIsNotAtFault(t *testing.T) {
 		}
 	}
 }
+
+// Rows read to their end give their connection back at once, before they are
+// closed (heldRows.Next): under a budget of one connection, another piece of
+// work gets the pool's one connection well within the wait while the first
+// rows are still open.
+func TestRowsReadToTheirEndGiveTheirConnectionBack(t *testing.T) {
+	env := lab(t)
+	ctx := context.Background()
+	const wait = 2 * time.Second
+	opened, err := Driver{}.OpenWith(ctx, network(env, env["USER"], tlsOff), password(env["PASSWORD"]),
+		engine.OpenOptions{Connections: 1, Wait: wait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*session)
+	bctx, done := s.bind(ctx)
+	defer done()
+	h, err := s.conns(bctx, s.settings.database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	if err := h.QueryRow(bctx, "SHOW server_version").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("server %s", version)
+	rows, err := h.Query(bctx, "SELECT generate_series(1, 3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		n++
+	}
+	if err := rows.Err(); err != nil || n != 3 {
+		t.Fatalf("read %d rows: %v", n, err)
+	}
+	start := time.Now()
+	var v int
+	err = h.QueryRow(bctx, "SELECT 2").Scan(&v)
+	took := time.Since(start)
+	t.Logf("the next piece of work, with the first rows still open: %v after %v", err, took)
+	if err != nil || v != 2 || took >= wait {
+		t.Errorf("rows read to their end kept their connection: %v after %v", err, took)
+	}
+}
+
+// A wait for the pool's connection that ends because the request ended is
+// answered as stopped, at once, and not as busy (acquire): busy is only the
+// answer of a wait that ran out its own bound (budget.Busy, which counts
+// nothing beside its answer).
+func TestAWaitEndedByItsRequestIsNotBusy(t *testing.T) {
+	env := lab(t)
+	ctx := context.Background()
+	const wait = 2 * time.Second
+	opened, err := Driver{}.OpenWith(ctx, network(env, env["USER"], tlsOff), password(env["PASSWORD"]),
+		engine.OpenOptions{Connections: 1, Wait: wait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*session)
+	// The pool's one connection is held without a place, as in
+	// TestAConnectionHeldOutsideTheBudgetIsWaitedForBoundedly.
+	bctx, done := s.bind(ctx)
+	p, err := s.pool(bctx, s.settings.database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := p.Acquire(bctx)
+	done()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	sctx, stop := context.WithCancel(ctx)
+	time.AfterFunc(300*time.Millisecond, stop)
+	start := time.Now()
+	_, err = s.List(sctx, nil, "")
+	took := time.Since(start)
+	stop()
+	t.Logf("a list whose request ended while it waited: %v after %v", err, took)
+	if code := engine.CodeOf(err); code != engine.CodeStopped || took >= wait {
+		t.Errorf("a wait ended by its request: %q after %v, want %q before the wait's bound", code, took, engine.CodeStopped)
+	}
+}
+
+// The library's own pool bound (as many connections as the budget) is a wait
+// of its own: work that finds every connection of the pool held otherwise
+// than by a place waits at most the budget's wait and a dial's time, and is
+// answered as busy, never kept for ever (acquire). Each kind of work that
+// takes a pool's connection is asked: a listing (Query, QueryRow), a read's
+// and a structure read's transaction (BeginTx), the activity list and a stop.
+func TestAConnectionHeldOutsideTheBudgetIsWaitedForBoundedly(t *testing.T) {
+	env := lab(t)
+	ctx := context.Background()
+	const wait = 2 * time.Second
+	opened, err := Driver{}.OpenWith(ctx, network(env, env["USER"], tlsOff), password(env["PASSWORD"]),
+		engine.OpenOptions{Connections: 1, Wait: wait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*session)
+	// The pool's one connection is taken by a call of the session that then
+	// ends, leaving the connection held without a place.
+	bctx, done := s.bind(ctx)
+	p, err := s.pool(bctx, s.settings.database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := p.Acquire(bctx)
+	done()
+	if err != nil {
+		t.Fatal(err)
+	}
+	works := []struct {
+		name string
+		do   func() error
+	}{
+		{"list", func() error { _, err := s.List(ctx, nil, ""); return err }},
+		{"schemas", func() error { _, err := s.List(ctx, engine.Path{s.settings.database}, ""); return err }},
+		{"description", func() error {
+			_, err := s.Describe(ctx, engine.Ref{Path: engine.Path{s.settings.database, "pg_catalog"}, Kind: engine.KindTable, Name: "pg_class"})
+			return err
+		}},
+		{"activity", func() error { _, err := s.Activity(ctx); return err }},
+		{"stop", func() error { return s.Stop(ctx, "1-1-1") }},
+	}
+	for _, w := range works {
+		answered := make(chan error, 1)
+		start := time.Now()
+		go func() { answered <- w.do() }()
+		select {
+		case err := <-answered:
+			var ee *engine.Error
+			if !errors.As(err, &ee) || ee.Code != engine.CodeConnectionBusy {
+				t.Errorf("%s: want connection_busy, got %v", w.name, err)
+			}
+			if took := time.Since(start); took < wait || took > wait+acquireBeyond+5*time.Second {
+				t.Errorf("%s: answered after %v", w.name, took)
+			}
+		case <-time.After(wait + acquireBeyond + 15*time.Second):
+			t.Fatalf("%s: the wait for the pool's connection has no bound", w.name)
+		}
+	}
+	held.Release()
+	if _, err := s.List(ctx, nil, ""); err != nil {
+		t.Fatalf("once the connection was given back: %v", err)
+	}
+}

@@ -218,7 +218,7 @@ func (c *console) Place(ctx context.Context) (engine.Place, error) {
 				return engine.Place{}, c.placeWrap(ctx, err)
 			}
 			if c.conn.TxStatus() != 'T' {
-				return engine.Place{}, &engine.Error{Code: engine.CodeTimeLimit, Position: -1}
+				return engine.Place{}, errPlaceTimeLimit
 			}
 			return engine.Place{}, notNow("the statements of this transaction have a time limit of " + bound(string(results[1].Rows[0][0])) +
 				"; a question stopped by it would end the person's transaction")
@@ -302,6 +302,13 @@ func validName(s string) string {
 	}
 	return strings.ToValidUTF8(s, "�")
 }
+
+// errPlaceTimeLimit answers a question about the place that the transaction's
+// own time limit stopped after its answer had come (Place): the server raised
+// the limit's cancel at its next read, and the transaction is failed.
+var errPlaceTimeLimit = &engine.Error{Code: engine.CodeTimeLimit, Position: -1,
+	Message: "the transaction's statement time limit (statement_timeout) stopped the question about the place; " +
+		"the transaction has failed, and the server answers nothing but its end (ROLLBACK)"}
 
 // placeWrap is wrap for Place's own questions: the server's query_canceled
 // (57014, "PostgreSQL Error Codes") while Place's context is still alive was

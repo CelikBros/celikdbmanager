@@ -2,11 +2,13 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -131,6 +133,157 @@ func (s *session) evict() {
 	}
 }
 
+// acquireBeyond is what the acquisition of a pool's connection may take past
+// the budget's wait: a new connection's dial (driver.go, ConnectTimeout, 10
+// seconds) and its sign-in. It is the MariaDB driver's bound (pinBeyond).
+const acquireBeyond = 15 * time.Second
+
+// acquire takes a connection of a database's pool for one piece of work; every
+// piece of work of the session's pools takes its connection here (held).
+// Under a budget the pool holds no more connections than the budget (connect),
+// and the library waits for one of them to be given back with no bound but
+// ctx's ("Pool.Acquire", pgxpool v5.13.0). Work that holds a place never finds
+// them all taken for long, as every connection in use is held by a place;
+// should one be held otherwise, the wait ends at the budget's wait and a
+// dial's time, and is answered as busy (engine.CodeConnectionBusy) rather
+// than kept for ever. Only the acquisition is bounded: the connection it gives
+// is not tied to that bound. Without a budget the pool's own bound of four
+// connections is held only by the session's own work, each piece of which
+// ends within its own limits.
+func (s *session) acquire(ctx context.Context, p *pgxpool.Pool) (*pgxpool.Conn, error) {
+	b := s.settings.budget
+	if b == nil {
+		return p.Acquire(ctx)
+	}
+	actx, cancel := context.WithTimeout(ctx, b.Wait()+acquireBeyond)
+	defer cancel()
+	c, err := p.Acquire(actx)
+	if err != nil && ctx.Err() == nil && errors.Is(actx.Err(), context.DeadlineExceeded) {
+		return nil, b.Busy()
+	}
+	return c, err
+}
+
+// held is the pool of one database, every connection of which is taken
+// through acquire: its Query, QueryRow and BeginTx are the pool's, with the
+// acquisition bounded, and give the connection back as the pool's own do
+// (when the rows are closed or read to their end, when the row is scanned,
+// when the transaction commits or rolls back).
+type held struct {
+	s *session
+	p *pgxpool.Pool
+}
+
+// conns returns the pool of one database (pool) for work whose connections
+// are taken through acquire.
+func (s *session) conns(ctx context.Context, database string) (held, error) {
+	p, err := s.pool(ctx, database)
+	return held{s: s, p: p}, err
+}
+
+func (h held) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c, err := h.s.acquire(ctx, h.p)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := c.Query(ctx, sql, args...)
+	if err != nil {
+		c.Release()
+		return nil, err
+	}
+	return &heldRows{Rows: rows, c: c}, nil
+}
+
+func (h held) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	c, err := h.s.acquire(ctx, h.p)
+	if err != nil {
+		return failedRow{err}
+	}
+	return heldRow{r: c.QueryRow(ctx, sql, args...), c: c}
+}
+
+func (h held) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	c, err := h.s.acquire(ctx, h.p)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := c.BeginTx(ctx, opts)
+	if err != nil {
+		c.Release()
+		return nil, err
+	}
+	return &heldTx{Tx: tx, c: c}, nil
+}
+
+// heldRows gives its connection back once the rows are closed or read to
+// their end.
+type heldRows struct {
+	pgx.Rows
+	c *pgxpool.Conn
+}
+
+func (r *heldRows) release() {
+	if r.c != nil {
+		r.c.Release()
+		r.c = nil
+	}
+}
+
+func (r *heldRows) Close() {
+	r.Rows.Close()
+	r.release()
+}
+
+func (r *heldRows) Next() bool {
+	more := r.Rows.Next()
+	if !more {
+		r.release()
+	}
+	return more
+}
+
+// heldRow gives its connection back once it is scanned.
+type heldRow struct {
+	r pgx.Row
+	c *pgxpool.Conn
+}
+
+func (r heldRow) Scan(dest ...any) error {
+	defer r.c.Release()
+	return r.r.Scan(dest...)
+}
+
+// failedRow is a row whose connection could not be taken.
+type failedRow struct{ err error }
+
+func (r failedRow) Scan(...any) error { return r.err }
+
+// heldTx gives its connection back once the transaction commits or rolls
+// back, whatever the end answers.
+type heldTx struct {
+	pgx.Tx
+	c *pgxpool.Conn
+}
+
+func (t *heldTx) release() {
+	if t.c != nil {
+		t.c.Release()
+		t.c = nil
+	}
+}
+
+func (t *heldTx) Commit(ctx context.Context) error {
+	err := t.Tx.Commit(ctx)
+	t.release()
+	return err
+}
+
+func (t *heldTx) Rollback(ctx context.Context) error {
+	err := t.Tx.Rollback(ctx)
+	t.release()
+	return err
+}
+
 // Words of engine.Error.Details with engine.CodePrivileged, one for each way a
 // PostgreSQL role's rights reach beyond its own databases.
 const (
@@ -185,7 +338,7 @@ WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')`
 
 // privileged refuses a sign-in whose role's rights reach beyond its own
 // databases (privilegedQuery), with each way named.
-func (s *session) privileged(ctx context.Context, pool *pgxpool.Pool) error {
+func (s *session) privileged(ctx context.Context, pool held) error {
 	var flags [7]bool
 	err := pool.QueryRow(ctx, privilegedQuery).Scan(&flags[0], &flags[1], &flags[2], &flags[3], &flags[4], &flags[5], &flags[6])
 	if err != nil {

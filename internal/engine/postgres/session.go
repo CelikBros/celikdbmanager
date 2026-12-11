@@ -293,7 +293,7 @@ func (s *session) List(ctx context.Context, parent engine.Path, after string, ki
 	if len(parent) > 2 {
 		return out, notFound("there is no container inside the schema %s", parent[1])
 	}
-	pool, err := s.pool(ctx, s.database(parent))
+	pool, err := s.conns(ctx, s.database(parent))
 	if err != nil {
 		return out, err
 	}
@@ -934,7 +934,7 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	ctx, done := s.bind(ctx)
 	defer done()
 	var out engine.Running
-	pool, err := s.pool(ctx, s.settings.database)
+	pool, err := s.conns(ctx, s.settings.database)
 	if err != nil {
 		return out, err
 	}
@@ -942,7 +942,10 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	// may not see another user's statement gets a fixed text in its place.
 	// The view shows every user the names of all databases and users with a
 	// running statement; a sign-in bound to a list of databases is shown the
-	// statements in its listed databases only (listedOnly).
+	// statements in its listed databases only (listedOnly). The session's
+	// own consoles are seen before the list is asked and after it is read
+	// (activity.go).
+	before := s.ownRuns()
 	rows, err := pool.Query(ctx, `
 		SELECT a.pid, (extract(epoch FROM a.backend_start) * 1000000)::bigint,
 		       (extract(epoch FROM a.query_start) * 1000000)::bigint,
@@ -959,20 +962,36 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 		return out, s.wrap(ctx, err)
 	}
 	defer rows.Close()
+	type listed struct {
+		a              engine.Activity
+		pid            int32
+		backend, query int64
+	}
+	var got []listed
 	for rows.Next() {
-		var (
-			a              engine.Activity
-			pid            int32
-			backend, query int64
-		)
-		if err := rows.Scan(&pid, &backend, &query, &a.User, &a.Container, &a.Statement, &a.Since, &a.Own); err != nil {
+		var l listed
+		if err := rows.Scan(&l.pid, &l.backend, &l.query, &l.a.User, &l.a.Container, &l.a.Statement, &l.a.Since, &l.a.Own); err != nil {
 			return out, s.wrap(ctx, err)
 		}
-		if len(out.Entries) == maxActivity {
+		if len(got) == maxActivity {
 			out.More = true
 			break
 		}
-		a.ID = activityID(pid, backend, query)
+		got = append(got, l)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, s.wrap(ctx, err)
+	}
+	after := s.ownRuns()
+	for _, l := range got {
+		a := l.a
+		stamp := stampOf(before, after, l.pid, l.query, l.a.Statement)
+		a.ID = activityID(l.pid, l.backend, stamp)
+		if stamp != l.query {
+			// The same statement keeps its Since (engine.Activity).
+			a.Since = time.UnixMicro(stamp).In(a.Since.Location())
+		}
 		if a.Statement == "<insufficient privilege>" {
 			a.Statement = ""
 		}
@@ -980,8 +999,7 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 		a.Statement, a.StatementCut = cutText(a.Statement, engine.ActivityText)
 		out.Entries = append(out.Entries, a)
 	}
-	rows.Close()
-	return out, s.wrap(ctx, rows.Err())
+	return out, nil
 }
 
 func (s *session) Stop(ctx context.Context, id string) error {
@@ -995,15 +1013,37 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	// The connection is taken before a console's stamp is held, so that the
+	// console's statement is never kept from ending by a wait for one.
+	conn, err := s.acquire(ctx, pool)
+	if err != nil {
+		return s.wrap(ctx, err)
+	}
+	defer conn.Release()
 	// pg_cancel_backend, "Server Signaling Functions": it stops the
 	// statement and leaves the connection and its transaction to their owner.
-	var sent bool
-	err = pool.QueryRow(ctx, `
+	// A statement of the session's own console that the ID names (its stamp,
+	// activity.go) is cancelled while the console runs it, whatever its start
+	// says now; any other only where all three still match.
+	text := `
 		SELECT pg_cancel_backend(a.pid)
 		FROM pg_stat_activity a
 		WHERE a.pid = $1 AND a.state = 'active'
 		  AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = $2
-		  AND (extract(epoch FROM a.query_start) * 1000000)::bigint = $3`, pid, backend, query).Scan(&sent)
+		  AND (extract(epoch FROM a.query_start) * 1000000)::bigint = $3`
+	if c := s.ownConsole(pid); c != nil {
+		c.stampMu.Lock()
+		defer c.stampMu.Unlock()
+		if c.running && c.stamped && c.stamp == query {
+			text = `
+		SELECT pg_cancel_backend(a.pid)
+		FROM pg_stat_activity a
+		WHERE a.pid = $1 AND a.state = 'active'
+		  AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = $2 AND $3::bigint IS NOT NULL`
+		}
+	}
+	var sent bool
+	err = conn.QueryRow(ctx, text, pid, backend, query).Scan(&sent)
 	if err == pgx.ErrNoRows {
 		return notFound("there is no running statement %s", id)
 	}

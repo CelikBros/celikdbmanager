@@ -32,7 +32,11 @@ import (
 // early: its connection is kept, with any transaction on it, the kill is sent
 // again each second, and the statement ends at its time limit
 // (max_statement_time, which the driver sets for every statement on MariaDB)
-// or when a connection of the budget frees for the kill (watch). Ending the
+// or when a connection of the budget frees for the kill (watch). Such a
+// statement is not said to be stopped: it answers its own error (its time
+// limit), or engine.CodeNotStopped when it ended well, as what it did stands;
+// a change whose transaction the driver then rolls back answers
+// engine.CodeStopped, saying so (guard.answer, change.Run). Ending the
 // connection instead would not end the statement on the server (it goes on
 // until it next writes to the connection or reaches its limit, its
 // connection still counted against the user's limit) and would lose the
