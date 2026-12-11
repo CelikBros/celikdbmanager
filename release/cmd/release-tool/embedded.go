@@ -97,7 +97,7 @@ func sameScreens(f *elf.File, files map[string][]byte, dirs map[string]bool) err
 	}
 	for name, content := range embFiles {
 		if !bytes.Equal(content, files[name]) {
-			return fmt.Errorf("the archive's screens/%s differs from the file the program embeds", name)
+			return fmt.Errorf("the archive's file %q under screens/ differs from the file the program embeds", name)
 		}
 	}
 	if d := diff(keys(embDirs), keys(dirs)); d != "" {

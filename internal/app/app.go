@@ -218,9 +218,6 @@ func New(cfg Config) (a *App, err error) {
 			_ = lock.Close()
 		}
 	}()
-	if err := removeLeftovers(cfg.Data); err != nil {
-		return nil, fmt.Errorf("the data directory %s cannot be cleaned: %w", cfg.Data, err)
-	}
 
 	reg, err := drivers.Registry()
 	if err != nil {

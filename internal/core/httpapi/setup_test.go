@@ -254,7 +254,7 @@ func TestASetupFromHereNeedsNoCode(t *testing.T) {
 		http.StatusConflict, codeAlreadySetUp, nil)
 	e.want(e.do("POST", "/api/v1/setup", map[string]string{"setup_code": e.setupCode, "password": "another long password"}),
 		http.StatusConflict, codeAlreadySetUp, nil)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 }
 
 // A code sent on a plainly local request is checked as anywhere else: the

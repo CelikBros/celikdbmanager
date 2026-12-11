@@ -31,13 +31,15 @@ type standaloneSignin struct {
 	sess *standalone.Session
 }
 
-// routes registers what only the stand-alone way has: setup, sign-in and
-// sign-out, and saving, editing, removing and testing connections.
+// routes registers what only the stand-alone way has: setup, sign-in,
+// sign-out and the password change, and saving, editing, removing and testing
+// connections.
 func (m *standaloneMode) routes(v1 string) {
 	s := m.s
 	s.handleAttempt("POST "+v1+"/setup", m.setUp)
 	s.handleAttempt("POST "+v1+"/sign-in", m.signIn)
 	s.handle("POST "+v1+"/sign-out", public, m.signOut)
+	s.handleSignedInAttempt("POST "+v1+"/password", m.changePassword)
 
 	s.handle("POST "+v1+"/connections", signedIn, m.createConnection)
 	s.handle("POST "+v1+"/connections/test", signedIn, m.testConnection)
@@ -291,6 +293,26 @@ func (m *standaloneMode) setUp(c *call) {
 	noContent(c.w)
 }
 
+// wrongPasswordsJSON is the answer of a sign-in and of a password change: how
+// many wrong passwords were checked since the last right one (by a sign-in or
+// a change, from anywhere), and when the last of them was, in RFC 3339 and UTC
+// to the second (null when there was none). The right password clears the
+// count. Nothing else is recorded about them, and a restart of the program
+// forgets them.
+type wrongPasswordsJSON struct {
+	WrongPasswords    int     `json:"wrong_passwords"`
+	LastWrongPassword *string `json:"last_wrong_password"`
+}
+
+func toWrongPasswordsJSON(w standalone.WrongPasswords) wrongPasswordsJSON {
+	out := wrongPasswordsJSON{WrongPasswords: w.Count}
+	if w.Count > 0 && !w.Last.IsZero() {
+		last := w.Last.UTC().Truncate(time.Second).Format(time.RFC3339)
+		out.LastWrongPassword = &last
+	}
+	return out
+}
+
 func (m *standaloneMode) signIn(c *call) {
 	var body passwordBody
 	if err := decode(c.r, &body); err != nil {
@@ -304,7 +326,46 @@ func (m *standaloneMode) signIn(c *call) {
 	}
 	m.newWorkspace(sess)
 	m.signedIn(c, creds)
-	noContent(c.w)
+	writeJSON(c.w, http.StatusOK, toWrongPasswordsJSON(sess.WrongPasswords()))
+}
+
+// passwordChangeBody is what a password change takes: the present
+// administrator password and the new one.
+type passwordChangeBody struct {
+	Password    string `json:"password"`
+	NewPassword string `json:"new_password"`
+}
+
+// changePassword sets a new administrator password from inside the sign-in
+// (standalone.Auth.ChangePassword): the present one is checked as a sign-in's
+// is, under the same attempt limit and gate, and the new one is held to the
+// rules of setup. The sign-in goes on, with the same cookie and page key, and
+// every saved connection is sealed again under a new data key.
+//
+// A wrong present password is answered 403 wrong_password with the field
+// "password", not 401 as at sign-in: the screens take any 401 for the end of
+// the sign-in, and this one goes on. An error about the new password names the
+// field "new_password".
+func (m *standaloneMode) changePassword(c *call) {
+	var body passwordChangeBody
+	if err := decode(c.r, &body); err != nil {
+		fail(c.w, err)
+		return
+	}
+	wrong, err := m.auth.ChangePassword(sessionOf(c), body.Password, body.NewPassword)
+	var newPassword *standalone.NewPasswordError
+	switch {
+	case err == nil:
+		writeJSON(c.w, http.StatusOK, toWrongPasswordsJSON(wrong))
+	case errors.As(err, &newPassword):
+		failPassword(c.w, newPassword.Err, "new_password")
+	case errors.Is(err, standalone.ErrWrongPassword):
+		e := coreError(codeWrongPassword, "the present password is wrong")
+		e.Field = "password"
+		writeError(c.w, http.StatusForbidden, e)
+	default:
+		fail(c.w, err)
+	}
 }
 
 // signOut ends the sign-in: its engine sessions and consoles are closed and its
@@ -466,7 +527,7 @@ func (m *standaloneMode) deleteConnection(c *call) {
 		fail(c.w, err)
 		return
 	}
-	if err := m.auth.Store().Delete(id); err != nil {
+	if err := sessionOf(c).Delete(id); err != nil {
 		fail(c.w, err)
 		return
 	}

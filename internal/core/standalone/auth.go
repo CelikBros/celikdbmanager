@@ -16,9 +16,15 @@ import (
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
-// MinPasswordLength is the shortest administrator password, in characters.
-// It is the only rule on the password: length is what makes it hard to guess.
+// MinPasswordLength is the shortest administrator password, in characters:
+// length is what makes it hard to guess.
 const MinPasswordLength = 12
+
+// MinDifferentCharacters is the fewest different characters a new
+// administrator password holds. Twelve characters of one or of a few (a
+// character repeated, two in turn) are long only on paper: they are among the
+// first that anybody guesses. There is no list of common passwords.
+const MinDifferentCharacters = 5
 
 // MaxPasswordBytes is the longest administrator password, in bytes. A longer
 // one is refused before anything else is done with it: it is never set, so it
@@ -27,32 +33,120 @@ const MinPasswordLength = 12
 const MaxPasswordBytes = 1024
 
 // IdleLimit is how long a sign-in lasts without a request the person caused.
+// The time counted is the larger of the monotonic clock's and the wall clock's
+// (see since), so a sign-in does not outlive a night of the computer's sleep.
 const IdleLimit = 15 * time.Minute
 
-// The sign-in attempt limit: after maxFailures wrong passwords in a row,
-// attempts are taken at most once every attemptGap. An attempt inside the gap
-// is refused at once, without the key derivation, and told how long to wait. A
+// The attempt limit, for a sign-in and for the present password of a change
+// alike: after maxFailures wrong passwords in a row, attempts are taken at most
+// once a gap, and the gap grows with the wrong passwords in a row: attemptGap
+// after the fifth, twice the last after each one more (3, 6, 12, 24 and 48
+// seconds), and at most maxGap from the tenth on. An attempt inside the gap is
+// refused at once, without the key derivation, and told how long to wait. A
 // right password clears the count.
 //
-// There is no lock that grows: one wrong password costs the person at most one
-// gap, so somebody who sends a wrong password now and then can no longer keep
-// the right one refused for hours. What a gap cannot do is tell the person's
-// attempt from anybody else's: a flood that sends attempts at least once a gap
-// and times them to its end takes every turn while it goes on.
+// The cap is what bounds guessing: at most one password a minute is checked,
+// 1,440 a day (with a gap of 3 seconds for ever, it was 28,800), each a key
+// derivation of 64 MiB. The cap is also what bounds what somebody else's
+// wrong password costs the person: at most one gap, so at most a minute. The
+// lock that grew without bound before was renewed by one wrong password every
+// 15 minutes and kept the right one out all day; with this one, a wrong
+// password every 15 minutes (96 a day) keeps it out for at most a minute after
+// each, never for hours. What a gap cannot do is tell the person's attempt
+// from anybody else's: an account that sends a wrong password at least once a
+// minute and times each to the end of the gap takes every turn while it goes
+// on (the flood case; it gets those 1,440 guesses a day). The person's own
+// slips cost little: five are free, the tenth costs a minute.
 const (
 	maxFailures = 5
 	attemptGap  = 3 * time.Second
+	maxGap      = time.Minute
 )
 
-// Errors of signing in.
+// gapAfter is how long, after the last attempt that was checked, the next one
+// waits, after failures wrong passwords in a row.
+func gapAfter(failures int) time.Duration {
+	if failures < maxFailures {
+		return 0
+	}
+	gap := attemptGap
+	for i := maxFailures; i < failures && gap < maxGap; i++ {
+		gap *= 2
+	}
+	return min(gap, maxGap)
+}
+
+// Errors of signing in, and of a new password.
 var (
 	ErrPasswordTooShort = errors.New("the password is shorter than 12 characters")
 	// ErrPasswordTooLong: the password is longer than MaxPasswordBytes.
 	ErrPasswordTooLong = errors.New("the password is longer than 1024 bytes")
+	// ErrPasswordOneCharacter: the new password is one character repeated.
+	ErrPasswordOneCharacter = errors.New("the password is one character repeated")
+	// ErrPasswordFewCharacters: the new password holds fewer than
+	// MinDifferentCharacters different characters.
+	ErrPasswordFewCharacters = errors.New("the password has fewer than 5 different characters")
 	// ErrWrongSetupCode: the setup request did not carry the setup code
 	// the program made at start.
 	ErrWrongSetupCode = errors.New("the setup code is missing or wrong")
 )
+
+// checkNewPassword holds a new administrator password (at setup and at a
+// change) to the rules: at most MaxPasswordBytes bytes, at least
+// MinPasswordLength characters, and at least MinDifferentCharacters different
+// ones.
+func checkNewPassword(password string) error {
+	if len(password) > MaxPasswordBytes {
+		return ErrPasswordTooLong
+	}
+	if utf8.RuneCountInString(password) < MinPasswordLength {
+		return ErrPasswordTooShort
+	}
+	different := map[rune]bool{}
+	for _, r := range password {
+		different[r] = true
+	}
+	switch {
+	case len(different) == 1:
+		return ErrPasswordOneCharacter
+	case len(different) < MinDifferentCharacters:
+		return ErrPasswordFewCharacters
+	}
+	return nil
+}
+
+// NewPasswordError refuses the new password of a change; Err says why
+// (ErrPasswordTooLong, ErrPasswordTooShort, ErrPasswordOneCharacter or
+// ErrPasswordFewCharacters). It tells it apart from the same error about the
+// present password.
+type NewPasswordError struct{ Err error }
+
+func (e *NewPasswordError) Error() string { return "the new password: " + e.Err.Error() }
+func (e *NewPasswordError) Unwrap() error { return e.Err }
+
+// WrongPasswords is what a right password hands out: how many wrong passwords
+// were checked since the last right one (by a sign-in or by a change), and when
+// the last of them was, by the wall clock, in UTC (zero when there was none).
+// Nothing else is recorded about them, and only in the program's memory: a
+// restart forgets them.
+type WrongPasswords struct {
+	Count int
+	Last  time.Time
+}
+
+// instant is one look at both clocks. mono carries the monotonic clock's
+// reading (time.Now's), which stands still on Linux and macOS while the
+// computer sleeps; wall is the wall clock's alone.
+type instant struct{ mono, wall time.Time }
+
+// since is the time from one look to another: the larger of the monotonic
+// clock's difference and the wall clock's. A night of sleep counts by the wall
+// clock. A wall clock set back never lengthens a sign-in: the monotonic
+// difference, which nothing sets back, is the floor. A wall clock set forward
+// shortens it, which ends a sign-in early and lets nobody in.
+func since(from, to instant) time.Duration {
+	return max(to.mono.Sub(from.mono), to.wall.Sub(from.wall))
+}
 
 // The one-time setup code. Before setup anybody who reaches the port could set
 // the administrator password: every local account and program can. So the
@@ -100,19 +194,29 @@ type Session struct {
 	page   [sha256.Size]byte
 	key    *DataKey
 	auth   *Auth
+	// wrong is what the sign-in's right password handed out (see
+	// WrongPasswords).
+	wrong WrongPasswords
 
 	// Guarded by Auth.mu.
-	last     time.Time
+	last     instant
 	ended    bool
 	attached io.Closer
 }
+
+// WrongPasswords returns the wrong passwords checked since the right one
+// before the one that made this sign-in (none for the sign-in setup made).
+func (s *Session) WrongPasswords() WrongPasswords { return s.wrong }
 
 // Auth is the administrator's sign-in. One browser is signed in at a time: a
 // new sign-in ends the session before it.
 type Auth struct {
 	store *Store
-	now   func() time.Time
-	idle  time.Duration
+	// now is the clock that carries the monotonic reading, wall the wall
+	// clock alone (see instant).
+	now  func() time.Time
+	wall func() time.Time
+	idle time.Duration
 
 	// attempt serialises setup and sign-in, so that each attempt is counted
 	// before the next is checked and only one key derivation (64 MiB of
@@ -130,21 +234,29 @@ type Auth struct {
 	// by attempt.
 	setUpDone func()
 
-	mu       sync.Mutex
-	current  *Session
-	failures int
+	mu      sync.Mutex
+	current *Session
+	// failures counts the wrong passwords since the last right one, and
+	// lastWrong is when the last of them was checked, by the wall clock.
+	failures  int
+	lastWrong time.Time
 	// lastAttempt is when the last attempt that ran the key derivation ended.
 	lastAttempt time.Time
 }
 
 // NewAuth returns the sign-in over a store. now is the clock (time.Now when
-// nil).
+// nil); the wall clock is its reading without the monotonic one.
 func NewAuth(store *Store, now func() time.Time) *Auth {
 	if now == nil {
 		now = time.Now
 	}
-	return &Auth{store: store, now: now, idle: IdleLimit, unlock: store.Unlock}
+	clock := now
+	return &Auth{store: store, now: now, wall: func() time.Time { return clock().Round(0) }, idle: IdleLimit,
+		unlock: store.Unlock}
 }
+
+// at looks at both clocks.
+func (a *Auth) at() instant { return instant{mono: a.now(), wall: a.wall()} }
 
 // Store returns the store the sign-in opens.
 func (a *Auth) Store() *Store { return a.store }
@@ -266,8 +378,8 @@ func (a *Auth) setUp(withCode bool, code, password string) (Credentials, *Sessio
 	if withCode && !a.setupCodeMatches(code) {
 		return Credentials{}, nil, ErrWrongSetupCode
 	}
-	if utf8.RuneCountInString(password) < MinPasswordLength {
-		return Credentials{}, nil, ErrPasswordTooShort
+	if err := checkNewPassword(password); err != nil {
+		return Credentials{}, nil, err
 	}
 	key, err := a.store.SetUp(password)
 	if err != nil {
@@ -278,16 +390,17 @@ func (a *Auth) setUp(withCode bool, code, password string) (Credentials, *Sessio
 	if a.setUpDone != nil {
 		a.setUpDone()
 	}
-	creds, s := a.begin(key)
+	creds, s := a.begin(key, WrongPasswords{})
 	return creds, s, nil
 }
 
 // SignIn checks the administrator password and signs in. After maxFailures
-// wrong passwords in a row, an attempt that comes sooner than attemptGap after
-// the last one that was checked is answered *LockedError without looking at
-// the password. A password longer than MaxPasswordBytes is refused first, with
-// ErrPasswordTooLong, and is not counted as an attempt: no password that long
-// can have been set.
+// wrong passwords in a row, an attempt that comes sooner than the gap (see
+// gapAfter) after the last one that was checked is answered *LockedError
+// without looking at the password. A password longer than MaxPasswordBytes is
+// refused first, with ErrPasswordTooLong, and is not counted as an attempt: no
+// password that long can have been set. The new session's WrongPasswords says
+// how many wrong passwords were checked since the last right one.
 func (a *Auth) SignIn(password string) (Credentials, *Session, error) {
 	if len(password) > MaxPasswordBytes {
 		return Credentials{}, nil, ErrPasswordTooLong
@@ -297,38 +410,110 @@ func (a *Auth) SignIn(password string) (Credentials, *Session, error) {
 	if !a.store.IsSetUp() {
 		return Credentials{}, nil, ErrNotSetUp
 	}
+	key, wrong, err := a.check(password)
+	if err != nil {
+		return Credentials{}, nil, err
+	}
+	creds, s := a.begin(key, wrong)
+	return creds, s, nil
+}
+
+// check checks a password against the store as a sign-in does, holding the
+// attempt limit; the caller holds the attempt lock, so one key derivation runs
+// at a time. A right password returns the data key it opened and the wrong
+// passwords since the last right one, and clears their count; a wrong one is
+// counted. Any other failure (a store changed outside the program,
+// ErrStoreChanged, which only the right password is told) is neither counted
+// nor clears the count: the person is not signed in, and the wrong passwords
+// are still handed out at the next sign-in. Every attempt that ran the key
+// derivation, whatever its result, starts the gap again (gapAfter of the
+// count, so none under maxFailures).
+func (a *Auth) check(password string) (*DataKey, WrongPasswords, error) {
 	a.mu.Lock()
-	if a.failures >= maxFailures {
-		if wait := a.lastAttempt.Add(attemptGap).Sub(a.now()); wait > 0 {
-			a.mu.Unlock()
-			return Credentials{}, nil, &LockedError{RetryAfter: wait}
-		}
+	if wait := a.lastAttempt.Add(gapAfter(a.failures)).Sub(a.now()); a.failures >= maxFailures && wait > 0 {
+		a.mu.Unlock()
+		return nil, WrongPasswords{}, &LockedError{RetryAfter: wait}
 	}
 	a.mu.Unlock()
 
 	key, err := a.unlock(password)
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.lastAttempt = a.now()
 	if err != nil {
 		if errors.Is(err, ErrWrongPassword) {
 			a.failures++
+			a.lastWrong = a.wall().UTC()
+		}
+		return nil, WrongPasswords{}, err
+	}
+	wrong := WrongPasswords{Count: a.failures, Last: a.lastWrong}
+	a.failures, a.lastWrong = 0, time.Time{}
+	return key, wrong, nil
+}
+
+// ChangePassword sets a new administrator password, from inside the sign-in s,
+// which goes on with the new data key. The present password is checked as a
+// sign-in's is (check: the same attempt limit and count, one key derivation at
+// a time); the new one is held to the rules of setup (checkNewPassword) and
+// refused, before anything else, with a *NewPasswordError. A present password
+// longer than MaxPasswordBytes is refused first, with ErrPasswordTooLong, and
+// is not counted. The store makes a new data key and writes itself in one
+// atomic replace (see Store.ChangePassword). It returns the wrong passwords
+// checked since the last right one, whose count the right present password
+// clears.
+//
+// One sign-in is current at a time (a new one ends the one before it), and the
+// change is made from the current one, under the attempt lock that every
+// sign-in takes: so when it is made there is no other sign-in to end, and a
+// data key that an ended one held is wiped already (and would write nothing:
+// see Store.gen).
+func (a *Auth) ChangePassword(s *Session, present, next string) (WrongPasswords, error) {
+	if len(present) > MaxPasswordBytes {
+		return WrongPasswords{}, ErrPasswordTooLong
+	}
+	if err := checkNewPassword(next); err != nil {
+		return WrongPasswords{}, &NewPasswordError{Err: err}
+	}
+	a.attempt.Lock()
+	defer a.attempt.Unlock()
+	if !a.isCurrent(s) {
+		return WrongPasswords{}, ErrKeyDropped
+	}
+	checked, wrong, err := a.check(present)
+	if err != nil {
+		return WrongPasswords{}, err
+	}
+	// Only the check needed it: the sign-in's own key is the one changed.
+	checked.Drop()
+	if err := a.store.ChangePassword(s.key, next); err != nil {
+		// Nothing changed: the wrong passwords the check cleared are kept
+		// for the next right one.
+		a.mu.Lock()
+		a.failures += wrong.Count
+		if wrong.Last.After(a.lastWrong) {
+			a.lastWrong = wrong.Last
 		}
 		a.mu.Unlock()
-		return Credentials{}, nil, err
+		return WrongPasswords{}, err
 	}
-	a.failures = 0
-	a.mu.Unlock()
-	creds, s := a.begin(key)
-	return creds, s, nil
+	return wrong, nil
+}
+
+// isCurrent says whether s is the current sign-in and has not ended.
+func (a *Auth) isCurrent(s *Session) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.current == s && !s.ended
 }
 
 // begin makes the new session the current one and ends the one before it.
-func (a *Auth) begin(key *DataKey) (Credentials, *Session) {
+func (a *Auth) begin(key *DataKey, wrong WrongPasswords) (Credentials, *Session) {
 	cookie, cookieHash := newToken()
 	page, pageHash := newToken()
-	s := &Session{cookie: cookieHash, page: pageHash, key: key, auth: a}
+	s := &Session{cookie: cookieHash, page: pageHash, key: key, auth: a, wrong: wrong}
 	a.mu.Lock()
-	s.last = a.now()
+	s.last = a.at()
 	old := a.current
 	a.current = s
 	a.mu.Unlock()
@@ -400,7 +585,7 @@ func (a *Auth) Lookup(cookie, pageKey string) *Session {
 		a.mu.Unlock()
 		return nil
 	}
-	if a.now().Sub(s.last) >= a.idle {
+	if since(s.last, a.at()) >= a.idle {
 		a.current = nil
 		a.mu.Unlock()
 		// A request found it idle: the request waits for its work to
@@ -418,7 +603,7 @@ func (a *Auth) Touch(s *Session) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !s.ended {
-		s.last = a.now()
+		s.last = a.at()
 	}
 }
 
@@ -430,7 +615,7 @@ func (a *Auth) Remaining(s *Session) time.Duration {
 	if s.ended {
 		return 0
 	}
-	left := a.idle - a.now().Sub(s.last)
+	left := a.idle - since(s.last, a.at())
 	if left < 0 {
 		return 0
 	}
@@ -443,7 +628,7 @@ func (a *Auth) Remaining(s *Session) time.Duration {
 func (a *Auth) Current() *Session {
 	a.mu.Lock()
 	s := a.current
-	if s != nil && a.now().Sub(s.last) >= a.idle {
+	if s != nil && since(s.last, a.at()) >= a.idle {
 		a.current = nil
 		a.mu.Unlock()
 		a.end(s)
@@ -579,4 +764,9 @@ func (s *Session) Create(d Draft) (Connection, error) {
 // Update changes a saved connection (see Store.Update).
 func (s *Session) Update(id string, from uint64, d Draft, secretKeys map[string]bool) (Connection, error) {
 	return s.auth.store.Update(s.key, id, from, d, secretKeys)
+}
+
+// Delete removes a saved connection (see Store.Delete).
+func (s *Session) Delete(id string) error {
+	return s.auth.store.Delete(s.key, id)
 }

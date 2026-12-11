@@ -169,7 +169,7 @@ func TestTheTargetIsWhatTheWorkWasOpenedWith(t *testing.T) {
 	id := e.connection()
 	opened := e.open(id)
 	console := e.console(id)
-	if err := e.auth.Store().Delete(id); err != nil {
+	if err := e.auth.Current().Delete(id); err != nil {
 		t.Fatal(err)
 	}
 	if again := e.open(id); again.Version != opened.Version || again.Values["host"] != "db" {

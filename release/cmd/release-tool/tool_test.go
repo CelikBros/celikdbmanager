@@ -302,6 +302,27 @@ func release(t *testing.T, ldVersion string) (dir, archive, manPath string, m ma
 	return dir, archive, manPath, m
 }
 
+// rebuildGives makes sign's build of the commit (rebuild) give copies of
+// archive and the manifest at manPath, as they are now, for the rest of the
+// test: the build of the commit the test's program stands for.
+func rebuildGives(t *testing.T, archive, manPath string) (dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	for _, p := range []string{archive, manPath} {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, filepath.Base(p)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := rebuild
+	rebuild = func(version, commit string) (string, func(), error) { return dir, func() {}, nil }
+	t.Cleanup(func() { rebuild = old })
+	return dir
+}
+
 // goEnv is the toolchain's GOROOT and the module cache, as release/build.sh
 // passes them to the notices step.
 func goEnv(t *testing.T) (goroot, modcache string) {
@@ -327,6 +348,7 @@ func TestManifestRefusesAProgramWithoutTheVersionStamp(t *testing.T) {
 // what must be refused is refused.
 func TestKeygenSignVerify(t *testing.T) {
 	dir, archive, manPath, m := release(t, "0.1.0")
+	rebuildGives(t, archive, manPath)
 	keys := filepath.Join(dir, "keys")
 	if err := os.Mkdir(keys, 0o700); err != nil {
 		t.Fatal(err)
@@ -371,6 +393,7 @@ func TestKeygenSignVerify(t *testing.T) {
 
 func TestSignRefusesAChangedArchive(t *testing.T) {
 	dir, archive, manPath, _ := release(t, "0.1.0")
+	rebuildGives(t, archive, manPath)
 	priv, pub := filepath.Join(dir, "k.pem"), filepath.Join(dir, "k.pub.pem")
 	if err := keygen([]string{"-private", priv, "-public", pub}); err != nil {
 		t.Fatal(err)
@@ -465,7 +488,7 @@ func TestTheArchiveScreensAreWhatTheProgramEmbeds(t *testing.T) {
 	}{
 		{"a byte changed", func(s string) error {
 			return os.WriteFile(filepath.Join(s, "assets", "app.js"), []byte("console.log(2)\n"), 0o600)
-		}, "screens/assets/app.js differs"},
+		}, `file "assets/app.js" under screens/ differs`},
 		{"a file more", func(s string) error {
 			return os.WriteFile(filepath.Join(s, "assets", "app.js.map"), []byte("{}"), 0o600)
 		}, `the archive holds "assets/app.js.map", the program does not embed it`},

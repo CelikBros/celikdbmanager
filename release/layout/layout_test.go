@@ -159,7 +159,7 @@ func TestRefusals(t *testing.T) {
 		{"empty notices", func(e map[string]entry) { e[Notices] = entry{mode: 0o644} }, Notices},
 		{"no licence", func(e map[string]entry) { delete(e, Licence) }, "/LICENSE"},
 		{"no program", func(e map[string]entry) { delete(e, "celikdbmanager") }, "/celikdbmanager"},
-		{"a program of mode 644", func(e map[string]entry) { e["celikdbmanager"] = entry{mode: 0o644, text: "x"} }, "program's mode"},
+		{"a program of mode 644", func(e map[string]entry) { e["celikdbmanager"] = entry{mode: 0o644, text: "x"} }, "/celikdbmanager has mode 644, not 755"},
 		{"another RELEASE", func(e map[string]entry) {
 			e["RELEASE"] = entry{mode: 0o644, text: ReleaseFile("v0.1.1", commit, "linux", "amd64")}
 		}, "RELEASE"},

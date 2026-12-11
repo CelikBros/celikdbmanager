@@ -113,7 +113,7 @@ func TestAChangeIsPlannedShownAndRunOnce(t *testing.T) {
 		runs := e.drv.ChangeRuns()
 		e.want(e.do("POST", other+"/changes/run", map[string]string{"plan": p.Plan}), http.StatusNotFound, codeNotFound, nil)
 		e.want(e.do("POST", "/api/v1/sign-out", nil), http.StatusNoContent, "", nil)
-		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 		e.want(e.do("POST", base+"/open", nil), http.StatusOK, "", nil)
 		e.want(e.do("POST", base+"/changes/run", map[string]string{"plan": p.Plan}), http.StatusNotFound, codeNotFound, nil)
 		e.want(e.do("POST", base+"/changes/run", map[string]string{"plan": strings.Repeat("a", 65)}), http.StatusNotFound, codeNotFound, nil)

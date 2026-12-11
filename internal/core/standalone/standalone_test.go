@@ -233,17 +233,20 @@ func TestUpdateKeepsOrClearsSecrets(t *testing.T) {
 	if _, err := s.Update(key, "nope", 1, Draft{}, all); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("updating an unknown connection: %v", err)
 	}
-	if err := s.Delete(c.ID); err != nil || len(s.Connections()) != 0 {
+	if err := s.Delete(key, c.ID); err != nil || len(s.Connections()) != 0 {
 		t.Fatalf("delete: %v", err)
 	}
-	if err := s.Delete(c.ID); !errors.Is(err, ErrUnknown) {
+	if err := s.Delete(key, c.ID); !errors.Is(err, ErrUnknown) {
 		t.Fatalf("deleting twice: %v", err)
 	}
 }
 
 // The reviewer changed the driver, the host and the port of a record in the
 // store file by hand, and its password still opened, to be sent to the other
-// host. A sealed secret is bound to its whole record, so it no longer opens.
+// host. Two seals hold against it: the list's (listAD), which makes a store
+// changed in any field of any connection refuse to open at all, and, below
+// it, the secret's own (secretAD), which binds it to its whole record, so that
+// a record changed past the list's seal still does not open its password.
 func TestARecordChangedOutsideTheProgramDoesNotOpen(t *testing.T) {
 	s, dir := newStore(t)
 	key, err := s.SetUp(adminPassword)
@@ -261,14 +264,19 @@ func TestARecordChangedOutsideTheProgramDoesNotOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reopen := func(change func(c *storedConn)) error {
+	changed := func(change func(c *storedConn)) storeFile {
 		t.Helper()
 		var f storeFile
 		if err := json.Unmarshal(raw, &f); err != nil {
 			t.Fatal(err)
 		}
 		change(&f.Connections[0])
-		data, _ := json.Marshal(f)
+		return f
+	}
+	// The file changed by hand: the store does not open.
+	reopen := func(change func(c *storedConn)) error {
+		t.Helper()
+		data, _ := json.Marshal(changed(change))
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -278,9 +286,23 @@ func TestARecordChangedOutsideTheProgramDoesNotOpen(t *testing.T) {
 		}
 		k, err := store.Unlock(adminPassword)
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
 		_, secrets, err := store.Open(k, c.ID)
+		if err == nil && secrets["password"].Reveal() != "bound-secret-61" {
+			t.Fatal("a secret opened to another value")
+		}
+		return err
+	}
+	// The record changed past the list's seal (in memory): its secret does
+	// not open.
+	opened := func(change func(c *storedConn)) error {
+		t.Helper()
+		f := changed(change)
+		s.mu.Lock()
+		s.file = f
+		s.mu.Unlock()
+		_, secrets, err := s.Open(key, c.ID)
 		if err == nil && secrets["password"].Reveal() != "bound-secret-61" {
 			t.Fatal("a secret opened to another value")
 		}
@@ -295,24 +317,42 @@ func TestARecordChangedOutsideTheProgramDoesNotOpen(t *testing.T) {
 		"a key renamed":   func(c *storedConn) { c.Values["hos"] = c.Values["host"]; delete(c.Values, "host") },
 		"values joined":   func(c *storedConn) { c.Values["host"] = "db.example\x00port"; delete(c.Values, "port") },
 	} {
-		if err := reopen(change); !errors.Is(err, ErrDamaged) {
+		if err := reopen(change); !errors.Is(err, ErrStoreChanged) {
+			t.Errorf("%s changed by hand: %v", name, err)
+		}
+		if err := opened(change); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s changed past the list's seal: %v", name, err)
+		}
+	}
+	// The name and the version are sealed with the list.
+	for name, change := range map[string]func(c *storedConn){
+		"the name":    func(c *storedConn) { c.Name = "renamed by hand" },
+		"the version": func(c *storedConn) { c.Version = 7 },
+	} {
+		if err := reopen(change); !errors.Is(err, ErrStoreChanged) {
 			t.Errorf("%s changed by hand: %v", name, err)
 		}
 	}
-	// The name is not bound: renaming by hand changes nothing that matters.
-	if err := reopen(func(c *storedConn) { c.Name = "renamed by hand" }); err != nil {
-		t.Fatalf("a record renamed by hand: %v", err)
-	}
 	if err := reopen(func(*storedConn) {}); err != nil {
 		t.Fatalf("the untouched record: %v", err)
+	}
+	if err := opened(func(*storedConn) {}); err != nil {
+		t.Fatalf("the untouched record in memory: %v", err)
 	}
 }
 
 func TestAStoreOfAnotherFormatIsRefused(t *testing.T) {
 	for _, content := range []string{
-		`{"format": 2, "key": null, "connections": []}`,
-		`{"format": 1, "key": null, "connections": [], "extra": 1}`,
-		`{"format": 1, "key": {"kdf": "argon2id", "params": {"time": 1000000, "memory_kib": 64, "threads": 1}, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "nonce": "", "sealed": ""}, "connections": []}`,
+		`{"format": 3, "key": null, "connections": []}`,
+		`{"format": 0, "key": null, "connections": []}`,
+		`{"format": 1, "key": null, "connections": [], "list": {"nonce": "", "sealed": ""}}`,
+		// Connections, or a list, without a key: changed outside the
+		// program (connections are saved only with the key).
+		`{"format": 2, "key": null, "connections": [{"id": "a", "name": "n", "version": 1, "driver": "stub", "values": {}, "secrets": {}}]}`,
+		`{"format": 1, "key": null, "connections": [{"id": "a", "name": "n", "version": 1, "driver": "stub", "values": {}, "secrets": {}}]}`,
+		`{"format": 2, "key": null, "connections": [], "list": {"nonce": "", "sealed": ""}}`,
+		`{"format": 2, "key": null, "connections": [], "extra": 1}`,
+		`{"format": 2, "key": {"kdf": "argon2id", "params": {"time": 1000000, "memory_kib": 64, "threads": 1}, "salt": "AAAAAAAAAAAAAAAAAAAAAA==", "nonce": "", "sealed": ""}, "connections": []}`,
 		`not json`,
 	} {
 		dir := t.TempDir()
@@ -474,16 +514,39 @@ func TestSetupCodesAreEvenlyDrawn(t *testing.T) {
 	}
 }
 
-func TestThePasswordRuleIsLengthOnly(t *testing.T) {
+// The rules of a new password: at least 12 characters (counted as characters,
+// not bytes), and at least 5 different ones; one character repeated and a few
+// in turn are refused, each with its own reason. There is no list of common
+// passwords.
+func TestThePasswordRules(t *testing.T) {
 	a, _ := newAuth(t)
-	for _, short := range []string{"", "elevenchars", "çok kısa şş"} {
-		if _, _, err := setUp(a, short); !errors.Is(err, ErrPasswordTooShort) {
-			t.Fatalf("%q was taken: %v", short, err)
+	for _, c := range []struct {
+		password string
+		want     error
+	}{
+		{"", ErrPasswordTooShort},
+		{"elevenchars", ErrPasswordTooShort},
+		{"çok kısa şş", ErrPasswordTooShort},
+		{"aaaaaaaaaaaa", ErrPasswordOneCharacter},
+		{"şşşşşşşşşşşşşşşşşşşş", ErrPasswordOneCharacter},
+		{"abababababab", ErrPasswordFewCharacters},
+		{"abcdabcdabcd", ErrPasswordFewCharacters},
+		{"şçöüşçöüşçöü", ErrPasswordFewCharacters},
+	} {
+		if _, _, err := setUp(a, c.password); !errors.Is(err, c.want) {
+			t.Fatalf("%q: %v, want %v", c.password, err, c.want)
+		}
+		if a.Store().IsSetUp() {
+			t.Fatalf("%q set the password", c.password)
 		}
 	}
-	// Twelve characters, in fewer than twelve letters of the Latin alphabet.
-	if _, _, err := setUp(a, "şşşşşşşşşşşş"); err != nil {
-		t.Fatalf("twelve characters were refused: %v", err)
+	// Twelve characters, five of them different, in fewer than twelve
+	// letters of the Latin alphabet; a common word is not refused.
+	if err := checkNewPassword("password1234"); err != nil {
+		t.Fatalf("a password of nine different characters: %v", err)
+	}
+	if _, _, err := setUp(a, "şçöüğşçöüğşç"); err != nil {
+		t.Fatalf("twelve characters, five different, were refused: %v", err)
 	}
 	if _, _, err := setUp(a, adminPassword); !errors.Is(err, ErrAlreadySetUp) {
 		t.Fatalf("a second setup: %v", err)
@@ -499,7 +562,7 @@ func TestAPasswordOver1024BytesIsRefusedFirst(t *testing.T) {
 	if _, _, err := a.SetUp("not the code", long); !errors.Is(err, ErrPasswordTooLong) {
 		t.Fatalf("setup with a long password and a wrong code: %v", err)
 	}
-	if _, _, err := setUp(a, strings.Repeat("x", MaxPasswordBytes)); err != nil {
+	if _, _, err := setUp(a, strings.Repeat("abcdefgh", MaxPasswordBytes/8)); err != nil {
 		t.Fatalf("1024 bytes were refused: %v", err)
 	}
 	derived := countDerivations(a)
@@ -574,17 +637,20 @@ func TestSignInAttemptsAreLimited(t *testing.T) {
 	clock.Add(time.Second)
 	locked(2 * time.Second)
 	clock.Add(2 * time.Second)
-	// After the gap an attempt is taken; a wrong one starts another gap of
-	// the same length, never a longer one.
-	for range 20 {
+	// After the gap an attempt is taken; each wrong one more doubles the
+	// gap, up to a minute, never longer.
+	for _, gap := range []time.Duration{6, 12, 24, 48, 60, 60, 60, 60} {
+		gap *= time.Second
 		if err := wrong(); !errors.Is(err, ErrWrongPassword) {
 			t.Fatalf("after the wait: %v", err)
 		}
-		locked(3 * time.Second)
-		clock.Add(3 * time.Second)
+		locked(gap)
+		clock.Add(gap - time.Millisecond)
+		locked(time.Millisecond)
+		clock.Add(time.Millisecond)
 	}
-	if *derived != 25 {
-		t.Fatalf("%d derivations for 25 attempts that were taken", *derived)
+	if *derived != 13 {
+		t.Fatalf("%d derivations for 13 attempts that were taken", *derived)
 	}
 	if _, _, err := a.SignIn(adminPassword); err != nil {
 		t.Fatalf("the right password after the wait: %v", err)
@@ -595,6 +661,22 @@ func TestSignInAttemptsAreLimited(t *testing.T) {
 	}
 	if _, _, err := a.SignIn(adminPassword); err != nil {
 		t.Fatalf("four wrong passwords after a right one locked: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		_ = wrong()
+	}
+	locked(3 * time.Second)
+}
+
+// The gap after n wrong passwords in a row: none before the fifth, then 3
+// seconds doubling to a cap of a minute, which no count passes.
+func TestTheGapGrowsToItsCap(t *testing.T) {
+	want := map[int]time.Duration{0: 0, 4: 0, 5: 3 * time.Second, 6: 6 * time.Second, 7: 12 * time.Second,
+		8: 24 * time.Second, 9: 48 * time.Second, 10: time.Minute, 11: time.Minute, 1000: time.Minute, 1 << 40: time.Minute}
+	for n, gap := range want {
+		if got := gapAfter(n); got != gap {
+			t.Errorf("after %d wrong passwords: %v, want %v", n, got, gap)
+		}
 	}
 }
 
@@ -609,22 +691,25 @@ func retryAfter(err error) time.Duration {
 
 // The reviewer kept the right password refused for a whole simulated day with
 // about 96 wrong attempts: one every 15 minutes renewed a lock that had grown
-// to 15 minutes. Wrong attempts now cost the person at most one gap.
+// to 15 minutes. Wrong attempts now cost the person at most one gap, and the
+// gap is at most a minute, however many wrong attempts came before.
 func TestWrongAttemptsNowAndThenNeverKeepThePersonOut(t *testing.T) {
-	for _, every := range []time.Duration{15 * time.Minute, time.Minute, 4 * time.Second} {
+	for _, every := range []time.Duration{15 * time.Minute, 5 * time.Minute, 2 * time.Minute, 61 * time.Second} {
 		worst := time.Duration(0)
-		// The person comes at every tenth of a second of the attacker's
-		// cycle, and on a refusal waits as told and tries again.
-		for phase := time.Duration(0); phase < min(every, 8*time.Second); phase += 100 * time.Millisecond {
+		// The person comes at every half second of the first 75 seconds
+		// of the attacker's cycle (a gap is at most 60), and on a refusal
+		// waits as told and tries again.
+		for phase := time.Duration(0); phase < min(every, 75*time.Second); phase += 500 * time.Millisecond {
 			a, clock := newAuth(t)
 			if _, _, err := setUp(a, adminPassword); err != nil {
 				t.Fatal(err)
 			}
 			start := clock.Now()
 			attacker := start
-			for range 5 {
-				_, _, _ = a.SignIn("wrong password here")
-			}
+			// The attacker has sent many wrong passwords already: the gap
+			// is at its cap.
+			a.failures = 1000
+			_, _, _ = a.SignIn("wrong password here")
 			person := start.Add(phase)
 			tries := 0
 			for {
@@ -649,15 +734,15 @@ func TestWrongAttemptsNowAndThenNeverKeepThePersonOut(t *testing.T) {
 				person = person.Add(retryAfter(err))
 			}
 		}
-		if worst > 3*time.Second {
+		if worst > maxGap {
 			t.Errorf("one wrong attempt every %v kept the person waiting %v", every, worst)
 		}
 		t.Logf("one wrong attempt every %v: the person waited at most %v", every, worst)
 	}
 }
 
-// However many attempts come, at most one key derivation runs per gap: the
-// bound on guessing.
+// However many attempts come, at most one key derivation runs per gap, and the
+// gap grows to a minute: the bound on guessing is 1,440 a day.
 func TestAFloodGetsOneGuessPerGap(t *testing.T) {
 	a, clock := newAuth(t)
 	if _, _, err := setUp(a, adminPassword); err != nil {
@@ -668,9 +753,19 @@ func TestAFloodGetsOneGuessPerGap(t *testing.T) {
 		_, _, _ = a.SignIn("wrong password here")
 		clock.Add(time.Millisecond)
 	}
-	// 5 before the limit, then one per 3 seconds of the 30.
-	if *derived > 5+10+1 {
+	// 5 before the limit, then after 3, 6 and 12 seconds (at 3, 9 and 21
+	// seconds of the 30).
+	if *derived != 5+3 {
 		t.Fatalf("%d key derivations in 30 seconds", *derived)
+	}
+	// A day of one attempt a second: one a minute once the gap is at its
+	// cap.
+	for range 24 * 60 * 60 {
+		_, _, _ = a.SignIn("wrong password here")
+		clock.Add(time.Second)
+	}
+	if day := *derived - 8; day < 1430 || day > 1441 {
+		t.Fatalf("%d key derivations in a day", day)
 	}
 }
 

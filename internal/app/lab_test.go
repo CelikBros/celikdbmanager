@@ -553,7 +553,7 @@ func engineFlow(t *testing.T, b *browser, env map[string]string, e engineCase) {
 	b.must("GET", app, nil, http.StatusUnauthorized, nil)
 	b.must("POST", conn+"/open", nil, http.StatusUnauthorized, nil)
 
-	b.must("POST", "/api/v1/sign-in", map[string]string{"password": labAdminPassword}, http.StatusNoContent, nil)
+	b.must("POST", "/api/v1/sign-in", map[string]string{"password": labAdminPassword}, http.StatusOK, nil)
 	b.must("GET", app, nil, http.StatusNotFound, nil)
 	check := b.console(saved.ID, e.scope)
 	left := b.run(check, "SELECT count(*) FROM items WHERE id = 10")
@@ -728,7 +728,7 @@ func endingTheWorkStopsAReadUnderWay(t *testing.T, b *browser, env map[string]st
 		}
 
 		if end.code == "sign_in_required" {
-			b.must("POST", "/api/v1/sign-in", map[string]string{"password": labAdminPassword}, http.StatusNoContent, nil)
+			b.must("POST", "/api/v1/sign-in", map[string]string{"password": labAdminPassword}, http.StatusOK, nil)
 		}
 		b.must("POST", conn+"/open", nil, http.StatusOK, nil)
 		for sleeping() {

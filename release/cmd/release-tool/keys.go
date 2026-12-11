@@ -109,9 +109,20 @@ func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
-// sign checks the manifest and the archive again, signs the manifest's exact
-// bytes, and verifies the result with the published public key as a carrier
-// would, before it keeps the signature.
+// sign checks the manifest and the archive again, builds the release again
+// from the manifest's commit and refuses unless the archive and the manifest
+// are byte for byte what that build gives (rebuild), signs the manifest's
+// exact bytes, and verifies the result with the published public key as a
+// carrier would, before it keeps the signature. The private key is read only
+// after the comparison.
+//
+// The comparison is what ties the signed program to the commit: the archive
+// check reads what the program says of itself (its build information, its
+// stamped version, the files it embeds), which a program built from other
+// source says as well. A second archive built apart would only show that two
+// builds agree, each of which could have been made from such source; the
+// build here is made in this run, on the signer's own computer, from a fresh
+// export of the commit, in a folder no other account may enter.
 func sign(args []string) error {
 	fl := flag.NewFlagSet("sign", flag.ExitOnError)
 	keyPath := fl.String("key", "", "the owner's private key file")
@@ -145,6 +156,21 @@ func sign(args []string) error {
 	}
 	if !bytes.Equal(again, text) {
 		return errors.New("the archive no longer matches its manifest")
+	}
+	built, done, err := rebuild(m.Version, m.Commit)
+	if err != nil {
+		return fmt.Errorf("the archive cannot be compared with a build of commit %s: %w", m.Commit, err)
+	}
+	defer done()
+	if err := sameFile(archivePath, filepath.Join(built, m.Archive)); err != nil {
+		return fmt.Errorf("the archive is not what a build of commit %s gives: %w", m.Commit, err)
+	}
+	rebuilt, err := os.ReadFile(filepath.Join(built, filepath.Base(manPath)))
+	if err != nil {
+		return fmt.Errorf("the build of commit %s wrote no manifest of this archive: %w", m.Commit, err)
+	}
+	if !bytes.Equal(rebuilt, text) {
+		return fmt.Errorf("the manifest is not what a build of commit %s writes", m.Commit)
 	}
 
 	pubPEM, err := os.ReadFile(*pubPath)

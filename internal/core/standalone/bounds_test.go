@@ -95,7 +95,10 @@ func TestAConnectionIsHeldToItsBoundAsAWhole(t *testing.T) {
 }
 
 // writeStore writes a store file by hand: the key of a store set up with
-// adminPassword, and n connections made by conn.
+// adminPassword, and n connections made by conn, the list sealed with the
+// store's data key as the program seals it (the stores these tests make stand
+// for ones an older version wrote past today's bounds, not for ones changed
+// outside the program).
 func writeStore(t *testing.T, dir string, n int, conn func(i int) storedConn) {
 	t.Helper()
 	writeStoreAs(t, dir, n, conn, true)
@@ -109,16 +112,21 @@ func writeStoreAs(t *testing.T, dir string, n int, conn func(i int) storedConn, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.IsSetUp() {
-		if _, err := s.SetUp(adminPassword); err != nil {
-			t.Fatal(err)
-		}
+	var key *DataKey
+	if s.IsSetUp() {
+		key, err = s.Unlock(adminPassword)
+	} else {
+		key, err = s.SetUp(adminPassword)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 	f := s.file
 	f.Connections = nil
 	for i := range n {
 		f.Connections = append(f.Connections, conn(i))
 	}
+	_ = key.use(func(k []byte) error { f.List = sealList(k, f); return nil })
 	data, err := json.Marshal(f)
 	if indent {
 		data, err = json.MarshalIndent(f, "", "\t")
@@ -155,7 +163,7 @@ func TestTheStoreHoldsAtMostMaxSavedConnections(t *testing.T) {
 	if n := len(s.Connections()); n != MaxSaved {
 		t.Fatalf("%d connections", n)
 	}
-	if err := s.Delete(plainConn(0).ID); err != nil {
+	if err := s.Delete(key, plainConn(0).ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Create(key, draft("h", "")); err != nil {
@@ -210,7 +218,7 @@ func TestAStorePastTheBoundsOpensAndLosesNothing(t *testing.T) {
 	if _, err := s.Create(key, draft("h", "")); !errors.Is(err, ErrTooManySaved) {
 		t.Fatalf("a new connection in a store that holds too many: %v", err)
 	}
-	if err := s.Delete(over.ID); err != nil {
+	if err := s.Delete(key, over.ID); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(s.Connections()); n != MaxSaved+4 {
@@ -420,7 +428,7 @@ func TestANewConnectionThatWouldPassTheStoreBoundIsRefused(t *testing.T) {
 	}
 	sameCost(t, s, dir)
 	// A deletion makes room: the one refused before is taken now.
-	if err := s.Delete(plainConn(1).ID); err != nil {
+	if err := s.Delete(key, plainConn(1).ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Create(key, d); err != nil {

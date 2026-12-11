@@ -221,7 +221,7 @@ func TestOfTwoSignInsCookiesThePageKeyPicksItsOwn(t *testing.T) {
 	e.setUp()
 	oldCookie, oldKey := e.cookie, e.pageKey
 	oldSession := e.auth.Current()
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	newCookie, newKey := e.cookie, e.pageKey
 	addr := e.serveOverTCP(10 * time.Second)
 	if newCookie == oldCookie || newKey == oldKey || !oldSession.Ended() {

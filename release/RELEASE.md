@@ -62,13 +62,28 @@ The archive holds one folder, `celikdbmanager-V-OS-ARCH/`, with:
   only. The archive check refuses a Linux archive without any of the four, or with one
   whose mode is not 0644 or whose lines end in a carriage return.
 
-The archive check (`release-tool manifest` and `sign`, and `release-verify`) refuses an
+The archive check (`release-tool manifest` and `sign`, and `release-verify`) takes only
+what the release names: the top folder, the program, `LICENSE`, `THIRD-PARTY-NOTICES`,
+`RELEASE`, `screens/` and what it holds, and on Linux `systemd/` with the four units. It
+refuses any other file or folder, whatever its mode; an entry of another mode than the
+release gives it (the folders and the program 0755, every other file 0644, with no
+set-user-ID or other bit); an entry before the folder it is in; a name with a part that
+ends in a dot or a space or holds `:` or `\` (on Windows each is another spelling of
+another name, or a stream of a file); and two names that differ only in case. It refuses an
 archive without `THIRD-PARTY-NOTICES` or with an empty one, and one without
 `screens/index.html`, with a file under `screens/` whose mode is not 0644, a folder there
-whose mode is not 0755, a file before the folder it is in, a name there that begins with
-a dot (the placeholder the repository keeps in the screens' build folder is not part of
-the screens), or anything there that is not a folder or a regular file (a link, a
-device). `release-tool` also reads, from the program itself and without starting it,
+whose mode is not 0755, a file before the folder it is in, or anything there that is not
+a folder or a regular file (a link, a device). A name under `screens/` is taken from a
+list, not refused by one: each of its parts holds only ASCII letters, digits, `.`, `-`
+and `_`, begins with a letter or a digit (so the placeholder the repository keeps in the
+screens' build folder, `.gitkeep`, is not part of the screens), is at most 64 characters
+long and is not a name Windows keeps for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to
+`COM9`, `LPT0` to `LPT9`, in any case, alone or with an extension); the name under
+`screens/` is at most 128 characters. So a short name of the 8.3 form (`INDEX~1.HTM`,
+another spelling of a longer name on a volume with short names), a device name, the
+characters `* ? < > | "`, control characters and line ends, and one name in a composed
+and a decomposed form are all refused. The screens' build writes names such as
+`assets/index-B9TfwtoZ.js`. `release-tool` also reads, from the program itself and without starting it,
 the files it embeds (the toolchain's own layout of an embedded file system, read
 through the program's symbol table), and refuses an archive whose `screens/` is not
 exactly those files and folders, byte for byte; and it refuses notices that do not name
@@ -162,13 +177,18 @@ usage error). A carrier may port it; the rules, in their order, are:
    being taken for the one asked for.
 6. The archive's file name is the manifest's `archive`.
 7. The archive is exactly `archive_size` bytes and its SHA-256 is `archive_sha256`.
-8. The archive holds a release: the entries the archive check reads (above: the top
-   folder, the program, `LICENSE`, `THIRD-PARTY-NOTICES`, `RELEASE` saying this
-   release, `screens/`, and on Linux the units), each a folder or a regular file of its
-   mode.
+8. The archive holds a release and nothing else: the entries the archive check takes
+   (above: the top folder, the program, `LICENSE`, `THIRD-PARTY-NOTICES`, `RELEASE`
+   saying this release, `screens/`, and on Linux `systemd/` with the units), each a
+   folder or a regular file of exactly its mode, with names that are plain and appear
+   once, also when case is ignored, and names under `screens/` from the list above.
 
-Only after `yes` does the carrier unpack the archive. It reads the version from
-`RELEASE`, never by starting the program.
+Only after `yes` does the carrier unpack the archive, and it unpacks the very bytes it
+verified: it puts the four files in a new folder only the carrier's account can write,
+runs `release-verify` on them there, and unpacks the archive from that folder, into a
+new folder of its own. It never verifies one copy and unpacks another, nor verifies in a
+folder another account can write: the archive could be replaced between the check and
+the unpacking. It reads the version from `RELEASE`, never by starting the program.
 
 ## The toolchains
 
@@ -181,12 +201,40 @@ Only after `yes` does the carrier unpack the archive. It reads the version from
   `SHASUMS256.txt` published with that release (and that file's signature against the
   release signers' keys the project publishes). Where the system's own packages carry
   exactly this version, they may be used instead.
-- git, a POSIX shell, `tar`, `mktemp`, `grep`, `sed`, `tr`. On Windows, the shell that
-  comes with git is enough.
+- git (2.32 or later: it reads `GIT_CONFIG_GLOBAL`), a POSIX shell, `tar`, `mktemp`,
+  `grep`, `sed`, `tr`, `head`, `find`, `sort`. On Windows, the shell that comes with git is
+  enough (run from it, its own `find` and `sort` come before the system's).
 
 The build reads no settings of the builder's Go (`GOENV=off`, no workspace, no cgo,
-`GOAMD64=v1`) and exports the commit with LF line ends whatever the builder's git
-settings say. The screens are built with `npm ci --ignore-scripts` from the lockfile;
+`GOAMD64=v1`, no program in the place of the build cache: `GOCACHEPROG` is cleared), and
+none of the builder's Node and npm (`NODE_OPTIONS` is cleared, and npm's per-user and
+global settings files are empty files of the build's own). Before it reads or runs
+anything of the tree, it refuses a file marked skip-worktree or assume-unchanged (`git
+ls-files -v` shows it with a letter other than `H`), since `git status` does not show
+such a file's changes. It exports the commit with `release/export.sh`: git reads neither
+the system's nor the account's settings for it (nor settings given through the
+environment), no replace objects, and none of the variables that point git at another
+repository or other objects; the line ends are LF. The export refuses a git older than
+2.32, and a repository with grafts, alternates or a shallow history, with filter drivers
+in its own settings (the commit's own `.gitattributes` naming a filter then finds no
+driver, and no filter runs), or with attributes of its own (`.git/info/attributes`). The
+export is then checked against the commit: every file of the commit's tree is there with
+exactly its blob's bytes (`git hash-object --no-filters` against `git ls-tree`), and
+nothing else is, so nothing outside the commit (an export rule, a setting) changes what is
+built. A commit that holds a link, a submodule or a path git quotes (anything but
+printable ASCII) is refused as well. Before building, `go mod verify` checks the module
+cache's folders and zips the build reads against the hashes the cache recorded when it
+downloaded them; it does not read `go.sum`. The build then refuses a module whose
+recorded hash is not the one the commit's `go.sum` names ("checksum mismatch",
+`GOFLAGS=-mod=readonly`). Both together tie the folders the build reads to `go.sum`.
+
+These checks guard against this computer's settings and against accidents. They cannot
+guard against somebody who can write the repository's `.git` or run programs as the
+account that builds (that account can read the signing key anyway). The defence against
+that is the build from a fresh clone, the second build on another computer (step 5), and
+the carrier's check.
+
+The screens are built with `npm ci --ignore-scripts` from the lockfile;
 their build writes the bundler's account of what it bundled, for the notices, and the
 placeholder file of the screens' build folder is removed before the program is built.
 
@@ -207,8 +255,22 @@ product's page, so that a carrier can check the file it fetched.
 The signing step refuses a key file that another account can read (on Unix: a mode that
 grants the group or others anything, another owner, a link, a second name; on Windows: an
 owner other than the account, or an access list naming anybody but the account and
-SYSTEM), a key that does not belong to the published public key, and an archive that
-differs from its manifest.
+SYSTEM), a key that does not belong to the published public key, an archive that
+differs from its manifest, and an archive or a manifest that is not byte for byte what a
+build of the manifest's commit gives (step 8).
+
+The build runs the code of others as the account that runs it: `npm ci` and the screens'
+build run npm, the bundler, its plugins and the packages they load, and `go build` runs
+the toolchain. The signing step builds the commit again (step 8) as the signer's account,
+which can read the private key file; so can the first build (step 4) when it runs on the
+owner's computer under that account. Code that runs in either build could read the key.
+What bounds this today: every package installed is the one the commit's lockfile names,
+checked against the integrity value the lockfile records for it, and no package's install
+script runs (`npm ci --ignore-scripts`); but the code of the packages the build loads
+does run. A signer who wants the key out of the build's reach keeps it where the account
+that builds cannot read it: under another account of the computer, on another computer, or
+on a hardware token that signs without giving the key out. None of these is built here:
+`release-tool sign` reads a key file the running account can read.
 
 A new key is announced in the notes of a release signed with the old one; carriers pin
 the new key by hand.
@@ -229,9 +291,11 @@ written down.
 
        release/build.sh vX.Y.Z ../out
 
-   It refuses a tree that is not exactly the commit (a changed or an untracked file), a
-   tag that does not name the commit, any other toolchain, and existing output files. It
-   exports the commit into a new temporary folder, builds the screens and the program
+   It refuses a tree that is not exactly the commit (a changed or an untracked file, a
+   file marked skip-worktree or assume-unchanged), a tag that does not name the commit,
+   any other toolchain, and existing output files. It exports the commit into a new
+   temporary folder, checks the export against the commit and the module cache against
+   the hashes it recorded (above), builds the screens and the program
    there, writes the notices, packs each target, checks each archive (`release-tool
    manifest`: the program's build information says this system and architecture, no
    cgo, trimmed paths, no version-control stamp, the toolchain of the check; the version
@@ -241,7 +305,9 @@ written down.
    manifest.
 5. **Build again.** A second build in another fresh clone, in another folder (on another
    computer when there is one), must give byte-identical archives: compare the `.sha256`
-   lines. A difference stops the release until its cause is found.
+   lines. A difference stops the release until its cause is found. (The signing step
+   builds the commit once more itself and signs nothing that differs, step 8; this
+   build finds a difference before the lab check, and on another computer.)
 6. **Lab check.** On the lab machine, with the archive of step 4 (never a build of the same
    source made otherwise), `release/lab/service-check.sh` verifies the release as a carrier
    would, installs the program and the archive's unit as the unit's header says, starts
@@ -268,15 +334,57 @@ written down.
    - *Defects found, left for the next release*.
    - *Evidence*: the commit, the toolchain versions, the archives' SHA-256 from both
      builds, the public key's SHA-256, the test and lab commands run.
-8. **Sign**, on the owner's computer, with the same toolchain, from the same commit:
+8. **Sign**, on the owner's computer, in a fresh clone checked out at the tagged commit
+   (no changed and no untracked file), with the release's toolchains (as for step 4: Go,
+   Node and npm of their versions, git and a POSIX shell; on Windows, run it from the
+   shell that comes with git):
 
        go run ./release/cmd/release-tool sign -key PATH/release-signing.pem \
            -public-key release/signing-key.pem \
            ../out/celikdbmanager-vX.Y.Z-linux-amd64.manifest \
            ../out/celikdbmanager-vX.Y.Z-linux-amd64.tar.gz
 
-   It inspects the archive again, signs the manifest's exact bytes, verifies the
-   signature with the public key as a carrier would, and only then writes the `.sig`.
+   It inspects the archive again. Then it builds the release again: it runs
+   `release/build.sh` for the manifest's version in that clone, which must be checked
+   out at the manifest's commit, and whose `release/build.sh`, `release/export.sh`,
+   `release/toolchain` and `go.mod` (the files that run or steer the build before the
+   export) must be byte for byte the commit's blobs, read with replace objects off (the
+   script exports the commit afresh, checks it and
+   builds from the export), with the script's temporary folder (under each name the tools
+   read it by: `TMPDIR`, `TMP`, `TEMP`, `GOTMPDIR`), a new and empty Go build cache
+   (`GOCACHE`, with `GOCACHEPROG` cleared) and its output inside a new folder only the owner's account may enter
+   (mode 0700; on Windows an access list naming the account and SYSTEM only), and refuses unless the archive and the manifest it was
+   handed are byte for byte the ones that build wrote. It removes that folder
+   afterwards. Only then does it read the private key, sign the manifest's exact bytes,
+   verify the signature with the public key as a carrier would, and write the `.sig`.
+   The build takes at least as long as step 4: with a new build cache, every package is
+   compiled again.
+
+   What this proves. The checks of the build and the export guard against this
+   computer's settings and against accidents; they cannot guard against somebody who can
+   write the repository's `.git` or run programs as the account that builds (that account
+   can read the signing key anyway). The defence against that is the build from a fresh
+   clone, the second build on another computer (step 5), and the carrier's check. Fresh
+   in this build: the export (made again from the repository's
+   objects and checked file by file against the commit's tree), the screens' installed
+   packages (`npm ci` makes `node_modules` anew), the Go build cache, the temporary files
+   and the output, all inside the private folder. Shared with the first build, when both
+   run on one computer and account: the toolchains (Go, Node and npm, git, the shell and
+   its tools); the Go module cache, as `go mod verify` checks its folders against the
+   hashes it recorded and the build checks those hashes against the commit's `go.sum`,
+   in each build; the npm package cache, as `npm ci` checks each package against
+   the integrity value the commit's lockfile records; the repository's objects, which
+   the commit's hash names; and the account's environment beyond the settings named
+   above (npm, for one, reads settings from `npm_config_*` variables). So byte-identical files prove that the signed archive is what
+   the commit, with the modules and packages its `go.sum` and lockfile name, builds with
+   these toolchains, out of reach of other accounts: an archive made from any other source
+   (a file the commit does not hold, a file an export rule changed, a changed dependency, an old build cache) is refused, however well it
+   describes itself. It does not prove the toolchains sound: a toolchain that changes
+   what it builds does so in both builds alike (they are installed as "The toolchains"
+   says, and step 5's build on another computer, with toolchains installed there, is the
+   check against one). Nor does it prove the owner's account sound (the build runs as
+   it; see "The owner's signing key"), nor that the commit's content was reviewed (steps 1
+   and 2).
 9. **Verify as a carrier** with `release-verify` (above), on the files as they will be
    published.
 10. **Publish** the four files of each target and the notes, under their immutable names.

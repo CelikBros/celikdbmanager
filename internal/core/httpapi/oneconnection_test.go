@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -144,36 +142,18 @@ func (e *env) holdAnswers(base string) {
 // One within the bounds never does (TestOneConnectionAnswersWhileEight...).
 func TestOneConnectionPastTheBoundsTakesAPlace(t *testing.T) {
 	dir := t.TempDir()
-	first := newEnvAt(t, dir, nil)
-	first.setUp()
-	small, large := first.connection(), first.connection()
-	first.auth.EndAll()
-	// The name is not bound to the sealed password, so it can be made long
-	// by hand and the password still opens.
+	// The program saves no such name; one is written by hand and the list
+	// sealed again (see rewriteStore).
+	ids := setUpStore(t, dir, 2)
+	small, large := ids[0], ids[1]
 	name := strings.Repeat("<", 100<<10)
-	path := filepath.Join(dir, standalone.StoreFile)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var f map[string]json.RawMessage
-	var conns []map[string]json.RawMessage
-	if json.Unmarshal(data, &f) != nil || json.Unmarshal(f["connections"], &conns) != nil {
-		t.Fatal("the store file")
-	}
-	for _, c := range conns {
-		if string(c["id"]) == `"`+large+`"` {
-			c["name"], _ = json.Marshal(name)
-		}
-	}
-	f["connections"], _ = json.Marshal(conns)
-	data, _ = json.Marshal(f)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	rewriteStore(t, dir, false, func(conns []storedRecord) []storedRecord {
+		conns[1].Name = name
+		return conns
+	})
 
 	e := newEnvAt(t, dir, nil)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	var c connectionJSON
 	e.want(e.do("GET", "/api/v1/connections/"+large, nil), http.StatusOK, "", &c)
 	var opened openJSON

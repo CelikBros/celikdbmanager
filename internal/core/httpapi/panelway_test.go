@@ -477,6 +477,7 @@ func TestThePanelWayHasNoneOfTheStandAloneRoutes(t *testing.T) {
 		{"POST", "/api/v1/setup", map[string]string{"setup_code": "", "password": adminPassword}},
 		{"POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}},
 		{"POST", "/api/v1/sign-out", nil},
+		{"POST", "/api/v1/password", map[string]string{"password": adminPassword, "new_password": "Another-Password-77"}},
 		{"POST", "/api/v1/connections", connection},
 		{"POST", "/api/v1/connections/test", connection},
 		{"PUT", one.conn, connection},

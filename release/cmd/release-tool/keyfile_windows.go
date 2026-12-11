@@ -41,6 +41,12 @@ func checkKeyFile(path string) error {
 	if st.Size() > maxKeyFile {
 		return errors.New("it is larger than 16 KiB")
 	}
+	return onlyAccountAndSystem(path)
+}
+
+// onlyAccountAndSystem accepts a file or folder owned by the running account
+// whose access list lets in the running account and SYSTEM only.
+func onlyAccountAndSystem(path string) error {
 	user, accounts, err := keyFileAccounts()
 	if err != nil {
 		return err
@@ -82,6 +88,41 @@ func checkKeyFile(path string) error {
 		}
 	}
 	return nil
+}
+
+// createPrivateDir makes a new folder whose access list, from its first
+// moment, names the running account and SYSTEM only, protected from its
+// parent's, and is inherited by everything made in it.
+func createPrivateDir(path string) error {
+	user, _, err := keyFileAccounts()
+	if err != nil {
+		return err
+	}
+	me := user.String()
+	sd, err := windows.SecurityDescriptorFromString("O:" + me + "D:P(A;OICI;FA;;;" + me + ")(A;OICI;FA;;;SY)")
+	if err != nil {
+		return err
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	return windows.CreateDirectory(name, sa)
+}
+
+// checkPrivateDir accepts a folder that is not a link or another reparse
+// point, owned by the running account, whose access list lets in the running
+// account and SYSTEM only.
+func checkPrivateDir(path string) error {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() || st.Mode()&os.ModeType != os.ModeDir {
+		return errors.New("it is not a folder (a link is not followed)")
+	}
+	return onlyAccountAndSystem(path)
 }
 
 // createPrivate makes a new file whose access list, from its first moment,

@@ -44,7 +44,7 @@ func TestSetupAndSignInTakeSmallBodiesAndShortPasswords(t *testing.T) {
 		http.StatusUnprocessableEntity, codePasswordTooLong, nil)
 	e.want(e.do("POST", "/api/v1/sign-in", `{"password":"`+strings.Repeat("x", 4<<10)+`"}`), http.StatusBadRequest, codeInvalidRequest, nil)
 	// A signed-in route still takes a large body.
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	var ran runJSON
 	e.want(e.do("POST", e.console(e.connection())+"/run", map[string]string{"script": "select '" + strings.Repeat("y", 512<<10) + "'"}),
 		http.StatusOK, "", &ran)
@@ -77,7 +77,7 @@ func TestTooManySignInsUnderWayAreRefusedAtOnce(t *testing.T) {
 	for range maxAttempts {
 		<-e.srv.attempts
 	}
-	e.want(e.send(e.anonymous("POST", "/api/v1/sign-in", `{"password":"`+adminPassword+`"}`)), http.StatusNoContent, "", nil)
+	e.want(e.send(e.anonymous("POST", "/api/v1/sign-in", `{"password":"`+adminPassword+`"}`)), http.StatusOK, "", nil)
 	if len(e.srv.attempts) != 0 {
 		t.Fatal("a sign-in kept its place after it ended")
 	}
@@ -122,7 +122,7 @@ func TestARequestWithoutASignInHoldsNoBodyBeyondTheSmallBound(t *testing.T) {
 	// A request without a body, and one with a valid sign-in, are not held
 	// back.
 	e.want(e.send(e.anonymous("POST", "/api/v1/sign-out", "")), http.StatusNoContent, "", nil)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	e.want(e.do("POST", "/api/v1/sign-out", `{}`), http.StatusNoContent, "", nil)
 	for range maxAnonymous {
 		<-e.srv.anonymous
@@ -220,7 +220,7 @@ func TestAFloodOfLongSignInsHoldsLittleMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("the person's sign-in after the flood: %d", resp.StatusCode)
 	}
 }
@@ -455,33 +455,20 @@ func TestOnlyTheRoutesOwnFieldsAreNamed(t *testing.T) {
 
 // --- item: a record changed outside the program ----------------------------
 
+// A record changed by somebody who holds the password and seals the list
+// again (see rewriteStore) opens with the list, and its stored password,
+// sealed to its settings, does not. The person is told, and types the
+// password again.
 func TestARecordChangedOutsideTheProgramIsSaidAndRepaired(t *testing.T) {
 	dir := t.TempDir()
-	first := newEnvAt(t, dir, nil)
-	first.setUp()
-	id := first.connection()
-	first.want(first.do("POST", "/api/v1/connections/"+id+"/open", nil), http.StatusOK, "", nil)
-	first.auth.EndAll()
-
-	// Between two starts, the record is changed by hand.
-	path := filepath.Join(dir, standalone.StoreFile)
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var f map[string]any
-	if err := json.Unmarshal(raw, &f); err != nil {
-		t.Fatal(err)
-	}
-	conn := f["connections"].([]any)[0].(map[string]any)
-	conn["values"].(map[string]any)["host"] = "elsewhere.example"
-	raw, _ = json.Marshal(f)
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	id := setUpStore(t, dir, 1)[0]
+	rewriteStore(t, dir, false, func(conns []storedRecord) []storedRecord {
+		conns[0].Values["host"] = "elsewhere.example"
+		return conns
+	})
 
 	second := newEnvAt(t, dir, nil)
-	second.want(second.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	second.want(second.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	open := "/api/v1/connections/" + id + "/open"
 	var refused errorBody
 	second.want(second.do("POST", open, nil), http.StatusConflict, codeRecordDamaged, &refused)
@@ -500,6 +487,48 @@ func TestARecordChangedOutsideTheProgramIsSaidAndRepaired(t *testing.T) {
 	sessions := second.drv.Sessions()
 	if got := sessions[len(sessions)-1].Target().Values["host"]; got != "elsewhere.example" {
 		t.Fatalf("opened with host %q", got)
+	}
+}
+
+// A store of format 2 changed outside the program is refused at the sign-in,
+// with the right password: 409 store_changed, with what to do; nothing of it
+// is opened, the file is left as it is, and no sign-in begins. A wrong
+// password is told as wrong first, so the answer says nothing of the store
+// to one who does not know the password.
+func TestAStoreChangedOutsideTheProgramIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	first := newEnvAt(t, dir, nil)
+	first.setUp()
+	first.connection()
+	first.auth.EndAll()
+	path := filepath.Join(dir, standalone.StoreFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f map[string]any
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	f["connections"].([]any)[0].(map[string]any)["name"] = "renamed by hand"
+	raw, _ = json.Marshal(f)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := newEnvAt(t, dir, nil)
+	second.want(second.do("POST", "/api/v1/sign-in", map[string]string{"password": "not-the-password"}), http.StatusUnauthorized, codeWrongPassword, nil)
+	var refused errorBody
+	second.want(second.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusConflict, codeStoreChanged, &refused)
+	if !strings.Contains(refused.Error.Message, "outside the program") || !strings.Contains(refused.Error.Message, "copy of the store file") {
+		t.Fatalf("the message: %q", refused.Error.Message)
+	}
+	if second.auth.Current() != nil {
+		t.Fatal("a sign-in began")
+	}
+	second.want(second.do("GET", "/api/v1/connections", nil), http.StatusUnauthorized, codeSignInRequired, nil)
+	if now, err := os.ReadFile(path); err != nil || string(now) != string(raw) {
+		t.Fatalf("the store file was changed: %v", err)
 	}
 }
 

@@ -61,16 +61,16 @@ func inspectProgram(program []byte, m manifest.Manifest) (*elf.File, error) {
 		return nil, fmt.Errorf("the program carries no Go build information: %w", err)
 	}
 	if bi.GoVersion != runtime.Version() {
-		return nil, fmt.Errorf("the program was built by %s, this check runs on %s; use the release's toolchain", bi.GoVersion, runtime.Version())
+		return nil, fmt.Errorf("the program was built by %q, this check runs on %s; use the release's toolchain", bi.GoVersion, runtime.Version())
 	}
 	if bi.Path != mainPackage {
-		return nil, fmt.Errorf("the program is %s, not %s", bi.Path, mainPackage)
+		return nil, fmt.Errorf("the program is %q, not %s", bi.Path, mainPackage)
 	}
 	settings := map[string]string{}
 	for _, s := range bi.Settings {
 		settings[s.Key] = s.Value
 		if strings.HasPrefix(s.Key, "vcs") {
-			return nil, fmt.Errorf("the program carries a version-control stamp (%s)", s.Key)
+			return nil, fmt.Errorf("the program carries a version-control stamp (%q)", s.Key)
 		}
 	}
 	for key, value := range map[string]string{"GOOS": m.OS, "GOARCH": m.Arch, "CGO_ENABLED": "0", "-trimpath": "true"} {

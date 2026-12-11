@@ -7,10 +7,13 @@
 #
 # The tree must be exactly the commit (no changed and no untracked file), and
 # the tag VERSION must name that commit. The build does not use the working
-# tree: it exports the commit into a new temporary folder and builds there, so
-# that nothing ignored (node_modules, an old build) enters the archive. The
-# same commit, toolchains and lockfile give the same bytes on every run and in
-# every folder. Nothing here asks for or prints a secret.
+# tree: it exports the commit into a new temporary folder, checks the export
+# against the commit and the module cache's folders against the hashes the
+# cache recorded (release/export.sh), and builds there, where the go command
+# refuses a module whose recorded hash is not the one go.sum names. So
+# nothing ignored (node_modules, an old build) and nothing changed on the way
+# enters the archive. The same commit, toolchains and lockfile give the same
+# bytes on every run and in every folder. Nothing here asks for or prints a secret.
 set -eu
 
 # The targets, one per line: another system or architecture is one more line
@@ -45,6 +48,15 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || die "this is not inside a g
 cd "$root"
 
 say "checking that the tree is exactly a commit"
+# Before anything of the tree is read or run: no file may be marked so that
+# git status does not look at it. git ls-files -v marks a tracked file "H";
+# "S" is skip-worktree, a lower-case letter assume-unchanged, and others are
+# unmerged, removed or changed entries (git-ls-files, options -t and -v).
+marked=$(git ls-files -v | grep -v '^H ' || true)
+if [ -n "$marked" ]; then
+	printf '%s\n' "$marked" | head -20 >&2
+	die "files of the tree are marked skip-worktree or assume-unchanged, or are not plain tracked files (above), so git status would not show their changes; clear the marks (git update-index --no-skip-worktree --no-assume-unchanged) or use a fresh clone"
+fi
 changes=$(git status --porcelain=v1 --untracked-files=all)
 if [ -n "$changes" ]; then
 	printf '%s\n' "$changes" | head -20 >&2
@@ -56,11 +68,26 @@ tagged=$(git rev-parse -q --verify "refs/tags/$version^{commit}" || true)
 epoch=$(git log -1 --format=%ct "$commit")
 say "commit $commit, tag $version, commit time $epoch"
 
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cdm-release.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM HUP
+
 say "checking the toolchains"
 # The build reads no settings of this computer's Go: no environment file, no
-# workspace, no toolchain download, no cgo, the base instruction set.
+# workspace, no toolchain download, no cgo, the base instruction set, and no
+# program of its own in the place of the build cache (GOCACHEPROG).
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOFLAGS=-mod=readonly CGO_ENABLED=0 GOAMD64=v1 GOARM64=v8.0
-unset GOEXPERIMENT GOOS GOARCH 2>/dev/null || true
+unset GOEXPERIMENT GOOS GOARCH GOCACHEPROG 2>/dev/null || true
+# Nor of its Node and npm: no options given to every node (NODE_OPTIONS), and
+# an empty file in the place of the account's npm settings and another in the
+# place of the installation's (npm's documentation, "npmrc": the per-user and
+# the global config file, which npm_config_userconfig and
+# npm_config_globalconfig name; npm refuses one file named as both). The
+# project's own web/.npmrc, if the commit holds one, is part of the commit.
+unset NODE_OPTIONS
+: >"$tmp/npmrc-user"
+: >"$tmp/npmrc-global"
+export NPM_CONFIG_USERCONFIG="$tmp/npmrc-user" NPM_CONFIG_GLOBALCONFIG="$tmp/npmrc-global"
 export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH="$epoch"
 want_go="go$(sed -n 's/^go \([0-9][0-9.]*\)[[:space:]]*$/\1/p' go.mod)"
 have_go=$(go env GOVERSION) || die "go is not found"
@@ -82,18 +109,15 @@ for target in $TARGETS; do
 	done
 done
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/cdm-release.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-trap 'exit 1' INT TERM HUP
-
-say "exporting the commit into $tmp/src"
-mkdir "$tmp/src"
-# The export's line ends must not follow this computer's git settings (a
-# system setting that turns LF into CRLF changes the screens' bytes).
-git -c core.autocrlf=false -c core.eol=lf archive --format=tar -o "$tmp/src.tar" "$commit"
+say "exporting the commit into $tmp/src and checking it"
+# The export is the commit's files, byte for byte and nothing else, and the
+# module cache's folders are what the cache recorded when it downloaded them
+# (release/export.sh); the builds below refuse a recorded hash that is not
+# the one go.sum names (GOFLAGS=-mod=readonly, above). The script is the
+# commit's own (the tree is exactly the commit, above; release-tool sign
+# compares it with the commit's blob as well).
+sh release/export.sh "$commit" "$tmp/src"
 cd "$tmp/src"
-tar -xf ../src.tar
-rm ../src.tar
 
 say "building the screens from the lockfile"
 (

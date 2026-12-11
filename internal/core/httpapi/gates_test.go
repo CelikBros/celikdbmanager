@@ -63,7 +63,7 @@ func TestIdleConnectionsWithPartBodiesKeepNobodyFromSigningIn(t *testing.T) {
 		}
 		return resp
 	}
-	if resp := post("/api/v1/sign-in", `{"password":"`+adminPassword+`"}`); resp.StatusCode != http.StatusNoContent {
+	if resp := post("/api/v1/sign-in", `{"password":"`+adminPassword+`"}`); resp.StatusCode != http.StatusOK {
 		t.Fatalf("a sign-in behind %d idle connections: %d", 2*maxAttempts+maxAnonymous+1, resp.StatusCode)
 	}
 	if resp := post("/api/v1/sign-out", `{}`); resp.StatusCode != http.StatusNoContent {

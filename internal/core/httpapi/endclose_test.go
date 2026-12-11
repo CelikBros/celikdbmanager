@@ -53,7 +53,7 @@ func TestABlockedCloseKeepsNobodyWaiting(t *testing.T) {
 	defer release()
 
 	within(t, 3*time.Second, "a sign-in while the old one's work cannot close", func() {
-		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	})
 	if !old.Ended() {
 		t.Fatal("the old sign-in did not end")
@@ -65,7 +65,7 @@ func TestABlockedCloseKeepsNobodyWaiting(t *testing.T) {
 		t.Fatal("the old sign-in's values still sign in")
 	}
 	within(t, 3*time.Second, "the next sign-in", func() {
-		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	})
 
 	// The current sign-in opens work, goes idle, and the sweep ends it.

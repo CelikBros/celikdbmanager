@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -58,45 +57,22 @@ func TestAValuePastItsBoundIsAFieldError(t *testing.T) {
 
 // storedRecord is a saved connection as the store file holds it.
 type storedRecord struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Version uint64            `json:"version"`
-	Driver  string            `json:"driver"`
-	Values  map[string]string `json:"values"`
-	Secrets map[string]any    `json:"secrets"`
+	ID      string                  `json:"id"`
+	Name    string                  `json:"name"`
+	Version uint64                  `json:"version"`
+	Driver  string                  `json:"driver"`
+	Values  map[string]string       `json:"values"`
+	Secrets map[string]storedSecret `json:"secrets"`
 }
 
-// replaceConnections writes records into the store file in dir, by hand, keeping
-// its key, and returns the part of what they cost that is their text (see
-// standalone's recordCost): each as encoding/json writes it, plus 5, and the
-// list's brackets and newline, 3.
+// replaceConnections sets a store up in dir and puts records in the place of
+// its connections, by hand (see rewriteStore), and returns the part of what
+// they cost that is their text (see standalone's recordCost): each as
+// encoding/json writes it, plus 5, and the list's brackets and newline, 3.
 func replaceConnections(t *testing.T, dir string, records []storedRecord, raw bool) int {
 	t.Helper()
-	path := filepath.Join(dir, standalone.StoreFile)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var f map[string]json.RawMessage
-	if err := json.Unmarshal(data, &f); err != nil {
-		t.Fatal(err)
-	}
-	list, err := json.Marshal(records)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if raw {
-		// Written by hand, without the escaping this program writes.
-		list = []byte(strings.ReplaceAll(string(list), `<`, "<"))
-	}
-	f["connections"] = list
-	out, err := json.Marshal(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, out, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	setUpStore(t, dir, 0)
+	rewriteStore(t, dir, raw, func([]storedRecord) []storedRecord { return records })
 	cost := 3
 	for _, r := range records {
 		b, _ := json.Marshal(r)
@@ -105,7 +81,7 @@ func replaceConnections(t *testing.T, dir string, records []storedRecord, raw bo
 	return cost
 }
 
-func record(i int, value string, keys int, secrets map[string]any) storedRecord {
+func record(i int, value string, keys int, secrets map[string]storedSecret) storedRecord {
 	values := map[string]string{}
 	for k := range keys {
 		values[fmt.Sprintf("v%02d", k)] = value
@@ -129,7 +105,7 @@ func TestTheListOfConnectionsIsBoundedByTheStore(t *testing.T) {
 		{"the largest within the bounds", func() []storedRecord {
 			var out []storedRecord
 			for i := range standalone.MaxSaved {
-				out = append(out, record(i, lt, 10, map[string]any{}))
+				out = append(out, record(i, lt, 10, map[string]storedSecret{}))
 			}
 			return out
 		}, false},
@@ -150,12 +126,9 @@ func TestTheListOfConnectionsIsBoundedByTheStore(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			first := newEnvAt(t, dir, nil)
-			first.setUp()
-			first.auth.EndAll()
 			text := replaceConnections(t, dir, c.records(), c.raw)
 			e := newEnvAt(t, dir, nil)
-			e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+			e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 			rec := e.do("GET", "/api/v1/connections", nil)
 			e.want(rec, http.StatusOK, "", nil)
 			got, cost := rec.Body.Len(), e.auth.Store().Cost()
@@ -174,16 +147,13 @@ func TestTheListOfConnectionsIsBoundedByTheStore(t *testing.T) {
 // with a message the page can show.
 func TestANewConnectionInAFullStoreIsAConflict(t *testing.T) {
 	dir := t.TempDir()
-	first := newEnvAt(t, dir, nil)
-	first.setUp()
-	first.auth.EndAll()
 	var records []storedRecord
 	for i := range standalone.MaxSaved {
 		records = append(records, record(i, "x", 1, nil))
 	}
 	replaceConnections(t, dir, records, false)
 	e := newEnvAt(t, dir, nil)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	rec := e.do("POST", "/api/v1/connections", map[string]any{"name": "one more", "driver": coretest.ID,
 		"values":  map[string]string{"via": "network", "host": "db", "port": "5432", "user": "app"},
 		"secrets": map[string]string{"password": coretest.Password}})

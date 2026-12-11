@@ -112,6 +112,10 @@ func TestASignedArchiveMustHoldARelease(t *testing.T) {
 		{"no notices", func(f map[string]string) { delete(f, "THIRD-PARTY-NOTICES") }, "THIRD-PARTY-NOTICES"},
 		{"a hidden file in the screens", func(f map[string]string) { f["screens/.gitkeep"] = "" }, "begins with a dot"},
 		{"no unit", func(f map[string]string) { delete(f, layout.LinuxUnits[0]) }, layout.LinuxUnits[0]},
+		// The carrier's check does not compare the screens with what the
+		// program embeds: the archive check alone holds their folders.
+		{"a screens folder without its folder", func(f map[string]string) { f["screens/other/deep/"] = "" }, `screens/other/deep" before (or without) the folder it is in`},
+		{"a file the release does not name", func(f map[string]string) { f["install.sh"] = "#!/bin/sh" }, "which the release does not name"},
 	} {
 		files := releaseFiles()
 		c.change(files)
@@ -119,5 +123,32 @@ func TestASignedArchiveMustHoldARelease(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "does not hold a release") || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", c.name, err)
 		}
+	}
+}
+
+// The names under screens/ that a file system reads as another name, or does
+// not take, are refused by the carrier's check as by the archive check: a
+// short name, device names, the characters Windows does not take, control
+// characters and line ends, and one name composed and decomposed.
+func TestTheCarrierRefusesTheScreensNamesOutsideTheList(t *testing.T) {
+	for _, name := range []string{
+		"screens/INDEX~1.HTM", "screens/NUL", "screens/CON", "screens/nul.js", "screens/com1.txt", "screens/LPT9",
+		"screens/a*b.js", "screens/a?b.js", "screens/a<b.js", "screens/a>b.js", "screens/a|b.js", `screens/a"b.js`,
+		"screens/a\x01b.js", "screens/a\nb.js", "screens/a\rb.js", "screens/caf\u00e9.js", "screens/cafe\u0301.js",
+	} {
+		files := releaseFiles()
+		files[name] = "x"
+		_, err := signed(t, archive(t, files))
+		if err == nil || !strings.Contains(err.Error(), "does not hold a release") || !strings.Contains(err.Error(), "the screens hold") {
+			t.Errorf("%q: %v", name, err)
+		}
+	}
+	// The screens' build's own names are taken.
+	files := releaseFiles()
+	files["screens/assets/"] = ""
+	files["screens/assets/index-tG9_Jp5F.js"] = "x"
+	files["screens/favicon.svg"] = "x"
+	if _, err := signed(t, archive(t, files)); err != nil {
+		t.Fatalf("the build's names: %v", err)
 	}
 }

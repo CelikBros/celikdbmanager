@@ -82,7 +82,7 @@ func TestSignInSignOutAndTheAttemptLimit(t *testing.T) {
 		t.Fatalf("retry after %d, header %q", locked.Error.RetryAfter, rec.Header().Get("Retry-After"))
 	}
 	e.clock.Add(3 * time.Second)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusOK, "", nil)
 }
 
@@ -102,12 +102,12 @@ func TestTheSessionCookie(t *testing.T) {
 	}
 	// A new sign-in ends the session before it.
 	old := e.cookie
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	e.cookie = old
 	e.want(e.do("GET", "/api/v1/connections", nil), http.StatusUnauthorized, codeSignInRequired, nil)
 
 	e.cookie, e.pageKey = "", ""
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	if len(e.pageKey) != 43 || e.pageKey == e.cookie {
 		t.Fatalf("the page key is not a second 32-byte value: %q", e.pageKey)
 	}

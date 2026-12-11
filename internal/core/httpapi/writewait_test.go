@@ -60,7 +60,7 @@ func TestALaterRequestOnTheSameConnectionIsNotHeldToAnOldDeadline(t *testing.T) 
 	}
 	_, _ = io.WriteString(conn, body)
 	resp, err = http.ReadResponse(r, nil)
-	if err != nil || resp.StatusCode != http.StatusNoContent {
+	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("the sign-in: %v %v", resp, err)
 	}
 	resp.Body.Close()

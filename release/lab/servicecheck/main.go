@@ -197,7 +197,7 @@ func main() {
 	if got != http.StatusUnauthorized {
 		fail("after sign-out the connections answered %d", got)
 	}
-	c.must("POST", "/api/v1/sign-in", map[string]string{"password": admin}, http.StatusNoContent, nil)
+	c.must("POST", "/api/v1/sign-in", map[string]string{"password": admin}, http.StatusOK, nil)
 	signedInAt = time.Now()
 	var conns []struct{ ID string }
 	c.must("GET", "/api/v1/connections", nil, http.StatusOK, &conns)

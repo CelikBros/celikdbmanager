@@ -30,22 +30,20 @@ const largeAnswer = 1 << 20
 // call fails it, so a new route is looked at when it is added.
 func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 	dir := t.TempDir()
-	first := newEnvAt(t, dir, nil)
-	first.setUp()
-	first.auth.EndAll()
 	var fillers []storedRecord
 	for i := range 150 {
 		fillers = append(fillers, record(i, strings.Repeat("<", standalone.MaxValueBytes), 10, nil))
 	}
 	replaceConnections(t, dir, fillers, false)
 	e := newEnvAt(t, dir, nil)
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 	crowd := map[string]any{"name": "crowd", "driver": coretest.ID,
 		"values":  map[string]string{"via": "network", "host": "db", "port": "5432", "user": "crowd"},
 		"secrets": map[string]string{"password": coretest.Password}}
 	var made connectionJSON
 	e.want(e.do("POST", "/api/v1/connections", crowd), http.StatusCreated, "", &made)
 	const v1 = "/api/v1"
+	e.secret(newPassword)
 	conn := v1 + "/connections/" + made.ID
 	filler := v1 + "/connections/" + fillers[0].ID
 	e.want(e.do("POST", conn+"/open", nil), http.StatusOK, "", nil)
@@ -85,11 +83,13 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		late int
 	}
 	recipes := map[string]recipe{
-		"GET " + v1 + "/state":        {"GET", v1 + "/state", nil, 0},
-		"POST " + v1 + "/setup":       {"POST", v1 + "/setup", map[string]string{"setup_code": "x", "password": "not the one"}, 0},
-		"POST " + v1 + "/sign-in":     {"POST", v1 + "/sign-in", map[string]string{"password": "not the one at all"}, 0},
-		"POST " + v1 + "/sign-out":    {"POST", v1 + "/sign-out", nil, 3},
-		"POST " + v1 + "/presence":    {"POST", v1 + "/presence", nil, 0},
+		"GET " + v1 + "/state":     {"GET", v1 + "/state", nil, 0},
+		"POST " + v1 + "/setup":    {"POST", v1 + "/setup", map[string]string{"setup_code": "x", "password": "not the one"}, 0},
+		"POST " + v1 + "/sign-in":  {"POST", v1 + "/sign-in", map[string]string{"password": "not the one at all"}, 0},
+		"POST " + v1 + "/sign-out": {"POST", v1 + "/sign-out", nil, 3},
+		"POST " + v1 + "/presence": {"POST", v1 + "/presence", nil, 0},
+		// A change that succeeds: every connection is sealed again.
+		"POST " + v1 + "/password":    {"POST", v1 + "/password", map[string]string{"password": adminPassword, "new_password": newPassword}, 0},
 		"GET " + v1 + "/drivers":      {"GET", v1 + "/drivers", nil, 0},
 		"GET " + v1 + "/texts/{lang}": {"GET", v1 + "/texts/en", nil, 0},
 		"GET " + v1 + "/connections":  {"GET", v1 + "/connections", nil, 0},

@@ -65,7 +65,7 @@ func TestASignInWithoutAPasswordCheckIsPassedOnAndHoldsNothing(t *testing.T) {
 	for range 4 {
 		e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": "not the password"}), http.StatusUnauthorized, codeWrongPassword, nil)
 	}
-	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+	e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 }
 
 // A connection stored without a password, as a version before the password

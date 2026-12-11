@@ -143,7 +143,7 @@ func TestTheFileAsWrittenIsNeverLongerThanTheCost(t *testing.T) {
 			t.Fatal(err)
 		}
 		check("an edit")
-		if err := s.Delete(last.ID); err != nil {
+		if err := s.Delete(key, last.ID); err != nil {
 			t.Fatal(err)
 		}
 		check("a deletion")
@@ -353,7 +353,7 @@ func TestAStoredSecretPastItsBoundIsNamedAndTypedAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The other one, its password as stored, is deleted.
-			if err := s.Delete(olds[1].ID); err != nil {
+			if err := s.Delete(key, olds[1].ID); err != nil {
 				t.Fatal(err)
 			}
 			// It opens: the stored password is read whole.
@@ -375,7 +375,7 @@ func TestAStoredSecretPastItsBoundIsNamedAndTypedAgain(t *testing.T) {
 			if err != nil || c.Name != "renamed" {
 				t.Fatalf("renamed, the password typed again: %v", err)
 			}
-			if err := s.Delete(old.ID); err != nil {
+			if err := s.Delete(key, old.ID); err != nil {
 				t.Fatal(err)
 			}
 			sameCost(t, s, dir)

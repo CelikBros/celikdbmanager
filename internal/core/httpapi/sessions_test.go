@@ -65,7 +65,7 @@ func TestASignInBehindAFailedOneIsClosedBySignOut(t *testing.T) {
 	id := e.connection()
 	for i := range 3 {
 		if i > 0 {
-			e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusNoContent, "", nil)
+			e.want(e.do("POST", "/api/v1/sign-in", map[string]string{"password": adminPassword}), http.StatusOK, "", nil)
 		}
 		e.openRace(id)
 		if n := e.drv.OpenSessions(); n != 1 {

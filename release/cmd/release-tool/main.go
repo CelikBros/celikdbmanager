@@ -8,9 +8,11 @@
 //	release-tool sign -key PRIVATE.pem -public-key PUBLIC.pem MANIFEST ARCHIVE.tar.gz
 //
 // release/build.sh runs notices, pack and manifest; the owner runs keygen
-// once and sign for every release (release/RELEASE.md). No command takes a
-// key's content as an argument or prints it, and no command replaces a file
-// that exists.
+// once and sign for every release (release/RELEASE.md), in a clone checked
+// out at the release's commit: sign runs release/build.sh there again and
+// signs only an archive byte for byte the same as the one it built. No
+// command takes a key's content as an argument or prints it, and no command
+// replaces a file that exists.
 package main
 
 import (

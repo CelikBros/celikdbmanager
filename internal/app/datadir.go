@@ -65,7 +65,9 @@ func ownFile(name string) bool {
 }
 
 // leftover reports whether a name is one of the store's temporary files, which
-// a program that was stopped while writing leaves behind.
+// a program that was stopped while writing leaves behind (the store removes
+// them when it is opened, once the directory is held: standalone's
+// OpenStore).
 func leftover(name string) bool {
 	return strings.HasPrefix(name, ".store-") && strings.HasSuffix(name, ".tmp")
 }
@@ -250,24 +252,6 @@ func checkEntries(dir string, names []string, check func(name string) error) err
 		}
 		if err := check(name); err != nil {
 			return fmt.Errorf("the file %s in the data directory is refused: %w", filepath.Join(dir, name), err)
-		}
-	}
-	return nil
-}
-
-// removeLeftovers removes the store's temporary files that a program stopped
-// while writing left behind. It runs once the directory is held, so that no
-// other program is writing one.
-func removeLeftovers(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if leftover(e.Name()) {
-			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-				return err
-			}
 		}
 	}
 	return nil

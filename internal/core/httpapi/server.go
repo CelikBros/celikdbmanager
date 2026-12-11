@@ -313,7 +313,8 @@ type route struct {
 	access access
 	// limit is the largest body the route reads.
 	limit int64
-	// attempt marks setup and sign-in, which count against maxAttempts.
+	// attempt marks setup, sign-in and the password change, which count
+	// against maxAttempts.
 	attempt bool
 	// large marks a route whose answer's size the data decide, which counts
 	// against maxAnswers (see handleLarge).
@@ -357,6 +358,16 @@ func (s *Server) handleAttempt(pattern string, h func(*call)) {
 	s.handle(pattern, public, h)
 	rt := s.routeOf[pattern]
 	rt.attempt = true
+	s.routeOf[pattern] = rt
+}
+
+// handleSignedInAttempt registers a route that needs a sign-in and checks a
+// password (the password change): it counts against maxAttempts as setup and
+// sign-in do, and reads a body of at most smallBody, as they do.
+func (s *Server) handleSignedInAttempt(pattern string, h func(*call)) {
+	s.handle(pattern, signedIn, h)
+	rt := s.routeOf[pattern]
+	rt.attempt, rt.limit = true, smallBody
 	s.routeOf[pattern] = rt
 }
 

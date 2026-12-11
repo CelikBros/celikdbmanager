@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/argon2"
@@ -32,7 +33,15 @@ import (
 // FormatVersion is the version of the store file's format. It is part of the
 // associated data of every sealed value, so a value sealed under one format is
 // never read as another.
-const FormatVersion = 1
+//
+// Format 2 seals the list of connections as a whole (see listAD): which
+// connections there are, in which order, and every field of each, its name and
+// version included. It is the only format this version reads. Format 1, which
+// sealed no name, version or list, was written only by versions from before
+// the first release; such a store is refused when it is opened, and is not
+// taken over: taking it over would seal, without a word, whatever had been
+// changed in it outside the program.
+const FormatVersion = 2
 
 // StoreFile is the name of the store inside the data directory.
 const StoreFile = "store.json"
@@ -171,7 +180,12 @@ var (
 	// ErrEditedElsewhere: an edit was made from a version of the
 	// connection that is no longer the stored one.
 	ErrEditedElsewhere = errors.New("the connection was changed since the edit began")
-	errBadStoreFormat  = errors.New("the store file is not in a format this version reads")
+	// ErrStoreChanged: the password is right, but the saved connections are
+	// not as this program last wrote them (a name, a setting, a secret, a
+	// version, or which connections there are and in which order, changed
+	// outside the program). Nothing is opened.
+	ErrStoreChanged   = errors.New("the store of saved connections was changed outside the program")
+	errBadStoreFormat = errors.New("the store file is not in a format this version reads")
 )
 
 // The file, as written. Byte slices are written as standard base64.
@@ -179,6 +193,9 @@ type storeFile struct {
 	Format      int          `json:"format"`
 	Key         *wrappedKey  `json:"key"`
 	Connections []storedConn `json:"connections"`
+	// List seals the connections as a whole with the data key (see listAD):
+	// an empty text whose tag authenticates them. Absent before setup.
+	List *sealedValue `json:"list,omitempty"`
 }
 
 // wrappedKey is the data key, sealed with a key derived from the
@@ -241,12 +258,16 @@ type Store struct {
 	file storeFile
 	// cost is the sum of recordCost over file.Connections, plus baseCost.
 	cost int
+	// gen counts the data keys the store has had since it was opened: one
+	// more at each change of the data key (a password change). A DataKey carries the generation it belongs
+	// to, and one of another generation writes and opens nothing.
+	gen uint64
 }
 
 // baseCost is what a store counts with no connection: the store file's fixed
-// part (its format and the wrapped key, about 260 bytes as this program writes
-// them, at most 275 with the largest parameters a key may have) and the list
-// answer's brackets and newline (3 bytes), with room.
+// part (its format, the wrapped key and the list's seal, about 350 bytes as
+// this program writes them, at most 365 with the largest parameters a key may
+// have) and the list answer's brackets and newline (3 bytes), with room.
 const baseCost = 512
 
 // Cost returns what the saved connections cost against MaxStoreBytes (see
@@ -404,6 +425,7 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 		return nil, errors.New("the key derivation parameters are out of bounds")
 	}
 	s := &Store{path: filepath.Join(dir, StoreFile), kdf: kdf, file: storeFile{Format: FormatVersion}, cost: baseCost}
+	removeLeftovers(dir)
 	data, err := readBounded(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
@@ -415,18 +437,41 @@ func OpenStore(dir string, kdf KDF) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The format is read first, so that a store of another format is told
+	// as such, whatever else it holds. Nothing is asked for and nothing is
+	// changed: the file is left as it is.
+	var format struct {
+		Format int `json:"format"`
+	}
+	if err := json.Unmarshal(data, &format); err != nil {
+		return nil, fmt.Errorf("the store file %s cannot be read: %w", s.path, errBadStoreFormat)
+	}
+	switch {
+	case format.Format == 1:
+		return nil, fmt.Errorf("the store file %s was written by a version from before the first release (store format 1), "+
+			"which this version does not read; move the file out of %s to start again without saved connections "+
+			"(the program deletes nothing): %w", s.path, dir, errBadStoreFormat)
+	case format.Format != FormatVersion:
+		return nil, fmt.Errorf("the store file %s has store format %d, which this version does not read (it reads "+
+			"format %d only); open it with the version that wrote it, or move the file out of %s to start again "+
+			"without saved connections (the program deletes nothing): %w",
+			s.path, format.Format, FormatVersion, dir, errBadStoreFormat)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var f storeFile
 	if err := dec.Decode(&f); err != nil {
 		return nil, fmt.Errorf("the store file %s cannot be read: %w", s.path, errBadStoreFormat)
 	}
-	if f.Format != FormatVersion {
-		return nil, fmt.Errorf("the store file %s has format %d, and this version reads only format %d: %w",
-			s.path, f.Format, FormatVersion, errBadStoreFormat)
-	}
 	if f.Key != nil && (f.Key.KDF != "argon2id" || !f.Key.Params.valid() || len(f.Key.Salt) != saltSize) {
 		return nil, fmt.Errorf("the store file %s holds a key this version cannot open: %w", s.path, errBadStoreFormat)
+	}
+	// Connections are saved only with the data key, so a store without a key
+	// holds none. One that does was changed outside the program: taken as it
+	// is, its connections would be set up again under a new password.
+	if f.Key == nil && (len(f.Connections) > 0 || f.List != nil) {
+		return nil, fmt.Errorf("the store file %s holds saved connections but no key; it was changed outside the "+
+			"program, and was left as it is: %w", s.path, ErrStoreChanged)
 	}
 	// What the connections count is checked as well as the file's size: a
 	// file written by hand, without the escaping this program writes, is
@@ -484,6 +529,9 @@ func (s *Store) IsSetUp() bool {
 type DataKey struct {
 	mu  sync.RWMutex
 	key *[keySize]byte
+	// gen is the store's generation of data keys this one belongs to (see
+	// Store.gen).
+	gen uint64
 }
 
 // Drop wipes the key. Every later use answers ErrKeyDropped.
@@ -501,39 +549,61 @@ func (*DataKey) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte("[key]")) }
 
 // use runs fn with the key, holding it against Drop meanwhile.
 func (k *DataKey) use(fn func(key []byte) error) error {
+	return k.useAt(func(key []byte, _ uint64) error { return fn(key) })
+}
+
+// useAt is use, and also hands fn the generation the key belongs to.
+func (k *DataKey) useAt(fn func(key []byte, gen uint64) error) error {
 	k.mu.RLock()
 	defer k.mu.RUnlock()
 	if k.key == nil {
 		return ErrKeyDropped
 	}
-	return fn(k.key[:])
+	return fn(k.key[:], k.gen)
+}
+
+// replace runs fn with the key held against every other use, and, when fn
+// succeeds, puts the key and generation fn returns in the place of the old
+// key, which is wiped. When fn fails the key stays as it was.
+func (k *DataKey) replace(fn func(old []byte, gen uint64) (*[keySize]byte, uint64, error)) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.key == nil {
+		return ErrKeyDropped
+	}
+	next, gen, err := fn(k.key[:], k.gen)
+	if err != nil {
+		return err
+	}
+	clear(k.key[:])
+	k.key, k.gen = next, gen
+	return nil
 }
 
 func derive(password string, salt []byte, p KDF) []byte {
 	return argon2.IDKey([]byte(password), salt, p.Time, p.MemoryKiB, p.Threads, keySize)
 }
 
+// newDataKey makes a random data key.
+func newDataKey() *[keySize]byte {
+	data := new([keySize]byte)
+	if _, err := rand.Read(data[:]); err != nil {
+		panic(err) // crypto/rand does not fail on a supported system
+	}
+	return data
+}
+
 func dataKeyAD() []byte { return []byte("cdm-data-key\x00" + strconv.Itoa(FormatVersion)) }
 
-// secretAD binds a sealed secret to the format and to the whole record it
-// belongs to: the connection's identifier, the field, the driver and every
-// value of the connection (not its name). A sealed value moved to another
-// connection or field fails to open, and so does one whose record was changed
-// outside the program: a stored password is never sent to a host, port or
-// driver it was not saved for.
-//
-// The encoding is unambiguous: every string is preceded by its length, the
-// values by their number, and the values come sorted by key.
-func secretAD(connID, field, driver string, values map[string]string) []byte {
-	b := []byte("cdm-secret\x00")
-	b = binary.AppendUvarint(b, FormatVersion)
-	put := func(s string) {
-		b = binary.AppendUvarint(b, uint64(len(s)))
-		b = append(b, s...)
-	}
-	put(connID)
-	put(field)
-	put(driver)
+// appendText appends a string preceded by its length.
+func appendText(b []byte, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
+}
+
+// appendValues appends a connection's values: their number, then each key and
+// value, sorted by key.
+func appendValues(b []byte, values map[string]string) []byte {
 	keys := make([]string, 0, len(values))
 	for k := range values {
 		keys = append(keys, k)
@@ -541,10 +611,84 @@ func secretAD(connID, field, driver string, values map[string]string) []byte {
 	sort.Strings(keys)
 	b = binary.AppendUvarint(b, uint64(len(keys)))
 	for _, k := range keys {
-		put(k)
-		put(values[k])
+		b = appendText(b, k)
+		b = appendText(b, values[k])
 	}
 	return b
+}
+
+// secretAD binds a sealed secret to the format and to the whole record it
+// belongs to: the connection's identifier, the field, the driver and every
+// value of the connection. A sealed value moved to another connection or field
+// fails to open, and so does one whose record was changed outside the program:
+// a stored password is never sent to a host, port or driver it was not saved
+// for. The connection's name and version, which are not part of it, are sealed
+// with the list (listAD), which covers this record and the sealed secret too.
+//
+// The encoding is unambiguous: every string is preceded by its length, the
+// values by their number, and the values come sorted by key.
+func secretAD(connID, field, driver string, values map[string]string) []byte {
+	b := []byte("cdm-secret\x00")
+	b = binary.AppendUvarint(b, FormatVersion)
+	b = appendText(b, connID)
+	b = appendText(b, field)
+	b = appendText(b, driver)
+	return appendValues(b, values)
+}
+
+// listAD is what the list's seal (storeFile.List) authenticates: the format,
+// and, in the order of the file, every field of each connection: its
+// identifier, name, version, driver and values, and each secret's field,
+// nonce and sealed text, sorted by field. So the store as a whole is bound to
+// the data key: a connection renamed, given another version, setting or
+// secret, removed, added, put back or moved in the list outside the program
+// makes the seal fail, and the store does not open (ErrStoreChanged). The
+// encoding is unambiguous, as secretAD's is: each connection's part is
+// self-delimiting and the text ends with the last one, so the number of
+// connections needs no place of its own.
+//
+// Known and left: a store file put back whole from an older copy (its list
+// sealed then, under the same data key) opens. The file alone cannot tell it
+// from a restored backup, and nothing outside the file is kept to tell it. A
+// password change makes a new data key, so a copy from before it opens with
+// the password of that time only.
+func listAD(f storeFile) []byte {
+	b := []byte("cdm-list\x00")
+	b = binary.AppendUvarint(b, uint64(f.Format))
+	for _, c := range f.Connections {
+		b = appendText(b, c.ID)
+		b = appendText(b, c.Name)
+		b = binary.AppendUvarint(b, c.Version)
+		b = appendText(b, c.Driver)
+		b = appendValues(b, c.Values)
+		fields := make([]string, 0, len(c.Secrets))
+		for field := range c.Secrets {
+			fields = append(fields, field)
+		}
+		sort.Strings(fields)
+		b = binary.AppendUvarint(b, uint64(len(fields)))
+		for _, field := range fields {
+			b = appendText(b, field)
+			b = appendText(b, string(c.Secrets[field].Nonce))
+			b = appendText(b, string(c.Secrets[field].Sealed))
+		}
+	}
+	return b
+}
+
+// sealList seals f's connections with the data key (see listAD).
+func sealList(key []byte, f storeFile) *sealedValue {
+	nonce, sealed := seal(key, nil, listAD(f))
+	return &sealedValue{Nonce: nonce, Sealed: sealed}
+}
+
+// listIntact says whether f's list seal opens with the data key.
+func listIntact(key []byte, f storeFile) bool {
+	if f.List == nil {
+		return false
+	}
+	plain, err := open(key, f.List.Nonce, f.List.Sealed, listAD(f))
+	return err == nil && len(plain) == 0
 }
 
 // SameSettings reports whether a connection's driver and values are what is
@@ -590,43 +734,150 @@ func (s *Store) SetUp(password string) (*DataKey, error) {
 	if s.file.Key != nil {
 		return nil, ErrAlreadySetUp
 	}
-	data := new([keySize]byte)
-	copy(data[:], random(keySize))
+	data := newDataKey()
 	salt := random(saltSize)
 	wrapping := derive(password, salt, s.kdf)
 	nonce, sealed := seal(wrapping, data[:], dataKeyAD())
 	clear(wrapping)
 
-	next := s.file
-	next.Key = &wrappedKey{KDF: "argon2id", Params: s.kdf, Salt: salt, Nonce: nonce, Sealed: sealed}
-	if err := s.write(next); err != nil {
+	// A store without a key holds no connection (see OpenStore).
+	next := storeFile{Format: FormatVersion,
+		Key: &wrappedKey{KDF: "argon2id", Params: s.kdf, Salt: salt, Nonce: nonce, Sealed: sealed}}
+	if err := s.commit(data[:], next); err != nil {
 		clear(data[:])
 		return nil, err
 	}
-	s.file = next
-	return &DataKey{key: data}, nil
+	return &DataKey{key: data, gen: s.gen}, nil
 }
+
+// errKeyMoved: the store's wrapped key changed while a password was being
+// checked against it. Within Auth it cannot happen: setup, sign-in and a
+// password change take turns.
+var errKeyMoved = errors.New("the administrator password changed while it was being checked; try again")
 
 // Unlock derives the wrapping key from the password and opens the data key
 // with it. The derivation always runs in full, whether the password is right
 // or wrong, so the time an attempt takes says nothing about the password.
+//
+// With the data key open, it checks the list's seal (see listAD): a store
+// changed outside the program is refused with ErrStoreChanged, and nothing of
+// it is opened.
 func (s *Store) Unlock(password string) (*DataKey, error) {
-	s.mu.Lock()
-	wk := s.file.Key
-	s.mu.Unlock()
-	if wk == nil {
-		return nil, ErrNotSetUp
+	for range 3 {
+		s.mu.Lock()
+		wk := s.file.Key
+		s.mu.Unlock()
+		if wk == nil {
+			return nil, ErrNotSetUp
+		}
+		wrapping := derive(password, wk.Salt, wk.Params)
+		key, err := s.unlockWith(wk, wrapping)
+		clear(wrapping)
+		if !errors.Is(err, errKeyMoved) {
+			return key, err
+		}
 	}
-	wrapping := derive(password, wk.Salt, wk.Params)
+	return nil, errKeyMoved
+}
+
+// unlockWith opens the data key that wk wraps with the wrapping key derived
+// for it, and checks the list's seal (see Unlock).
+func (s *Store) unlockWith(wk *wrappedKey, wrapping []byte) (*DataKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file.Key != wk {
+		return nil, errKeyMoved
+	}
 	plain, err := open(wrapping, wk.Nonce, wk.Sealed, dataKeyAD())
-	clear(wrapping)
 	if err != nil || len(plain) != keySize {
 		return nil, ErrWrongPassword
 	}
 	data := new([keySize]byte)
 	copy(data[:], plain)
 	clear(plain)
-	return &DataKey{key: data}, nil
+	if !listIntact(data[:], s.file) {
+		clear(data[:])
+		return nil, ErrStoreChanged
+	}
+	return &DataKey{key: data, gen: s.gen}, nil
+}
+
+// resealed returns a copy of conns whose secrets, sealed under the key old,
+// are sealed again under the key next. A secret that does not open is carried
+// over as it is: it did not open before either, and the person types it again
+// (ErrDamaged). (The list's seal keeps a store changed outside the program
+// from opening, so such a secret is one written and sealed again by somebody
+// who holds the password.) The sealed texts keep
+// their lengths, so the connections cost what they cost before.
+func resealed(conns []storedConn, old []byte, next []byte) []storedConn {
+	out := make([]storedConn, len(conns))
+	for i, c := range conns {
+		c.Values = copyValues(c.Values)
+		secrets := make(map[string]sealedValue, len(c.Secrets))
+		for field, v := range c.Secrets {
+			plain, err := open(old, v.Nonce, v.Sealed, secretAD(c.ID, field, c.Driver, c.Values))
+			if err != nil {
+				secrets[field] = v
+				continue
+			}
+			nonce, sealed := seal(next, plain, secretAD(c.ID, field, c.Driver, c.Values))
+			clear(plain)
+			secrets[field] = sealedValue{Nonce: nonce, Sealed: sealed}
+		}
+		c.Secrets = secrets
+		out[i] = c
+	}
+	return out
+}
+
+// ChangePassword sets a new administrator password. key is the data key of
+// the sign-in that asks; the present password has been checked already (see
+// Auth.ChangePassword). It makes a new data key, seals every secret again under
+// it, wraps it under the new password with a new salt (and the parameters the
+// store was opened with), seals the list, and writes the store in one atomic
+// replace (see write): after a crash at any point, the file on disk is the old
+// store, which opens with the old password, or the new one, which opens with
+// the new password. Only then is key changed to the new data key, so that the
+// sign-in goes on; every other DataKey of the store opens and writes nothing
+// from then on (ErrKeyDropped). When the write fails nothing changes.
+//
+// The key is held against every other use meanwhile, so no secret is sealed
+// under the old data key into the new store.
+func (s *Store) ChangePassword(key *DataKey, password string) error {
+	salt := random(saltSize)
+	wrapping := derive(password, salt, s.kdf)
+	defer clear(wrapping)
+	return key.replace(func(old []byte, gen uint64) (*[keySize]byte, uint64, error) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.file.Key == nil {
+			return nil, 0, ErrNotSetUp
+		}
+		if gen != s.gen {
+			return nil, 0, ErrKeyDropped
+		}
+		data := newDataKey()
+		next := storeFile{Format: FormatVersion, Connections: resealed(s.file.Connections, old, data[:])}
+		nonce, sealed := seal(wrapping, data[:], dataKeyAD())
+		next.Key = &wrappedKey{KDF: "argon2id", Params: s.kdf, Salt: salt, Nonce: nonce, Sealed: sealed}
+		if err := s.commit(data[:], next); err != nil {
+			clear(data[:])
+			return nil, 0, err
+		}
+		s.gen++
+		return data, s.gen, nil
+	})
+}
+
+// commit seals next's list with the data key, writes it, and makes it the
+// store's content. The caller holds s.mu.
+func (s *Store) commit(key []byte, next storeFile) error {
+	next.List = sealList(key, next)
+	if err := s.write(next); err != nil {
+		return err
+	}
+	s.file = next
+	return nil
 }
 
 // Connections returns the saved connections, ordered by name.
@@ -685,7 +936,9 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 		return Connection{}, err
 	}
 	c := storedConn{ID: newID(), Name: d.Name, Version: 1, Driver: d.Driver, Values: copyValues(d.Values), Secrets: map[string]sealedValue{}}
-	err := key.use(func(k []byte) error {
+	// The key is held from the sealing to the write, so that a password
+	// change (which changes the data key) comes wholly before or after.
+	err := key.useAt(func(k []byte, gen uint64) error {
 		for field, secret := range d.Secrets {
 			if secret.Empty() {
 				continue
@@ -693,31 +946,42 @@ func (s *Store) Create(key *DataKey, d Draft) (Connection, error) {
 			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(c.ID, field, c.Driver, c.Values))
 			c.Secrets[field] = sealedValue{Nonce: nonce, Sealed: sealed}
 		}
+		cost, err := checkRecord(c)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.current(gen); err != nil {
+			return err
+		}
+		if len(s.file.Connections) >= MaxSaved {
+			return ErrTooManySaved
+		}
+		if s.cost+cost > MaxStoreBytes {
+			return ErrStoreFull
+		}
+		next := s.file
+		next.Connections = append(append([]storedConn(nil), s.file.Connections...), c)
+		if err := s.commit(k, next); err != nil {
+			return err
+		}
+		s.cost += cost
 		return nil
 	})
 	if err != nil {
 		return Connection{}, err
 	}
-	cost, err := checkRecord(c)
-	if err != nil {
-		return Connection{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.file.Connections) >= MaxSaved {
-		return Connection{}, ErrTooManySaved
-	}
-	if s.cost+cost > MaxStoreBytes {
-		return Connection{}, ErrStoreFull
-	}
-	next := s.file
-	next.Connections = append(append([]storedConn(nil), s.file.Connections...), c)
-	if err := s.write(next); err != nil {
-		return Connection{}, err
-	}
-	s.file = next
-	s.cost += cost
 	return c.public(), nil
+}
+
+// current refuses a data key of another generation than the store's (one
+// from before a password change). The caller holds s.mu.
+func (s *Store) current(gen uint64) error {
+	if gen != s.gen {
+		return ErrKeyDropped
+	}
+	return nil
 }
 
 // Update replaces a connection's name, driver and values, and changes its
@@ -745,8 +1009,10 @@ func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys
 		return Connection{}, err
 	}
 	values := copyValues(d.Values)
-	sealedNow := make(map[string]sealedValue)
-	err := key.use(func(k []byte) error {
+	var out Connection
+	// The key is held from the sealing to the write (see Create).
+	err := key.useAt(func(k []byte, gen uint64) error {
+		sealedNow := make(map[string]sealedValue)
 		for field, secret := range d.Secrets {
 			if secret.Empty() {
 				continue
@@ -754,78 +1020,86 @@ func (s *Store) Update(key *DataKey, id string, from uint64, d Draft, secretKeys
 			nonce, sealed := seal(k, []byte(secret.Reveal()), secretAD(id, field, d.Driver, values))
 			sealedNow[field] = sealedValue{Nonce: nonce, Sealed: sealed}
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.current(gen); err != nil {
+			return err
+		}
+		i := s.find(id)
+		if i < 0 {
+			return ErrUnknown
+		}
+		old := s.file.Connections[i]
+		if old.Version != from {
+			return ErrEditedElsewhere
+		}
+		c := storedConn{ID: id, Name: d.Name, Version: old.Version + 1, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
+		same := old.public().SameSettings(d.Driver, values)
+		kept := make(map[string]sealedValue)
+		for field, v := range old.Secrets {
+			if _, given := d.Secrets[field]; !given && same && secretKeys[field] {
+				kept[field] = v
+				c.Secrets[field] = v
+			}
+		}
+		if err := checkKept(kept); err != nil {
+			return err
+		}
+		for field, v := range sealedNow {
+			c.Secrets[field] = v
+		}
+		cost, err := checkRecord(c)
+		if err != nil {
+			return err
+		}
+		oldCost, err := recordCost(old)
+		if err != nil {
+			return err
+		}
+		if s.cost-oldCost+cost > MaxStoreBytes {
+			return ErrStoreFull
+		}
+		next := s.file
+		next.Connections = append([]storedConn(nil), s.file.Connections...)
+		next.Connections[i] = c
+		if err := s.commit(k, next); err != nil {
+			return err
+		}
+		s.cost += cost - oldCost
+		out = c.public()
 		return nil
 	})
 	if err != nil {
 		return Connection{}, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := s.find(id)
-	if i < 0 {
-		return Connection{}, ErrUnknown
-	}
-	old := s.file.Connections[i]
-	if old.Version != from {
-		return Connection{}, ErrEditedElsewhere
-	}
-	c := storedConn{ID: id, Name: d.Name, Version: old.Version + 1, Driver: d.Driver, Values: values, Secrets: map[string]sealedValue{}}
-	same := old.public().SameSettings(d.Driver, values)
-	kept := make(map[string]sealedValue)
-	for field, v := range old.Secrets {
-		if _, given := d.Secrets[field]; !given && same && secretKeys[field] {
-			kept[field] = v
-			c.Secrets[field] = v
-		}
-	}
-	if err := checkKept(kept); err != nil {
-		return Connection{}, err
-	}
-	for field, v := range sealedNow {
-		c.Secrets[field] = v
-	}
-	cost, err := checkRecord(c)
-	if err != nil {
-		return Connection{}, err
-	}
-	oldCost, err := recordCost(old)
-	if err != nil {
-		return Connection{}, err
-	}
-	if s.cost-oldCost+cost > MaxStoreBytes {
-		return Connection{}, ErrStoreFull
-	}
-	next := s.file
-	next.Connections = append([]storedConn(nil), s.file.Connections...)
-	next.Connections[i] = c
-	if err := s.write(next); err != nil {
-		return Connection{}, err
-	}
-	s.file = next
-	s.cost += cost - oldCost
-	return c.public(), nil
+	return out, nil
 }
 
-// Delete removes a connection.
-func (s *Store) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	i := s.find(id)
-	if i < 0 {
-		return ErrUnknown
-	}
-	cost, err := recordCost(s.file.Connections[i])
-	if err != nil {
-		return err
-	}
-	next := s.file
-	next.Connections = append(append([]storedConn(nil), s.file.Connections[:i]...), s.file.Connections[i+1:]...)
-	if err := s.write(next); err != nil {
-		return err
-	}
-	s.file = next
-	s.cost -= cost
-	return nil
+// Delete removes a connection. It needs the data key, which seals the list
+// that is left (see listAD).
+func (s *Store) Delete(key *DataKey, id string) error {
+	return key.useAt(func(k []byte, gen uint64) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := s.current(gen); err != nil {
+			return err
+		}
+		i := s.find(id)
+		if i < 0 {
+			return ErrUnknown
+		}
+		cost, err := recordCost(s.file.Connections[i])
+		if err != nil {
+			return err
+		}
+		next := s.file
+		next.Connections = append(append([]storedConn(nil), s.file.Connections[:i]...), s.file.Connections[i+1:]...)
+		if err := s.commit(k, next); err != nil {
+			return err
+		}
+		s.cost -= cost
+		return nil
+	})
 }
 
 // Open returns a connection's target and its opened secrets, for signing in to
@@ -842,13 +1116,17 @@ func (s *Store) Open(key *DataKey, id string) (engine.Target, engine.Secrets, er
 func (s *Store) OpenConnection(key *DataKey, id string) (Connection, engine.Target, engine.Secrets, error) {
 	secrets := make(engine.Secrets)
 	var c storedConn
-	err := key.use(func(k []byte) error {
+	err := key.useAt(func(k []byte, gen uint64) error {
 		s.mu.Lock()
+		stale := s.current(gen)
 		i := s.find(id)
 		if i >= 0 {
 			c = s.file.Connections[i]
 		}
 		s.mu.Unlock()
+		if stale != nil {
+			return stale
+		}
 		if i < 0 {
 			return ErrUnknown
 		}
@@ -876,11 +1154,71 @@ func copyValues(in map[string]string) map[string]string {
 	return out
 }
 
+// writeStep, when a test sets it, is called before each step of a write of the
+// store, with the step's name (see writeSteps); an error it returns ends the
+// write there, as a crash at that point would end it.
+var writeStep func(step string) error
+
+// writeSteps are the steps of a write, in order: the temporary file is made,
+// written, flushed and closed, it replaces the store, and (but on Windows)
+// the directory is flushed.
+var writeSteps = []string{"create", "write", "flush", "close", "replace", "flush-directory"}
+
+func step(name string) error {
+	if writeStep == nil {
+		return nil
+	}
+	return writeStep(name)
+}
+
+// tempPattern is the pattern of the write's temporary files (os.CreateTemp
+// puts a decimal number in the place of "*").
+const tempPattern = ".store-*.tmp"
+
+// isLeftover says whether name is exactly a name the write gives a temporary
+// file: ".store-", a decimal number of up to 10 digits (os.CreateTemp's
+// random part, a 32-bit number), ".tmp".
+func isLeftover(name string) bool {
+	digits, ok := strings.CutPrefix(name, ".store-")
+	if !ok {
+		return false
+	}
+	digits, ok = strings.CutSuffix(digits, ".tmp")
+	if !ok || digits == "" || len(digits) > 10 {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// removeLeftovers removes from dir the temporary files a write left behind
+// (a program stopped while writing; on Windows, one another program held
+// open past the waits): regular files whose name is exactly the write's
+// (isLeftover), never a link, a folder or any other name. The entries are
+// read without following links, and removing a name removes the entry, not
+// what a link points to. A file that cannot be removed is left for the next
+// time; that is not an error, and neither is a folder that cannot be read.
+func removeLeftovers(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Type().IsRegular() && isLeftover(e.Name()) {
+			_ = removeFile(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
 // write replaces the store file as a whole: the new content goes to a
-// temporary file in the same directory, is flushed to disk, and is then renamed
-// over the old file, so that a crash leaves either the old store or the new
-// one, never half of one.
-func (s *Store) write(f storeFile) error {
+// temporary file in the same directory, is flushed to disk, and then replaces
+// the old file in one rename (replaceFile), so that a crash leaves either the
+// old store or the new one, never half of one.
+func (s *Store) write(f storeFile) (err error) {
 	if f.Connections == nil {
 		f.Connections = []storedConn{}
 	}
@@ -902,17 +1240,27 @@ func (s *Store) write(f storeFile) error {
 		return ErrStoreFull
 	}
 	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, ".store-*.tmp")
+	if err = step("create"); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, tempPattern)
 	if err != nil {
 		return err
 	}
 	name := tmp.Name()
 	defer func() {
 		if err != nil {
-			_ = os.Remove(name)
+			// Tried again while another program holds it (see
+			// removeFile); one still held is removed when the store is
+			// next opened (removeLeftovers).
+			_ = removeFile(name)
 		}
 	}()
 	if err = tmp.Chmod(0o600); err != nil && runtime.GOOS != "windows" {
+		_ = tmp.Close()
+		return err
+	}
+	if err = step("write"); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -920,17 +1268,30 @@ func (s *Store) write(f storeFile) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err = step("flush"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = step("close"); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(name, s.path); err != nil {
+	if err = step("replace"); err != nil {
 		return err
 	}
-	if runtime.GOOS != "windows" {
+	if err = replaceFile(name, s.path); err != nil {
+		return err
+	}
+	// From here the new store is in place: a failure is not reported as
+	// the write's (the content in memory is the file's).
+	if runtime.GOOS != "windows" && step("flush-directory") == nil {
 		// Make the rename itself durable.
 		if d, derr := os.Open(dir); derr == nil {
 			_ = d.Sync()

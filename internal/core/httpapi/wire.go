@@ -99,6 +99,16 @@ const (
 	// codeTooManyAnswers: the sign-in has maxAnswers answers in the making
 	// or being written (status 429, with retry_after_seconds).
 	codeTooManyAnswers = "too_many_answers"
+	// codePasswordOneCharacter and codePasswordFewCharacters: a new
+	// administrator password (at setup or at a change) is one character
+	// repeated, or holds fewer than standalone.MinDifferentCharacters
+	// different characters (status 422, with field).
+	codePasswordOneCharacter  = "password_one_character"
+	codePasswordFewCharacters = "password_few_characters"
+	// codeStoreChanged: the password is right, but the store of saved
+	// connections was changed outside the program, and nothing of it was
+	// opened (status 409).
+	codeStoreChanged = "store_changed"
 )
 
 // Errors of the server itself, answered by fail.
@@ -518,10 +528,15 @@ func fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, standalone.ErrEditedElsewhere):
 		writeError(w, http.StatusConflict, coreError(codeEditedElsewhere,
 			"the connection was changed since this edit began; load it again and make the change once more"))
-	case errors.Is(err, standalone.ErrPasswordTooLong):
-		e := coreError(codePasswordTooLong, "the password must be at most "+strconv.Itoa(standalone.MaxPasswordBytes)+" bytes long")
-		e.Field, e.Limit = "password", standalone.MaxPasswordBytes
-		writeError(w, http.StatusUnprocessableEntity, e)
+	case errors.Is(err, standalone.ErrPasswordTooLong), errors.Is(err, standalone.ErrPasswordTooShort),
+		errors.Is(err, standalone.ErrPasswordOneCharacter), errors.Is(err, standalone.ErrPasswordFewCharacters):
+		failPassword(w, err, "password")
+	case errors.Is(err, standalone.ErrStoreChanged):
+		writeError(w, http.StatusConflict, coreError(codeStoreChanged,
+			"the password is right, but the saved connections were changed outside the program since it last wrote "+
+				"them (a name, a setting, a stored password, or which connections there are), so none of them was "+
+				"opened; put back a copy of the store file that this program wrote, or move the store file out of the "+
+				"data directory to start again without saved connections"))
 	case errors.Is(err, work.ErrTooManyConsoles):
 		writeError(w, http.StatusConflict, coreError(codeTooManyConsoles,
 			"there are already 8 consoles open on this connection, or 24 in all; close one to open another"))
@@ -539,11 +554,42 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, coreError(codeWrongSetupCode,
 			"the setup code is missing or wrong; it is in the file setup-code.txt in the program's data directory, "+
 				"and a new one is made each time the program starts until the password is set"))
-	case errors.Is(err, standalone.ErrPasswordTooShort):
-		writeError(w, http.StatusUnprocessableEntity, coreError(codePasswordTooShort, "the password must be at least 12 characters long"))
 	default:
 		writeError(w, http.StatusInternalServerError, coreError(codeInternal, "the tool failed to do this; nothing more is known"))
 	}
+}
+
+// failPassword answers a password the rules refuse (standalone's
+// ErrPasswordTooLong, ErrPasswordTooShort, ErrPasswordOneCharacter,
+// ErrPasswordFewCharacters) with status 422, its code, words that say why, and
+// field, the request's field that holds it ("password", or "new_password" for
+// the new one of a change).
+func failPassword(w http.ResponseWriter, err error, field string) {
+	what := "the password"
+	if field == "new_password" {
+		what = "the new password"
+	}
+	var e apiError
+	switch {
+	case errors.Is(err, standalone.ErrPasswordTooLong):
+		e = coreError(codePasswordTooLong, what+" must be at most "+strconv.Itoa(standalone.MaxPasswordBytes)+" bytes long")
+		e.Limit = standalone.MaxPasswordBytes
+	case errors.Is(err, standalone.ErrPasswordTooShort):
+		e = coreError(codePasswordTooShort, what+" must be at least "+strconv.Itoa(standalone.MinPasswordLength)+
+			" characters long")
+	case errors.Is(err, standalone.ErrPasswordOneCharacter):
+		e = coreError(codePasswordOneCharacter, what+" is one character repeated, which is among the first guesses; "+
+			"use at least "+strconv.Itoa(standalone.MinDifferentCharacters)+" different characters")
+	case errors.Is(err, standalone.ErrPasswordFewCharacters):
+		e = coreError(codePasswordFewCharacters, what+" has fewer than "+strconv.Itoa(standalone.MinDifferentCharacters)+
+			" different characters, which makes it easy to guess however long it is; use at least "+
+			strconv.Itoa(standalone.MinDifferentCharacters)+" different characters")
+	default:
+		fail(w, err)
+		return
+	}
+	e.Field = field
+	writeError(w, http.StatusUnprocessableEntity, e)
 }
 
 // engineFail answers an error that came from a driver. A driver must return
