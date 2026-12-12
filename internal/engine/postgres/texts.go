@@ -3,7 +3,7 @@ package postgres
 import "github.com/CelikBros/celikdbmanager/internal/engine"
 
 func (Driver) Texts() engine.Texts {
-	return engine.Texts{
+	return withDefinitionTexts(withTableTexts(engine.Texts{
 		"en": {
 			"postgresql.level.database":       "Database",
 			"postgresql.level.schema":         "Schema",
@@ -23,6 +23,45 @@ func (Driver) Texts() engine.Texts {
 			"postgresql.form.password":        "Password",
 			"postgresql.form.database":        "First database",
 			"postgresql.form.database.help":   "The database the sign-in is made to. The others are reached from the tree.",
+
+			"postgresql.kind.materialized_view":  "Materialized view",
+			"postgresql.kind.materialized_views": "Materialized views",
+			"postgresql.word.exclusion":          "Exclusion",
+			"postgresql.column.valid":            "Valid",
+			"postgresql.column.clustered":        "Clustered",
+			"postgresql.column.match":            "Match",
+			"postgresql.column.deferrable":       "Deferrable",
+			"postgresql.column.deferred":         "Deferred",
+			"postgresql.column.validated":        "Validated",
+			"postgresql.column.no_inherit":       "Not inherited",
+			"postgresql.fact.tablespace":         "Tablespace",
+			"postgresql.fact.access_method":      "Access method",
+			"postgresql.fact.unlogged":           "Unlogged",
+			"postgresql.fact.row_security":       "Row security",
+			"postgresql.fact.partitioned":        "Partitioned",
+			"postgresql.fact.partition":          "Partition",
+			"postgresql.note.never_analysed":     "The table has not been analysed yet.",
+
+			"postgresql.caution.owners":     "You are signed in as a superuser. Reading these rows uses functions, types or tables that these accounts own and may change at any time: their code can run with your rights and do anything you can.",
+			"postgresql.caution.bound":      "You are signed in as a superuser. This read reaches too many tables and views, or too deep, to check who owns them all; it may run code of another account with your rights.",
+			"postgresql.caution.time_limit": "You are signed in as a superuser. Who owns what this read reaches could not be checked within the time limit; it may run code of another account with your rights.",
+
+			"postgresql.caution.write_owners":     "You are signed in as a superuser. This change runs triggers, defaults, checks or other code that these accounts own and may change at any time: their code can run with your rights and do anything you can.",
+			"postgresql.caution.write_bound":      "You are signed in as a superuser. This change reaches too many tables, or too deep, to check who owns all it runs; it may run code of another account with your rights.",
+			"postgresql.caution.write_time_limit": "You are signed in as a superuser. Who owns what this change runs could not be checked within the time limit; it may run code of another account with your rights.",
+
+			"postgresql.edit.system":             "This is a table of the server's own catalog; its rows are not changed here.",
+			"postgresql.edit.temporary":          "This temporary table belongs to the session that made it; only that session can change its rows.",
+			"postgresql.edit.view":               "The rows of a view are its tables' rows; change them in those tables.",
+			"postgresql.edit.materialized_view":  "A materialized view holds the result of its query; it is changed by refreshing it, not row by row.",
+			"postgresql.edit.foreign":            "The rows of a foreign table live on another server; they are not changed here.",
+			"postgresql.edit.rules":              "The table has rules that may turn a change into other statements; its rows are not changed here.",
+			"postgresql.edit.inherited":          "The table has child tables whose rows it shows too, so a key does not name one row; change the rows in the child tables.",
+			"postgresql.edit.no_key":             "The table has no primary key and no unique key without empty values, so one row cannot be named.",
+			"postgresql.edit.key_type":           "A column of the table's key holds bytes or a type a database user made, which the tool does not compare, so one row cannot be named safely.",
+			"postgresql.change.triggers":         "The table has triggers. They run with the change and may change the row further or change other tables.",
+			"postgresql.change.cascade":          "Foreign keys of other tables change or delete their own rows when a row here is deleted or its key is changed.",
+			"postgresql.change.compared_in_part": "A value the page showed cut, or a value of bytes, is compared by its beginning and its length only: a change made elsewhere that keeps both is not seen.",
 		},
 		"tr": {
 			"postgresql.level.database":       "Veritabanı",
@@ -43,6 +82,45 @@ func (Driver) Texts() engine.Texts {
 			"postgresql.form.password":        "Parola",
 			"postgresql.form.database":        "İlk veritabanı",
 			"postgresql.form.database.help":   "Girişin yapıldığı veritabanı. Diğerlerine ağaçtan ulaşılır.",
+
+			"postgresql.kind.materialized_view":  "Somutlaştırılmış görünüm",
+			"postgresql.kind.materialized_views": "Somutlaştırılmış görünümler",
+			"postgresql.word.exclusion":          "Dışlama",
+			"postgresql.column.valid":            "Geçerli",
+			"postgresql.column.clustered":        "Kümelenmiş",
+			"postgresql.column.match":            "Eşleşme",
+			"postgresql.column.deferrable":       "Ertelenebilir",
+			"postgresql.column.deferred":         "Ertelenmiş",
+			"postgresql.column.validated":        "Doğrulanmış",
+			"postgresql.column.no_inherit":       "Kalıtılmaz",
+			"postgresql.fact.tablespace":         "Tablo alanı",
+			"postgresql.fact.access_method":      "Erişim yöntemi",
+			"postgresql.fact.unlogged":           "Günlüksüz",
+			"postgresql.fact.row_security":       "Satır güvenliği",
+			"postgresql.fact.partitioned":        "Bölümlenmiş",
+			"postgresql.fact.partition":          "Bölüm",
+			"postgresql.note.never_analysed":     "Tablo henüz çözümlenmedi.",
+
+			"postgresql.caution.owners":     "Süper kullanıcı olarak oturum açtınız. Bu satırları okumak, bu hesapların sahibi olduğu ve her an değiştirebileceği işlevleri, türleri ya da tabloları kullanır: kodları sizin yetkilerinizle çalışabilir ve sizin yapabildiğiniz her şeyi yapabilir.",
+			"postgresql.caution.bound":      "Süper kullanıcı olarak oturum açtınız. Bu okuma, hepsinin sahibini denetlemek için çok fazla ya da çok derin tabloya ve görünüme ulaşıyor; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
+			"postgresql.caution.time_limit": "Süper kullanıcı olarak oturum açtınız. Bu okumanın ulaştığı nesnelerin sahipleri süre sınırı içinde denetlenemedi; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
+
+			"postgresql.caution.write_owners":     "Süper kullanıcı olarak oturum açtınız. Bu değişiklik, bu hesapların sahibi olduğu ve her an değiştirebileceği tetikleyicileri, varsayılanları, denetimleri ya da başka kodları çalıştırır: kodları sizin yetkilerinizle çalışabilir ve sizin yapabildiğiniz her şeyi yapabilir.",
+			"postgresql.caution.write_bound":      "Süper kullanıcı olarak oturum açtınız. Bu değişiklik, çalıştırdığı her şeyin sahibini denetlemek için çok fazla ya da çok derin tabloya ulaşıyor; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
+			"postgresql.caution.write_time_limit": "Süper kullanıcı olarak oturum açtınız. Bu değişikliğin çalıştırdıklarının sahipleri süre sınırı içinde denetlenemedi; başka bir hesabın kodunu sizin yetkilerinizle çalıştırabilir.",
+
+			"postgresql.edit.system":             "Bu, sunucunun kendi kataloğuna ait bir tablodur; satırları burada değiştirilmez.",
+			"postgresql.edit.temporary":          "Bu geçici tablo onu oluşturan oturuma aittir; satırlarını yalnızca o oturum değiştirebilir.",
+			"postgresql.edit.view":               "Bir görünümün satırları, okuduğu tabloların satırlarıdır; onları o tablolarda değiştirin.",
+			"postgresql.edit.materialized_view":  "Somutlaştırılmış görünüm sorgusunun sonucunu tutar; satır satır değil, yenilenerek değiştirilir.",
+			"postgresql.edit.foreign":            "Dış tablonun satırları başka bir sunucuda durur; burada değiştirilmez.",
+			"postgresql.edit.rules":              "Tablonun, bir değişikliği başka komutlara dönüştürebilen kuralları var; satırları burada değiştirilmez.",
+			"postgresql.edit.inherited":          "Tablonun, satırlarını da gösterdiği alt tabloları var; bu yüzden bir anahtar tek bir satırı belirtmez. Satırları alt tablolarda değiştirin.",
+			"postgresql.edit.no_key":             "Tablonun birincil anahtarı ve boş değer almayan benzersiz bir anahtarı yok; bu yüzden tek bir satır belirtilemez.",
+			"postgresql.edit.key_type":           "Tablonun anahtarındaki bir sütun baytlar ya da bir veritabanı kullanıcısının oluşturduğu bir tür tutuyor; araç bunları karşılaştırmaz, bu yüzden tek bir satır güvenle belirtilemez.",
+			"postgresql.change.triggers":         "Tablonun tetikleyicileri var. Değişiklikle birlikte çalışırlar; satırı daha da değiştirebilir ya da başka tabloları değiştirebilirler.",
+			"postgresql.change.cascade":          "Buradaki bir satır silindiğinde ya da anahtarı değiştiğinde, başka tabloların yabancı anahtarları kendi satırlarını değiştirir ya da siler.",
+			"postgresql.change.compared_in_part": "Sayfanın kesik gösterdiği bir değer ya da bir bayt değeri yalnızca başı ve uzunluğuyla karşılaştırılır: başka yerde yapılan ve ikisini de koruyan bir değişiklik görülmez.",
 		},
-	}
+	}))
 }

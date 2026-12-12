@@ -32,10 +32,28 @@ type Driver interface {
 	// Texts returns the driver's own product texts, in every language.
 	Texts() Texts
 
+	// Sections declares the sections of an object's structure the driver
+	// answers (Session.Section): one for each shared section it answers as
+	// available, and one for each of its own features that is a section.
+	// See SectionInfo.
+	Sections() []SectionInfo
+
+	// OwnKinds gives the driver's own kinds of object their texts. Every
+	// own kind a listing, a group or a section names is declared here.
+	OwnKinds() []OwnKind
+
 	// Open signs in to one server as one database user. The secrets are used
 	// for the sign-in and are kept only as long as the session needs them to
 	// reach another container on the same server; they are never written
 	// anywhere and never appear in an error.
+	//
+	// Where the engine signs in with a password, a sign-in must rest on the
+	// person's password: Open, and every later connection the session makes
+	// for any of its work, fails with CodeNoPasswordCheck when no password
+	// was given (before any connection is made) or when the server let the
+	// connection through without asking for and checking the password given
+	// (the connection is closed before anything of the driver's runs on it).
+	// There is no way to turn this off.
 	Open(ctx context.Context, target Target, secrets Secrets) (Session, error)
 }
 
@@ -70,6 +88,13 @@ type Target struct {
 // engine whose connections are bound to a database); that is the driver's
 // business. Every method honours its context: when the context ends, the method
 // stops the work on the server and returns.
+//
+// The methods of a session may be called from several goroutines at once: a
+// slow call (a first connection to another database, a long read) holds up no
+// other call. Close may be called while other calls run; they then stop their
+// work and end with an Error of CodeConnectionLost, and every call after Close
+// answers the same. A Console keeps its own rule (see Console): one Run at a
+// time, and its Outcome closed before the next.
 type Session interface {
 	// Server says what the session is connected to.
 	Server() Server
@@ -77,17 +102,54 @@ type Session interface {
 	// Features says what this session can do. See Set.
 	Features() Set
 
-	// List returns the containers or objects directly inside parent. With no
-	// kinds it returns everything the tree shows at that place.
-	List(ctx context.Context, parent Path, kinds ...Kind) ([]Object, error)
+	// List returns one page of the containers or objects directly inside
+	// parent: those whose names come after after (all of them when after is
+	// ""), in the order of NameLess (the bytes of the name), at most
+	// ListPage of them; Listing.More reports that more follow. With no kinds
+	// it returns everything the tree shows at that place; with kinds, only
+	// objects of those kinds, in one order across them. The names of one
+	// listing are unique: a driver answers in one listing only kinds whose
+	// names the engine keeps apart from each other. The bound is applied on
+	// the server: the driver asks for one object more than ListPage, in that
+	// order and after that name, and reads no other.
+	//
+	// At the innermost level, kinds whose names the engine keeps apart from
+	// the tables' (functions and procedures, for example) are answered only
+	// when they are asked for, each in a listing of its own, and a listing
+	// that asks for kinds of two such namespaces at once is refused with
+	// CodeNotSupported. With no kinds the listing answers the kinds that
+	// share the tables' namespace.
+	//
+	// The texts that List, Describe and Activity hand out, and the Message of
+	// every Error a driver returns, are bounded: at most 16 KiB of the text,
+	// cut at the edge of a character, followed by the mark "…" (three bytes)
+	// when it was cut. Tighter bounds, flagged instead of marked, hold for an
+	// object's comment in a listing (ListComment), a column's type, default
+	// and comment (ColumnText), a column's choices (MaxChoices) and a running
+	// statement's text (ActivityText). Names (of containers, objects,
+	// columns, users) are never cut; each engine bounds them itself, and its
+	// driver says where.
+	List(ctx context.Context, parent Path, after string, kinds ...Kind) (Listing, error)
 
-	// Describe returns the columns and the row key of a table or view.
+	// Describe returns the columns and the row key of a table or view. It
+	// finds a relation by its name whatever page of a listing it is on, a
+	// partition too where the engine leaves partitions out of a listing. The
+	// number of columns is bounded by the engine; each driver says where.
 	Describe(ctx context.Context, ref Ref) (Relation, error)
 
 	// Read returns rows of a table or view.
+	//
+	// Where the relation has a Caution, the driver computes it again for the
+	// read, under the read's own lock where the engine has one, and refuses
+	// with CodeCaution (Error.Caution set to the caution as it stands) unless
+	// the request's Acknowledged is its token. A wait for a lock that another
+	// session holds past StructureLockWait is answered with CodeLocked, as a
+	// structure read's is.
 	Read(ctx context.Context, req ReadRequest) (Rows, error)
 
-	// Count returns the number of rows the request's filter matches.
+	// Count returns the number of rows the request's filter matches. The
+	// caution and the lock limit hold for it as for Read, for a count; an
+	// estimate from the engine's own figures reads no row.
 	Count(ctx context.Context, req CountRequest) (Count, error)
 
 	// Console opens a place to run the person's own SQL, inside the given
@@ -96,13 +158,66 @@ type Session interface {
 	Console(ctx context.Context, scope Path) (Console, error)
 
 	// Activity lists the statements running on the server that this user may
-	// see.
-	Activity(ctx context.Context) ([]Activity, error)
+	// see, at most MaxActivity of them; Running.More reports that there
+	// were more. The bound is applied on the server, as List's is.
+	Activity(ctx context.Context) (Running, error)
 
-	// Stop ends the running statement with the given Activity.ID.
+	// Stop ends the running statement with the given Activity.ID, and only
+	// that statement. When it has ended, or the ID is not one Activity
+	// writes, Stop changes nothing and returns an Error with CodeNotFound;
+	// it never ends a later statement of the same connection in its place,
+	// save where the driver states a limit of its engine. A malformed ID is
+	// refused without asking the server.
 	Stop(ctx context.Context, id string) error
 
-	// Close ends the sign-in and every connection and console it holds.
+	// Kinds returns the groups of objects directly inside a container, in
+	// the driver's order, with their counts (see KindCount), at most
+	// MaxKinds of them. Every kind List answers at that place has its group,
+	// and each count is the number of objects List answers for that kind.
+	Kinds(ctx context.Context, parent Path) ([]KindCount, error)
+
+	// Outline returns the sections an object has (see Outline): each
+	// section the driver declares for the object's kind and the session
+	// offers, in the order of Sections, with the number of rows Section
+	// answers for it, or nil where that is not cheap. It finds the object
+	// by its name, as Describe does.
+	Outline(ctx context.Context, obj Ref) (Outline, error)
+
+	// Facts returns what is known of an object as a whole, at most MaxFacts
+	// facts of at most FactsBytes together (see Fact).
+	Facts(ctx context.Context, obj Ref) ([]Fact, error)
+
+	// Section returns one page of a section of an object: the rows whose
+	// keys come after after (all of them when after is ""), in the order of
+	// their keys, bounded as SectionPage and SectionPageRows say. A section the session does
+	// not offer, or that the driver does not declare for the object's kind,
+	// is refused with CodeNotSupported; an after the driver did not write
+	// is refused with CodeNotFound, without asking the server.
+	//
+	// Kinds, Outline, Facts and Section read the engine's catalogue only
+	// and run nothing of any database user's: no function, view or
+	// expression of the object's owner or of anyone else runs with the
+	// rights of the session's user. Each, and Describe, waits at most
+	// StructureLockWait for a lock another session holds (CodeLocked), and
+	// each of its statements runs at most StructureTimeout
+	// (CodeTimeLimit). A fact the engine could not give in time is NULL
+	// with a note instead (Fact.Note).
+	Section(ctx context.Context, obj Ref, section Feature, after string) (SectionPage, error)
+
+	// Plan plans a change of rows (see Change and ChangeRequest). It
+	// describes the relation, holds the request to the description
+	// (CheckChange), and answers the plan without changing anything. A
+	// session that does not offer DataChange refuses with CodeNotSupported.
+	// Where a change of the relation may run another account's code with the
+	// session user's rights, the plan is refused with CodeCaution
+	// (Error.Caution set) unless the request's Acknowledged is the caution's
+	// token; the plan then carries the caution. A wait for a lock another
+	// session holds past StructureLockWait answers CodeLocked.
+	Plan(ctx context.Context, req ChangeRequest) (Change, error)
+
+	// Close ends the sign-in and every connection and console it holds. It
+	// may be called while other calls run (see Session): it stops their work
+	// as the end of their contexts would.
 	Close() error
 }
 
@@ -144,6 +259,9 @@ func (r *Registry) Register(d Driver) error {
 		return err
 	}
 	if err := checkTexts(d); err != nil {
+		return err
+	}
+	if err := checkStructure(d); err != nil {
 		return err
 	}
 	if r.drivers == nil {

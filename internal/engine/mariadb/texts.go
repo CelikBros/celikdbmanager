@@ -3,7 +3,7 @@ package mariadb
 import "github.com/CelikBros/celikdbmanager/internal/engine"
 
 func (Driver) Texts() engine.Texts {
-	return engine.Texts{
+	return withDefinitionTexts(withTableTexts(engine.Texts{
 		"en": {
 			"mariadb.level.database":   "Database",
 			"mariadb.form.via":         "Connect through",
@@ -20,6 +20,29 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.form.tls.off":     "Not protected",
 			"mariadb.form.user":        "User name",
 			"mariadb.form.password":    "Password",
+
+			"mariadb.column.ignored":      "Ignored",
+			"mariadb.column.prefix":       "Prefix lengths",
+			"mariadb.column.level":        "Level",
+			"mariadb.column.match":        "Match",
+			"mariadb.fact.engine":         "Storage engine",
+			"mariadb.fact.row_format":     "Row format",
+			"mariadb.fact.collation":      "Collation",
+			"mariadb.fact.auto_increment": "Next automatic number",
+			"mariadb.fact.definer":        "Definer",
+			"mariadb.fact.security":       "Runs with the rights of",
+
+			"mariadb.caution.invoker_view":    "This view runs with the rights of the account that reads it, and another account wrote it: reading its rows runs that account's code with your rights.",
+			"mariadb.edit.system":             "This is a table of the server's own schemas; its rows are not changed here.",
+			"mariadb.edit.view":               "The rows of a view are its tables' rows; change them in those tables.",
+			"mariadb.edit.sequence":           "A sequence is changed by its own functions, not row by row.",
+			"mariadb.edit.no_key":             "The table has no primary key and no unique key without empty values, so one row cannot be named.",
+			"mariadb.edit.key_type":           "A column of the table's key holds bytes, a floating-point number or a value the tool shows only as the server renders it, so one row cannot be named safely.",
+			"mariadb.change.triggers":         "The table has triggers. They run with the change and may change other tables.",
+			"mariadb.change.cascade":          "Foreign keys of other tables change or delete their own rows when a row here is deleted or its key is changed.",
+			"mariadb.change.versioned":        "The table keeps the history of its rows: a change or a delete keeps the old row in that history.",
+			"mariadb.change.no_rollback":      "The table's storage engine cannot roll back: what a change did before it failed stays, and rows are deleted one at a time.",
+			"mariadb.change.compared_in_part": "A value the page showed cut, or a value of bytes, is compared by its beginning and its length only: a change made elsewhere that keeps both is not seen.",
 		},
 		"tr": {
 			"mariadb.level.database":   "Veritabanı",
@@ -37,6 +60,29 @@ func (Driver) Texts() engine.Texts {
 			"mariadb.form.tls.off":     "Korumasız",
 			"mariadb.form.user":        "Kullanıcı adı",
 			"mariadb.form.password":    "Parola",
+
+			"mariadb.column.ignored":      "Yok sayılır",
+			"mariadb.column.prefix":       "Ön ek uzunlukları",
+			"mariadb.column.level":        "Düzey",
+			"mariadb.column.match":        "Eşleşme",
+			"mariadb.fact.engine":         "Depolama motoru",
+			"mariadb.fact.row_format":     "Satır biçimi",
+			"mariadb.fact.collation":      "Karşılaştırma düzeni",
+			"mariadb.fact.auto_increment": "Sıradaki otomatik sayı",
+			"mariadb.fact.definer":        "Tanımlayan",
+			"mariadb.fact.security":       "Kimin yetkileriyle çalışır",
+
+			"mariadb.caution.invoker_view":    "Bu görünüm onu okuyan hesabın yetkileriyle çalışır ve onu başka bir hesap yazdı: satırlarını okumak o hesabın kodunu sizin yetkilerinizle çalıştırır.",
+			"mariadb.edit.system":             "Bu, sunucunun kendi şemalarına ait bir tablodur; satırları burada değiştirilmez.",
+			"mariadb.edit.view":               "Bir görünümün satırları, okuduğu tabloların satırlarıdır; onları o tablolarda değiştirin.",
+			"mariadb.edit.sequence":           "Bir dizi satır satır değil, kendi işlevleriyle değiştirilir.",
+			"mariadb.edit.no_key":             "Tablonun birincil anahtarı ve boş değer almayan benzersiz bir anahtarı yok; bu yüzden tek bir satır belirtilemez.",
+			"mariadb.edit.key_type":           "Tablonun anahtarındaki bir sütun baytlar, kayan noktalı bir sayı ya da aracın yalnızca sunucunun gösterdiği biçimde gösterdiği bir değer tutuyor; bu yüzden tek bir satır güvenle belirtilemez.",
+			"mariadb.change.triggers":         "Tablonun tetikleyicileri var. Değişiklikle birlikte çalışırlar ve başka tabloları değiştirebilirler.",
+			"mariadb.change.cascade":          "Buradaki bir satır silindiğinde ya da anahtarı değiştiğinde, başka tabloların yabancı anahtarları kendi satırlarını değiştirir ya da siler.",
+			"mariadb.change.versioned":        "Tablo satırlarının geçmişini tutar: bir değişiklik ya da silme, eski satırı o geçmişte bırakır.",
+			"mariadb.change.no_rollback":      "Tablonun depolama motoru geri alamaz: bir değişikliğin başarısız olmadan önce yaptığı kalır ve satırlar birer birer silinir.",
+			"mariadb.change.compared_in_part": "Sayfanın kesik gösterdiği bir değer ya da bir bayt değeri yalnızca başı ve uzunluğuyla karşılaştırılır: başka yerde yapılan ve ikisini de koruyan bir değişiklik görülmez.",
 		},
-	}
+	}))
 }

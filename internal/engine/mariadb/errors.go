@@ -21,6 +21,7 @@ import (
 // "MariaDB Error Code Reference" and MySQL's "Server Error Message Reference".
 const (
 	errUnknownThread     = 1094 // ER_NO_SUCH_THREAD
+	errUnknownQuery      = 1957 // ER_NO_SUCH_QUERY: KILL QUERY ID (MariaDB)
 	errQueryInterrupted  = 1317 // ER_QUERY_INTERRUPTED: KILL QUERY
 	errStatementTimeout  = 1969 // ER_STATEMENT_TIMEOUT: MariaDB's max_statement_time
 	errExecutionTimeout  = 3024 // ER_QUERY_TIMEOUT: MySQL's max_execution_time
@@ -42,6 +43,15 @@ func codeOfNumber(number uint16, state string) engine.Code {
 		return engine.CodeNotFound
 	case 1064, 1149: // syntax error
 		return engine.CodeStatement
+	case 1366, 1265:
+		// ER_TRUNCATED_WRONG_VALUE_FOR_FIELD ("Incorrect integer value ...
+		// for column"), WARN_DATA_TRUNCATED ("Data truncated for column"),
+		// errors under strict mode: a value given that the column's type
+		// refuses. Their SQLSTATEs (HY000, 01000) are of no class, while
+		// the same refusal on other engines is a data exception (class 22,
+		// as 1264 out of range and 1406 too long are here), so they are
+		// answered as such.
+		return engine.CodeStatement
 	case 1062, 1451, 1452, 1048, 1216, 1217, 1586, 3819, 4025: // duplicate key, foreign keys, NULL not allowed, check constraints
 		return engine.CodeConstraint
 	case errQueryInterrupted:
@@ -50,7 +60,9 @@ func codeOfNumber(number uint16, state string) engine.Code {
 		return engine.CodeTimeLimit
 	case errConnectionKilled, errServerShutdown:
 		return engine.CodeConnectionLost
-	case errTooManyConnection, 1129: // too many connections; host blocked
+	case errTooManyConnection, errTooManyUserConnections: // too many connections, the server's or the user's (connectionLimited)
+		return engine.CodeConnectionLimit
+	case 1129: // host blocked
 		return engine.CodeUnreachable
 	}
 	if len(state) < 2 {
@@ -78,6 +90,14 @@ func engineError(err error) (*mysql.MySQLError, bool) {
 	return nil, false
 }
 
+// errorNumber returns the number of the engine's error inside err, or 0.
+func errorNumber(err error) uint16 {
+	if my, ok := engineError(err); ok {
+		return my.Number
+	}
+	return 0
+}
+
 // isNumber reports whether err is the engine's error with that number.
 func isNumber(err error, number uint16) bool {
 	my, ok := engineError(err)
@@ -92,20 +112,31 @@ func (s *session) wrap(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
+	if ctx != nil && errors.Is(context.Cause(ctx), closedCause) {
+		// Close ended the work (session.bind), whatever the connection
+		// reported afterwards.
+		return errSessionClosed
+	}
 	var own *engine.Error
 	if errors.As(err, &own) {
 		return own
 	}
+	if errors.Is(err, mysql.ErrCleartextPassword) {
+		return errCleartext
+	}
 	out := &engine.Error{Code: engine.CodeEngine, Position: -1}
 
 	my, isEngine := engineError(err)
+	if isEngine && connectionLimited(my.Number, my.Message) {
+		return connectionLimit(strconv.Itoa(int(my.Number)), s.scrub(my.Message))
+	}
 	if isEngine {
 		state := string(my.SQLState[:])
 		out.Code = codeOfNumber(my.Number, state)
-		out.Message = s.scrub(my.Message)
+		out.Message = bound(s.scrub(my.Message))
 		out.State = strconv.Itoa(int(my.Number))
 	} else {
-		out.Message = s.scrub(err.Error())
+		out.Message = bound(s.scrub(err.Error()))
 	}
 
 	switch {
@@ -167,7 +198,19 @@ func isClosed(err error) bool {
 }
 
 func notFound(format string, name string) error {
-	return &engine.Error{Code: engine.CodeNotFound, Message: strings.ReplaceAll(format, "%s", strconv.Quote(name)), Position: -1}
+	return &engine.Error{Code: engine.CodeNotFound, Message: bound(strings.ReplaceAll(format, "%s", strconv.Quote(name))), Position: -1}
 }
+
+// errCleartext answers a server that asked for the password in clear text (the
+// mysql_clear_password plugin, "Authentication Plugin - mysql_clear_password",
+// MariaDB): the library refuses it, as the driver tells it to (config,
+// AllowCleartextPasswords), with ErrCleartextPassword before anything is sent,
+// and its own words tell the reader to change the connection string, which
+// this tool has none of. TestACleartextPasswordIsNeverSent pins the library's
+// error on a stand-in server.
+var errCleartext = &engine.Error{Code: engine.CodeTLS, Position: -1, Message: "the server asked for the password in " +
+	"clear text, and it was not sent: whoever answers on the way, or a server standing in for this one, would read " +
+	"it. This tool never sends the password in clear text. Give the account a method that checks the password " +
+	"without sending it, such as mysql_native_password, ed25519 or parsec"}
 
 var errSessionClosed = &engine.Error{Code: engine.CodeConnectionLost, Message: "the session is closed", Position: -1}

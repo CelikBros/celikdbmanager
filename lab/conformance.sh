@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
-# Runs the drivers' tests against the real engines of the lab machine.
+# Runs the tests that need real engines against the lab machine.
 #
-# Run it from the developer's machine (Git Bash on Windows). It builds each
-# driver's test program for Linux and runs it inside the lab machine, where the
-# engines listen. Arguments are passed to the test programs, for example:
+# Run it from the developer's machine (Git Bash on Windows). It builds, for
+# Linux, the test program of every package whose tests read the lab's
+# CDM_LAB_ variables (the drivers' conformance tests, and the program's own
+# test through HTTP), and runs them inside the lab machine, where the engines
+# listen. Arguments are passed to the test programs, for example:
 #
 #   lab/conformance.sh -test.run 'Conformance/Read' -test.v
 #
-# The lab machine is prepared once with lab/setup-debian.sh.
+# The lab machine is prepared once with lab/setup-debian.sh (or
+# lab/setup-ubuntu.sh). CDM_LAB names another lab machine and CDM_LAB_ENV
+# another settings file inside it, for example:
+#
+#   CDM_LAB=CelikDBManager-Lab2 CDM_LAB_ENV=/root/celikdbmanager-lab-pg18.env lab/conformance.sh
 set -euo pipefail
 
 LAB="${CDM_LAB:-CelikDBManager-Lab}"
+LAB_ENV="${CDM_LAB_ENV:-/root/celikdbmanager-lab.env}"
+case "$LAB_ENV" in
+/*) ;;
+*)
+	echo "CDM_LAB_ENV must be an absolute path inside the lab machine." >&2
+	exit 1
+	;;
+esac
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/bin/lab"
 rm -rf "$out"
@@ -18,29 +32,30 @@ mkdir -p "$out"
 cd "$root"
 
 built=0
-for dir in internal/engine/*/; do
-	name="$(basename "$dir")"
-	ls "$dir"*_test.go >/dev/null 2>&1 || continue
-	grep -lq 'CDM_LAB_' "$dir"*_test.go 2>/dev/null || continue
+for dir in $(grep -rl --include='*_test.go' 'CDM_LAB_' cmd internal 2>/dev/null | xargs -n1 dirname | sort -u); do
+	# internal/engine/postgres -> internal-engine-postgres
+	name="$(echo "$dir" | tr '/' '-')"
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$out/$name.test" "./$dir"
 	built=$((built + 1))
 done
 if [ "$built" -eq 0 ]; then
-	echo "No driver tests found." >&2
+	echo "No lab tests found." >&2
 	exit 1
 fi
 
-export MSYS_NO_PATHCONV=1
 win="$(cd "$out" && pwd -W)"
-wsl -d "$LAB" -u root --exec bash -c '
+MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash -c '
 set -euo pipefail
-dir="$(wslpath -a "$1")"; shift
-set -a; . /root/celikdbmanager-lab.env; set +a
+dir="$(wslpath -a "$1")"; env="$2"; shift 2
+set -a; . "$env"; set +a
 export CDM_LAB_REQUIRED=1
 status=0
 for t in "$dir"/*.test; do
 	echo "== $(basename "$t" .test)"
-	"$t" -test.count=1 "$@" || status=1
+	# A time limit for each program, so that a test that hangs ends with
+	# the stack of every goroutine instead of holding the lab; a -test.timeout
+	# of the caller, given later, overrides it.
+	"$t" -test.count=1 -test.timeout=20m "$@" || status=1
 done
 exit $status
-' lab "$win" "$@"
+' lab "$win" "$LAB_ENV" "$@"

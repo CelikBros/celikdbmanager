@@ -1,0 +1,125 @@
+# The program as a service on a server, in panel mode: the hosting panel signs
+# people in and registers each sign-in with the program over its control
+# socket, and the panel's door forwards each person's requests to its HTTP
+# socket. systemd makes both sockets from the two socket units beside this one
+# (celikdbmanager-panel-http.socket and celikdbmanager-panel-control.socket)
+# and starts this service at the first connection to either. Nothing is
+# stored: no data folder, no password; every sign-in ends when it stops.
+#
+# One instance. These three units start ONE instance of the program: one
+# process, under one account, with one set of limits and one memory. Every
+# sign-in registered with that instance shares them; nothing inside the
+# process stands between two sign-ins as the kernel stands between two
+# processes. The limits below are sized for one customer. A hosting service
+# that serves several customers runs one instance per customer: for each, a
+# copy of the three units with names and paths of its own (the unit names,
+# ListenStream=, Requires=, After=, Sockets=, Service= and ExecStart='s
+# -panel-user, and the customer's panel account and group), so that the
+# kernel stands between customers.
+#
+# A template. Two values must be filled in by whoever installs it; until they
+# are, the program does not start (an unknown account) and systemd does not
+# make the sockets (an unknown group):
+#   @PANEL_USER@   here: the panel's account, as a name or a user id, the only
+#                  account the program lets in on either socket;
+#   @PANEL_GROUP@  in the two socket units: a group of the panel's account, the
+#                  only group that may open the sockets' files.
+# The lines marked "adapt" may be changed too; release/RELEASE.md says which
+# lines the program cannot live without.
+#
+# Install: the program at /usr/local/lib/celikdbmanager/celikdbmanager (owned
+# by root, mode 0755), the three files, filled in, at /etc/systemd/system/, then
+#   systemctl daemon-reload
+#   systemctl enable --now celikdbmanager-panel-http.socket celikdbmanager-panel-control.socket
+
+[Unit]
+Description=Database manager (panel mode)
+# Its two sockets, one unit each: a unit's FileDescriptorName= names every
+# socket of that unit (systemd.socket(5)), and the program tells its sockets
+# apart by name. Stopping either socket unit stops the service.
+Requires=celikdbmanager-panel-http.socket celikdbmanager-panel-control.socket
+After=celikdbmanager-panel-http.socket celikdbmanager-panel-control.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/local/lib/celikdbmanager/celikdbmanager -panel -panel-user @PANEL_USER@
+# The sockets of both units are handed to the program by the protocol of
+# sd_listen_fds(3) (LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES); systemd.service(5),
+# Sockets=.
+Sockets=celikdbmanager-panel-http.socket celikdbmanager-panel-control.socket
+Restart=on-failure
+RestartSec=5s
+
+# Its own unprivileged account, made by systemd for this service alone, and no
+# writable folder at all. DynamicUser also implies a read-only system and
+# home, a private /tmp, no set-user-ID files and no System V IPC left behind
+# (systemd.exec(5)).
+DynamicUser=yes
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Never PrivateUsers=: in a user namespace of its own the program would see
+# every other account's connection under one id that tells nobody apart
+# (systemd.exec(5), PrivateUsers=), and it refuses to start so.
+ProtectProc=invisible
+ProcSubset=pid
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+KeyringMode=private
+
+# No privilege, ever: the program refuses to start with any.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# No writable-and-executable memory, and no other program: nothing may be
+# executed but the program itself, so no shell and no client program starts.
+MemoryDenyWriteExecute=yes
+NoExecPaths=/
+ExecPaths=/usr/local/lib/celikdbmanager/celikdbmanager
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
+SystemCallErrorNumber=EPERM
+
+# Network: this machine's own addresses and nothing else. The program listens
+# only on the two sockets it is handed (Unix sockets) and reaches the
+# databases of this machine over loopback TCP, signing in with a password; the
+# local sockets of the database servers stay reachable too. Unix and IP
+# sockets only (RestrictAddressFamilies=); every IP address is denied but the
+# loopback ones (IPAddressDeny= / IPAddressAllow=, systemd.resource-control(5):
+# "localhost" is 127.0.0.0/8 and ::1). No PrivateNetwork=: it would hide the
+# machine's loopback. adapt: to reach a database on another machine, allow its
+# address beside localhost.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# Limits, sized for one customer: the one instance these units start, which
+# every sign-in registered with it shares (see "One instance" above); a
+# service with several customers runs one instance per customer, from copies
+# of the three units. Memory: the panel mode bounds its large
+# answers to 2 at once and their rows, which keeps the program well under
+# 256 MiB (release/RELEASE.md says how); the Go runtime is told to keep its
+# heap under three quarters of MemoryMax=. No swap, so that opened passwords
+# never reach the disk; no core files, for the same reason. Tasks: the
+# program's threads, bounded by the runtime to a handful. adapt: the limits,
+# to the customer's plan, not below what release/RELEASE.md says the program
+# needs at least.
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=64
+LimitNOFILE=4096
+LimitCORE=0

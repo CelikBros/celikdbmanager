@@ -1,0 +1,34 @@
+# The panel mode's control socket: the panel registers and ends sign-ins on it.
+# Part of celikdbmanager-panel.service; its header says how to install it.
+# With it, these units start ONE instance of the program, which every sign-in
+# registered with it shares (process, account, limits and memory), sized for
+# one customer; for several customers, one instance per customer from copies
+# of the three units with names and paths of their own (the service's header,
+# "One instance").
+#
+# A template: fill in @PANEL_GROUP@, a group of the panel's account.
+
+[Unit]
+Description=Database manager (panel mode): the control socket
+
+[Socket]
+ListenStream=/run/celikdbmanager-panel/control.sock
+# The name the program takes it by (LISTEN_FDNAMES, sd_listen_fds(3)); it
+# names every socket of this unit (systemd.socket(5)), so each socket has a
+# unit of its own.
+FileDescriptorName=control
+Service=celikdbmanager-panel.service
+# Only the panel's group may open the file (connecting to a Unix socket needs
+# write permission on it, unix(7)); the program then lets in the panel's
+# account alone, by the account the system tells for each connection. The
+# folder is made by systemd, root's, mode 0755 (DirectoryMode=).
+SocketUser=root
+SocketGroup=@PANEL_GROUP@
+SocketMode=0660
+DirectoryMode=0755
+# The file is removed when the socket unit stops (RemoveOnStop=); the service
+# stops with it (its Requires=), so nothing is left to connect to.
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

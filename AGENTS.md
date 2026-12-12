@@ -13,6 +13,13 @@ The owner's word always comes first.
 - 2026-12-03: the project and its repository are named `celikdbmanager`
   (`github.com/CelikBros/celikdbmanager`); the product is written "CelikDBManager".
 - 2026-12-03: the repository was created public, with the GNU GPL version 3 as its licence.
+- 2026-12-06: the licence is changed to the owner's own terms (`LICENSE`). The source
+  stays public. The owner's last word that day: the tool may never be changed; its code
+  may not be used elsewhere; it may not be sold; it may be used free of charge and given
+  on free of charge (unmodified, with its licence, also beside a paid service).
+  These terms are not an open-source licence, so the product's pages say "the source is
+  public" and state the terms, and never call the tool open source. What was published
+  under the GPL before that day stays under it for those who took it.
 - 2026-12-03: the technologies are approved: the program in Go; the web screens in React
   and TypeScript, built into the program; no PHP.
 - 2026-12-03: the tool must be usable inside CelikPanel. Every design choice is checked
@@ -21,18 +28,41 @@ The owner's word always comes first.
 - First engines: MariaDB / MySQL and PostgreSQL, then SQLite as the third.
 - 2026-12-03: proving a driver on one version of its engine is enough for now, on Debian or
   Ubuntu with the system's own packages. Other versions and other Linux systems come later.
-- Nothing of this tool enters CelikPanel before CelikPanel's first beta. The panel's side
-  is separate work in CelikPanel's own repository.
+- 2026-12-06: a second lab machine (Ubuntu 24.04) is approved, to prove the drivers on
+  the other versions CelikPanel's first beta meets as well: PostgreSQL 16 and 18,
+  MariaDB 10.11.
+- 2026-12-06: the tool is part of CelikPanel's first beta. This replaces the earlier rule
+  "nothing of this tool enters CelikPanel before CelikPanel's first beta". The panel's
+  side is separate work in CelikPanel's own repository.
 - 2026-12-03: there is always a free version, and the tool is free now. A paid edition
   beside it may come later; nothing of it is decided or built, so nothing of it is written
   on the product's pages.
+- 2026-12-04: the owner rejected the first screens' design. 2026-12-05: the screens are
+  dense and professional, built like the desktop database managers people work in all day:
+  one tree on the left down to a table's parts, one tabbed editor per open object on the
+  right, a dense data grid. The dense layout is the default; a roomier layout of the same
+  structure can be chosen in the settings. This replaces the earlier rule "simple screens:
+  no extra filters, tabs or views".
+- 2026-12-05: in stand-alone mode the program's own password stays. It guards the saved
+  connections and is the key their stored passwords are encrypted with.
+- 2026-12-05: the one-time setup code of the first run is asked only when the program can
+  be reached from another computer. Reached only from its own computer, the first screen
+  asks for the password to be chosen and for no code.
+- 2026-12-05: the tool is to be ready in time for CelikPanel's first beta, as fast as
+  possible. What the panel needs of the tool first comes before everything else.
 
 ## How to work with the owner
 
 - Replies to the owner: plain Turkish, one or two decisions at a time, no internal code
   names. Everything else (code, comments, commits, documents) is in English.
 - Product texts exist in English and Turkish, always both.
-- Hard and medium work may be given to helpers.
+- 2026-12-04, a firm order: the main session is the manager. It plans, hands the sub-work
+  to helpers, checks what comes back and approves or rejects it. Research may be handed
+  to a helper as well; the final evaluation is always the main session's own. Which
+  helper does which work is written in the workstation's own notes, not here.
+- 2026-12-05: no tool, person or organisation is named anywhere in the repository: not
+  in a file, a file name or a commit message. Commits carry the GitHub account only.
+- When the owner is away, keep working. Wait only for a question that truly needs him.
 - Leave nothing behind: no stray files, branches or test machines.
 - Before building a common system (update, licence, website, operation guidance, skins and
   the like), read the owner's shared catalogue of proven systems and start from what is
@@ -83,11 +113,17 @@ Read `docs/DRIVER-MODEL.md` before changing anything under `internal/engine`.
 - No competitor's product name appears in anything that is ours: names, identifiers,
   classes, comments, site texts.
 - Say plainly what the product does. Never write what is undecided or promised for later.
-- Simple screens: no extra filters, tabs or views. A problem and its fix are shown together.
-  Lists refresh by themselves. Settings are saved with an explicit Save. Every operation
-  shows its progress and its result. No browser dialogs.
-- Do not copy older tools' screens. Find what is missing or clumsy in them and make it
-  simpler, safer and faster.
+- Dense, professional screens: a tree on the left (server, database, schema where the
+  engine has one, groups by kind with their counts, a table's parts), a tabbed editor per
+  open object on the right, several objects open at a time, toolbars and status lines, a
+  dense grid. Small type and thin rows by default; a roomier layout of the same structure
+  is a setting. A tab or a tree group exists only where the connected engine has that thing.
+- A problem and its fix are shown together. Lists refresh by themselves. Settings are saved
+  with an explicit Save. Every operation shows its progress and its result. No browser
+  dialogs.
+- Take the structure of proven tools where it serves the person. The look, the icons and
+  the wording are our own; no other product's assets or texts are used. Find what is
+  missing or clumsy in older tools and make it safer and faster.
 - Security and stability before freedom. Official distribution packages only.
 - The first version does not include: diagrams, replication, scheduled jobs, moving data
   between engines, engines beyond the first three.
@@ -97,7 +133,9 @@ Read `docs/DRIVER-MODEL.md` before changing anything under `internal/engine`.
 CelikDBManager, birden çok veritabanı motorunu yöneten, Go ile yazılmış tek bir programdır.
 Sahibe yanıtlar sade Türkçe ve her seferinde bir iki kararla verilir; geri kalan her şey
 İngilizcedir. Çekirdek hiçbir motorun adını bilmez; her motorun kendi sürücüsü vardır ve
-ekranlar sürücünün "yapabilirim" dediğine göre kurulur. Denemeler gerçek motorlarda yapılır.
+ekranlar sürücünün "yapabilirim" dediğine göre kurulur. Ekranlar yoğun ve profesyoneldir:
+solda ağaç, sağda sekmeli nesne düzenleyici; görünüş ve metinler bize aittir. Denemeler
+gerçek motorlarda yapılır.
 Her değişiklik çalışmadan önce SQL olarak gösterilir; silen işlemler programın kendi onay
 penceresinde sorulur; parola hiçbir kayda, adrese ya da hata metnine yazılmaz. Rakip ürün adı
 bizim hiçbir metnimizde geçmez. Ürün sayfalarında yalnız yapılan iş yazılır.

@@ -15,7 +15,10 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -23,15 +26,12 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
 // ID is the driver's identifier.
 const ID = "mariadb"
-
-// KindSequence is a MariaDB sequence: an object that hands out numbers and can
-// be read like a one-row table ("CREATE SEQUENCE", MariaDB documentation).
-const KindSequence engine.Kind = ID + ":sequence"
 
 // The products the driver tells apart, as Server.Product names them.
 const (
@@ -60,12 +60,73 @@ func (Driver) Declaration() engine.Declaration {
 			Note: "The figure is the storage engine's own: exact for some engines, an estimate that may be far off for InnoDB; a view is always counted."},
 		engine.SQLServerTimeLimit: {Support: engine.Differs,
 			Note: "MariaDB ends any statement that runs past its limit; MySQL ends only SELECT statements."},
-		engine.ConnectSocket: yes,
-		engine.ConnectTLS:    yes,
+		engine.ConnectSocket:        yes,
+		engine.ConnectTLS:           yes,
+		engine.StructureRead:        yes,
+		engine.StructureIndexes:     yes,
+		engine.StructureForeignKeys: yes,
+		engine.StructureReferencing: {Support: engine.Differs,
+			Note: "Only the foreign keys of tables in the same database are shown."},
+		engine.StructureChecks: {Support: engine.Differs,
+			Note: "Shown on MariaDB only, not on MySQL."},
+		engine.DataChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; a table whose storage engine cannot roll back is changed one row at a time, and what a failed change did there stays."},
+		engine.StructureChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; a plan is one statement, which the engine makes whole or not at all, and which commits at once."},
+		engine.StructureColumnPlace: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.StructureIndexCondition: {Support: engine.NotSupported,
+			Note: "The engine indexes every row of a table."},
+		engine.StructureIndexPrefix: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.StructureIndexRename: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
+		engine.DefinitionChange: {Support: engine.Differs,
+			Note: "On MariaDB only, not on MySQL; each change is one statement that commits at once, a stored routine and a trigger cannot be renamed, and the server does not refuse a drop that others depend on."},
 	}
 }
 
 func (Driver) OwnFeatures() []engine.OwnFeature { return nil }
+
+// OwnKinds: an event is the engine's own ("CREATE EVENT"). A sequence is the
+// shared kind.
+func (Driver) OwnKinds() []engine.OwnKind {
+	return []engine.OwnKind{{Kind: KindEvent, Title: kindEventTitle, Group: kindEventGroup}}
+}
+
+// The driver's own columns of its sections.
+const (
+	colIgnored = ID + ":ignored"
+	colPrefix  = ID + ":prefix"
+	colLevel   = ID + ":level"
+	colMatch   = ID + ":match"
+)
+
+func column(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind}
+}
+
+func own(key string, kind engine.CellKind) engine.SectionColumn {
+	return engine.SectionColumn{Key: key, Kind: kind, Title: engine.Text(strings.Replace(key, ":", ".column.", 1))}
+}
+
+// Sections: the shared sections of a table, each with what this engine adds.
+func (Driver) Sections() []engine.SectionInfo {
+	table := []engine.Kind{engine.KindTable}
+	return []engine.SectionInfo{
+		{ID: engine.StructureIndexes, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("kind", engine.CellWord), column("columns", engine.CellNames),
+			own(colPrefix, engine.CellNames), column("method", engine.CellText), own(colIgnored, engine.CellFlag),
+			column("comment", engine.CellText)}},
+		{ID: engine.StructureForeignKeys, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("columns", engine.CellNames), column("target", engine.CellRef),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord),
+			own(colMatch, engine.CellText)}},
+		{ID: engine.StructureReferencing, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("source", engine.CellRef), column("columns", engine.CellNames),
+			column("target_columns", engine.CellNames), column("on_update", engine.CellWord), column("on_delete", engine.CellWord)}},
+		{ID: engine.StructureChecks, Kinds: table, Columns: []engine.SectionColumn{
+			column("name", engine.CellText), column("expression", engine.CellCode), column("columns", engine.CellNames),
+			own(colLevel, engine.CellText)}},
+	}
+}
 
 // Hierarchy has one level: in this engine a database and a schema are the same
 // thing ("CREATE DATABASE": "CREATE SCHEMA is a synonym").
@@ -116,7 +177,7 @@ func (Driver) ConnectionForm() []engine.Field {
 				{Value: tlsOff, Label: "mariadb.form.tls.off"},
 			}},
 		{Key: fieldUser, Kind: engine.FieldText, Label: "mariadb.form.user", Required: true},
-		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "mariadb.form.password"},
+		{Key: fieldPassword, Kind: engine.FieldSecret, Label: "mariadb.form.password", Required: true},
 	}
 }
 
@@ -127,6 +188,22 @@ type settings struct {
 	user     string
 	password engine.Secret
 	tls      *tls.Config
+	// The options of a sign-in (apply): the budget of connections, nil for
+	// none; whether a privileged user is refused; the bound of one row, 0
+	// for maxRow.
+	budget *budget.Budget
+	refuse bool
+	maxRow int
+	// listed is the databases the sign-in may reach, nil for every one
+	// (engine.OpenOptions.Databases; see listed.go).
+	listed *engine.Listed
+}
+
+// protected reports whether the connection is one the password itself may
+// cross (signin.go): the Unix socket, or TLS with the server's certificate
+// verified.
+func (st settings) protected() bool {
+	return st.network == "unix" || st.tls != nil && !st.tls.InsecureSkipVerify
 }
 
 func invalid(format string, args ...any) error {
@@ -170,11 +247,10 @@ func readTarget(target engine.Target, secrets engine.Secrets) (settings, error) 
 			st.tls = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 		case tlsEncrypt:
 			// Encrypts without checking who answers. The person chose it
-			// for a server whose certificate no authority has signed.
-			// Whoever answers in the server's place could read the
-			// password: an account whose sign-in needs the password itself
-			// (caching_sha2_password on its slow path) sends it inside the
-			// TLS connection.
+			// for a server whose certificate no authority has signed. A
+			// sign-in that would hand the password itself to the server
+			// (sha256_password, the full sign-in of caching_sha2_password)
+			// is refused on it, as without TLS (signin.go).
 			st.tls = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
 		case tlsOff:
 		default:
@@ -219,7 +295,11 @@ func (st settings) config() *mysql.Config {
 	// mysql_native_password is a challenge and a response: the password does
 	// not cross the network. MariaDB accounts made with a password use it
 	// (the lab's do), so it must be allowed. The cleartext plugin (the password itself on the
-	// wire) and the pre-4.1 scheme (broken) are refused.
+	// wire) and the pre-4.1 scheme (broken) are refused. The two methods
+	// that hand the password itself to the server, in clear or under a key
+	// the server names (sha256_password, the full sign-in of
+	// caching_sha2_password), do so only on a protected connection
+	// (signin.go).
 	cfg.AllowNativePasswords = true
 	cfg.AllowCleartextPasswords = false
 	cfg.AllowOldPasswords = false
@@ -254,9 +334,9 @@ func (st settings) config() *mysql.Config {
 	// The library's own messages are not written anywhere.
 	cfg.Logger = &mysql.NopLogger{}
 	// The dial is the driver's own, so that a dialer another part of the
-	// program registered with the library is never used.
-	dialer := &net.Dialer{KeepAlive: 30 * time.Second}
-	cfg.DialFunc = dialer.DialContext
+	// program registered with the library is never used. It reads every
+	// connection under the bound of one row (maxRow).
+	cfg.DialFunc = dial(&net.Dialer{KeepAlive: 30 * time.Second}, st.budget, st.rowLimit())
 	// Shown to the server's administrators beside the connection.
 	cfg.ConnectionAttributes = "program_name:celikdbmanager"
 	return cfg
@@ -264,15 +344,32 @@ func (st settings) config() *mysql.Config {
 
 // Open signs in to the server.
 func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.Secrets) (engine.Session, error) {
+	return d.open(ctx, target, secrets, engine.OpenOptions{})
+}
+
+// open signs in to the server under the options (OpenWith).
+func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.Secrets, o engine.OpenOptions) (engine.Session, error) {
 	st, err := readTarget(target, secrets)
 	if err != nil {
 		return nil, err
+	}
+	st.apply(o)
+	if st.password.Reveal() == "" {
+		// No connection is made: an account without a password signs in
+		// with the empty one, and the server would not tell
+		// (passwordChecked; engine.Driver.Open).
+		return nil, errNoPassword
 	}
 	s, err := newSession(st)
 	if err != nil {
 		return nil, err
 	}
+	ctx, done := s.bind(ctx)
+	defer done()
 	var version, user string
+	// A privileged user, and under a list an account whose rights reach
+	// outside it, are refused on every connection, this first one
+	// included, before the pool hands it out (checked, grantsChecked).
 	err = s.withConn(ctx, func(p *pinned) error {
 		// VERSION() names MariaDB in its text; MySQL's does not
 		// ("VERSION", both manuals). USER() is the name the sign-in was
@@ -307,20 +404,138 @@ func (d Driver) Open(ctx context.Context, target engine.Target, secrets engine.S
 		// ("Server System Variables", MySQL).
 		answers[engine.SQLServerTimeLimit] = engine.Answer{Support: engine.Differs,
 			Note: "MySQL ends only SELECT statements that run past their limit."}
+		// MySQL's CHECK_CONSTRAINTS has no TABLE_NAME ("The
+		// INFORMATION_SCHEMA CHECK_CONSTRAINTS Table", MySQL); its table is
+		// in TABLE_CONSTRAINTS. The driver reads MariaDB's column, and no
+		// MySQL server was run, so the section is not offered there.
+		answers[engine.StructureChecks] = engine.Answer{Support: engine.NotSupported,
+			Note: "This driver reads check constraints on MariaDB only."}
+		// A change uses SET STATEMENT and INSERT ... RETURNING, which are
+		// MariaDB's (change.go), and no MySQL server was run.
+		answers[engine.DataChange] = engine.Answer{Support: engine.NotSupported,
+			Note: "This driver changes rows on MariaDB only."}
+		// A change of structure uses SET STATEMENT, which is MariaDB's
+		// (tables.go), and no MySQL server was run.
+		for _, f := range []engine.Feature{engine.StructureChange, engine.StructureColumnPlace,
+			engine.StructureIndexPrefix, engine.StructureIndexRename, engine.DefinitionChange} {
+			answers[f] = engine.Answer{Support: engine.NotSupported, Note: "This driver changes structure on MariaDB only."}
+		}
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil
 }
 
-// newPool opens the library's pool for one purpose of a session.
+// newPool opens the library's pool for one purpose of a session. Every
+// connection of every pool (the session's, from which the grid, the tree and
+// the consoles take theirs, and the control pool) is checked before it is
+// used (checked).
 func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 	connector, err := mysql.NewConnector(st.config())
 	if err != nil {
 		return nil, invalid("the connection settings could not be prepared")
 	}
-	db := sql.OpenDB(connector)
+	db := sql.OpenDB(checked{Connector: connector, network: st.network, protected: st.protected(), refuse: st.refuse, listed: st.listed})
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	return db, nil
+}
+
+// checked is a connector whose every new connection is checked to read and
+// send text in utf8mb4 before the pool hands it out, and closed otherwise.
+//
+// The library announces utf8mb4 in its first packet, and the server takes it
+// for character_set_client, character_set_connection and
+// character_set_results ("Setting Character Sets and Collations"). Two things
+// on the server's side change that after the sign-in: init_connect, a
+// statement the server runs at the start of every connection of a user without
+// the right to skip it ("init_connect"), which may SET any of the three; and
+// the option skip-character-set-client-handshake, under which the server
+// ignores what the client announced and uses its own defaults
+// ("mariadbd Options"). The fifth review's M5: either made a connection read
+// the person's text in another character set than the one this driver's
+// lexer follows (withCharset), or send results in it. Checked on the lab's
+// MariaDB 11.8 on a private server (TestEveryConnectionReadsUTF8MB4,
+// review5_test.go).
+//
+// Before that, each connection must rest on the person's password
+// (passwordChecked); one that does not is closed before anything else runs
+// on it. After it, under engine.OpenOptions.RefusePrivileged or
+// engine.OpenOptions.Databases, the account's grants are read and the
+// connection refused when they reach beyond its own databases or the list
+// (grantsChecked): on every connection, so that a grant made after the
+// sign-in is seen at the next connection.
+type checked struct {
+	driver.Connector
+	// network is "tcp" or "unix", the way every connection is made.
+	network string
+	// protected: the password itself may be handed to the server
+	// (signin.go, settings.protected).
+	protected bool
+	// refuse and listed are the sign-in's (settings).
+	refuse bool
+	listed *engine.Listed
+}
+
+func (c checked) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(context.WithValue(ctx, protectedKey{}, c.protected))
+	if err != nil {
+		return nil, err
+	}
+	if err := passwordChecked(ctx, conn, c.network); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := charsets(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := grantsChecked(ctx, conn, c.refuse, c.listed); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// charsets refuses a connection whose character_set_client,
+// character_set_connection or character_set_results is not utf8mb4 (a NULL
+// character_set_results, which sends every value unconverted, included).
+func charsets(ctx context.Context, conn driver.Conn) error {
+	q, ok := conn.(driver.QueryerContext)
+	if !ok {
+		return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: "the connection's character sets could not be checked"}
+	}
+	rows, err := q.QueryContext(ctx, "SELECT @@character_set_client, @@character_set_connection, @@character_set_results", nil)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	values := make([]driver.Value, 3)
+	if err := rows.Next(values); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = &engine.Error{Code: engine.CodeEngine, Position: -1, Message: "the connection's character sets could not be read"}
+		}
+		return err
+	}
+	names := make([]string, 3)
+	good := true
+	for i, v := range values {
+		switch v := v.(type) {
+		case []byte:
+			names[i] = string(v)
+		case string:
+			names[i] = v
+		default:
+			names[i] = "NULL"
+		}
+		good = good && names[i] == "utf8mb4"
+	}
+	if good {
+		return nil
+	}
+	return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: bound(fmt.Sprintf(
+		"after sign-in the server reads text in %s and %s and sends results in %s (character_set_client, "+
+			"character_set_connection, character_set_results), although utf8mb4 was asked for; the server's "+
+			"init_connect or its option skip-character-set-client-handshake changes them. This tool reads only "+
+			"utf8mb4, and the connection was closed", names[0], names[1], names[2]))}
 }

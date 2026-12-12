@@ -1,0 +1,89 @@
+# The program as a service on a server, in stand-alone mode: one person signs
+# in to it through the server's own loopback address (for example through an
+# SSH tunnel), and it keeps its saved connections in one data folder.
+#
+# A template: the lines marked "adapt" may be changed by whoever installs it;
+# release/RELEASE.md says which lines the program cannot live without.
+#
+# Install: the program at /usr/local/lib/celikdbmanager/celikdbmanager (owned
+# by root, mode 0755), this file at /etc/systemd/system/, then
+#   systemctl daemon-reload && systemctl enable --now celikdbmanager
+# The first setup needs the one-time code, which is in
+#   /var/lib/private/celikdbmanager/setup-code.txt
+# (readable by root) until the administrator password is set.
+
+[Unit]
+Description=Database manager (stand-alone mode)
+After=network.target
+
+[Service]
+Type=exec
+# adapt: the port; the program listens on the loopback addresses only.
+ExecStart=/usr/local/lib/celikdbmanager/celikdbmanager -listen localhost:8480 -data /var/lib/celikdbmanager
+Restart=on-failure
+RestartSec=5s
+
+# Its own unprivileged account, made by systemd for this service alone, and
+# one writable folder: /var/lib/celikdbmanager (in /var/lib/private), mode
+# 0700. DynamicUser also implies a read-only system and home, a private /tmp,
+# no set-user-ID files and no System V IPC left behind.
+DynamicUser=yes
+StateDirectory=celikdbmanager
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+KeyringMode=private
+
+# No privilege, ever.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# No writable-and-executable memory, and no other program: nothing may be
+# executed but the program itself, so no shell and no client program starts.
+MemoryDenyWriteExecute=yes
+NoExecPaths=/
+ExecPaths=/usr/local/lib/celikdbmanager/celikdbmanager
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @cpu-emulation @obsolete @raw-io @reboot @swap @module @clock
+SystemCallErrorNumber=EPERM
+
+# Network: IPv4, IPv6 and local sockets (a database's socket) only, and
+# addresses of this machine only. adapt: to reach a database server on
+# another machine, add its address here, for example
+#   IPAddressAllow=192.0.2.10
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# Limits. Memory: the program's answers are bounded to about 576 MiB at once;
+# no swap, so that opened passwords never reach the disk. No core files, for
+# the same reason. adapt: the limits, to the server.
+MemoryHigh=1G
+MemoryMax=1536M
+MemorySwapMax=0
+TasksMax=256
+LimitNOFILE=4096
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

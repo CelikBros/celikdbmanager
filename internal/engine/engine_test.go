@@ -18,12 +18,14 @@ import (
 // stubDriver answers the questions a driver is asked at registration. It opens
 // nothing: these tests are about the contract's own rules, not about an engine.
 type stubDriver struct {
-	info   Info
-	decl   Declaration
-	own    []OwnFeature
-	form   []Field
-	texts  Texts
-	levels []Level
+	info     Info
+	decl     Declaration
+	own      []OwnFeature
+	form     []Field
+	texts    Texts
+	levels   []Level
+	sections []SectionInfo
+	kinds    []OwnKind
 }
 
 func (d stubDriver) Info() Info                { return d.info }
@@ -32,6 +34,8 @@ func (d stubDriver) OwnFeatures() []OwnFeature { return d.own }
 func (d stubDriver) Hierarchy() []Level        { return d.levels }
 func (d stubDriver) Texts() Texts              { return d.texts }
 func (d stubDriver) ConnectionForm() []Field   { return d.form }
+func (d stubDriver) Sections() []SectionInfo   { return d.sections }
+func (d stubDriver) OwnKinds() []OwnKind       { return d.kinds }
 func (d stubDriver) Open(context.Context, Target, Secrets) (Session, error) {
 	return nil, &Error{Code: CodeNotSupported, Position: -1}
 }
@@ -58,7 +62,21 @@ func bothLanguages(keys ...Text) Texts {
 }
 
 func stub(id string) stubDriver {
-	return stubDriver{info: Info{ID: id, Name: strings.ToUpper(id)}, decl: fullDeclaration()}
+	return stubDriver{info: Info{ID: id, Name: strings.ToUpper(id)}, decl: fullDeclaration(), sections: sharedSections()}
+}
+
+// sharedSections declares every shared section with its required columns, as
+// a driver that answers all of them must.
+func sharedSections() []SectionInfo {
+	var out []SectionInfo
+	for _, id := range SharedSections() {
+		s := SectionInfo{ID: id, Kinds: []Kind{KindTable}}
+		for _, key := range RequiredColumns(id) {
+			s.Columns = append(s.Columns, SectionColumn{Key: key, Kind: SharedColumns()[key]})
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 func TestRegisterAcceptsACompleteDriver(t *testing.T) {
@@ -248,10 +266,22 @@ func TestTableIsBuiltFromTheDriversAnswers(t *testing.T) {
 		`| Run SQL under a time limit and a row limit | yes | yes |`,
 		`| Stop a running statement | yes | yes |`,
 		`| List the running statements | differs: Only this tool's own statements. | yes |`,
+		`| Show an object's parts and facts, and the groups of a container with their counts | yes | yes |`,
 		`| Row count without reading the whole table | yes | yes |`,
 		`| Time limit enforced by the engine itself | yes | yes |`,
 		`| Connect through a local socket | yes | yes |`,
 		`| Connect over the network with TLS | no: A file \| no network. | yes |`,
+		`| Show a table's indexes | yes | yes |`,
+		`| Show a table's foreign keys | yes | yes |`,
+		`| Show the foreign keys of other tables that point at a table | yes | yes |`,
+		`| Show a table's check constraints | yes | yes |`,
+		`| Insert, change and delete rows, each shown as SQL before it runs | yes | yes |`,
+		`| Make, change and drop tables, columns, constraints and indexes, each shown as SQL before it runs | yes | yes |`,
+		`| Choose a column's place among the table's columns | yes | yes |`,
+		`| Make an index of only the rows that meet a condition | yes | yes |`,
+		`| Make an index of only the beginning of a column's values | yes | yes |`,
+		`| Rename an index | yes | yes |`,
+		`| Make, replace, rename and drop views, functions, procedures, triggers and the other objects defined by a text, each shown as SQL before it runs | yes | yes |`,
 		`| Integrity check | yes | no |`,
 		`| Extensions | no | yes: Listed and switched on. |`,
 		``,
@@ -383,5 +413,45 @@ func TestTheContractImportsOnlyTheStandardLibrary(t *testing.T) {
 				t.Errorf("%s imports %q, which is not the standard library", name, path)
 			}
 		}
+	}
+}
+
+// CutText cuts at the start of a character, never past the bound, and says
+// whether it took anything off; a text within the bound is whole.
+func TestCutTextCutsAtACharacter(t *testing.T) {
+	for _, c := range []struct {
+		in    string
+		limit int
+		want  string
+		cut   bool
+	}{
+		{"abc", 3, "abc", false},
+		{"abcd", 3, "abc", true},
+		{"€€", 6, "€€", false},
+		{"€€", 5, "€", true},
+		{"€€", 4, "€", true},
+		{"€€", 3, "€", true},
+		{"€€", 2, "", true},
+		{"a€", 3, "a", true},
+		{"", 0, "", false},
+		{"\xff\xfe", 1, "\xff", true},
+	} {
+		got, cut := CutText(c.in, c.limit)
+		if got != c.want || cut != c.cut {
+			t.Errorf("CutText(%q, %d) = %q, %v; want %q, %v", c.in, c.limit, got, cut, c.want, c.cut)
+		}
+	}
+}
+
+// Accepts answers from Filters alone.
+func TestAColumnAcceptsItsFilters(t *testing.T) {
+	c := Column{Filters: []Operator{OpContains, OpIsNull}}
+	for _, op := range Operators() {
+		if c.Accepts(op) != (op == OpContains || op == OpIsNull) {
+			t.Errorf("Accepts(%d) = %v", op, c.Accepts(op))
+		}
+	}
+	if len(Operators()) != int(OpIsNotNull) {
+		t.Errorf("Operators lists %d operators", len(Operators()))
 	}
 }

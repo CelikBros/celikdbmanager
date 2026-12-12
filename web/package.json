@@ -1,0 +1,32 @@
+{
+  "name": "celikdbmanager-web",
+  "private": true,
+  "version": "0.0.0",
+  "description": "The web screens of CelikDBManager, built into the program (internal/webui/dist).",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p e2e/tsconfig.json",
+    "test": "npm run typecheck && node --test \"src/**/*.test.ts\" \"build/**/*.test.ts\"",
+    "e2e": "node --test --test-concurrency=1 --test-timeout=300000 e2e/walk.spec.ts e2e/review.spec.ts e2e/second.spec.ts e2e/third.spec.ts e2e/limits.spec.ts e2e/nopassword.spec.ts e2e/structure.spec.ts e2e/edit.spec.ts e2e/design.spec.ts",
+    "e2e:idle": "node --test --test-timeout=300000 e2e/idle.spec.ts",
+    "e2e:panel": "node --test --test-concurrency=1 --test-timeout=300000 e2e/panel.spec.ts"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}
