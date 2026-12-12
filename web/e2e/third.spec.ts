@@ -20,6 +20,8 @@ import {
   current,
   expandPath,
   dropFixture,
+  labUntil,
+  labValue,
   leftovers,
   makeFixture,
   mariadbIn,
@@ -809,7 +811,10 @@ test('finding 6: NULL, the empty text and binary data are read aloud with names 
 
 test('finding 7: while SQL runs, the live sentence stays still and the clock is outside it', async () => {
   await pgConsole();
-  await runSql('SELECT pg_sleep(4)');
+  // Long enough to still run at the last look below, however slowly the lab
+  // answers (a sleep of four seconds left less than two to spare, and the
+  // lab's clock steps forward, which ends a sleep early); Stop ends it.
+  await runSql('SELECT pg_sleep(25)');
   const live = byId('sql-running').locator('[role="status"]');
   await visible(live);
   const said = await live.textContent();
@@ -819,7 +824,9 @@ test('finding 7: while SQL runs, the live sentence stays still and the clock is 
   await page.waitForTimeout(2_200);
   assert.equal(await live.textContent(), said);
   assert.notEqual(await byId('sql-clock').textContent(), clock, 'the clock moved');
+  await byId('sql-stop').click();
   await waitRunEnd();
+  await textMatches(byId('statement-failed'), /stopped/);
   await clean('running');
 });
 
@@ -1012,6 +1019,35 @@ interface Cut {
   act: () => Promise<void>;
 }
 
+// The statement the Stop window is opened on. It must still run when yes is
+// pressed: the page reads the list once more and sends the stop only for a
+// statement still in it (src/lib/activity.ts, stopStatement), so a statement
+// that ended first is never stopped and the cut is never answered. A sleep of
+// four seconds lost that race when the lab answered slowly (its clock also
+// steps forward, which ends a sleep early). This one outlives every wait
+// before yes. Once the cut is checked, the page lets go of the console the
+// cut left behind (Dismiss closes it; after the end of the sign-in, or after
+// a failed test, the window that ran it is gone), and the program ends its
+// statement: each test checks after its places that none still runs
+// (noSleeperLeft). The console's own time limit (60 s, CONSOLE_SECONDS in
+// src/lib/limits.ts) would end it in any case.
+const SLEEPER = 'SELECT pg_sleep(30)';
+
+/** The sleeper as the engine lists it, run by the fixture's user. */
+const sleeperWhere = (f: Fixture) => `usename = '${f.name}' AND state = 'active' AND query = '${SLEEPER}' AND pid <> pg_backend_pid()`;
+
+/** How many sleepers the engine runs now, as the lab answers. */
+function sleepersNow(): string {
+  assert.ok(fixture);
+  return labValue('postgresql', fixture, `SELECT count(*) FROM pg_stat_activity WHERE ${sleeperWhere(fixture)};`);
+}
+
+/** Waits until the engine runs no sleeper any more. */
+async function noSleeperLeft() {
+  assert.ok(fixture);
+  await labUntil('postgresql', fixture, `SELECT count(*) FROM pg_stat_activity WHERE ${sleeperWhere(fixture)};`, /^0$/, 10_000);
+}
+
 const cuts = (): Cut[] => {
   assert.ok(fixture);
   const name = fixture.name;
@@ -1037,10 +1073,11 @@ const cuts = (): Cut[] => {
       ready: async () => {
         await openConn(page, 'PG lab');
         await toConsole(page);
-        await runSql('SELECT pg_sleep(4)');
+        await runSql(SLEEPER);
         await visible(byId('sql-running'));
         await toActivity(page);
-        const r = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(4)' }), 10_000);
+        const r = await visible(page.getByTestId('activity-row').filter({ hasText: SLEEPER }), 10_000);
+        assert.equal(sleepersNow(), '1', 'the engine runs the statement');
         await r.getByTestId('activity-stop').click();
         await visible(byId('activity-confirm'));
       },
@@ -1066,10 +1103,16 @@ test('a call cut because its connection was closed or edited (not_open) says the
   for (const cut of cuts()) {
     await cut.ready();
     const sent = watchRequests(page);
-    await page.route(cut.route, (route) => (route.request().method() === cut.method ? route.fulfill(NOT_OPEN) : route.continue()));
+    let answered = 0;
+    await page.route(cut.route, (route) => {
+      if (route.request().method() !== cut.method) return route.continue();
+      answered++;
+      return route.fulfill(NOT_OPEN);
+    });
     await cut.act();
     await visible(byId('ws-closed'), 15_000);
     await page.waitForTimeout(500);
+    assert.ok(answered >= 1, `${cut.place}: the page sent the request and it was answered with the cut`);
     assert.equal(await page.getByText('The connection is not open.').count(), 0, `${cut.place}: no raw error`);
     assert.equal(await byId('ws-open-failed').count(), 0, `${cut.place}: not shown as a failed open`);
     const opens = sent.seen.filter((r) => r.method === 'POST' && /\/open$/.test(r.path));
@@ -1080,6 +1123,7 @@ test('a call cut because its connection was closed or edited (not_open) says the
     await dismissCut(page);
     await clean(`not_open, ${cut.place}`, [/status of 409/]);
   }
+  await noSleeperLeft();
   // An open whose connection was deleted meanwhile (404) says it was deleted, not a raw error.
   let asked = false;
   await page.route('**/open', (route) => {
@@ -1111,11 +1155,18 @@ test('a call cut because the sign-in ended (401) ends the page at once, in every
   };
   for (const cut of cuts()) {
     await cut.ready();
-    await page.route(cut.route, (route) => (route.request().method() === cut.method ? route.fulfill(SIGN_IN_ENDED) : route.continue()));
+    let answered = 0;
+    await page.route(cut.route, (route) => {
+      if (route.request().method() !== cut.method) return route.continue();
+      answered++;
+      return route.fulfill(SIGN_IN_ENDED);
+    });
     await cut.act();
     await again(cut.place);
+    assert.ok(answered >= 1, `${cut.place}: the page sent the request and it was answered with the end of the sign-in`);
     await page.unroute(cut.route);
   }
+  await noSleeperLeft();
   // A connection test under way at sign-out.
   assert.ok(fixture);
   await byId('tree-add').click();
