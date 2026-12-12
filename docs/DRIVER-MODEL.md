@@ -3,23 +3,31 @@
 Written 3 December 2026. This is the first job of the project: the contract between the
 core and the engine drivers, written down so that it can be agreed before any driver exists.
 
-**State.** The part of the contract that reading needs (connect, browse, read a table, run
-SQL, stop it, list activity) is written as Go in `internal/engine` and its own rules are
-tested there. The conformance suite for that stage is written
-(`internal/engine/conformance`), and the PostgreSQL driver (`internal/engine/postgres`)
-passes it on a real PostgreSQL 17.12 from Debian 13's own package, over the network with TLS
-and through the socket (the socket run under an access rule the lab adds: see "Decisions
-taken from CelikPanel's experience"). The MariaDB / MySQL driver (`internal/engine/mariadb`) passes it the
-same two ways on a real MariaDB 11.8.9 from the same system. It has never been run against
-MySQL: every branch written for MySQL is untested. The feature-by-engine table generated from
-the two drivers is `docs/FEATURES.md`. The core for running on its own is written: the
-stand-alone sign-in and encrypted store (`internal/core/standalone`), the person's open work
-(`internal/core/work`) and the JSON API (`internal/core/httpapi`), started by
-`cmd/celikdbmanager`. Its test through HTTP passes on the same two real engines. The first
-web screens are written (`web`) and built into the program. The statement check, the core
-and the screens have each been reviewed independently more than once; what the reviews
-found, what was closed and what is still open is written in the sections on known limits
-below. Nothing is released, and there is nothing for the CelikPanel ticket. Every
+**State.** The contract is written as Go in `internal/engine`, and its own rules are tested
+there: the reading stage (connect, browse, read a table, run SQL, stop it, list activity,
+read an object's structure); changes of rows, of a table's structure and of the objects
+defined by a text, each planned, shown as SQL and run by its plan; and what a sign-in of the
+panel way asks of a session (a budget of connections, the refusal of a privileged database
+user, a list of databases). The conformance suite (`internal/engine/conformance`) covers
+each. The PostgreSQL driver (`internal/engine/postgres`) passes it on real PostgreSQL 16, 17
+and 18, and the MariaDB / MySQL driver (`internal/engine/mariadb`) on real MariaDB 10.11 and
+11.8, over the network with TLS and through the socket (the socket run under an access rule
+the lab adds: see "Decisions taken from CelikPanel's experience"), on two lab machines:
+Debian 13 with PostgreSQL 17 and MariaDB 11.8, Ubuntu 24.04 with PostgreSQL 16 and 18 and
+MariaDB 10.11 (see "The conformance suite"). The MariaDB / MySQL driver has never been run
+against MySQL: every branch written for MySQL is untested. The feature-by-engine table
+generated from the two drivers is `docs/FEATURES.md`. The core runs both ways (see "The two
+ways of running"): on its own, with the stand-alone sign-in and encrypted store
+(`internal/core/standalone`); inside CelikPanel, with the registry of the panel's sign-ins
+(`internal/core/panel`) and its control API (`internal/core/control`). The person's open
+work (`internal/core/work`) and the JSON API (`internal/core/httpapi`) serve both, started by
+`cmd/celikdbmanager`; its tests through HTTP pass on the real engines. The web screens are
+written (`web`) and built into the program: a tree on the left, a tabbed editor per open
+object on the right, a dense grid and the console, one page for both ways. The tools that
+build, sign and verify a release are in `release` (`release/RELEASE.md`); no release has been
+published. The statement check, the drivers, the core and the screens have each been
+reviewed independently more than once; what the reviews found, what was closed and what is
+still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
 fact in the table of differences counts as proven only for an engine whose driver passes the
 suite; for the others it is stated from general knowledge of the engine and waits for its
@@ -96,9 +104,14 @@ What only one engine has is declared by the driver itself, under its own prefix
 
 The list of shared features grows one stage at a time. A feature enters the list together
 with the section of the conformance suite that proves it, so no driver can answer for
-something nobody can check. Today the list holds the reading stage: browse the tree, read a
-table, run SQL under limits, stop a statement, list activity (every engine must), and row
-count estimate, engine-side time limit, socket connection, TLS connection (may vary).
+something nobody can check. Today the list holds, as every engine must: browse the tree, read
+a table, run SQL under limits, stop a statement, list activity, show an object's parts and
+facts; and, as may vary: row count estimate, engine-side time limit, socket connection, TLS
+connection, a table's indexes, its foreign keys, the foreign keys that point at it and its
+checks; changes of rows; changes of a table's structure, with a column's place, an index of
+the rows that meet a condition, an index of the beginning of a value and the rename of an
+index as features of their own; changes of the objects defined by a text
+(`internal/engine/feature.go`, `tables.go`, `definitions.go`).
 
 ### The differences the contract carries from the first day
 
@@ -116,7 +129,7 @@ count estimate, engine-side time limit, socket connection, TLS connection (may v
 | Row count without counting | The planner's estimate | The storage engine's estimate | None | Feature `data.count_estimate`; otherwise rows are counted under the time limit |
 | Splitting a script and telling what a statement does | Dollar-quoted bodies, settings change how strings read | A mode changes what a quote means | Its own rules for strings and comments | `Console.Split` belongs to the connection, not the driver, because the answer depends on the connection's settings. A statement the driver cannot class is `EffectUnknown` and is asked about like a destructive one |
 | A transaction the person opens | Same question on every engine | | | `Console` holds one connection of its own and reports `InTransaction`; the core ends an idle console that holds one |
-| Undoing a structure change | Inside a transaction, with named exceptions | Each statement commits by itself | Inside a transaction | *Planned*: the plan of a change says whether it is all-or-nothing, before it runs |
+| Undoing a structure change | Inside a transaction, with named exceptions | Each statement commits by itself | Inside a transaction | The plan of a change says whether it is all-or-nothing (`AllOrNothing`), and in its notes what a failure leaves, before it runs |
 | Versions and forks | Several supported versions | Two products that have diverged | The library built into the tool | `Server.Product` and `Server.Version` are reported; the session's set follows them |
 | Character sets and collations | Per database and per column collation | Per server, database, table and column | A few built-in collations | *Planned*: options the driver describes as fields |
 | Users and rights | Roles, ownership, schemas | Users at hosts, grants | None | *Planned*: see "Users and rights" |
@@ -126,8 +139,9 @@ count estimate, engine-side time limit, socket connection, TLS connection (may v
 A driver asks the core to draw inputs through `Field`: a key, a kind (text, number, secret,
 choice, toggle, path), a label, an optional help sentence, and an optional condition for when
 it shows. The core knows how to draw each kind and nothing about what a field means. The
-connection screen is the first use. The same mechanism later carries everything a driver
-brings to a shared screen: column options, table options, export choices.
+connection screen is the first use. The same mechanism carries the engine's own choices for
+a table, a column and an index in the form of a structure change (`TableForm`), and is meant
+to carry everything else a driver brings to a shared screen, export choices among them.
 
 Labels are keys into the product's texts. Every key has an English and a Turkish entry; a
 driver ships the entries for its own keys, and a driver with a label that has no text in
@@ -149,6 +163,40 @@ denied, statement rejected, time limit, stopped, connection lost, and so on), th
 own message and its own error code. The screens choose their guidance by the code: what
 happened, who acts, what to do next. "Connection lost" is its own code because the result of
 the interrupted work is unknown, which is different from failed.
+
+Beside its code an error may carry stable words that qualify it (`Details` in
+`engine.Error`): lower-case letters and `_`, never the engine's text, so that a screen can
+choose its guidance by them. The API passes on only words of that form (`stableWords`,
+`internal/core/httpapi/answers.go`). The words today:
+
+- with `connection_busy`, what holds the sign-in's connections: `console`,
+  `console_transaction`, `request` (`internal/engine/budget.go`);
+- with `privileged_user`, each way the database user's rights reach beyond its own
+  databases, in the driver's words: PostgreSQL `superuser`, `create_role`,
+  `create_database`, `bypass_row_security`, `replication`, `server_files_or_programs`,
+  `predefined_role`, `superuser_functions`, `server_settings`; MariaDB / MySQL
+  `global_right`, `system_database_right`, `role`, `proxy`;
+- with `database_not_listed`, from the MariaDB / MySQL driver only, the one way the rights
+  reach outside the sign-in's databases: `global`, `role`, `proxy`, `other`, `unread`,
+  `schema`, `table`, `column`, `routine`, `shown_database` (see "What the panel way does");
+- with `statement_rejected`, `read_wrote`: a statement the console ran as a read, which the
+  server refused because it would write (`internal/engine/wrote.go`; see the known limits of
+  the reading stage).
+
+On the wire (`internal/core/httpapi/wire.go`) `connection_busy` is answered 409 and
+`privileged_user` 422, each with its words in `details`; the error of a statement inside a
+console run's answer carries its words too (`read_wrote`, `shown_database`); an engine error
+the API has no rule of its own for is answered 422 with its words. `database_not_listed`
+answering a request outside a console run is 403 and carries no words.
+
+`not_stopped` (`engine.CodeNotStopped`) answers work whose request ended (stopped, or out of
+time) while a statement ran that could not be stopped: the engine stops a statement only from
+another connection, and none of the sign-in's budget was free. The statement ran on to its
+end, and what it did stands. Where the driver could undo it (a transaction it rolled back) it
+answers `stopped` instead, saying so; a statement that ended in an error of its own (its time
+limit) answers that error. Only the MariaDB / MySQL driver answers it today: PostgreSQL's
+cancel request is no session and is counted against no budget. The HTTP API has no rule of its
+own for it and answers it as any other engine error, 422 with the code.
 
 Where an engine points into a statement, the error's position is a byte offset into the
 statement's text as UTF-8, on every engine. PostgreSQL counts characters; its driver
@@ -176,7 +224,10 @@ the transaction is marked failed, as after any failed statement. Not run: MySQL.
 ## Planned parts of the contract
 
 Each is written with its stage, in the same package, with its features added to the shared
-list and its section added to the conformance suite.
+list and its section added to the conformance suite. Of these, changes through plan, show,
+run are written for rows (`internal/engine/change.go`), for a table's structure
+(`tables.go`) and for the objects defined by a text (`definitions.go`); the rest of this
+section is planned.
 
 ### Changes: plan, show, run
 
@@ -199,12 +250,48 @@ the driver splits and classes the statements, and the same confirmation rule app
 ### Structure
 
 Reading an object's structure is written (see the known limits of the reading stage:
-"An object's structure is read in parts"). Changing it is planned:
+"An object's structure is read in parts"). Changing a table's structure is written too
+(`internal/engine/tables.go`), and so is changing the objects defined by a text: views,
+functions, procedures, triggers and the like (`definitions.go`).
 
 The driver supplies its catalogue of column types (name, class, parameters) and its options
 as fields. The core owns the screen for tables, columns, indexes, keys, views and routines.
 Operations an engine lacks (for example changing a column's place) are features answered
-"not supported" and do not appear.
+"not supported" and do not appear. An operation that changes or drops a part of a table
+carries the part as the page read it; where the table no longer holds it so, the plan is
+refused with `structure_changed`, at plan time and again at run time.
+
+A column's default, as a driver describes it, is a value (`value`) where the driver reads it
+with certainty as a constant of the column's own type, so that the text the driver would
+write for that value gives the same default back, and an expression (`expression`)
+otherwise. No default and a default of NULL are the same thing on both engines: a
+description gives both as none, a request may give either, and they compare the same, so a
+table made, described and planned again unchanged plans nothing (a case of the conformance
+suite). PostgreSQL reads the server's own text of the default (`readDefault` in its
+`tables.go`): a string constant cast to the column's own type, a bare number on a numeric
+column and `true` or `false` on a boolean one are values; NULL cast to the column's own type
+is no default, except on a domain, where it overrides the domain's default and stays an
+expression. MariaDB reads `COLUMN_DEFAULT`, which quotes literals: a plain number, and a quoted
+literal whose every escape stands for one character, are values.
+
+MariaDB changes a column with one `CHANGE COLUMN`, which restates the column's whole
+definition, so a plan is classed by what changes (`tables.go` of the driver). A new type,
+signedness or collation that does not widen the column is destructive and says that values
+may change or be lost; widening is a larger integer, text or blob type, a longer `varchar`,
+`varbinary` or `char`, more fractional digits of a time, values added at the end of an enum
+or a set, or a decimal with no fewer digits on either side of the point. A widening type, a
+new name, default or comment, `NOT NULL` (run under `STRICT_ALL_TABLES`, so a NULL in the
+column makes the server refuse the change and no value changes), and a move to another place
+alone are classed as the same definition added would be. Turning `AUTO_INCREMENT` on gives
+every row whose value is 0 or NULL a new number, and `FLOAT` made `DOUBLE` keeps the stored
+number but shows other digits; both stay destructive. A column whose description holds what
+the form does not edit is refused with words that send the change to the console: a check
+written with the column (`withColumnCheck`), which the restated definition would drop without
+a word, and the attributes the server names beside the type (`ON UPDATE`, `INVISIBLE`,
+`ZEROFILL` and the like). `COMPRESSED` is part of the type as the server writes it, so the
+type is read whole and restated, and a change of the column's name, default or comment keeps
+it (run on the lab's 10.11 and 11.8). Known and left: a change of the type of a `COMPRESSED`
+column writes the new type as the form gives it, which holds no `COMPRESSED`; not run.
 
 ### Export, import, backup, restore
 
@@ -252,15 +339,28 @@ value is cut and marked; a sleeping statement stops within its limit; a session'
 offers more than the declaration; an error for a wrong password carries the sign-in code and
 no part of the password.
 
+The suite tells a read the server refused for writing by its mark alone, the detail word
+`read_wrote` with the code `statement_rejected`, whatever the engine's own error code. Its
+`Exec`, with which a harness builds its fixture, runs a statement refused with that mark once
+more, as the person who confirms it would; any other error fails the test. A harness may give
+a read that writes (`ReadThatWrites`): the suite then holds the driver to refusing it with
+exactly that word, writing nothing, leaving no transaction open, classing the same text
+unknown afterwards, and running it as written once it is sent again; a misspelt statement must
+not carry the mark.
+
 Each driver also has its own tests for what only it has. Nothing that decides behaviour is
 tested against a mocked database.
 
-The real engines come from official distribution packages in a test machine of this project's
-own: `lab/setup-debian.sh` prepares it, `lab/conformance.sh` builds the drivers' tests and
-the program's own test through HTTP for Linux and runs them inside it. Today that machine is one Debian 13 with one version of each
-engine. Which versions are "supported" is not fixed yet; an engine version counts as supported
-only once the suite has passed on it. Running the suite on every change (a CI job with real
-engines) is *planned*.
+The real engines come from official distribution packages in test machines of this project's
+own. `lab/setup-debian.sh` prepares a Debian 13 machine with PostgreSQL 17 and MariaDB 11.8
+from Debian's own packages; `lab/setup-ubuntu.sh` prepares an Ubuntu 24.04 machine with
+PostgreSQL 16 and MariaDB 10.11 from Ubuntu's own packages and PostgreSQL 18 from
+PostgreSQL's own package repository. `lab/conformance.sh` builds the drivers' tests and the
+program's own test through HTTP for Linux and runs them inside a machine; `lab/panelway.sh`
+does the same for the tests of the panel way. The suite has passed on PostgreSQL 16, 17 and
+18 and on MariaDB 10.11 and 11.8. Which versions are "supported" is not fixed yet; an engine
+version counts as supported only once the suite has passed on it. Running the suite on every
+change (a CI job with real engines) is *planned*.
 
 ### Known limits of the reading stage
 
@@ -416,8 +516,9 @@ engines) is *planned*.
   was sorted by something else, or the read was refused. PostgreSQL's cleartext password
   exchange is accepted only through a local socket or over TLS with the certificate
   verified; elsewhere the request is refused before the password is sent, with a message
-  that says what to change. MariaDB's library never sends the password in clear text; its
-  refusal still carries the library's own wording. The password field of both connection
+  that says what to change. MariaDB / MySQL: the clear-text method is refused everywhere,
+  and the two methods that hand the password itself to the server do so only on a protected
+  connection (see "A sign-in rests on the person's password" below). The password field of both connection
   forms is required, since a sign-in without one is refused before any connection.
 - What asks since the seventh fix round. PostgreSQL: an `ALTER` or `COMMENT` of a function,
   procedure, routine, aggregate, type, domain, collation, conversion, operator or text
@@ -528,14 +629,51 @@ engines) is *planned*.
   files, locks, settings, running a query given as text) make a statement something other
   than a read; the lists were checked against the lab's engines and are not complete beyond
   them. A rule or trigger the person defined runs later, with the statement that fires it.
+  What keeps such a read from writing is the read-only run of the next point. Known and left:
+  a function called by a statement classed as a change (an `INSERT`, an `UPDATE` with a
+  condition) is not looked into either, and runs with that statement, which asks only where
+  its own class asks.
+- A statement classed as a read, and a statement classed as a change of the session that can
+  evaluate an expression, runs, when the person has no transaction open, inside a read-only
+  transaction of the console's own, ended by `COMMIT` when the statement ended well (so that
+  what such a transaction lets through stands as it would without it) and by `ROLLBACK`
+  otherwise (`readOnlyRun` in each driver's `console.go`). A write the server refuses there
+  changes nothing and is answered `statement_rejected` with the detail word `read_wrote`
+  (`internal/engine/wrote.go`). From then on the session's consoles class that text as
+  unknown (kept by its SHA-256, at most 1,024 texts a session, the oldest forgotten first;
+  a forgotten text is refused once more before it asks), so run again it is asked about in
+  the tool's own confirmation window and, once confirmed, runs as written, outside such a
+  transaction. Inside a transaction the person opened nothing of this applies. Not wrapped,
+  because they evaluate no expression and run no query: on PostgreSQL `SET` in each of its
+  forms and `RESET` (their values are constants, names or lists of them), `LISTEN`,
+  `UNLISTEN`, `DEALLOCATE`, `DISCARD`, `CLOSE`, `DECLARE` of a cursor without `HOLD` (the
+  server refuses it outside a transaction) and `FETCH` and `MOVE` (outside a transaction they
+  reach only a held cursor, whose rows were made in the read-only transaction that declared
+  it); on MariaDB / MySQL `USE`, `DEALLOCATE PREPARE`, `DROP PREPARE`, `UNLOCK TABLES`, and a
+  `SET` that holds no parenthesis and not the word `NEXTVAL`, whose values are then literals,
+  variables, operators and built-in functions written without parentheses. `SET STATEMENT …
+  FOR` takes the class of the statement after `FOR`; a `SET` of `autocommit` or of a
+  transaction's characteristics that holds a parenthesis asks, since it cannot run inside a
+  transaction. On MariaDB with `autocommit` off the same holds, and such a read opens no
+  transaction of the person's. What a read-only transaction lets through, run on the lab's
+  16.15, 17.12 and 18.7 and on MariaDB 10.11.14 and 11.8.9 from inside a function the
+  statement calls: a write to a temporary table, an advisory lock (`GET_LOCK` on MariaDB),
+  PostgreSQL's `NOTIFY` and `COPY … TO` a file of the server, MariaDB's `SET` of a user
+  variable inside a function, a write over another connection (`dblink`), and a read of a
+  foreign table whose remote view writes (`postgres_fdw`, MariaDB's FEDERATEDX); what a
+  function does outside the database is let through as well (not run). On MariaDB a statement
+  that commits implicitly (`CHECK TABLE`) ends the transaction before it runs, and runs as
+  without it. Not run: MySQL.
 - Every function that runs SQL text given in an argument asks, whether or not it runs that
   text read-only, because a function the text calls can still act. On PostgreSQL these are
   `crosstab` and its numbered forms, `connectby`, every `dblink` function, `xpath_table`,
   `query_to_xml` and its relatives, `cursor_to_xml`, `ts_stat`, `ts_rewrite`, and those of
   pg_cron and pg_background (the acting list in `internal/engine/postgres/sql.go`).
-- MariaDB / MySQL: a statement classed as a read that is stopped (at the row limit, at the
-  time limit or by the person) keeps what a function it called had already written to a
-  table that cannot roll back (Aria, MyISAM, MEMORY).
+- MariaDB / MySQL: inside a transaction the person opened, a statement classed as a read
+  runs as written, so what a function it calls writes to a table that cannot roll back
+  (Aria, MyISAM, MEMORY) stays, also when the statement is stopped. Outside one, the
+  read-only run above refuses such a write, also to an Aria or a MyISAM table (run on the
+  lab's 10.11 and 11.8).
 - `PREPARE` and `EXECUTE`: the confirmation shows `EXECUTE s`, not the statement that `s`
   was prepared from.
 - PostgreSQL console: `COPY` to or from the client (`STDIN`, `STDOUT`) and statements with
@@ -554,6 +692,34 @@ engines) is *planned*.
   that started within a second of that is running. Two statements of one connection that
   start within the same second cannot be told apart, and a statement that starts between the
   check and the kill can still be ended. Not run: the lab has no MySQL.
+- PostgreSQL takes a statement's start again at each of the protocol's Parse, Bind and
+  Execute, and plans it at Bind, so an ID made while a statement was planned no longer named
+  it once it ran, and `Stop` answered not found for a statement still running. A statement
+  of the session's own console now keeps the ID the list first gave it for as long as the
+  console runs it, and
+  `Stop` holds that console while it cancels, so the cancel reaches the statement asked about
+  or an idle connection, which ignores it, never the console's next statement
+  (`activity.go`). A statement of another connection keeps the exact rule: listed while it
+  was parsed or planned, it is not found by `Stop` once it runs, and the list shows it again
+  with its new start.
+- Under a sign-in bound to a list of databases (the panel way), the activity list shows, and
+  `Stop` stops, only statements in a listed database: on PostgreSQL by the statement's
+  database; on MariaDB / MySQL by the connection's default database, a statement with none
+  included (`listedOrNone`). A statement outside the list is not shown, and `Stop` answers
+  not found for it.
+- MariaDB / MySQL stop a statement only with `KILL QUERY` sent on another connection, which
+  signs in and counts against the user's limit of connections as any other. Under a budget of
+  connections (the panel way) the kill takes a connection only when one is free at once. When
+  none is (a budget of one, used by the statement), a statement whose request ended or whose
+  console was stopped is not stopped early: its connection is kept, with any transaction on
+  it, the kill is sent again each second, and the statement ends at its time limit
+  (`max_statement_time`, which the driver sets for every statement on MariaDB) or when a
+  connection frees for the kill. It then answers its own error (its time limit), or
+  `not_stopped` when it ended well, as what it did stands; a change whose transaction the
+  driver then rolls back answers `stopped`, with words that say its statement could not be
+  stopped, its transaction was rolled back and nothing was changed (`budget.go`,
+  `session.go`, `change.go` of the driver; run on the lab's 11.8). Closing a console or the
+  session still ends its connection five seconds after the kill could not be sent.
 - Bounds: a row or a message from the server is at most 64 MiB (MariaDB / MySQL: `maxRow` in
   `rowbound.go`; PostgreSQL: the protocol library's limit on a message body, `maxMessage` in
   `bounds.go`). A larger one closes the connection; the error says the row was too large,
@@ -642,7 +808,10 @@ engines) is *planned*.
   counted. A read and a count of rows have the lock limit too: PostgreSQL's wait two
   seconds behind another session's ACCESS EXCLUSIVE lock, MariaDB's listings, reads and
   counts one second, and each answers `locked`; before, they waited until their own time
-  limit.
+  limit. MariaDB's estimate of a table's rows (`TABLES.TABLE_ROWS`, `estimate` in its
+  `read.go`) is read as a structure read is, so it too waits at most the lock limit and
+  answers `locked`, not the server's own `lock_wait_timeout` (a day unless the server is set
+  otherwise).
 - PostgreSQL's structure reads use `pg_catalog` only, under the pool's pinned search path,
   find an object by joining on its names (never by a cast to `regclass`), and never call
   `pg_get_partition_constraintdef`, which ran an owner's function when the design was
@@ -722,6 +891,43 @@ engines) is *planned*.
 - MariaDB's refusal to send the password in clear text now carries the tool's own message
   and the TLS code, where it carried the library's advice to change a setting the person
   cannot reach.
+- PostgreSQL from version 18 reports the search path to the client, at the start of a
+  session and at each change, converted to the client's encoding, UTF-8 on every console. On
+  the lab's 18.7 a search path the server could not send so made it report an error without
+  end: the backend could only be killed, and the cluster went through a crash recovery. So on
+  a server that names version 18 or later, or a version that cannot be read (`place.go`): a
+  console is not opened in a schema whose name is not valid UTF-8 (`errPlaceNotUTF8`); and
+  before a console's connection is made, every default stored for its session (for the user
+  in the database, for the user, for the database) is read as bytes on a connection of the
+  sign-in's own database, whose search path is pinned, converted to UTF-8 as the server would
+  convert it where the database's encoding is neither UTF8 nor SQL_ASCII, and checked
+  (`defaultsQuery`). One the server could not hand over (its conversion error, or bytes that
+  are not UTF-8), or more than 1,000 of them, refuses the console with words that say which
+  setting to reset (`errDefaultNotUTF8`). Before 18 nothing is read. Known and left: the
+  person's own statements in a console that set such a search path are not limited; a default
+  stored between the read and the connection is applied unseen (only the database's owner,
+  the user or a superuser can store one). A name or a value with no UTF-8 form in a database
+  of another encoding (WIN1252's 0x81, stored unchecked) makes the place, or a read of the
+  cell that holds it, fail with the server's own error (22P05) instead of answering.
+- Every connection of the PostgreSQL driver sends `client_connection_check_interval` of one
+  second at start-up, on a server of version 14 or later, which has the setting; the first
+  connection, made before the version is known, sets it with `SET` (`watchClient`,
+  `clientCheckInterval` in `driver.go`). A stop and `statement_timeout` arrive as an error a
+  function can catch, and when the server has not answered a stop within five seconds the
+  tool gives the connection up; without the check the backend then runs on, with its locks
+  and its transaction, until it next touches the socket. With it the backend ends within a
+  second of the socket's close (run on the lab's 16, 17 and 18). One second, because the
+  tool's limits are counted in seconds; it costs one poll of the socket a second while a
+  statement runs. The person may change it in a console, as any setting of their session.
+  What it cannot see: a peer gone without closing the connection, seen only through TCP
+  keepalives, which the driver does not change.
+- PostgreSQL: the run of a structure change reads the table again under its lock, and a plan
+  made under a caution that no longer holds (the code of another account it named is gone, or
+  the user is no longer a superuser) answers `structure_changed` and is planned again, not
+  run. Under a budget of connections, the wait for a connection of a database's pool is
+  bounded by the budget's wait and a new connection's 15 seconds and then answers
+  `connection_busy`; a wait that its own request ended (stopped, or out of time) answers as
+  that end. The MariaDB / MySQL driver bounds its wait for a pooled connection the same way.
 - Never run: MySQL itself; MariaDB's Mroonga plugin (its functions ask by their prefix) and
   its CONNECT engine (tables with its options ask).
 
@@ -732,10 +938,15 @@ client programs:
 
 - **On its own:** the person signs in to the tool; stored connection passwords are encrypted
   with a key the person holds, decrypted into a `Secret` in memory for the sign-in.
-- **Inside CelikPanel (later, separate work):** the panel hands the tool a short-lived
-  ticket; the tool stores nothing, and the runner is the panel's agent.
+- **Inside CelikPanel (the panel way):** the panel registers each person's sign-in with the
+  program, the connection's password included, which the program holds in memory for the
+  sign-in's life and stores nowhere; the panel's door stands in front of the person's page.
+  The runner there is *planned* as the panel's agent.
 
-A driver cannot tell the two apart and must not need to.
+A driver is not told which way it runs in. The panel way opens every session with options
+(`engine.OpenOptions`: a budget of connections, the refusal of a privileged database user, a
+bound of one row, a list of databases), which every driver must honour, and the stand-alone
+way with none.
 
 ### What the stand-alone core does, and its known limits
 
@@ -893,7 +1104,20 @@ review of that round is owed.
   used.
 - A stored secret is sealed together with its record (connection, field, driver and every
   value), so a record changed outside the program does not open, and an edit that changes
-  the driver or a value needs the secret again.
+  the driver or a value needs the secret again. The store's format is 2: the list of
+  connections is sealed as a whole as well (which connections there are, in which order, and
+  every field of each, its name and version included), so a connection renamed, given another
+  version, value or secret, removed, added, put back or moved outside the program keeps the
+  whole store from opening (`store_changed`, said only to the right password), and the file
+  is left as it is (`internal/core/standalone/store.go`). A store of format 1, written only by
+  versions from before the first release, is refused when it is opened and not taken over.
+  Known and left: a store file put back whole from an older copy opens; a password change
+  makes a new data key, so a copy from before it opens only with the password of its time.
+- The administrator password can be changed through the API (`POST /api/v1/password`, the
+  present password and the new one; a wrong present one is answered 403, so that the
+  sign-in goes on): a new data key, every secret sealed again under it, and the store written
+  in one atomic replace, so that after a crash the file opens with the old password or the
+  new one. No screen offers it.
 - Limits: 8 consoles on a connection and 24 in a sign-in; 16 open connections and 2
   connection tests under way in a sign-in; 500 statements in a script; 16 MiB for the answer
   of one run and of one page of a table, counted with column names, messages and statement
@@ -926,12 +1150,17 @@ review of that round is owed.
   says it was stopped, so that the person sees what ran.
 - A saved connection carries a version: an edit made from an older version is refused, so two
   windows cannot overwrite each other's change unseen.
-- Sign-in attempts: after five wrong passwords in a row an attempt is taken at most once
-  every 3 seconds. The limit is shared by everybody who reaches the port, so another account
-  of the same machine that keeps sending wrong passwords keeps the person out for as long as
-  it does so (measured by the second review: during a flood the person got in on none of 59
-  tries). Guessing stays slow (about 1,200 guesses an hour; the key derivation costs 64 MiB
-  and a noticeable time per guess) and the password has at least 12 characters.
+- Sign-in attempts, and the present password of a password change alike: after five wrong
+  passwords in a row an attempt is taken at most once a gap, which grows with the wrong
+  passwords in a row (3, 6, 12, 24 and 48 seconds, and a minute from the tenth on); an
+  attempt inside the gap is refused at once, without the key derivation, and told how long to
+  wait. A right password clears the count. So at most one guess a minute is checked, 1,440 a
+  day, each a key derivation of 64 MiB, and another account's wrong password costs the person
+  at most a minute after it. The limit is shared by everybody who reaches the port: an
+  account that sends a wrong password at least once a minute, timed to the end of each gap,
+  takes every turn for as long as it does so. The answer of a sign-in says how many wrong
+  passwords were checked since the last right one and when the last was. The password has at
+  least 12 characters and at least 5 different ones; there is no list of common passwords.
 - Whoever can write to the data directory can put back an older copy of the store (a deleted
   connection returns) or remove the key from it (setup opens again, with a new setup code).
   The directory's protection is what stands against that.
@@ -943,6 +1172,153 @@ review of that round is owed.
   the contract does not say so yet. The race detector has never been run (it needs a C
   compiler, which the development machine lacks).
 - macOS and the BSDs: the program is built for them and has never been run there.
+- A release is built from one tagged commit, exported and checked byte for byte, then signed
+  and verified with the tools in `release` (`build.sh`, `export.sh`, `cmd/release-tool`,
+  `cmd/release-verify`); the service units of both ways are in `release/systemd`.
+  `release/RELEASE.md` is the authority for the procedure, the files of a release and the
+  units. No release has been published.
+
+### What the panel way does, and its known limits
+
+The program started with `-panel` has none of the stand-alone way's routes: no program
+password, no setup, no saved connections. The panel registers each person's sign-in over a
+control socket (`internal/core/control`), and the panel's door, in front of the program,
+passes the requests of the person's page to the program's HTTP socket, each with the
+sign-in's binding in a header of its own (`internal/core/httpapi/panelway.go`). Both are Unix
+sockets, and the program lets in only the panel's account, by the account the system tells
+for each connection.
+
+- Every session of a sign-in is opened with the options of `internal/engine/budget.go`: a
+  budget of connections to the database server (1 unless the registration asks 2, the most);
+  work that finds them all in use waits at most 10 seconds and is then answered
+  `connection_busy` (409, its words saying what holds them; a console's open transaction is
+  never ended to make room); the refusal of a privileged database user (`privileged_user`,
+  422); a bound of 16 MiB on one row; and the databases the registration lists, the only ones
+  the session may reach (`internal/engine/listed.go`). A registration signs in to its
+  database, within 10 seconds, before it is answered.
+- PostgreSQL counts as privileged (`budget.go` of the driver), for the role itself or through
+  any role it is a member of, whatever the membership's options: superuser, `CREATEROLE`,
+  `CREATEDB`, `BYPASSRLS`, `REPLICATION`; membership in a role the server predefines
+  (`pg_read_server_files`, `pg_write_server_files`, `pg_execute_server_program`, and every
+  other but `pg_database_owner`); from version 15, a right on a setting in
+  `pg_parameter_acl` (`ALTER SYSTEM` on any, `SET` on one only a superuser may set
+  otherwise); and `EXECUTE`, granted since the cluster was made, on a function of
+  `pg_catalog` that only a superuser may call as the server was made (those that reach the
+  server's files, signal other backends, control backups and recovery and the like; the list
+  is the server's own, read from `pg_init_privs`). The roles and the rights on settings are
+  shared by the cluster and asked once, in the sign-in's database. The rights on functions
+  are each database's own, so they are asked in every database the session connects to, when
+  that database's pool is first made and before anything else runs there
+  (`privilegedThere`); a console takes its database's pool before it connects. Known and
+  left: no function outside `pg_catalog` is counted, so `EXECUTE` granted on an extension's
+  function that only a superuser may call as installed (as `dblink_connect_u`) passes, and so
+  does code a privileged account defined with `SECURITY DEFINER` inside a listed database that
+  the user may call; a grant made in a database after its pool was made is seen by the next
+  sign-in.
+- MariaDB / MySQL counts as privileged (`grants.go`): a global right other than `USAGE`, or
+  any right held `WITH GRANT OPTION` globally; a right on one of the server's own databases
+  (`mysql`, `performance_schema`, `sys`; a database pattern that matches one counts), or one
+  of them listed to the account by any right; the grants of other accounts shown to it; a
+  line of `SHOW GRANTS` it cannot read; a role; a proxy grant. The grants are read on every
+  new connection, from the tables of privileges of `INFORMATION_SCHEMA` and from `SHOW
+  GRANTS`, which alone shows the grants to `PUBLIC`, a proxy grant and a grant on a routine;
+  an account with more than 1,000 rows of them is refused.
+- The list of databases on PostgreSQL: a connection belongs to one database, so the driver
+  holds the list whole by never opening a connection outside it, and the sign-in's own
+  database must be listed. What reaches another database through the server (`dblink`,
+  `postgres_fdw`, where an administrator installed them) only the server's grants bound.
+- The list of databases on MariaDB / MySQL: a connection reaches the whole server, and a
+  console's statement is never parsed for the databases it names, so the list holds in two
+  ways. The driver holds what it writes itself: it lists only listed databases, and refuses a
+  place, a plan or a console in another before anything is sent. And every new connection
+  reads the account's grants and is refused with `database_not_listed`, with one word of the
+  way, when a right reaches outside the list: `global`, `role`, `proxy`, `other` (the grants
+  of other accounts are shown to it), `unread`, or `schema`, `table`, `column`, `routine` for
+  a grant at that level that does not name one listed database byte for byte (a database
+  pattern with a wildcard that is not escaped never does). Behind the grants, every database
+  the server lists to the account (`information_schema.SCHEMATA`, `information_schema`
+  aside) must be listed, else `shown_database`: a right given to the anonymous account, the
+  empty user name, at a matching host reaches every named account there, and no table of
+  rights and no line of `SHOW GRANTS` shows it to them, while the server lists the database
+  to each. Under a list a
+  console asks the server again which databases it lists to the account after every
+  statement that is not classed a read, and after a read the server refused for writing
+  (`listedStill` in `console.go`), because a right on a pattern, or on a database that does
+  not exist yet, lets a console make a database outside the list. One outside the list ends
+  the console, its connection closed with any transaction it held, with
+  `database_not_listed` and `shown_database`, and every later connection of the sign-in is
+  refused by the check behind the grants. Known and left: the statement that made the
+  database has run, and a compound statement or a procedure (both asked about before they
+  run) may make one and write into it before the check; the grants are read when a
+  connection is made, so a grant added while a console is open lets that console's reads
+  reach what it grants until its next statement that is not a read, or until it closes.
+- The control API (JSON over HTTP on the control socket; `POST` only, one strict object of at
+  most 2 MiB, nothing logged) registers, ends and touches sign-ins. A registration whose
+  sign-in the driver refuses for a right outside the listed databases is answered
+  `422 database_not_listed`, with the way's word in `rights`; `privileged_user` is answered 422
+  with each way in `rights` as well; no answer carries the database server's text. A right
+  found outside the list later, by a new connection of a live sign-in, answers the page's
+  request `403 database_not_listed`. Every end (of one binding, of a panel session, of all)
+  remembers the hash of each binding it names or ends for 300 seconds, at most 4,096 at once:
+  when full, the entries past their time go first, none within its time is dropped, and an
+  end that finds no room says it is not remembered. An end of a binding no sign-in holds, a
+  second end among them, answers that it ended none, and is remembered all the same, its time
+  started again. A registration with a remembered binding is refused (`409 ended`) when it
+  arrives, and again at the moment it would become live.
+- The units shipped in `release/systemd` (`celikdbmanager-panel.service` and its two socket
+  units) start ONE instance of the program, under an account of its own with no writable
+  folder, reaching only this machine's own addresses, with limits sized for one customer
+  (256 MiB of memory, no swap, 64 tasks); every sign-in registered with it shares its process,
+  its account, its limits and its memory. A service with several customers runs one instance
+  per customer, from copies of the three units. The program's own bounds in this way
+  (`internal/app/panelway_limits.go`): two answers whose size the data decide at a time (the
+  panel may lower it to one), a third waiting at most 30 seconds before it is refused; 32
+  connections to the HTTP socket, each with a head of at most 64 KiB; at most four threads
+  running Go code; and the collector's soft limit at three quarters of the unit's memory.
+- The page in the panel way (`web/src/boot.ts`, `lib/windowKey.ts`, `lib/way.ts`): the door
+  opens a window by sending the browser to the page's address with a one-time start code in
+  the fragment. Before any other module runs, the page takes the code and removes the
+  fragment from the address and from the tab's history entry; a code that arrives later in a
+  live page is removed and never traded. The page trades the code at the door (`POST
+  /.celikpanel/start`, the code in a header) for the window's key; after any answer but a
+  passing one (below) the page drops the code. The page holds the code and the key in memory
+  only, never in storage, an address, a log or an error. The key is sent only as a header,
+  only to the page's own origin and only under `/api/v1/` and `/.celikpanel/`. When the page
+  goes away it ends the window at the door by a beacon that carries the key. A page the browser restores from
+  its back/forward cache does not go on: if it still holds the key (the browser refused the
+  beacon) it ends the window first, then drops the key and goes to the door's page. Known and
+  left: what the browser recorded of the address before any script ran (its own history) is
+  not removed; the code is spent by then.
+- One rule for answers (`lib/door.ts`): only an answer the door marked as its own is the
+  door's. Of those, a 429, or a 503 that carries `Retry-After`, is passing: the page says so in
+  place, with the door's own sentence where it gives one, and keeps the window; every other
+  marked error status means the window is over, and the page leaves for the door's page. An
+  unmarked answer is the program's, whatever its code, and never ends the window by itself
+  (`app/App.tsx`). The program's own 401 is said in place, with its fix, by what asked, and
+  the door's state is read once (a marked refusal there is followed). An answer that the
+  program no longer holds the window's sign-in or its connection takes the workspace and its
+  data off the screen and says the problem with its fix and the way back; then the door's
+  state is read once in the same way.
+- The door's clock is the only clock in the panel way (`lib/doorClock.ts`): the time left
+  comes from the door's answers, never from the program's state, and the program's presence
+  route is never called. The page reports activity to the door only after the person's
+  input, at most once a minute (at once while the warning shows), one at a time and never
+  more than five in a minute. Two minutes before the door's end the page asks the door's state
+  again and shows the warning. At zero, with no request of the screens under way, it asks
+  once more and, with no time given back, ends the window itself; 30 seconds past its own
+  zero it ends the window whatever is still under way. The window's life is counted too, and
+  input never keeps a window open past it.
+- The page's own bounds (`lib/api.ts`): a request body is measured in UTF-8 bytes and not
+  sent over 1 MiB; at most six requests of the screens are under way at once, the others
+  waiting their turn in order; the page's own reads (the first request, the door's clock, the
+  end before the way back) are stopped after 15 seconds and count as no answer; no redirect
+  is followed; nothing goes to session storage.
+- The lab's stand-in door (`lab/door`) lets the browser tests run the screens against the
+  real program; it is never part of the product's build. Its head comment says what it does
+  not prove: it speaks plain HTTP/1.1 on loopback, where a browser keeps at most six
+  connections to one host, so the door's own bound of a window's requests in flight is never
+  reached; and it has none of the panel's checks at the start of a window, its limits per
+  address, its proxy's deadline or its list of host names.
 
 ## Libraries
 
@@ -950,7 +1326,7 @@ Chosen when the drivers are written, stated here so the choice is visible: for P
 `pgx` library and for SQLite the pure-Go `modernc.org/sqlite`, both already used and proven in
 CelikPanel; for MariaDB / MySQL the `go-sql-driver/mysql` library. All three build without a
 C compiler, so the tool stays one program that is built the same way for every system. The
-web screens are planned in React and TypeScript, built into the program, the same stack as
+web screens are written in React and TypeScript, built into the program, the same stack as
 CelikPanel, so that its proven screen parts can be taken over with a source note.
 
 ## Decisions taken from CelikPanel's experience (4 December 2026)
@@ -985,19 +1361,45 @@ project takes from them. Each item is *decided, not built* unless it says otherw
     `radius`.
   - MariaDB: the packets of a sign-in do not tell (the `unix_socket` plugin needs nothing
     from the client), so each new connection first asks the server how it was signed in,
-    with one read-only `SELECT @@external_user, CURRENT_USER()`, and is closed when a plugin
-    took the user from outside the server, when the account is the anonymous one, or when
-    the server runs without its accounts (`skip-grant-tables`). Proven on MariaDB 11.8 on a
-    private server: `unix_socket`, both orders of `unix_socket OR` a password (let in by the
-    password: accepted; let in by the socket: refused), an account without a password, the
-    anonymous account, `skip-grant-tables`, an account changed while a session was open; the
-    server's general log shows that one question and nothing else on a refused connection.
-    Known and left: that one question, and the server's own `init_connect`, run before the
-    refusal. MySQL itself has never been run; whether its `auth_socket` sets
-    `external_user` is not known, and if it does not, such a sign-in would not be caught.
-- **What the lab's socket run proves, and what it does not.** `lab/setup-debian.sh` adds a
-  line to PostgreSQL's access file that asks the two test users for their password on the
-  socket. The suite's run "through the socket" is proof under that line only. On a stock
+    with one read-only `SELECT @@external_user, CURRENT_USER(), @@sql_mode,
+    @@character_set_results`, and is closed when a plugin took the user from outside the
+    server, when the account is the anonymous one, or when the server runs without its
+    accounts (`skip-grant-tables`) (`passwordChecked` in `nopassword.go`). A connection
+    through the Unix socket is then always asked how its account is identified (`SHOW
+    CREATE USER CURRENT_USER`, `identifiedByPasswords`), whatever version the server names:
+    `@@external_user` tells after `unix_socket` only from MariaDB 11.6, and the version is a
+    setting the server's administrator may change. The connection passes only when the
+    answer names one or more methods and each is a password's (`mysql_native_password`,
+    `ed25519`, `parsec`, `caching_sha2_password`, `sha256_password`), so an account
+    identified by `unix_socket OR` a password is refused on the socket on every version, also
+    where the password signed it in. The answer is read as the server writes it under the
+    connection's `sql_mode` (names in backticks, and in double quotes under `ANSI_QUOTES`;
+    backslash escapes in strings unless `NO_BACKSLASH_ESCAPES`); a mode whose writing is not
+    known, a backslash in a string under `NO_BACKSLASH_ESCAPES`, results in any character set
+    but `utf8mb4`, an answer that cannot be read, or a refusal closes the connection. A
+    connection over TCP is asked nothing more: `unix_socket` signs in only over the socket.
+    Proven on private servers of MariaDB 11.8 and 10.11: `unix_socket`, both orders of
+    `unix_socket OR` a password, an account without a password, the anonymous account,
+    `skip-grant-tables`, an account changed while a session was open. Known and left: the
+    first question, and the server's own `init_connect`, run before the refusal. MySQL itself
+    has never been run; its `auth_socket` on the socket is refused by the second question,
+    whatever `external_user` says.
+  - MariaDB / MySQL, the password handed over: the password itself goes to the server only on
+    a protected connection, the Unix socket or TLS with the certificate verified, as on
+    PostgreSQL (`signin.go`). The driver puts its own forms of the two methods that would
+    hand it over in the library's place: `sha256_password` (in clear over TLS, otherwise
+    under an RSA key the server names) and the full sign-in of `caching_sha2_password` (in
+    clear on a secure connection). On any other connection the sign-in is refused before the
+    password leaves (`tls_failed`): the key, or the TLS, may be a stand-in's. Through the
+    socket `sha256_password` sends it under the key the local server sends. What proves the
+    password without handing it over is untouched: `mysql_native_password`, `ed25519`,
+    `parsec`, and the scramble and fast path of `caching_sha2_password`; the clear-text
+    method is refused everywhere. Not run: the lab has no MySQL, whose cost here (an account
+    of `caching_sha2_password` signs in over unverified TLS only while the server holds its
+    verifier in its cache) `signin.go` states.
+- **What the lab's socket run proves, and what it does not.** `lab/setup-debian.sh` and
+  `lab/setup-ubuntu.sh` add a line to PostgreSQL's access file that asks the two test users
+  for their password on the socket. The suite's run "through the socket" is proof under that line only. On a stock
   server the same connection is refused or, for a matching account name, let in without the
   password, which the item above closes.
 - **Being signed in to the tool is extended only by what the person does.** CelikPanel
@@ -1006,8 +1408,9 @@ project takes from them. Each item is *decided, not built* unless it says otherw
   alpha.155). Here no request extends the idle time by being made. The tool's own page
   reports the person's own pointer, key and touch events, at most once a minute, and only
   that report extends it. A forgotten report signs a person out early; it can never keep a
-  window alive. *Built on the server (the presence route of `internal/core/httpapi`); the
-  page's side comes with the screens.*
+  window alive. *Built (the presence route of `internal/core/httpapi`, and the page's
+  reporter, `web/src/lib/presence.ts`). In the panel way the door's clock takes its place:
+  see "What the panel way does".*
 - **A cookie is not enough by itself.** Cookies are shared by every port of one host name, so
   another program on the same host name receives the tool's cookie. Beside the cookie, every
   request carries a second value that only the tool's own page holds (kept in the page's own
@@ -1015,8 +1418,9 @@ project takes from them. Each item is *decided, not built* unless it says otherw
   carries is tried, and the request is signed in only when one of them and the second value
   name the same sign-in. *Built (`standalone.Credentials`, the `X-CDM-Key` header).*
 - **Listening on a loopback address is not a boundary.** Every account on the machine reaches
-  it. Every request needs the tool's own sign-in (or, inside CelikPanel, what the ticket
-  gave), and nothing is served before it except the sign-in itself.
+  it. Every request needs the tool's own sign-in (or, inside CelikPanel, a live registration
+  that the request's binding names), and nothing is served before it except the sign-in
+  itself.
 - **Restore and import** (for stage 4). The file is somebody else's text even when the tool
   wrote it. Proven in CelikPanel: it runs with the database owner's rights, never an
   administrator's; for MariaDB through the engine's own client in its sandbox mode, without
@@ -1025,10 +1429,11 @@ project takes from them. Each item is *decided, not built* unless it says otherw
   transaction, refusing its meta-commands and the statements that steer the transaction;
   a role that is the engine's superuser is refused, read from what the server reports at
   sign-in. Its tests for this are the acceptance cases when the stage is built.
-- **The ticket for the CelikPanel mode** is not designed. Known from now: CelikPanel's present
-  pass is 32 random bytes, kept hashed, single use, 60 seconds, bound to the panel session,
-  and travels in an address; this project's rule is that no key travels in an address, so the
-  ticket is handed over in a request body unless the owner decides otherwise.
+- **The ticket for the CelikPanel mode.** *Built*, as "What the panel way does" says: the
+  panel registers the sign-in, the password with it, over the control socket in a request
+  body; the browser's window starts with a one-time start code in the address's fragment,
+  which the page removes before anything else runs and trades once at the door for the
+  window's key; the key travels only in a request header (and in the body of the end beacon).
 
 ## Order of work
 
@@ -1046,10 +1451,13 @@ The CelikPanel side is separate work in CelikPanel's repository.
 
 - Engine versions. The owner decided on 3 December 2026 that one version of each engine is
   enough for now, on Debian or Ubuntu with the system's own packages; other versions and
-  other Linux systems come later. Until then the product's pages name only the versions the
-  suite has passed on.
-- MySQL. Debian does not ship it, so the lab has none and the driver's MySQL branches are
-  untested. Proving them needs a lab machine that carries MySQL.
+  other Linux systems come later. On 6 December 2026 he approved a second lab machine
+  (Ubuntu 24.04) for the versions CelikPanel's first beta meets as well: PostgreSQL 16 and 18,
+  MariaDB 10.11. The suite has passed on PostgreSQL 16, 17 and 18 and MariaDB 10.11 and 11.8.
+  Until other versions are proven, the product's pages name only the versions the suite has
+  passed on.
+- MySQL. Neither lab machine carries it, so the driver's MySQL branches are untested.
+  Proving them needs a lab machine that carries MySQL.
 - Whether MariaDB and MySQL stay one driver or become two. They start as one that reports
   which product it found; if the conformance suite shows the differences are large, they
   split, which the model allows without a change to the core.
