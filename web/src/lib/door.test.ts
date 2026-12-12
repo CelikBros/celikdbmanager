@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { DOOR_BACK, DOOR_ENDED, doorSentence, doorWords, endedAddress, isEndedAddress, readDoorAnswer } from './door.ts';
+import { DOOR_BACK, DOOR_ENDED, doorSentence, doorWords, endedAddress, heldAfter, isEndedAddress, readDoorAnswer, type Held } from './door.ts';
 import { decideWay, firstAddress, readPanel } from './way.ts';
 
 const marked = (extra: Record<string, string> = {}) => new Headers({ 'X-CelikPanel-Door': '1', ...extra });
@@ -133,4 +133,26 @@ test('the panel part of the program\'s state answer', () => {
   assert.equal(readPanel({ product: 'P', signed_in: true }), null, 'not the panel way\'s answer');
   assert.equal(readPanel(s([])), null);
   assert.equal(readPanel(null), null);
+});
+
+test('the notice that the panel cannot pass requests on goes once a request sent after it passes the door, and only then', () => {
+  const words = { en: 'Busy now.', tr: 'Şu an meşgul.' };
+  const hold = { kind: 'hold', words } as const;
+  // Request 3 is held while 1 to 4 have been sent: the notice counts from 4.
+  let h: Held | null = heldAfter(null, hold, 3, 4);
+  assert.deepEqual(h, { words, after: 4 });
+  // Requests sent before the hold say nothing of the door afterwards, whatever they answer.
+  assert.equal(heldAfter(h, { kind: 'program' }, 4, 5), h);
+  assert.equal(heldAfter(h, { kind: 'door' }, 1, 5), h);
+  // The end of the window keeps it (the page leaves); a later hold renews it, with its own words.
+  assert.equal(heldAfter(h, { kind: 'leave', to: DOOR_ENDED }, 6, 6), h);
+  h = heldAfter(h, { kind: 'hold', words: null }, 5, 6);
+  assert.deepEqual(h, { words: null, after: 6 });
+  assert.equal(heldAfter(h, { kind: 'program' }, 6, 7), h, 'sent before the last hold');
+  // A request sent after it, which the door passed on, takes it away: the program's answer, whatever its status, or the door's own that is no error.
+  assert.equal(heldAfter(h, { kind: 'program' }, 7, 7), null);
+  assert.equal(heldAfter(h, { kind: 'door' }, 7, 9), null);
+  // Nothing held stays nothing held.
+  assert.equal(heldAfter(null, { kind: 'program' }, 1, 1), null);
+  assert.equal(heldAfter(null, { kind: 'leave', to: DOOR_ENDED }, 1, 1), null);
 });

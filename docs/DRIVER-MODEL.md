@@ -1313,6 +1313,33 @@ for each connection.
   waiting their turn in order; the page's own reads (the first request, the door's clock, the
   end before the way back) are stopped after 15 seconds and count as no answer; no redirect
   is followed; nothing goes to session storage.
+- Where a console opens (`lib/consolePlace.ts`): the drivers answer marks the form field whose
+  value names the database a connection signs in to (`"database": true`, from
+  `engine.Field.Database`; absent on every other field). A form without such a field, or with
+  the field and neither a value nor a default, signs in to no database. A console opened with
+  no place, on a connection that signs in to none, in a sign-in held to a list of databases,
+  opens in the list's first database (the panel puts the opened one first); otherwise it opens
+  with no place, and its "Opened in" line names the connection's database or says that there
+  is none. The confirmation window claims a move only where the page can see one: a console
+  opened with no place on a connection that signs in to a database is named as such, never as
+  moved. The page never asks which engine it is.
+- The language at the start (`app/App.tsx`): the sign-in's language is known from the
+  program's state answer; the door's start answer carries none. Until then the page speaks
+  the browser's language (or a choice stored on that origin). From the task that reads the
+  answer, the page's language attribute and the screen change together.
+- A connection busy with the page's own statement (`lib/statementWait.ts`): a read refused
+  with `connection_busy` naming a console, while a statement of this page's console runs on
+  that connection, is not shown where it was asked. It waits on the page, later reads of that
+  connection wait without being sent, and the workspace says once that the connection is busy
+  with the statement in that console, with the way to it. When no statement of the page runs
+  any more, the waiting reads go, the first alone; refused again, they all show that refusal
+  as what it is. Only reads wait; nothing is sent by a timer. Known and left: with one
+  connection, an open console holds it until it is closed, so what waited is answered only
+  once the console is closed within the program's wait; otherwise each place says that an
+  open console holds the connection, which is true.
+- The notice that the panel cannot pass requests on (`lib/door.ts`, `heldAfter`): the
+  workspace's notice goes with the first answer the door passes on for a request sent after
+  the hold; each place's own notice goes with that place's next success.
 - The lab's stand-in door (`lab/door`) lets the browser tests run the screens against the
   real program; it is never part of the product's build. Its head comment says what it does
   not prove: it speaks plain HTTP/1.1 on loopback, where a browser keeps at most six

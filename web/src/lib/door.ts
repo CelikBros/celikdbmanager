@@ -105,6 +105,36 @@ export function readDoorAnswer(status: number, headers: Headers, body: unknown):
   return readDoor(status, isMarked(headers), headers.get('Retry-After') !== null, body);
 }
 
+/**
+ * The workspace's notice that the panel cannot pass requests on right now:
+ * the door's sentence, and how many requests of the screens had been sent
+ * when the door last said so (Client.sent()).
+ */
+export interface Held {
+  words: DoorWords | null;
+  after: number;
+}
+
+/**
+ * The notice after one answer to a request of the screens (Client.onAnswer):
+ * sent is that request's number in the order the requests were sent (from 1),
+ * sentSoFar how many had been sent when its answer came.
+ *
+ *   - A hold says it, with the door's sentence of this answer; a request
+ *     sent before this hold proves nothing of the door afterwards, so only
+ *     the ones sent after it count from now on (after = sentSoFar).
+ *   - An answer the door passed on (the program's own, whatever its status,
+ *     or the door's own answer that is no error) to a request sent after the
+ *     last hold takes the notice away: the panel passes requests on again.
+ *     A request sent before it was said changes nothing.
+ *   - The end of the window changes nothing here: the page leaves.
+ */
+export function heldAfter(held: Held | null, reading: DoorReading, sent: number, sentSoFar: number): Held | null {
+  if (reading.kind === 'hold') return { words: reading.words, after: sentSoFar };
+  if (reading.kind === 'leave' || held === null) return held;
+  return sent > held.after ? null : held;
+}
+
 /** Whether an address is one of the door's pages for a window that is over, as endedAddress makes them. */
 export function isEndedAddress(to: string): boolean {
   return to === DOOR_ENDED || (to.startsWith(`${DOOR_ENDED}?c=`) && DOOR_CODE.test(to.slice(DOOR_ENDED.length + 3)));

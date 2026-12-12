@@ -5,6 +5,7 @@ import { clockText, numberText, type TextKey } from '../i18n/i18n.ts';
 import { ApiError } from '../lib/api.ts';
 import { sizeText } from '../lib/cells.ts';
 import { firstLine, lineAndColumn } from '../lib/cells.ts';
+import { homeOf, noPlaceKey, openedVersusNow } from '../lib/consolePlace.ts';
 import type { ConsoleSession } from '../lib/consoleSession.ts';
 import { engineMark } from '../lib/engines.ts';
 import { statementError } from '../lib/explain.ts';
@@ -128,7 +129,11 @@ export function SqlConsole({ session, place, connection, drivers }: {
   const coloured = !marked && !needsRuns(script);
   const lines = useMemo(() => (coloured ? tokenLines(script) : null), [coloured, script]);
   const lineCount = script.split('\n').length;
-  const scopeFallback = t('sql.scope.default');
+  const driverOf = (c: Connection) => drivers.find((d) => d.id === c.driver) ?? null;
+  // An opened place that names nothing is where the connection signs in: its
+  // database where its driver's form names one, else no database at all
+  // (lib/consolePlace.ts).
+  const scopeFallback = t(noPlaceKey(homeOf(driverOf(connection), connection)));
   const run = () => {
     if (!runDisabled) session.run(place);
   };
@@ -149,9 +154,10 @@ export function SqlConsole({ session, place, connection, drivers }: {
   };
   useEffect(syncScroll, [script]);
 
-  const driverOf = (c: Connection) => drivers.find((d) => d.id === c.driver) ?? null;
   /** What the window names: the program's own answer when it gives one. */
   const runsOn = view.confirm?.target?.connection ?? connection;
+  const runsOnHome = homeOf(driverOf(runsOn), runsOn);
+  const confirmFallback = t(noPlaceKey(runsOnHome));
   const groups = confirmGroups(view.confirm?.statements ?? []);
   const gutter: ReactNode[] = [];
   for (let i = 1; i <= lineCount; i++) gutter.push(<div key={i}>{numberText(i, lang)}</div>);
@@ -341,7 +347,7 @@ export function SqlConsole({ session, place, connection, drivers }: {
                 <ConnectionIdentity connection={runsOn} driver={driverOf(runsOn)} />
               </span>
             </p>
-            <ConfirmPlaceLines target={view.confirm.target} opened={view.confirm.target?.openedPath ?? view.scope ?? place} scopeFallback={scopeFallback} />
+            <ConfirmPlaceLines target={view.confirm.target} opened={view.confirm.target?.openedPath ?? view.scope ?? place} scopeFallback={confirmFallback} unnamedHome={runsOnHome !== null} />
           </div>
           {view.confirm.marked && (
             <p className="note" data-testid="confirm-marked-notice">
@@ -547,7 +553,7 @@ function NameList({ names }: { names: string[] }) {
  * from where it was opened. Without it: that the place is not known now, why,
  * and where the session was opened, said as that and nothing more.
  */
-function ConfirmPlaceLines({ target, opened, scopeFallback }: { target: ConfirmTarget | null; opened: string[]; scopeFallback: string }) {
+function ConfirmPlaceLines({ target, opened, scopeFallback, unnamedHome }: { target: ConfirmTarget | null; opened: string[]; scopeFallback: string; unnamedHome: boolean }) {
   const { t } = useI18n();
   const place = target?.place ?? null;
   const openedLine = (
@@ -558,7 +564,13 @@ function ConfirmPlaceLines({ target, opened, scopeFallback }: { target: ConfirmT
   if (place) {
     const own = place.path.length >= 2 ? place.path[place.path.length - 1] : null;
     const searchShown = place.search.some((name) => name !== own);
-    const moved = place.path.length !== opened.length || place.path.some((name, i) => name !== opened[i]);
+    // Opened with no place, on a connection that signs in to a database: the
+    // page cannot tell that place from where a statement runs now (the names
+    // the server gives it), so it says where it was opened and claims no move
+    // (lib/consolePlace.ts, openedVersusNow).
+    const versus = openedVersusNow(opened, place.path, unnamedHome);
+    const unnamed = versus === 'unnamed';
+    const moved = versus === 'moved';
     return (
       <>
         <p data-testid="confirm-runs-in">
@@ -578,6 +590,7 @@ function ConfirmPlaceLines({ target, opened, scopeFallback }: { target: ConfirmT
             {t('sql.confirm.moved')} <ScopeText scope={opened} fallback={scopeFallback} />
           </p>
         )}
+        {unnamed && openedLine}
       </>
     );
   }

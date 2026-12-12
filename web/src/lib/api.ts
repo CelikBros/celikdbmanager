@@ -236,6 +236,9 @@ export class Client {
   private memoryKey: string | null = null;
   private readonly endedListeners = new Set<() => void>();
   private readonly doorListeners = new Set<(reading: DoorReading) => void>();
+  private readonly answerListeners = new Set<(reading: DoorReading, sent: number, sentSoFar: number) => void>();
+  /** Requests of the screens sent so far (each numbered as it goes). */
+  private sentCount = 0;
   /** Requests of the screens asked and not yet answered: under way, or waiting their turn. */
   private inFlight = 0;
   /** Requests of the screens under way. */
@@ -279,6 +282,23 @@ export class Client {
   onDoor(listener: (reading: DoorReading) => void): () => void {
     this.doorListeners.add(listener);
     return () => this.doorListeners.delete(listener);
+  }
+
+  /**
+   * Called with the door's reading of every answer to a request of the
+   * screens, marked or not: sent is the request's number in the order the
+   * requests were sent (from 1), sentSoFar how many had been sent when the
+   * answer came. A request that got no answer is not heard. What passed the
+   * door after it last held is read from this (lib/door.ts, heldAfter).
+   */
+  onAnswer(listener: (reading: DoorReading, sent: number, sentSoFar: number) => void): () => void {
+    this.answerListeners.add(listener);
+    return () => this.answerListeners.delete(listener);
+  }
+
+  /** How many requests of the screens were sent so far. */
+  sent(): number {
+    return this.sentCount;
   }
 
   /**
@@ -438,6 +458,7 @@ export class Client {
       init.body = text;
     }
 
+    const number = ++this.sentCount;
     let res: Response;
     try {
       res = await this.env.fetch(path, init);
@@ -464,6 +485,7 @@ export class Client {
     // The door's answer (lib/door.ts): only a marked one is followed, and
     // never reaches the program's error handling below.
     const door = readDoorAnswer(res.status, res.headers, data);
+    for (const listener of this.answerListeners) listener(door, number, this.sentCount);
     if (door.kind === 'hold' || door.kind === 'leave') {
       for (const listener of this.doorListeners) listener(door);
       throw new ApiError(res.status, { code: door.kind === 'hold' ? DOOR_HOLD : DOOR_LEFT, message: '' }, { doorWords: door.kind === 'hold' ? door.words : null });

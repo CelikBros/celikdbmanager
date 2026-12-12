@@ -336,6 +336,39 @@ test('a marked 429, or 503 with Retry-After, is held in place; a marked 204 or 2
   assert.deepEqual(await ok.get('/api/v1/x'), { a: 1 });
 });
 
+test('every answer to a request of the screens is heard with its number and how many were sent by then; raw reads and no answer are not', async () => {
+  let release: (r: Response) => void = () => undefined;
+  const answers: Array<() => Response | Promise<Response>> = [
+    () => new Promise<Response>((r) => (release = r)),
+    () => json(429, { error: { code: 'DBM_TOO_MANY' } }, MARK),
+    () => json(409, { error: { code: 'connection_busy', message: '' } }),
+  ];
+  let fail = false;
+  const c = new Client(
+    fakeEnv((url) => {
+      if (fail) throw new TypeError('no answer');
+      return url === '/.celikpanel/state' ? json(200, {}, MARK) : answers.shift()!();
+    }).env,
+  );
+  const heard: Array<[string, number, number]> = [];
+  c.onAnswer((r, sent, soFar) => heard.push([r.kind, sent, soFar]));
+  assert.equal(c.sent(), 0);
+  const first = c.get('/api/v1/a');
+  await assert.rejects(c.get('/api/v1/b'), (e: unknown) => e instanceof ApiError && e.code === DOOR_HOLD);
+  await assert.rejects(c.get('/api/v1/c'), (e: unknown) => e instanceof ApiError && e.code === 'connection_busy');
+  release(json(200, {}));
+  await first;
+  await c.raw('GET', '/.celikpanel/state');
+  fail = true;
+  await assert.rejects(c.get('/api/v1/d'), (e: unknown) => e instanceof ApiError && e.code === NO_ANSWER);
+  assert.deepEqual(heard, [
+    ['hold', 2, 2],
+    ['program', 3, 3],
+    ['program', 1, 3],
+  ]);
+  assert.equal(c.sent(), 4, 'the request with no answer was sent, and counts');
+});
+
 test('an answer of the program that copies a door\'s code is the program\'s own error, never followed', async () => {
   const { env } = fakeEnv(() => json(401, { error: { code: 'IDLE', message: 'm' } }));
   const c = new Client(env);

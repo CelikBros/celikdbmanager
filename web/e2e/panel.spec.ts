@@ -44,6 +44,9 @@ import { after, afterEach, before, describe, test } from 'node:test';
 
 import { chromium, type Locator, type Page } from 'playwright-core';
 
+import { en } from '../src/i18n/en.ts';
+import { tr } from '../src/i18n/tr.ts';
+
 import {
   buildPanelBins,
   cspViolations,
@@ -87,6 +90,50 @@ const heldWords = (code: string) => `Deneme kapısı bu isteği şimdilik beklet
 const heldWordsEn = (code: string) => `The stand-in door holds this request for now (${code}). Nothing to do; wait a moment, then try again.`;
 /** A pattern that finds the text s, as it is, inside another. */
 const within = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+/** One state of the page as the browser would paint it: when, the html element's language, and the text shown. */
+interface Shown {
+  t: number;
+  lang: string;
+  text: string;
+}
+
+/**
+ * Run in the page before any of its scripts: records every state of the page
+ * from the document's start (a change is recorded before the browser can paint
+ * it), and the moment the page read the body of the program's state answer,
+ * the first moment it can know the sign-in's language.
+ */
+function recordShown() {
+  const w = window as unknown as { __shown?: Shown[]; __stateRead?: number };
+  const shown: Shown[] = [];
+  w.__shown = shown;
+  const snap = () => {
+    if (shown.length < 5000) shown.push({ t: performance.now(), lang: document.documentElement?.getAttribute('lang') ?? '', text: document.body ? document.body.innerText : '' });
+  };
+  new MutationObserver(snap).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['lang'] });
+  const text = Response.prototype.text;
+  Response.prototype.text = function (this: Response) {
+    const out = text.call(this);
+    if (w.__stateRead === undefined && new URL(this.url).pathname === '/api/v1/state') void out.then(() => (w.__stateRead ??= performance.now()));
+    return out;
+  };
+}
+
+/**
+ * The sentences of the screens' catalogue of the other language found in a
+ * text: each text of it with a space in it, at least 8 characters, that is not
+ * the same in this language and is no part of any text of this one.
+ */
+function foreignSentences(text: string, lang: 'en' | 'tr'): string[] {
+  const mine: Record<string, string> = lang === 'en' ? en : tr;
+  const theirs: Record<string, string> = lang === 'en' ? tr : en;
+  const own = Object.values(mine);
+  return Object.entries(theirs)
+    .filter(([k, v]) => v.length >= 8 && v.includes(' ') && !v.includes('{') && mine[k] !== v && !own.some((o) => o.includes(v)))
+    .map(([, v]) => v)
+    .filter((v) => text.includes(v));
+}
 
 interface Engine {
   id: 'postgresql' | 'mariadb';
@@ -506,6 +553,88 @@ for (const e of ENGINES) {
       await fresh();
       assert.equal(await page.locator('html').getAttribute('lang'), 'tr', 'without a choice, the registration’s language again');
       await clean('language');
+    });
+
+    test('the language from the first paint after the start: the registration’s from the moment the page has read it, in a browser of the other language', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      for (const c of [
+        { language: 'tr', locale: 'en-GB', browser: 'en' },
+        { language: 'en', locale: 'tr-TR', browser: 'tr' },
+      ] as const) {
+        const other = await openBrowser(run, { panel: true, locale: c.locale });
+        try {
+          const p = other.page;
+          await p.addInitScript(recordShown);
+          await run.prepare({ language: c.language });
+          await run.enter(p);
+          await workspace(p);
+          // The workspace, a table's document and the SQL console: the whole page in the registration's language.
+          await expandPath(p, e.home(f()));
+          await openRelationDoc(p, 'items');
+          await toConsole(p);
+          const seen = await p.evaluate(() => {
+            const w = window as unknown as { __shown?: Shown[]; __stateRead?: number };
+            return { shown: w.__shown ?? [], stateRead: w.__stateRead ?? null };
+          });
+          assert.ok(seen.stateRead !== null, 'the page read the program’s state answer');
+          const read = seen.stateRead;
+          const before = seen.shown.filter((s) => s.t < read);
+          const after = seen.shown.filter((s) => s.t >= read);
+          assert.ok(after.length > 0, 'the page changed after it read the state answer');
+          // From the moment the page has read the registration's language, every
+          // state of the page it shows is in that language: the html element's
+          // and every sentence's.
+          for (const s of after) {
+            assert.equal(s.lang, c.language, `the html element's language at ${Math.round(s.t)} ms`);
+            assert.deepEqual(foreignSentences(s.text, c.language), [], `no sentence of the other language at ${Math.round(s.t)} ms`);
+          }
+          // Before it, the page cannot know it (the door's start answer carries
+          // no language): it speaks the browser's, as the stand-alone way does.
+          // (A state with no text yet, before the look's script set the html
+          // element's language, shows nothing.)
+          for (const s of before.filter((x) => x.text.trim() !== '')) assert.equal(s.lang, c.browser, `before the state answer, the browser's language at ${Math.round(s.t)} ms`);
+          const said = [...new Set(before.map((s) => s.text.trim()).filter((x) => x !== ''))];
+          console.log(`registration ${c.language}, browser ${c.locale}: the state answer was read ${Math.round(read)} ms after the document began; before it ${before.length} states in ${c.browser} (${said.map((x) => JSON.stringify(x.replace(/\s+/g, ' '))).join(', ') || 'no text'}); after it ${after.length} states, all in ${c.language}`);
+          assert.equal(await p.evaluate(() => localStorage.getItem('cdm.lang')), null, 'no language was stored as a choice');
+          await byId('panel-back', p).click();
+          await p.waitForURL((u) => u.origin === run.panel);
+          assert.deepEqual([...other.problems, ...(await cspViolations(p).catch(() => []))], [], `${c.locale}: the browser's guards`);
+        } finally {
+          await other.close();
+        }
+      }
+      await clean('language at the start');
+    });
+
+    test('a console opened from the toolbar with nothing picked: where the connection signs in to no database, in the first database the panel named; the line and the window say where', async () => {
+      await fresh();
+      // Nothing is picked in the tree: the console's place is the page's own choice.
+      await page.getByTestId('new-sql').click();
+      await current(page).locator('[data-testid="sql-area"]').waitFor({ state: 'visible' });
+      const scope = await visible(current(page).locator('[data-testid="sql-scope"]'));
+      // The connection's driver says whether it signs in to a database: the
+      // PostgreSQL connection names one, the MariaDB connection none.
+      if (e.id === 'mariadb') await textMatches(scope, new RegExp(`^Açıldığı yer: ${f().name}$`));
+      else await textMatches(scope, /^Açıldığı yer: bağlantının giriş yaptığı veritabanı$/);
+      await shot(page, `panel-${e.id}-console-place`);
+      await runSql(e.id === 'mariadb' ? 'SELECT DATABASE() AS db' : 'SELECT current_database() AS db');
+      await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+      const cell = current(page).locator('[data-testid="sql-results"] tbody tr').first().locator('td.cell').first();
+      assert.equal((await cell.textContent())?.trim(), f().name, 'the database the console is in');
+      assert.equal(await current(page).locator('[data-testid="statement-failed"]').count(), 0, 'no error of the engine: a database is selected');
+      // The confirmation window names where the statements would run.
+      await current(page).locator('[data-testid="sql-area"]').fill('DROP TABLE IF EXISTS cdm_never_made');
+      await current(page).locator('[data-testid="sql-run"]').click();
+      await visible(byId('sql-confirm'), 30_000);
+      await textMatches(byId('confirm-runs-in'), new RegExp(`^Çalışacağı yer: ${f().name}( › public)?$`));
+      // Nothing moved the session: the window does not say it did.
+      assert.equal(await byId('confirm-moved').count(), 0, 'no move is claimed');
+      if (e.id === 'mariadb') assert.equal(await byId('confirm-opened-in').count(), 0, 'opened where it runs: said once, as where it runs');
+      else await textMatches(byId('confirm-opened-in'), /^SQL sekmesinin oturumunun açıldığı yer: bağlantının giriş yaptığı veritabanı$/);
+      await page.keyboard.press('Escape');
+      await byId('sql-confirm').waitFor({ state: 'detached' });
+      await clean('console place');
     });
 
     test('a reload: the window ends as the page goes (the end beacon), and the reloaded page shows the door’s page; the key lived in memory only', async () => {
@@ -956,6 +1085,40 @@ for (const e of ENGINES) {
       await clean('held', [/status of 503/]);
     });
 
+    test('the door’s passing sentence goes with the next answer the door passes on, without Try again, and stays while requests are still held', async () => {
+      for (const code of ['DBM_TOO_MANY', 'DBM_BUSY']) {
+        await fresh();
+        const w = await run.last();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        const refresh = current(page).locator('[data-testid="grid-refresh"]');
+        await run.hold(code);
+        await refresh.click();
+        // Said in place, where the rows were asked, and above the documents.
+        const held = await visible(byId('door-hold'), 30_000);
+        await textMatches(held, within(heldWords(code)));
+        await textMatches(await visible(current(page).locator('[data-testid="grid-failed"]')), within(heldWords(code)));
+        // Asked again while the door still holds: both stay.
+        const sends = requestsOf(page, 0).filter((r) => r.path.endsWith('/read')).length;
+        await refresh.click();
+        const until = Date.now() + 10_000;
+        while (requestsOf(page, 0).filter((r) => r.path.endsWith('/read')).length === sends && Date.now() < until) await page.waitForTimeout(100);
+        await page.waitForTimeout(1_000);
+        assert.equal(await byId('door-hold').count(), 1, `${code}: still held, still said above`);
+        assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 1, `${code}: still said where the rows were asked`);
+        // The door passes requests on again: the next Refresh's rows take both
+        // sentences away at once, with no Try again pressed.
+        await run.hold(null);
+        await refresh.click();
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        assert.equal(await byId('door-hold').count(), 0, `${code}: the notice above the documents went with the rows`);
+        assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0, `${code}: the grid's own sentence went with the rows`);
+        assert.equal((await windowOf(w.n)).ended, '', `${code}: the window lives`);
+      }
+      await clean('held, then passed', [/status of 503/]);
+    });
+
     test('an answer of the door that is not passing ends the window: the page leaves for the door’s page', async () => {
       for (const [code, status] of [
         ['DBM_ENDED_REFUSED', undefined],
@@ -1145,6 +1308,62 @@ for (const e of ENGINES) {
       assert.equal(await byId('sql-one-connection').count(), 0, 'no note with two connections');
       await openRelationDoc(page, 'items_view');
       await clean('two connections');
+    });
+
+    test('a statement of this page’s console holds the one connection: said once, calmly, with the way to its console; what waited is read when it ends and the console is closed', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      // MariaDB stops a statement only from a second connection, which a
+      // window of one connection does not have (the driver's budget.go): there
+      // the statement is let end by itself, within the test's time.
+      await current(page).locator('[data-testid="sql-area"]').fill(e.id === 'mariadb' ? 'SELECT SLEEP(30)' : e.sleep);
+      await current(page).locator('[data-testid="sql-run"]').click();
+      await visible(current(page).locator('[data-testid="sql-stop"]'), 30_000);
+      const busyTitle = 'Bu pencerenin veritabanına açabileceği bağlantıların hepsi kullanımda.';
+      // A table opened while the statement runs: its reads wait for the one
+      // connection and are refused after the program's wait.
+      await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+      const notice = await visible(byId('statement-held'), 40_000);
+      await textMatches(notice, within('Bu bağlantı, SQL 1 içinde çalışan komutla meşgul.'));
+      await textMatches(notice, within('Bu arada okunamayanlar bekler; komut bitince ya da SQL 1 kapatılınca kendiliğinden yeniden istenir. Açık bir SQL konsolu, kapatılana kadar bağlantısını tutar.'));
+      assert.equal(await notice.getAttribute('data-guidance'), 'waiting', 'a waiting notice, not a failure');
+      await shot(page, `panel-${e.id}-statement-held`);
+      // Another table opened now: its reads wait on the page and are not sent.
+      const reads = () => requestsOf(page, 0).filter((r) => /\/connections\/[^/]+\/(list|describe|kinds|outline|facts|section|read|count)$/.test(r.path)).length;
+      const sentBefore = reads();
+      await page.locator('[data-testid="tree-relation"][data-name="Mixed Case  Table"]').first().dblclick();
+      await page.waitForTimeout(3_000);
+      assert.equal(reads(), sentBefore, 'nothing more is sent while the statement runs');
+      // Said once, and nowhere as an error.
+      assert.equal(await byId('statement-held').count(), 1, 'said once');
+      assert.equal(await page.getByText(busyTitle).count(), 0, 'no refusal is said where a read was asked');
+      assert.equal(await page.locator('[data-testid$="-failed"]:not([hidden] *)').count(), 0, 'no place says it failed');
+      // The way to the console, where the statement is stopped.
+      await byId('statement-held-show').click();
+      await visible(current(page).locator('[data-testid="sql-stop"]'));
+      const consoleTab = page.locator('[data-testid="doc-tab"][data-kind="sql"]').first();
+      if (e.id === 'postgresql') {
+        // Stopped there; the console holds the window's one connection while
+        // it is open: closed, what waited is read (the program waits up to 10
+        // seconds for the connection).
+        await current(page).locator('[data-testid="sql-stop"]').click();
+        await page.locator('[data-testid="sql-running"]').waitFor({ state: 'detached', timeout: 30_000 });
+        await consoleTab.getByTestId('doc-close').click();
+      } else {
+        // The statement ends by itself; then the console is closed.
+        await page.locator('[data-testid="sql-running"]').waitFor({ state: 'detached', timeout: 60_000 });
+        await consoleTab.getByTestId('doc-close').click();
+      }
+      await byId('statement-held').waitFor({ state: 'detached', timeout: 10_000 });
+      for (const name of ['items_view', 'Mixed Case']) {
+        await page.locator('[data-testid="doc-tab"]').filter({ hasText: name }).first().getByRole('tab').click();
+        await current(page).locator('[data-testid="grid"] tbody tr').first().waitFor({ state: 'visible', timeout: 30_000 });
+        assert.equal(await current(page).locator('[data-testid$="-failed"]').count(), 0, `${name}: read, with no error`);
+      }
+      assert.equal(await page.getByText(busyTitle).count(), 0);
+      await clean('statement held');
     });
 
     test('the database server refuses a further connection at the user’s own limit: said as such', async () => {

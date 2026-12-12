@@ -4,6 +4,7 @@ import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText } from '../i18n/i18n.ts';
 import type { Client } from '../lib/api.ts';
 import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
+import { consolePlace, homeOf, noPlaceKey } from '../lib/consolePlace.ts';
 import { ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { closeDocs, docKey, docsOf, findDoc, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
@@ -146,6 +147,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
       if (!ctl) {
         ctl = new OpenConnection(client, c, browserConnTimers());
         ctl.subscribe(bump);
+        ctl.statements.subscribe(bump);
         ctls.current.set(c.id, ctl);
       }
       return ctl;
@@ -193,7 +195,10 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
       if (made && made.kind === 'sql' && !sessions.current.has(made.id)) {
         const ctl = ctls.current.get(made.connId);
         if (ctl) {
-          const s = new ConsoleSession(ctl.work, made.connId, { onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined) });
+          const s = new ConsoleSession(ctl.work, made.connId, {
+            onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined),
+            onRunning: (running) => ctl.statements.mark(made.id, running),
+          });
           sessions.current.set(made.id, s);
         }
       }
@@ -394,10 +399,19 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   const currentOpened = currentPhase?.kind === 'open' ? currentPhase.opened : null;
   const openCount = [...ctls.current.values()].filter((c) => c.state.phase.kind === 'open').length;
 
-  /** Where a new console opens: the container picked in the explorer when it is on this connection. */
+  /**
+   * Where a new console opens: the container picked in the explorer when it
+   * is on this connection; with none picked, on a connection that signs in to
+   * no database of its own, the first of the databases the panel opened the
+   * window for (lib/consolePlace.ts).
+   */
   const newConsole = () => {
     if (!currentConnId || !currentOpened) return;
-    const place = picked && picked.connId === currentConnId ? picked.place : [];
+    const chosen = picked && picked.connId === currentConnId ? picked.place : [];
+    const identity = currentCtl?.state.identity ?? null;
+    const driver = driverOf(identity);
+    // A driver the page does not know says nothing about where it signs in: the place stays as picked.
+    const place = identity && driver ? consolePlace(chosen, homeOf(driver, identity), panel?.databases ?? null) : chosen;
     open({ kind: 'sql', connId: currentConnId, place });
   };
 
@@ -446,6 +460,40 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   const driverOf = useCallback((c: Connection | null | undefined) => (c ? drivers.find((d) => d.id === c.driver) ?? null : null), [drivers]);
   const identityOf = (connId: string) => ctls.current.get(connId)?.state.identity ?? conns.list?.find((c) => c.id === connId) ?? null;
+
+  // A connection held by a statement of one of this page's consoles: said
+  // once, above the documents, with the way to its console; what could not be
+  // read waits and is asked for again when the statement ends, and is answered
+  // once a connection is free: an open console keeps its own until it is
+  // closed (lib/statementWait.ts).
+  const heldNotices = [...ctls.current.values()].map((ctl) => {
+    const watch = ctl.statements.state;
+    if (!watch.held) return null;
+    const doc = docs.list.find((d): d is Extract<Doc, { kind: 'sql' }> => d.kind === 'sql' && d.id === watch.running[0]);
+    if (!doc) return null;
+    const name = t('doc.sql', { n: doc.n });
+    return (
+      <div key={ctl.id} className="statement-held">
+        <Guidance
+          tone="waiting"
+          testId="statement-held"
+          title={t('busy.statement.title', { console: name })}
+          next={t('busy.statement.next', { console: name })}
+          action={
+            doc.id !== docs.active ? (
+              <button type="button" className="btn" onClick={() => setDocs((d) => showDoc(d, doc.id))} data-testid="statement-held-show">
+                {t('busy.statement.show', { console: name })}
+              </button>
+            ) : undefined
+          }
+        >
+          <p className="muted" data-testid="statement-held-conn">
+            <Shown text={ctl.state.identity.name} oneLine className="name" />
+          </p>
+        </Guidance>
+      </div>
+    );
+  });
 
   const docTitle = (doc: Doc): { icon: IconName; name: string; where: string[] } => {
     if (doc.kind === 'connections') return { icon: 'plug', name: t('conn.title'), where: [] };
@@ -582,6 +630,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           )}
         </div>
         {notice}
+        {heldNotices}
         {unreachable && (
           <div className="cover" data-testid="not-answering">
             <Guidance tone="failed" title={t('gone.title')} why={t('gone.why')} next={t('gone.next')} />
@@ -783,7 +832,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             <p id="ws-close-lead">{ask.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
             {ask.scope && (
               <p className="muted">
-                <ScopeText scope={ask.scope} fallback={t('sql.scope.default')} />
+                <ScopeText scope={ask.scope} fallback={t(noPlaceKey(identity ? homeOf(driverOf(identity), identity) : null))} />
               </p>
             )}
           </ConfirmDialog>

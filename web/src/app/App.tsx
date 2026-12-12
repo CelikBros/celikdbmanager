@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 
 import { I18nProvider } from '../i18n/context.tsx';
 import { translate } from '../i18n/i18n.ts';
 import { ApiError, Client, NO_ANSWER, PANEL_IN_FLIGHT } from '../lib/api.ts';
-import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, readDoor, type DoorReading, type DoorWords } from '../lib/door.ts';
+import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, heldAfter, readDoor, type DoorReading, type Held } from '../lib/door.ts';
 import { endReason, readClock, readPanelUser, type DoorClockAnswer, type PanelEndReason } from '../lib/doorClock.ts';
 import type { EndReason } from '../lib/idle.ts';
 import {
@@ -111,8 +112,13 @@ export function App() {
   const [panelEnd, setPanelEnd] = useState<{ reason: PanelEndReason; minutes: number | null }>({ reason: 'ended', minutes: null });
   /** What the program's unmarked answer said it no longer holds, in the panel way. */
   const [problem, setProblem] = useState<PanelProblemKind>('connection');
-  /** The panel cannot pass requests on right now (a marked 429, or 503 with Retry-After): said in place, with the door's sentence. */
-  const [held, setHeld] = useState<{ words: DoorWords | null } | null>(null);
+  /**
+   * The panel cannot pass requests on right now (a marked 429, or 503 with
+   * Retry-After): said in place, with the door's sentence, until Try again
+   * finds the door passing, or a request sent after it passes the door
+   * (lib/door.ts, heldAfter).
+   */
+  const [held, setHeld] = useState<Held | null>(null);
   /** The panel user the door names for this window (its state object's panel_user). */
   const [panelUser, setPanelUser] = useState<string | null>(null);
   const leaving = useRef(false);
@@ -177,11 +183,13 @@ export function App() {
   const onDoor = useCallback(
     (r: DoorReading) => {
       if (r.kind === 'leave') leave(r.to);
-      else if (r.kind === 'hold') setHeld({ words: r.words });
     },
     [leave],
   );
   useEffect(() => client.onDoor(onDoor), [client, onDoor]);
+  // Every answer to a request of the screens: a hold says it, and a request
+  // the door passes on after it takes it away again.
+  useEffect(() => client.onAnswer((r, sent, sentSoFar) => setHeld((h) => heldAfter(h, r, sent, sentSoFar))), [client]);
 
   /** The panel way's sign-in is over for this page: its own end page; everything held of it goes. */
   const endPanel = useCallback(
@@ -266,14 +274,20 @@ export function App() {
         await panelProblem('signin');
         return;
       }
-      setState(s);
       signinLangRef.current = live.language;
-      setLang(signinLang(live.language));
-      setPanel(live);
-      setDoorFirst(clock);
       focusPending.current = true;
-      setRound((n) => n + 1);
-      setPhase('app');
+      // The sign-in's language is known from this answer on: the html
+      // element's language and the screen change together, in this same task,
+      // so that no frame shows the browser's language once the page knows
+      // the sign-in's (flushSync: the render is not left for a later task).
+      flushSync(() => {
+        setState(s);
+        setLang(signinLang(live.language));
+        setPanel(live);
+        setDoorFirst(clock);
+        setRound((n) => n + 1);
+        setPhase('app');
+      });
     },
     [client, panelProblem, setPhase],
   );
@@ -335,7 +349,7 @@ export function App() {
     // of the door's spends it.
     startAnswered(r.kind === 'hold');
     if (r.kind === 'hold') {
-      setHeld({ words: r.words });
+      setHeld({ words: r.words, after: client.sent() });
       setPhase('door_hold');
       return;
     }
@@ -426,7 +440,7 @@ export function App() {
     const r = readDoor(a.status, a.marked, a.retryAfter, a.data);
     if (r.kind === 'leave') leave(r.to);
     else if (r.kind === 'door') setHeld(null);
-    else if (r.kind === 'hold') setHeld({ words: r.words });
+    else if (r.kind === 'hold') setHeld({ words: r.words, after: client.sent() });
   };
 
   // The focus never stays on the page's body after setup or sign-in: it goes

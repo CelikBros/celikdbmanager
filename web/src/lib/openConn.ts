@@ -24,6 +24,7 @@
 
 import { ApiError, connectionPath, type Client } from './api.ts';
 import { changedError, guardedClient, readFresh, type Fresh } from './guard.ts';
+import { StatementWatch } from './statementWait.ts';
 import type { Connection, Opened } from './wire.ts';
 
 /** How often an open connection is read again, to see a change made in another window. */
@@ -70,8 +71,14 @@ export interface ConnView {
 
 export class OpenConnection {
   readonly id: string;
-  /** The client for this connection's work: checked before anything that may sign in (lib/guard.ts). */
+  /**
+   * The client for this connection's work: checked before anything that may
+   * sign in (lib/guard.ts); a read refused because a statement of this page's
+   * console holds the connection waits for it (lib/statementWait.ts).
+   */
   readonly work: Client;
+  /** The statements of this page's consoles running on the connection, and the reads that wait for them. */
+  readonly statements = new StatementWatch();
   private readonly client: Client;
   private readonly timers: ConnTimers | null;
   private expected: Connection;
@@ -87,10 +94,13 @@ export class OpenConnection {
     this.expected = connection;
     this.timers = timers;
     this.view = { phase: { kind: 'idle' }, identity: connection };
-    this.work = guardedClient(client, connection.id, {
-      check: () => this.check(),
-      onNotOpen: () => this.notOpen(),
-    });
+    this.work = this.statements.client(
+      guardedClient(client, connection.id, {
+        check: () => this.check(),
+        onNotOpen: () => this.notOpen(),
+      }),
+      connection.id,
+    );
   }
 
   get state(): ConnView {
@@ -233,6 +243,7 @@ export class OpenConnection {
   dispose(): void {
     this.round++;
     this.stopChecks();
+    this.statements.dispose();
     this.listeners.clear();
   }
 

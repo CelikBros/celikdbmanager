@@ -756,6 +756,11 @@ type fieldJSON struct {
 	Default   string       `json:"default"`
 	Choices   []choiceJSON `json:"choices"`
 	ShownWhen *whenJSON    `json:"shown_when"`
+	// Database marks the field whose value names the database the connection
+	// signs in to (engine.Field.Database); absent on every other field. A form
+	// without it is a connection that signs in to no database of its own: the
+	// screens say so where a console opens without a place.
+	Database bool `json:"database,omitempty"`
 }
 
 type featureJSON struct {
@@ -847,7 +852,7 @@ func fieldsJSON(fields []engine.Field) []fieldJSON {
 	out := []fieldJSON{}
 	for _, f := range fields {
 		fj := fieldJSON{Key: f.Key, Kind: fieldKinds[f.Kind], Label: string(f.Label), Help: string(f.Help),
-			Required: f.Required, Default: f.Default, Choices: []choiceJSON{}}
+			Required: f.Required, Default: f.Default, Choices: []choiceJSON{}, Database: f.Database}
 		for _, c := range f.Choices {
 			fj.Choices = append(fj.Choices, choiceJSON{Value: c.Value, Label: string(c.Label)})
 		}

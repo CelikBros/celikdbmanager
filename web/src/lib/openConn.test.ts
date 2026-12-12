@@ -297,6 +297,35 @@ test('a reading that a close here or a later open replaced is not said', async (
   }
 });
 
+test('a read of the work waiting for a statement of this page is let go when the page leaves', async () => {
+  let lists = 0;
+  const { client, seen } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/list')) {
+      lists++;
+      if (lists === 1) return json(409, { error: { code: 'connection_busy', message: '', details: ['console'] } });
+      return json(200, { objects: [], more: false });
+    }
+    return err(404, 'x');
+  });
+  const c = new OpenConnection(client, conn(3));
+  await c.open();
+  c.statements.mark('sql-1', true);
+  let answered: unknown = null;
+  const read = c.work.post(connectionPath('c1', '/list'), { path: [] }).then((a) => (answered = a));
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(lists, 1);
+  assert.deepEqual(c.statements.state, { running: ['sql-1'], held: true, waiting: 1 }, 'the read waits on the page');
+
+  c.dispose();
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(answered, { objects: [], more: false }, 'the page left: the read that waited is sent once more and answered');
+  await read;
+  assert.equal(lists, 2);
+  assert.equal(seen.filter((s) => s.endsWith('/list')).length, 2);
+});
+
 test('the listed record is what an open expects, only while nothing is open', async () => {
   const { client, seen } = fake((m) => (m === 'GET' ? json(200, conn(7, 'renamed')) : json(200, opened(conn(7, 'renamed')))));
   const c = new OpenConnection(client, conn(3));

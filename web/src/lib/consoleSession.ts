@@ -152,16 +152,23 @@ export class ConsoleSession {
   private readonly connId: string;
   private readonly now: () => number;
   private readonly finished: (answer: RunAnswer) => void;
+  private readonly runningNow: (running: boolean) => void;
   private view: ConsoleView = EMPTY_CONSOLE;
   private id: string | null = null;
   private abort: AbortController | null = null;
   private readonly listeners = new Set<() => void>();
 
-  constructor(client: ConsoleClient, connId: string, options: { now?: () => number; onFinished?: (answer: RunAnswer) => void } = {}) {
+  /**
+   * onRunning: told each time a run of this console begins (true) and ends
+   * (false), whatever ends it, the console's close included; the connection's
+   * reads wait for it (lib/statementWait.ts).
+   */
+  constructor(client: ConsoleClient, connId: string, options: { now?: () => number; onFinished?: (answer: RunAnswer) => void; onRunning?: (running: boolean) => void } = {}) {
     this.client = client;
     this.connId = connId;
     this.now = options.now ?? Date.now;
     this.finished = options.onFinished ?? (() => undefined);
+    this.runningNow = options.onRunning ?? (() => undefined);
   }
 
   get state(): ConsoleView {
@@ -174,7 +181,9 @@ export class ConsoleSession {
   };
 
   private set(p: Partial<ConsoleView>): void {
+    const was = this.view.running;
     this.view = { ...this.view, ...p };
+    if (this.view.running !== was) this.runningNow(this.view.running);
     for (const l of this.listeners) l();
   }
 
@@ -363,6 +372,11 @@ export class ConsoleSession {
     this.abort?.abort();
     const id = this.id;
     this.id = null;
+    // Nothing of this console runs any more: what waits for it may go.
+    if (this.view.running) {
+      this.view = { ...this.view, running: false, startedAt: null, stopping: false };
+      this.runningNow(false);
+    }
     if (id) void this.client.del(consolePath(this.connId, id)).catch(() => undefined);
   }
 }
