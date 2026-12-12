@@ -10,9 +10,14 @@ import (
 	"time"
 )
 
-// The panel way's own bounds. The hosting panel runs one instance for each
-// customer under a service unit with 256 MiB of memory, no swap and 64 tasks
-// (release/systemd/celikdbmanager-panel.service), so the bounds the
+// The panel way's own bounds. The units of release/systemd start ONE
+// instance of the program under a service unit with 256 MiB of memory, no
+// swap and 64 tasks (celikdbmanager-panel.service), and every sign-in
+// registered with that instance shares its process, its account, these limits
+// and its memory: the bounds are sized for one customer. A hosting service
+// with several customers runs one instance per customer, from copies of the
+// three units with names and paths of their own, so that the kernel stands
+// between customers (release/RELEASE.md, "One instance"). The bounds the
 // stand-alone way keeps for one person's computer do not fit:
 //
 //   - panelAnswers: at most two answers whose size the data decide are made

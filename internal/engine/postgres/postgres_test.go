@@ -140,6 +140,17 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		// The budget's roles sign in over TCP with their password, the
 		// way the panel's customers' do.
 		Budget: budgetFixture(env, tlsEncrypt),
+		// A function of the fixture's schema, which a SELECT calls, inserts
+		// a row (readOnlyRun).
+		ReadThatWrites: func(engine.Path) conformance.ReadThatWrites {
+			return conformance.ReadThatWrites{
+				Setup: []string{"DROP FUNCTION IF EXISTS rw_write()", "DROP TABLE IF EXISTS rw_rows", "CREATE TABLE rw_rows (n integer)",
+					"CREATE FUNCTION rw_write() RETURNS integer LANGUAGE sql AS 'INSERT INTO rw_rows VALUES (1) RETURNING n'"},
+				Text:    "SELECT rw_write()",
+				Count:   "SELECT count(*) FROM rw_rows",
+				Cleanup: []string{"DROP FUNCTION IF EXISTS rw_write()", "DROP TABLE IF EXISTS rw_rows"},
+			}
+		},
 		Tables: func(*testing.T) conformance.TablesFixture {
 			return conformance.TablesFixture{
 				// ACCESS SHARE, a reader's lock, conflicts only with ACCESS
@@ -516,6 +527,21 @@ func outcomeOf(c engine.Console, stmt engine.Statement) (cells []string, affecte
 
 // must runs a text that splits into one statement and fails the test on an
 // error.
+// confirmed runs a read that writes as the person does: refused at first, in
+// the console's read-only transaction (readOnlyRun), then run as written once
+// it is asked again. A text the session refused so before is asked about at
+// once, and runs.
+func confirmed(t *testing.T, c engine.Console, text string) []string {
+	t.Helper()
+	if st, err := c.Split(text); err == nil && len(st) == 1 && st[0].Effect == engine.EffectUnknown {
+		return must(t, c, text)
+	}
+	if err := try(c, text); engine.CodeOf(err) != engine.CodeStatement {
+		t.Fatalf("%q at first: %v, want %s", text, err, engine.CodeStatement)
+	}
+	return must(t, c, text)
+}
+
 func must(t *testing.T, c engine.Console, text string) []string {
 	t.Helper()
 	st, err := c.Split(text)

@@ -561,12 +561,12 @@ func TestTheSeventhReviewsChangesAsk(t *testing.T) {
 		must(t, c, st)
 	}
 	asks(t, c, "ALTER FUNCTION public.orphan() SET session_replication_role = replica")
-	must(t, c, "SELECT orphan()")
+	confirmed(t, c, "SELECT orphan()")
 	if got := one(t, c, "SELECT count(*)::text FROM fk_child WHERE p NOT IN (SELECT id FROM fk_parent)"); got != "1" {
 		t.Errorf("the routine did not break the foreign key: %s", got)
 	}
 	asks(t, c, "CREATE FUNCTION public.orphan2() RETURNS void LANGUAGE sql SET session_replication_role = replica AS 'INSERT INTO fk_child VALUES (43)'")
-	must(t, c, "SELECT orphan2()")
+	confirmed(t, c, "SELECT orphan2()")
 	if got := one(t, c, "SELECT count(*)::text FROM fk_child"); got != "2" {
 		t.Errorf("the second routine did not break the foreign key: %s", got)
 	}

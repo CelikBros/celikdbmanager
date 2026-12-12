@@ -474,8 +474,19 @@ under one id and refuses to start. The lines the program cannot live without:
 (it refuses both), no private user namespace, and sockets that are Unix stream sockets.
 To reach a database on another machine, allow its address beside `localhost`.
 
-**Limits.** One instance per customer: `MemoryMax=256M`, `MemorySwapMax=0`,
-`TasksMax=64`, the template's defaults. The program reads `MemoryMax=` from its control
+**One instance.** The three units start ONE instance of the program: one process, under
+one account, with one set of limits and one memory. Every sign-in registered with that
+instance shares its process, its account, its limits and its memory; nothing inside the
+process stands between two sign-ins as the kernel stands between two processes. The
+limits are sized for one customer. A hosting service that serves several customers runs
+one instance per customer: for each, a copy of the three units with names and paths of
+its own (the unit names, `ListenStream=`, `Requires=`, `After=`, `Sockets=`, `Service=`,
+the `-panel-user` of `ExecStart=`, and the customer's panel account and group). Then the
+kernel stands between customers: separate processes, separate accounts (`DynamicUser=`)
+and separate limits.
+
+**Limits,** sized for one customer, for the one instance: `MemoryMax=256M`,
+`MemorySwapMax=0`, `TasksMax=64`, the template's defaults. The program reads `MemoryMax=` from its control
 group and keeps its collector's soft limit at three quarters of it; in panel mode it
 writes at most 2 answers whose size the data decide at once (another waits up to 30
 seconds for a place; `-large-answers 1` makes it one, and the control socket's about

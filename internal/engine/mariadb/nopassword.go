@@ -4,8 +4,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	"github.com/CelikBros/celikdbmanager/internal/engine"
@@ -67,18 +67,27 @@ var errNoPassword = &engine.Error{Code: engine.CodeNoPasswordCheck, Position: -1
 //     MySQL names that user "skip-grants user" ("skip-grant-tables", MySQL;
 //     not run: the lab has no MySQL).
 //
-// Where @@external_user does not tell (a connection over the Unix socket to a
-// server before MariaDB 11.6, or one whose version is not known to set it,
-// externalUserTells), a second question asks how the account is identified
-// (identifiedByPasswords), and a check that cannot tell refuses. network is
-// the connection's ("unix" or "tcp") and version the one the server's first
-// packet named ("" when not read).
-func passwordChecked(ctx context.Context, conn driver.Conn, network, version string) error {
+// A connection over the Unix socket is then always asked how its account is
+// identified (identifiedByPasswords), whatever the server calls itself, and a
+// check that cannot tell refuses. @@external_user tells after unix_socket only
+// from MariaDB 11.6 ("Authentication Plugin - Unix Socket": "From MariaDB 11.6:
+// ... the external_user system variable contains the OS user"), and which
+// version a server is it says itself, in a setting its administrator may
+// change (version, and the first packet that names it); so the second question
+// rests on nothing the server claims. An account identified by a password
+// method OR unix_socket is refused on the socket on every version, also where
+// the password signed it in. A connection over TCP is asked nothing more:
+// unix_socket signs in only over the socket.
+//
+// The first question also reads the connection's sql_mode and
+// character_set_results, under which the server writes its answer to the
+// second (accountTokens). network is the connection's ("unix" or "tcp").
+func passwordChecked(ctx context.Context, conn driver.Conn, network string) error {
 	q, ok := conn.(driver.QueryerContext)
 	if !ok {
 		return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: "how the connection was signed in could not be asked"}
 	}
-	values, err := oneRow(ctx, q, "SELECT @@external_user, CURRENT_USER()", 2)
+	values, err := oneRow(ctx, q, firstQuestion, 4)
 	if err != nil {
 		return err
 	}
@@ -96,44 +105,33 @@ func passwordChecked(ctx context.Context, conn driver.Conn, network, version str
 	if user == "" || user == "skip-grants user" {
 		return errNoPasswordCheck
 	}
-	if network != "unix" || externalUserTells(version) {
+	if network != "unix" {
 		return nil
 	}
-	return identifiedByPasswords(ctx, q)
+	sqlMode, ok := text(values[2])
+	if !ok {
+		return errNoPasswordCheck
+	}
+	results, ok := text(values[3])
+	if !ok || results != "utf8mb4" {
+		// The answer comes in character_set_results; only utf8mb4 is
+		// read, in which no byte of a character beyond ASCII is a quote
+		// or a backslash. The refusal says so, as charsets' does; nothing
+		// else is asked.
+		if !ok {
+			results = "NULL"
+		}
+		return &engine.Error{Code: engine.CodeEngine, Position: -1, Message: bound(fmt.Sprintf(
+			"after sign-in the server sends results in %s (character_set_results), although utf8mb4 was asked for; "+
+				"the server's init_connect or its option skip-character-set-client-handshake changes it. This tool reads "+
+				"only utf8mb4, and the connection was closed", results))}
+	}
+	return identifiedByPasswords(ctx, q, modeOf(sqlMode))
 }
 
-// externalUserTells reports whether @@external_user names the system user
-// after a unix_socket sign-in on the server whose first packet named version:
-// on MariaDB from 11.6. "Authentication Plugin - Unix Socket" (MariaDB): "From
-// MariaDB 11.6: ... the external_user system variable contains the OS user";
-// before 11.6 "the plugin only checks whether the OS socket user id matches the
-// MariaDB user name" and does not set it (the plugin's source in the 10.11
-// series has no external_user; on the lab's 10.11.14 it is NULL after root's
-// unix_socket sign-in, and on 11.8 it is the system user's name, also for an
-// account identified via unix_socket without AS, as Debian's root is,
-// TestASignInWithoutAPasswordIsRefused). MariaDB 10.x sent its version after
-// the prefix "5.5.5-" ("Initial Handshake Packet", MariaDB), which is skipped.
-//
-// Any other answer (a version that is not MariaDB's, as MySQL's, which does
-// not name MariaDB in it, or none read) does not tell: MySQL's auth_socket
-// plugin was not run (the lab has no MySQL), and the account is asked about.
-func externalUserTells(version string) bool {
-	if !strings.Contains(version, "MariaDB") {
-		return false
-	}
-	version = strings.TrimPrefix(version, "5.5.5-")
-	major, rest, ok := strings.Cut(version, ".")
-	if !ok {
-		return false
-	}
-	minor, _, _ := strings.Cut(rest, ".")
-	ma, err1 := strconv.Atoi(major)
-	mi, err2 := strconv.Atoi(minor)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return ma > 11 || ma == 11 && mi >= 6
-}
+// firstQuestion is the first statement a new connection sends
+// (passwordChecked).
+const firstQuestion = "SELECT @@external_user, CURRENT_USER(), @@sql_mode, @@character_set_results"
 
 // passwordMethods are the methods that check a password the client sends:
 // mysql_native_password, ed25519 and parsec (MariaDB), caching_sha2_password
@@ -145,8 +143,7 @@ var passwordMethods = map[string]bool{
 }
 
 // identifiedByPasswords asks the server how the account the connection signed
-// in as is identified, where @@external_user does not tell: a connection over
-// the Unix socket to a server where unix_socket does not set it. The plugin
+// in as is identified, on a connection over the Unix socket. The plugin
 // signs in only over the socket ("when connecting to MariaDB via the local
 // Unix socket file", "Authentication Plugin - Unix Socket", MariaDB; its source
 // returns an error for any connection that is not a socket's, and on the lab's
@@ -161,7 +158,13 @@ var passwordMethods = map[string]bool{
 // methods and each of them is a password's (passwordMethods); a method that is
 // not (unix_socket, or any other), an answer that cannot be read, or a refusal
 // refuses the connection, as a check that cannot tell must.
-func identifiedByPasswords(ctx context.Context, q driver.QueryerContext) error {
+//
+// m is the connection's sql_mode, under which the server writes the answer
+// (accountTokens); a mode whose writing is not known refuses.
+func identifiedByPasswords(ctx context.Context, q driver.QueryerContext, m mode) error {
+	if m.opaque || m.brackets {
+		return errNoPasswordCheck
+	}
 	values, err := oneRow(ctx, q, "SHOW CREATE USER CURRENT_USER", 1)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -173,7 +176,7 @@ func identifiedByPasswords(ctx context.Context, q driver.QueryerContext) error {
 	if !ok {
 		return errNoPasswordCheck
 	}
-	methods, ok := identifiedMethods(statement)
+	methods, ok := identifiedMethods(statement, m)
 	if !ok || len(methods) == 0 {
 		return errNoPasswordCheck
 	}
@@ -198,8 +201,8 @@ func identifiedByPasswords(ctx context.Context, q driver.QueryerContext) error {
 // the clause names no method; one whose clause does not follow these forms is
 // not read. Quoted text (the account's name, its host, a hash) is skipped as a
 // whole, so a word inside it is never taken for a keyword.
-func identifiedMethods(statement string) ([]string, bool) {
-	toks, ok := accountTokens(statement)
+func identifiedMethods(statement string, m mode) ([]string, bool) {
+	toks, ok := accountTokens(statement, m)
 	if !ok {
 		return nil, false
 	}
@@ -261,23 +264,36 @@ func (t accountToken) is(keyword string) bool {
 	return t.word && strings.EqualFold(t.text, keyword)
 }
 
-// accountTokens splits the statement into tokens. Quoted text ends at its
-// quote; a doubled quote and a backslash before any character stay inside it
-// (MariaDB writes a quote in a string doubled or escaped, "String Literals").
-// A quote that is not closed makes the statement unreadable.
-func accountTokens(s string) ([]accountToken, bool) {
+// accountTokens splits the statement into tokens, read as the server writes
+// it under the connection's sql_mode m ("SQL_MODE", MariaDB; "Server SQL
+// Modes", MySQL). A name is quoted with backticks, and under ANSI_QUOTES with
+// double quotes too; inside it a doubled quote is the quote and a backslash is
+// itself ("Identifier Names"). A string is quoted with single quotes; inside it
+// a doubled quote is the quote, and a backslash escapes the next character
+// unless NO_BACKSLASH_ESCAPES is set ("String Literals"). What the reader
+// cannot be sure of makes the statement unreadable, which refuses: a quote
+// that is not closed, a double quote without ANSI_QUOTES (the server quotes
+// nothing with it there), and a backslash in a string under
+// NO_BACKSLASH_ESCAPES, where it is not known whether the server wrote it as an
+// escape or as itself.
+func accountTokens(s string, m mode) ([]accountToken, bool) {
 	var toks []accountToken
 	for i := 0; i < len(s); {
 		c := s[i]
 		switch {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			i++
+		case c == '"' && !m.ansiQuotes:
+			return nil, false
 		case c == '\'' || c == '"' || c == '`':
 			var b strings.Builder
 			j := i + 1
 			closed := false
 			for j < len(s) {
-				if s[j] == '\\' && c != '`' && j+1 < len(s) {
+				if s[j] == '\\' && c == '\'' {
+					if !m.backslashes || j+1 == len(s) {
+						return nil, false
+					}
 					b.WriteByte(s[j+1])
 					j += 2
 					continue

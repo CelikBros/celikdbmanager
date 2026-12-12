@@ -89,7 +89,7 @@ func (c *console) refreshText() string {
 		flag = "@@autocommit"
 	}
 	return c.own("SELECT " + unconvertedValues("ROW_COUNT()", "@@warning_count", "@@sql_mode", "@@character_set_client",
-		"DATABASE()", flag, "@@character_set_results") + " LIMIT 1")
+		"DATABASE()", flag, "@@character_set_results", "@@autocommit + 0") + " LIMIT 1")
 }
 
 // warningsText reads the list of warnings (refresh).
@@ -117,6 +117,16 @@ func (c *console) readingText(held bool) string {
 	text := "SELECT " + unconvertedValues("@@sql_mode", "@@character_set_client", "DATABASE()", limit, "@@character_set_results") + " LIMIT 1"
 	if held {
 		return c.own(text)
+	}
+	return text
+}
+
+// shownText asks the databases the server lists to the account
+// (listedStill). sql_big_selects=1 keeps max_join_size from refusing it.
+func (c *console) shownText() string {
+	text := "SELECT " + unconvertedValues("SCHEMA_NAME") + " FROM information_schema.SCHEMATA LIMIT 1001"
+	if c.s.mariadb {
+		return "SET STATEMENT max_statement_time=0, sql_big_selects=1 FOR " + text
 	}
 	return text
 }

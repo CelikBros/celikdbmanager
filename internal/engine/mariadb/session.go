@@ -46,6 +46,10 @@ type session struct {
 	// since holds the start of each statement of the last activity list,
 	// by Activity.ID, so that a statement listed again keeps the same start.
 	since map[string]time.Time
+
+	// wrote holds the texts its consoles ran as reads that the server
+	// refused for writing (readOnlyRun).
+	wrote engine.Wrote
 }
 
 func newSession(st settings) (*session, error) {
@@ -1030,10 +1034,7 @@ func (s *session) Activity(ctx context.Context) (engine.Running, error) {
 	// asked for, the longest running first.
 	// A sign-in bound to a list of databases is shown the statements whose
 	// default database is listed, or that have none (listedOnly).
-	listed, listedArgs := "", []any(nil)
-	if only, args := s.listedOnly("DB"); only != "" {
-		listed, listedArgs = " AND (COALESCE(DB, '') = ''"+strings.Replace(only, " AND ", " OR ", 1)+")", args
-	}
+	listed, listedArgs := s.listedOrNone()
 	query := `SELECT ID, QUERY_ID, COALESCE(USER, ''), COALESCE(DB, ''), COALESCE(LEFT(INFO, ` + activityCut + `), ''),
 			CAST(@@timestamp * 1000000 AS SIGNED) - CAST(TIME_MS * 1000 AS SIGNED)
 		FROM information_schema.PROCESSLIST
@@ -1119,11 +1120,17 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	// KILL QUERY ends the statement and leaves the connection and its
 	// transaction to their owner. A user may stop their own threads; others'
 	// need the CONNECTION ADMIN or SUPER right ("KILL", both manuals).
+	//
+	// A sign-in bound to a list of databases stops only what Activity shows
+	// it (listedOrNone): a statement whose default database is outside the
+	// list is not found.
 	var err error
+	listed, listedArgs := s.listedOrNone()
 	if s.mariadb {
 		var running bool
 		err = s.control.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM information_schema.PROCESSLIST
-			WHERE ID = ? AND QUERY_ID = ? AND COMMAND NOT IN ('Sleep', 'Daemon')`, conn, stmt).Scan(&running)
+			WHERE ID = ? AND QUERY_ID = ? AND COMMAND NOT IN ('Sleep', 'Daemon')`+listed,
+			append([]any{conn, stmt}, listedArgs...)...).Scan(&running)
 		if err == nil && !running {
 			return notFound("there is no running statement %s", id)
 		}
@@ -1133,7 +1140,8 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	} else {
 		var running bool
 		err = s.control.QueryRowContext(ctx, `SELECT COUNT(*) > 0 FROM information_schema.PROCESSLIST
-			WHERE ID = ? AND COMMAND = 'Query' AND ABS(UNIX_TIMESTAMP() - TIME - ?) <= 1`, conn, stmt).Scan(&running)
+			WHERE ID = ? AND COMMAND = 'Query' AND ABS(UNIX_TIMESTAMP() - TIME - ?) <= 1`+listed,
+			append([]any{conn, stmt}, listedArgs...)...).Scan(&running)
 		if err == nil && !running {
 			return notFound("there is no running statement %s", id)
 		}

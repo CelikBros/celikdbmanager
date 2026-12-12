@@ -34,7 +34,18 @@ const (
 	// isolationText asks a transaction's isolation level and the time limit
 	// the person's statements have; SHOW takes no snapshot (Place).
 	isolationText = "SHOW transaction_isolation; SHOW statement_timeout"
+	// beginReadOnlyText, commitText and rollbackText begin and end the
+	// console's own read-only transaction around a read (readOnlyRun). They
+	// name nothing the search path reaches.
+	beginReadOnlyText = "BEGIN READ ONLY"
+	commitText        = "COMMIT"
+	rollbackText      = "ROLLBACK"
 )
+
+// watchClientText sets client_connection_check_interval on a connection of a
+// session's pool made before the session knew the server has it
+// (watchClientLate). SET takes a value, not an expression.
+const watchClientText = "SET client_connection_check_interval = '" + clientCheckInterval + "'"
 
 // timeoutText sets the engine's own time limit, in milliseconds (Run). SET
 // takes a value, not an expression, so nothing in it is looked up.

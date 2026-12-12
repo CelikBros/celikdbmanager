@@ -43,17 +43,21 @@ func TestCheckDefinitionRequest(t *testing.T) {
 		"object: no table":         {Op: DefinitionDrop, Object: DefinitionRef{Path: Path{"d"}, Kind: KindTrigger, Name: "tr"}, Mark: "m"},
 		"object: no name":          {Op: DefinitionDrop, Object: newView, Mark: "m"},
 		"object: a bad place":      {Op: DefinitionDrop, Object: DefinitionRef{Path: Path{"d\x00"}, Kind: KindView, Name: "v"}, Mark: "m"},
-		"mark: none":               {Op: DefinitionDrop, Object: view("v")},
-		"mark: for a make":         {Op: DefinitionMake, Object: newView, Mark: "m", Text: "x"},
-		"mark: too long":           {Op: DefinitionDrop, Object: view("v"), Mark: strings.Repeat("m", MaxDefinitionMark+1)},
-		"mark: not printable":      {Op: DefinitionDrop, Object: view("v"), Mark: "m m"},
-		"text: none":               {Op: DefinitionReplace, Object: view("v"), Mark: "m", Text: " \n"},
-		"text: for a drop":         {Op: DefinitionDrop, Object: view("v"), Mark: "m", Text: "x"},
-		"text: too long":           {Op: DefinitionMake, Object: newView, Text: strings.Repeat("x", MaxDefinitionText+1)},
-		"text: not UTF-8":          {Op: DefinitionMake, Object: newView, Text: "CREATE \xff"},
-		"name: the same":           {Op: DefinitionRename, Object: view("v"), Mark: "m", Name: "v"},
-		"name: none":               {Op: DefinitionRename, Object: view("v"), Mark: "m"},
-		"name: for a drop":         {Op: DefinitionDrop, Object: view("v"), Mark: "m", Name: "w"},
+		// A place whose name is not UTF-8 never reaches a plan (a
+		// driver's SET LOCAL search_path names it).
+		"object: a place not UTF-8":           {Op: DefinitionDrop, Object: DefinitionRef{Path: Path{"\xffA"}, Kind: KindView, Name: "v"}, Mark: "m"},
+		"object: a make in a place not UTF-8": {Op: DefinitionMake, Object: DefinitionRef{Path: Path{"\xffA"}, Kind: KindView}, Text: "x"},
+		"mark: none":                          {Op: DefinitionDrop, Object: view("v")},
+		"mark: for a make":                    {Op: DefinitionMake, Object: newView, Mark: "m", Text: "x"},
+		"mark: too long":                      {Op: DefinitionDrop, Object: view("v"), Mark: strings.Repeat("m", MaxDefinitionMark+1)},
+		"mark: not printable":                 {Op: DefinitionDrop, Object: view("v"), Mark: "m m"},
+		"text: none":                          {Op: DefinitionReplace, Object: view("v"), Mark: "m", Text: " \n"},
+		"text: for a drop":                    {Op: DefinitionDrop, Object: view("v"), Mark: "m", Text: "x"},
+		"text: too long":                      {Op: DefinitionMake, Object: newView, Text: strings.Repeat("x", MaxDefinitionText+1)},
+		"text: not UTF-8":                     {Op: DefinitionMake, Object: newView, Text: "CREATE \xff"},
+		"name: the same":                      {Op: DefinitionRename, Object: view("v"), Mark: "m", Name: "v"},
+		"name: none":                          {Op: DefinitionRename, Object: view("v"), Mark: "m"},
+		"name: for a drop":                    {Op: DefinitionDrop, Object: view("v"), Mark: "m", Name: "w"},
 	} {
 		err := CheckDefinitionRequest(defSet(), defKinds(), r)
 		in, ok := err.(*InputError)

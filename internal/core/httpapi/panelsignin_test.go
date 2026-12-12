@@ -81,6 +81,8 @@ func TestTheBudgetsCodesHaveTheirAnswers(t *testing.T) {
 		{&engine.Error{Code: engine.CodePrivileged, Message: "rights", Position: -1, Details: []string{"superuser"}},
 			http.StatusUnprocessableEntity, []string{"superuser"}},
 		{&engine.Error{Code: engine.CodeDatabaseNotListed, Message: "not listed", Position: -1}, http.StatusForbidden, nil},
+		{engine.ReadWrote("refused", "25006"), http.StatusUnprocessableEntity, []string{engine.DetailReadWrote}},
+		{&engine.Error{Code: engine.CodeStatement, Message: "a mistake", State: "42601", Position: -1}, http.StatusUnprocessableEntity, nil},
 	} {
 		rec := httptest.NewRecorder()
 		fail(rec, c.err)
@@ -92,6 +94,13 @@ func TestTheBudgetsCodesHaveTheirAnswers(t *testing.T) {
 			!slices.Equal(body.Error.Details, c.details) || body.Error.State != c.err.State {
 			t.Fatalf("%s: %d %s", c.err.Code, rec.Code, rec.Body.String())
 		}
+	}
+	// A statement's error inside a run's answer carries its details as well.
+	if e := statementError(engine.ReadWrote("refused", "25006")); !slices.Equal(e.Details, []string{engine.DetailReadWrote}) {
+		t.Fatalf("a read that wrote, inside a run's answer: %+v", e)
+	}
+	if e := statementError(&engine.Error{Code: engine.CodeStatement, Message: "a mistake", Position: -1}); e.Details != nil {
+		t.Fatalf("a plain mistake, inside a run's answer: %+v", e)
 	}
 }
 

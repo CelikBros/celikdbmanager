@@ -223,7 +223,18 @@ func harness(env map[string]string, login engine.Target) conformance.Harness {
 		Cautions:    cautionsOf(env),
 		// The budget's accounts sign in over TCP with their password, the
 		// way the panel's customers' do.
-		Budget:      budgetFixture(env, tlsEncrypt),
+		Budget: budgetFixture(env, tlsEncrypt),
+		// A function of the fixture's database, which a SELECT calls,
+		// inserts a row into an InnoDB table (readOnlyRun).
+		ReadThatWrites: func(engine.Path) conformance.ReadThatWrites {
+			return conformance.ReadThatWrites{
+				Setup: []string{"DROP FUNCTION IF EXISTS rw_write", "DROP TABLE IF EXISTS rw_rows", "CREATE TABLE rw_rows (n int) ENGINE = InnoDB",
+					"DELIMITER //\nCREATE FUNCTION rw_write() RETURNS int MODIFIES SQL DATA BEGIN INSERT INTO rw_rows VALUES (1); RETURN 1; END//\nDELIMITER ;"},
+				Text:    "SELECT rw_write()",
+				Count:   "SELECT COUNT(*) FROM rw_rows",
+				Cleanup: []string{"DROP FUNCTION IF EXISTS rw_write", "DROP TABLE IF EXISTS rw_rows"},
+			}
+		},
 		Definitions: definitionsFixture,
 	}
 }
@@ -591,6 +602,9 @@ func TestARoutineReturnsSeveralResults(t *testing.T) {
 	}
 }
 
+// TestATransactionOpenedByAutocommitOffIsSeen: with autocommit off the
+// person's transaction opens at their first statement that is not a read run
+// in the console's read-only transaction, and the console says so.
 func TestATransactionOpenedByAutocommitOffIsSeen(t *testing.T) {
 	env := lab(t)
 	ctx := context.Background()
@@ -612,9 +626,15 @@ func TestATransactionOpenedByAutocommitOffIsSeen(t *testing.T) {
 	if c.InTransaction() {
 		t.Error("SET autocommit = 0 alone opened a transaction")
 	}
+	// A read runs in the console's own read-only transaction, which ends
+	// with it (readOnlyRun): it opens none of the person's.
 	result(t, c, "SELECT COUNT(*) FROM t")
+	if c.InTransaction() {
+		t.Error("reading a table with autocommit off left a transaction open")
+	}
+	result(t, c, "INSERT INTO t VALUES (1)")
 	if !c.InTransaction() {
-		t.Error("reading a table with autocommit off shows no open transaction")
+		t.Error("a write with autocommit off shows no open transaction")
 	}
 	result(t, c, "COMMIT")
 	if c.InTransaction() {

@@ -127,15 +127,16 @@ func TestEverySignInCodeHasItsAnswer(t *testing.T) {
 		status int
 		code   string
 	}{
-		engine.CodeSignIn:          {http.StatusUnprocessableEntity, CodePasswordRefused},
-		engine.CodeNoPasswordCheck: {http.StatusUnprocessableEntity, CodeNoPasswordCheck},
-		engine.CodePrivileged:      {http.StatusUnprocessableEntity, CodePrivilegedUser},
-		engine.CodeConnectionLimit: {http.StatusServiceUnavailable, CodeConnectionLimit},
-		engine.CodeUnreachable:     {http.StatusBadGateway, CodeUnreachable},
-		engine.CodeTLS:             {http.StatusBadGateway, CodeTLSFailed},
-		engine.CodeTimeLimit:       {http.StatusGatewayTimeout, CodeTimeLimit},
-		engine.CodeEngine:          {http.StatusBadGateway, CodeSignInFailed},
-		engine.CodeConnectionLost:  {http.StatusBadGateway, CodeSignInFailed},
+		engine.CodeSignIn:            {http.StatusUnprocessableEntity, CodePasswordRefused},
+		engine.CodeNoPasswordCheck:   {http.StatusUnprocessableEntity, CodeNoPasswordCheck},
+		engine.CodePrivileged:        {http.StatusUnprocessableEntity, CodePrivilegedUser},
+		engine.CodeDatabaseNotListed: {http.StatusUnprocessableEntity, CodeDatabaseNotListed},
+		engine.CodeConnectionLimit:   {http.StatusServiceUnavailable, CodeConnectionLimit},
+		engine.CodeUnreachable:       {http.StatusBadGateway, CodeUnreachable},
+		engine.CodeTLS:               {http.StatusBadGateway, CodeTLSFailed},
+		engine.CodeTimeLimit:         {http.StatusGatewayTimeout, CodeTimeLimit},
+		engine.CodeEngine:            {http.StatusBadGateway, CodeSignInFailed},
+		engine.CodeConnectionLost:    {http.StatusBadGateway, CodeSignInFailed},
 	} {
 		status, answer := signInAnswer(&panel.SignInError{Err: &engine.Error{Code: code, Message: "secret text"}})
 		data, _ := json.Marshal(answer)
@@ -154,6 +155,42 @@ func TestEverySignInCodeHasItsAnswer(t *testing.T) {
 	status, answer := signInAnswer(&panel.SignInError{Err: &engine.Error{Code: engine.CodeStopped}, TimedOut: true})
 	if data, _ := json.Marshal(answer); status != http.StatusGatewayTimeout || !strings.Contains(string(data), CodeTimeLimit) {
 		t.Fatalf("a sign-in past its bound: %d %s", status, data)
+	}
+}
+
+// A sign-in the driver refused because the database user's rights reach a
+// database outside the registration's is database_not_listed (422), with the
+// driver's stable words as rights and the program's own words, never the
+// driver's text; a registration refused so registers nothing.
+func TestADatabaseNotListedAnswersItsCodeAndRights(t *testing.T) {
+	status, answer := signInAnswer(&panel.SignInError{Err: &engine.Error{Code: engine.CodeDatabaseNotListed, Position: -1,
+		Message: "secret text naming `other_db`", Details: []string{"schema", "Not A Word", "global"}}})
+	data, _ := json.Marshal(answer)
+	var body struct{ Error errorJSON }
+	if err := json.Unmarshal(data, &body); err != nil {
+		t.Fatal(err)
+	}
+	if status != http.StatusUnprocessableEntity || body.Error.Code != CodeDatabaseNotListed ||
+		!slices.Equal(body.Error.Rights, []string{"schema", "global"}) || body.Error.EngineCode != "" ||
+		strings.Contains(string(data), "secret text") || strings.Contains(string(data), "other_db") ||
+		!strings.Contains(body.Error.Message, "outside the databases this registration lists") ||
+		!strings.HasSuffix(body.Error.Message, "Nothing was registered") {
+		t.Fatalf("%d %s", status, data)
+	}
+	t.Logf("the answer: %d %s", status, data)
+
+	e := newEnv(t, panel.Options{})
+	e.reg.SetSignIn(func(context.Context, *panel.Signin) error {
+		return &engine.Error{Code: engine.CodeDatabaseNotListed, Position: -1, Message: "refused", Details: []string{"role"}}
+	})
+	a := e.post(PathRegister, e.registration("ada"))
+	var got struct{ Error errorJSON }
+	decode(t, a, &got)
+	if a.status != http.StatusUnprocessableEntity || got.Error.Code != CodeDatabaseNotListed || !slices.Equal(got.Error.Rights, []string{"role"}) {
+		t.Fatalf("a registration: %d %s", a.status, a.body)
+	}
+	if n := e.reg.About().Signins; n != 0 {
+		t.Fatalf("%d sign-ins were registered", n)
 	}
 }
 

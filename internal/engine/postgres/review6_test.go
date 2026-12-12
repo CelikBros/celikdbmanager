@@ -259,8 +259,8 @@ END $f$`,
 			t.Errorf("%s: the driver reached the trap: %q (the sequence called: %s)", round.name, hits, called[0])
 		}
 		// The control: an unqualified call in the person's own text is the
-		// trap's.
-		must(t, check, "SELECT current_setting('search_path')")
+		// trap's (which writes: confirmed).
+		confirmed(t, check, "SELECT current_setting('search_path')")
 		if got := must(t, check, "SELECT n FROM trap.log"); len(got) == 0 {
 			t.Errorf("%s: an unqualified call reached no trap: the test proves nothing", round.name)
 		}

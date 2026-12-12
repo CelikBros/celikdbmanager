@@ -11,6 +11,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -67,6 +70,15 @@ CASE WHEN pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oi
 
 // nameEncoding is the encoding placeQuery asks names in: UTF8, and SQL_ASCII
 // in a database whose encoding is SQL_ASCII.
+//
+// A known limit: in a database of another encoding a name may hold a
+// character with no UTF-8 form (WIN1252's 0x81, stored unchecked), and
+// convert_to to UTF8 then fails with 22P05; inside the person's transaction
+// that failure ends the transaction, as it did for SQL_ASCII before (the
+// sixth review's G). Such a name reaches placeQuery only when the person
+// made it and put it in the search path, or in the database's or user's
+// name; the server gives no way to ask for a conversion that may fail
+// without the failure.
 const nameEncoding = `CASE WHEN pg_catalog.current_setting('server_encoding') OPERATOR(pg_catalog.=) 'SQL_ASCII' ` +
 	`THEN 'SQL_ASCII' ELSE 'UTF8' END`
 
@@ -346,9 +358,20 @@ var errPlaceNotUTF8 = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
 // "Report search_path changes to the client" (PostgreSQL 18 release notes,
 // libpq): the server sends the new value in a ParameterStatus message and
 // converts it to the client's encoding ("Message Flow", "Asynchronous
-// Operations"). A name that is not valid UTF-8 exists only in a SQL_ASCII
-// database, where the server converts nothing but checks what it sends
-// ("Character Set Support", SQL_ASCII). On the lab's 18.7 a search path that
+// Operations"). A name with no UTF-8 form may exist in a SQL_ASCII database
+// (bytes that are not UTF-8: the server converts nothing but checks what it
+// sends, "Character Set Support", SQL_ASCII) and in a database of another
+// encoding (a byte with no UTF-8 equivalent, as WIN1252's 0x81, or a
+// character a conversion lacks). The name this check is given is what the
+// console would send, in UTF-8: in a database of another encoding the server
+// converts it to the database's encoding when it receives it, and refuses
+// it there when it has no form in that encoding (22P05); what it accepts
+// was made from UTF-8 by the server's own conversion, whose reverse the
+// server holds for every encoding it lets a client of UTF8 use (checked for
+// WIN1252 and LATIN1 only, TestAStoredDefaultWithNoUTF8FormKeepsTheConsoleShut).
+// So the name a console sends becomes a search path the server cannot
+// report in a SQL_ASCII database, when it is not valid UTF-8, which this
+// refuses. On the lab's 18.7 a search path that
 // held such a name, set by an expression the server built, sent the server
 // into an error it reported without end, each report failing the same check
 // again: the backend could not be stopped but by killing it, and the cluster
@@ -363,13 +386,164 @@ var errPlaceNotUTF8 = &engine.Error{Code: engine.CodeNotSupported, Position: -1,
 // refusal here does not rest on that. A version that cannot be read is taken
 // to be 18 or later. Before 18 the console does what it did: the name is sent,
 // and the server answers.
+//
+// Known and left (the manager's decision): the person's own statements in a
+// console (SET search_path = E'\xff', set_config('search_path', ...)) are not
+// limited, and are classed as they are and run as the person's own.
+//
+// The other ways a search path reaches a server: a console opened without a
+// schema takes the defaults stored for its database and role, which
+// defaultsReportable reads first; a change of a definition plans SET LOCAL
+// search_path for the schema of its request (definitions.go, searchPath),
+// whose every name the contract's check refuses when it is not UTF-8
+// (engine.CheckDefinitionRequest, checkName) before the plan is made.
 func placeable(version, schema string) error {
-	if utf8.ValidString(schema) {
-		return nil
-	}
-	first, _, _ := strings.Cut(version, ".")
-	if major, err := strconv.Atoi(first); err == nil && major < 18 {
+	if utf8.ValidString(schema) || !reportsSearchPath(version) {
 		return nil
 	}
 	return errPlaceNotUTF8
+}
+
+// reportsSearchPath reports whether a server of the version Open read
+// (server_version) reports search_path to the client: 18 and later, and a
+// version that cannot be read.
+func reportsSearchPath(version string) bool {
+	first, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(first)
+	return err != nil || major >= 18
+}
+
+// errDefaultNotUTF8 refuses to open a console whose session would start with a
+// default setting the server cannot report (defaultsReportable).
+var errDefaultNotUTF8 = &engine.Error{Code: engine.CodeNotSupported, Position: -1, Message: "the console cannot be " +
+	"opened in this database: a setting stored as a default for this database or this user (ALTER DATABASE ... SET, " +
+	"ALTER ROLE ... SET) holds bytes that are not valid UTF-8, the encoding the console reads and sends, and from " +
+	"PostgreSQL 18 the server reports the search path to the client at the start of the session, which it cannot do " +
+	"for such a value. The database's owner, or the user, can remove the setting (ALTER DATABASE ... RESET, ALTER " +
+	"ROLE ... RESET)"}
+
+// maxDefaults bounds the stored defaults defaultsReportable reads; more than
+// that cannot be told, and refuses.
+const maxDefaults = 1000
+
+// defaultsQuery reads every default stored for a session the user would
+// start in a database ("pg_db_role_setting": setdatabase 0 for every
+// database, setrole 0 for every role; "ALTER ROLE": the role's setting in the
+// database, then the role's, then the database's, are applied at the start of
+// a session, above the configuration file): those of the user in the
+// database, of the user, of the database, and of every role. The user is
+// session_user, whose defaults a sign-in starts with.
+//
+// Each setting is read as the server would have to hand it to a client of
+// UTF-8 in that database. pg_db_role_setting is shared by the cluster's
+// databases, and a setting is kept as the bytes the session that stored it
+// sent, checked against the encoding of the database that session was in,
+// not against the encoding of the database it applies to (ALTER DATABASE and
+// ALTER ROLE ... IN DATABASE run in any database) nor against UTF-8. In a
+// session of the database the bytes are read in the database's encoding,
+// and reported converted to the client's (src/backend/utils/mb/mbutils.c,
+// pg_server_to_any).
+//
+// So the bytes are first taken as they are, whatever the encoding of the
+// database the question runs in: a text cast to bytea is read by bytea's
+// input, whose escape format copies every byte but a backslash ("Binary
+// Data Types", bytea escape format), so each backslash is doubled first
+// (chr(92)), and nothing is converted or checked. convert_to would not do:
+// it checks the text against the encoding of the database it runs in first
+// (pg_convert in mbutils.c), and refuses in a UTF8 database the bytes a
+// LATIN1 one holds rightly. Then, for a database of any encoding but UTF8 and
+// SQL_ASCII, convert converts them from the database's encoding to UTF8, as
+// the server would, and fails with the server's own error where it would
+// (defaultsReportable, untranslatable): a byte with no UTF-8 form (WIN1252's
+// 0x81, 0x8D, 0x8F, 0x90, 0x9D), an invalid sequence of a multi-byte
+// encoding, or an encoding with no conversion to UTF8 at all. In a UTF8 or a
+// SQL_ASCII database the bytes come as they are, and are checked as UTF-8
+// here: from SQL_ASCII the server converts nothing but checks that what it
+// sends is valid UTF-8. It runs on a connection of the session's pool in the
+// sign-in's database, whose search path is pinned (ownSearchPath), so no
+// connection to the database asked about is made for it, and reads
+// catalogues every user may read.
+const defaultsQuery = `SELECT ARRAY(SELECT CASE WHEN d.encoding IN (pg_char_to_encoding('UTF8'), pg_char_to_encoding('SQL_ASCII'))
+   THEN replace(c.setting, chr(92), chr(92) || chr(92))::bytea
+   ELSE convert(replace(c.setting, chr(92), chr(92) || chr(92))::bytea, pg_encoding_to_char(d.encoding), 'UTF8') END
+  FROM pg_db_role_setting r, unnest(r.setconfig) AS c(setting)
+  WHERE r.setdatabase IN (0, d.oid)
+   AND r.setrole IN (0, (SELECT a.oid FROM pg_roles a WHERE a.rolname = session_user))
+  LIMIT 1001)
+FROM pg_database d WHERE d.datname = $1`
+
+// untranslatable are the server's errors of defaultsQuery that say a stored
+// default cannot be handed to a client of UTF-8 ("PostgreSQL Error Codes"):
+// 22P05 untranslatable_character (a character with no equivalent in UTF8),
+// 22021 character_not_in_repertoire (an invalid byte sequence of the
+// database's encoding), and 42883 undefined_function (no conversion from the
+// database's encoding to UTF8 at all, as for MULE_INTERNAL).
+var untranslatable = map[string]bool{"22P05": true, "22021": true, "42883": true}
+
+// defaultsReportable refuses, before a console's connection is made, a
+// database whose session would start with a default the server cannot report.
+//
+// A console starts without a search_path of its own (fill): it takes the
+// default stored for the user in the database, for the user, or for the
+// database ("ALTER ROLE", "ALTER DATABASE"), and from PostgreSQL 18 the
+// server reports that value at the start of the session ("Message Flow",
+// "Start-up": ParameterStatus), converted to the client's encoding, UTF-8 on
+// every console. A stored default may hold bytes the server cannot send so:
+// in a SQL_ASCII database bytes that are not UTF-8, in a database of another
+// encoding bytes with no UTF-8 form, as defaultsQuery says; the database's
+// owner may store one for the database, and a user for themselves. In a UTF8
+// database the bytes are checked as UTF-8 as well (a default of the user or
+// of every role stored from a SQL_ASCII database may hold others), and
+// refused the same; that refusal does not rest on what the server would do
+// with them. On the
+// lab's 18.7 a search path the server could not send looped without end
+// (placeable). So on a server that reports search_path (reportsSearchPath),
+// in a database of any encoding, every stored default that applies is read
+// first, on a connection of the pool, and one that the server cannot hand to
+// us (its conversion error on that read, untranslatable, or bytes that are
+// not valid UTF-8) refuses the console before its connection is made (a
+// sign-in that refuses privileged users may have made the pool of that
+// database first, whose connections start with the search path pinned,
+// ownSearchPath, and so report no stored one); so does any setting, not only search_path: the check costs nothing more,
+// and another reported setting may come. Before 18 nothing is read: the
+// server reports no search path at the start, and answers a SHOW of it with
+// its conversion error (TestAStoredDefaultWithNoUTF8FormKeepsTheConsoleShut,
+// on 16 and 17, also with the version taken as 18 for the guard alone).
+//
+// What stands between the read and the connection: a default stored in that
+// time is applied unseen. Only the database's owner, the user, or a superuser
+// can store one, and each of them can make the server loop by connecting
+// themselves with that default; so the time gives nobody anything they do not
+// hold. The tool is kept from being the one that sends the server into it
+// for whatever stood stored when the console was asked for.
+func (s *session) defaultsReportable(ctx context.Context, database string) error {
+	if !reportsSearchPath(s.server.Version) {
+		return nil
+	}
+	pool, err := s.conns(ctx, s.settings.database)
+	if err != nil {
+		return err
+	}
+	var settings [][]byte
+	err = pool.QueryRow(ctx, defaultsQuery, database).Scan(&settings)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// No such database: the connection is refused by the server.
+		return nil
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && untranslatable[pgErr.Code] {
+		return errDefaultNotUTF8
+	}
+	if err != nil {
+		return s.wrap(ctx, err)
+	}
+	if len(settings) > maxDefaults {
+		return errDefaultNotUTF8
+	}
+	for _, b := range settings {
+		if !utf8.Valid(b) {
+			return errDefaultNotUTF8
+		}
+	}
+	return nil
 }

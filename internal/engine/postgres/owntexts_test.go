@@ -42,11 +42,14 @@ func codeFiles(t *testing.T) map[string][]byte {
 
 // consoleTexts are the driver's own texts on a console's connection, by name.
 var consoleTexts = map[string]string{
-	"searchPathText":  searchPathText,
-	"holdStringsText": holdStringsText,
-	"isolationText":   isolationText,
-	"placeQuery":      placeQuery,
-	"timeoutText":     timeoutText(1234),
+	"searchPathText":    searchPathText,
+	"holdStringsText":   holdStringsText,
+	"isolationText":     isolationText,
+	"placeQuery":        placeQuery,
+	"timeoutText":       timeoutText(1234),
+	"beginReadOnlyText": beginReadOnlyText,
+	"commitText":        commitText,
+	"rollbackText":      rollbackText,
 }
 
 // operatorChars are the characters of PostgreSQL's operators ("Operators",
@@ -67,6 +70,13 @@ func unqualified(text string) []string {
 	}
 	for _, st := range strings.Split(text, ";") {
 		head := strings.ToUpper(strings.TrimSpace(st))
+		switch head {
+		case "BEGIN READ ONLY", "COMMIT", "ROLLBACK":
+			// The console's own read-only transaction: these exact texts
+			// name nothing (no call, relation, type or operator), so the
+			// search path reaches nothing in them.
+			continue
+		}
 		if head != "" && !strings.HasPrefix(head, "SELECT ") && !strings.HasPrefix(head, "SET ") && !strings.HasPrefix(head, "SHOW ") {
 			found = append(found, "a statement that is not SELECT, SET or SHOW: "+st)
 		}

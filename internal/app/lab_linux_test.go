@@ -53,7 +53,8 @@ func child(t *testing.T, exe, test string, env []string, attr *syscall.SysProcAt
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe, "-test.run=^"+test+"$", "-test.count=1", "-test.v")
+	// The child's own time limit bounds the wait for it.
+	cmd := exec.Command(exe, "-test.run=^"+test+"$", "-test.count=1", "-test.v", "-test.timeout=5m")
 	cmd.Env = append(os.Environ(), env...)
 	cmd.SysProcAttr = attr
 	cmd.Dir = "/"

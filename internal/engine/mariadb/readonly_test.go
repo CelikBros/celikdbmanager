@@ -127,8 +127,23 @@ func TestAReadChangesNothing(t *testing.T) {
 		if got := cell("SELECT COUNT(*) FROM w_" + engineName); got != "0" {
 			t.Errorf("the reads of the view over %s wrote %s rows", engineName, got)
 		}
-		// The control: the console runs the view, and its function writes.
-		cell("SELECT COUNT(*) FROM v_" + engineName)
+		// The control: the console runs the view once the person has
+		// said yes (the first run, as a read, is refused and asks from
+		// then on: readOnlyRun), and its function writes.
+		text := "SELECT COUNT(*) FROM v_" + engineName
+		st, err := c.Split(text)
+		if err != nil || len(st) != 1 || st[0].Effect != engine.EffectRead {
+			t.Fatalf("%q splits into %+v %v", text, st, err)
+		}
+		if _, _, err := outcomeOf(c, st[0]); engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("the console's read of the view over %s, as a read: %v, want code %q", engineName, err, engine.CodeStatement)
+		}
+		if st, err = c.Split(text); err != nil || len(st) != 1 || st[0].Effect != engine.EffectUnknown {
+			t.Fatalf("%q splits into %+v %v, want it unknown", text, st, err)
+		}
+		if _, _, err := outcomeOf(c, st[0]); err != nil {
+			t.Fatalf("%q, confirmed: %v", text, err)
+		}
 		if got := cell("SELECT COUNT(*) FROM w_" + engineName); got != "2" {
 			t.Errorf("the console's read of the view over %s wrote %s rows, want 2", engineName, got)
 		}

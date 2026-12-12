@@ -294,6 +294,8 @@ const (
 	rightReplication = "replication"
 	rightServerFiles = "server_files_or_programs"
 	rightPredefined  = "predefined_role"
+	rightSettings    = "server_settings"
+	rightFunctions   = "superuser_functions"
 )
 
 // privilegedQuery asks which rights the signed-in role holds itself or through
@@ -326,21 +328,104 @@ const (
 //     with pg_ (names that begin so are reserved: "Database Roles").
 //     pg_database_owner is not counted: every database's owner is its member
 //     there, and it grants nothing beyond that database.
+//
+// It also reads the server's version (server_version_num), for the rights on
+// settings (settingsQuery), which exist from 15.
 const privilegedQuery = `
 SELECT coalesce(bool_or(r.rolsuper), false), coalesce(bool_or(r.rolcreaterole), false),
        coalesce(bool_or(r.rolcreatedb), false), coalesce(bool_or(r.rolbypassrls), false),
        coalesce(bool_or(r.rolreplication), false),
        coalesce(bool_or(r.rolname IN ('pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')), false),
        coalesce(bool_or(r.oid < 16384 AND pg_catalog.starts_with(r.rolname, 'pg_')
-                AND r.rolname NOT IN ('pg_database_owner', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')), false)
+                AND r.rolname NOT IN ('pg_database_owner', 'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')), false),
+       pg_catalog.current_setting('server_version_num')::pg_catalog.int4
 FROM pg_catalog.pg_roles r
 WHERE pg_catalog.pg_has_role(session_user, r.oid, 'MEMBER')`
+
+// granteeIsUs is the condition that an entry of an access list (aclexplode)
+// grants to PUBLIC (grantee 0) or to a role the signed-in role is a member of,
+// in the sense privilegedQuery counts (MEMBER). The CASE keeps pg_has_role
+// from being asked about the OID 0, which names no role.
+const granteeIsUs = `CASE WHEN a.grantee = 0 THEN true ELSE pg_catalog.pg_has_role(session_user, a.grantee, 'MEMBER') END`
+
+// functionsQuery asks whether the signed-in role may EXECUTE, itself, through
+// a role it is a member of or as PUBLIC, a function of pg_catalog that only a
+// superuser may call as the server was made, by a grant added since. Which
+// functions those are the server says itself: pg_init_privs holds the access
+// list a system object had when the cluster was made (or an extension was
+// installed) where it differs from the default ("pg_init_privs"), and the
+// functions whose list there grants PUBLIC no EXECUTE are those the
+// documentation names as "restricted to superusers by default, but other
+// users can be granted EXECUTE to run the function": the ones that read the
+// server's files ("Generic File Access Functions": pg_ls_dir, pg_read_file,
+// pg_read_binary_file, pg_stat_file; the pg_ls_*dir listings; the server-side
+// lo_import and lo_export, "Server-Side Functions" of large objects), that
+// signal the server or other backends ("Server Signaling Functions":
+// pg_reload_conf, pg_rotate_logfile, pg_log_backend_memory_contexts), that
+// control backups, the write-ahead log and recovery ("Backup Control
+// Functions", "Recovery Control Functions"), and the like; the list each
+// version has is read from the server (TestRightsOnSettingsAndFunctionsArePrivileged
+// logs it for 16, 17 and 18). A grant that was there when the cluster was
+// made (to a predefined role, as pg_ls_logdir to pg_monitor) is not counted
+// here: membership in a predefined role is counted already. pg_proc and
+// pg_init_privs are each database's own and readable by every role
+// ("System Catalogs": pg_proc is not among the catalogs "shared across all
+// databases of a cluster"), and a GRANT on a function changes the pg_proc of
+// the database it runs in only: so the question is asked in every database the
+// session connects to (privileged in the sign-in's, privilegedThere in each
+// other's), not once. The roles, their attributes and memberships
+// (privilegedQuery) and pg_parameter_acl (settingsQuery) are shared by the
+// cluster's databases, and are asked once, in the sign-in's.
+//
+// A known limit: only functions of pg_catalog are counted. An extension
+// installed in another schema may bring a function that it, too, keeps from
+// PUBLIC so that only a superuser may call it as installed (its own entry in
+// pg_init_privs, as dblink's dblink_connect_u), and a grant of EXECUTE on
+// it to the role since is not counted here, nor is any other function
+// outside pg_catalog: a sign-in with such a grant passes. Telling such a function from an
+// extension's ordinary one would need a list of each extension's functions
+// and what they reach, which the server does not give.
+const functionsQuery = `
+SELECT EXISTS (
+  SELECT 1
+  FROM pg_catalog.pg_proc f
+  JOIN pg_catalog.pg_init_privs i
+    ON i.objoid = f.oid AND i.classoid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND i.objsubid = 0
+  CROSS JOIN LATERAL pg_catalog.aclexplode(f.proacl) a
+  WHERE f.pronamespace = 'pg_catalog'::pg_catalog.regnamespace
+    AND a.privilege_type = 'EXECUTE'
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(i.initprivs) d
+                    WHERE d.privilege_type = 'EXECUTE' AND (d.grantee = 0 OR d.grantee = a.grantee))
+    AND ` + granteeIsUs + `)`
+
+// settingsQuery asks whether the signed-in role holds, itself, through a role
+// it is a member of or as PUBLIC, a right on a configuration parameter that
+// reaches beyond its own sessions ("GRANT": "SET: Allows a server
+// configuration parameter to be set to a new value within the current
+// session"; "ALTER SYSTEM: Allows a server configuration parameter to be
+// configured to a new value using the ALTER SYSTEM command"; both from
+// PostgreSQL 15, kept in pg_parameter_acl, which is shared by the cluster's
+// databases and readable by every role): ALTER SYSTEM on any parameter, which
+// writes the server's own configuration, and SET on one that only a
+// superuser may set otherwise (any whose context in pg_settings is not
+// "user", or that pg_settings does not show, which this cannot tell).
+const settingsQuery = `
+SELECT EXISTS (
+  SELECT 1
+  FROM pg_catalog.pg_parameter_acl p
+  CROSS JOIN LATERAL pg_catalog.aclexplode(p.paracl) a
+  WHERE ` + granteeIsUs + `
+    AND (a.privilege_type = 'ALTER SYSTEM'
+         OR a.privilege_type = 'SET' AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_settings g
+              WHERE pg_catalog.lower(g.name) = p.parname AND g.context = 'user')))`
 
 // privileged refuses a sign-in whose role's rights reach beyond its own
 // databases (privilegedQuery), with each way named.
 func (s *session) privileged(ctx context.Context, pool held) error {
-	var flags [7]bool
-	err := pool.QueryRow(ctx, privilegedQuery).Scan(&flags[0], &flags[1], &flags[2], &flags[3], &flags[4], &flags[5], &flags[6])
+	var flags [9]bool
+	var version int32
+	err := pool.QueryRow(ctx, privilegedQuery).Scan(&flags[0], &flags[1], &flags[2], &flags[3], &flags[4], &flags[5], &flags[6], &version)
 	if err != nil {
 		return s.wrap(ctx, err)
 	}
@@ -350,10 +435,41 @@ func (s *session) privileged(ctx context.Context, pool held) error {
 		// would follow from it: it is named alone.
 		return refusal([]string{rightSuperuser}, flags[:1])
 	}
-	return refusal([]string{rightSuperuser, rightCreateRole, rightCreateDB, rightBypassRLS, rightReplication, rightServerFiles, rightPredefined}, flags[:])
+	if err := pool.QueryRow(ctx, functionsQuery).Scan(&flags[7]); err != nil {
+		return s.wrap(ctx, err)
+	}
+	if version >= 150000 {
+		if err := pool.QueryRow(ctx, settingsQuery).Scan(&flags[8]); err != nil {
+			return s.wrap(ctx, err)
+		}
+	}
+	return refusal([]string{rightSuperuser, rightCreateRole, rightCreateDB, rightBypassRLS, rightReplication, rightServerFiles,
+		rightPredefined, rightFunctions, rightSettings}, flags[:])
+}
+
+// privilegedThere refuses, in a database other than the sign-in's, a role that
+// may call there a function of pg_catalog only a superuser may call as the
+// server was made (functionsQuery, which is each database's own, and which
+// counts no function outside pg_catalog), with the refusal privileged
+// gives (rightFunctions). It is asked on the pool of that database when the
+// pool is first made (connect), before anything else runs on it; every piece
+// of work of the session reaches a database through its pool, and a console
+// takes the pool of its database before it connects (Console), so neither
+// reaches a database where it was not asked. A grant made in a database after
+// its pool was made is seen by the next sign-in: the pool is kept for the
+// session's life.
+func (s *session) privilegedThere(ctx context.Context, pool held) error {
+	var functions bool
+	if err := pool.QueryRow(ctx, functionsQuery).Scan(&functions); err != nil {
+		return s.wrap(ctx, err)
+	}
+	return refusal([]string{rightFunctions}, []bool{functions})
 }
 
 // refusal is the error that names every right whose flag is set, or nil.
+// rightFunctions says the role may call a function of pg_catalog that only a
+// superuser may call as the server was made; a function of an extension in
+// another schema is not counted (functionsQuery).
 func refusal(words []string, flags []bool) error {
 	var held []string
 	for i, w := range words {
@@ -365,8 +481,9 @@ func refusal(words []string, flags []bool) error {
 		return nil
 	}
 	return &engine.Error{Code: engine.CodePrivileged, Position: -1, Details: held, Message: "the database user's rights reach beyond its own databases " +
-		"(it is a superuser, may make roles or databases, ignores row security, may replicate, or is a member of a role the server predefines " +
-		"for reading files, running programs or reaching every database); this sign-in is only for a user without such rights"}
+		"(it is a superuser, may make roles or databases, ignores row security, may replicate, is a member of a role the server predefines " +
+		"for reading files, running programs or reaching every database, may call a function of the server's own catalogue that only a superuser may call as the server was made, " +
+		"or may change the server's settings); this sign-in is only for a user without such rights"}
 }
 
 // connectionLimit is the error of a connection the server refused because a

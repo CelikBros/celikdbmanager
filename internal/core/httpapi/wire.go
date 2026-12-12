@@ -179,9 +179,11 @@ type apiError struct {
 	// from 0.
 	Index *int `json:"index,omitempty"`
 	// Details are set only with connection_busy (what holds the sign-in's
-	// connections: "console_transaction", "console", "request") and
+	// connections: "console_transaction", "console", "request"),
 	// privileged_user (each way the database user's rights reach further,
-	// in the driver's words): stable words of lower-case letters and "_",
+	// in the driver's words) and statement ("read_wrote": a read the server
+	// refused for writing, which run again is asked about,
+	// engine.DetailReadWrote): stable words of lower-case letters and "_",
 	// never the engine's text (engine.Error.Details).
 	Details []string `json:"details,omitempty"`
 }
@@ -427,9 +429,13 @@ func fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusServiceUnavailable, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
 			State: ee.State, Position: ee.Position})
 	case errors.As(err, &ee) && ee.Code == engine.CodeDatabaseNotListed:
-		// A database outside the ones the sign-in may reach: forbidden to
-		// this sign-in, whatever the database user's grants, and nothing was
-		// sent to the server.
+		// Forbidden to this sign-in, which is bound to a list of databases:
+		// either the request names a database outside the list, which the
+		// driver refuses before anything is sent to the server, or the
+		// driver found, on a new connection, that the database user holds a
+		// right reaching a database outside the list (granted while the
+		// sign-in stood), and closed that connection after asking the server
+		// only for the user's rights. Nothing of the request ran.
 		writeError(w, http.StatusForbidden, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), Position: ee.Position})
 	case errors.As(err, &ee) && ee.Code == engine.CodePrivileged:
 		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message),
@@ -444,7 +450,8 @@ func fail(w http.ResponseWriter, err error) {
 			Caution: toCautionJSON(ee.Caution)}
 		writeError(w, http.StatusConflict, e)
 	case errors.As(err, &ee):
-		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position})
+		writeError(w, http.StatusUnprocessableEntity, apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position,
+			Details: stableWords(ee.Details)})
 	case errors.As(err, &field):
 		e := coreError(codeInvalidRequest, field.Message)
 		if plainName.MatchString(field.Field) {
@@ -1345,7 +1352,8 @@ type runJSON struct {
 func statementError(err error) *apiError {
 	var ee *engine.Error
 	if errors.As(err, &ee) {
-		return &apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position}
+		return &apiError{Code: string(ee.Code), Message: work.EngineMessage(ee.Message), State: ee.State, Position: ee.Position,
+			Details: stableWords(ee.Details)}
 	}
 	if errors.Is(err, work.ErrResultTooLarge) {
 		e := coreError(codeResultTooLarge, "the results of this script passed 16 MiB: this statement's results were cut here, "+

@@ -29,7 +29,7 @@ type nopwServer struct {
 	general string
 	// before116 is true on a server before MariaDB 11.6, whose unix_socket
 	// does not set @@external_user and ignores the name after AS
-	// (externalUserTells).
+	// ("Authentication Plugin - Unix Socket").
 	before116 bool
 }
 
@@ -91,7 +91,7 @@ var generalLine = regexp.MustCompile(`^(?:\d{6}\s+\d{1,2}:\d{2}:\d{2})?\s+(\d+) 
 // nothingRan fails the test unless at least one connection was made since
 // mark, and every connection made since then received nothing but the
 // driver's questions of how it was signed in (passwordChecked: the second one
-// only on a server before 11.6, on its socket). It returns the Connect lines.
+// on the socket). It returns the Connect lines.
 func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 	t.Helper()
 	time.Sleep(300 * time.Millisecond)
@@ -118,8 +118,8 @@ func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 		}
 		switch {
 		case m[2] == "Connect", m[2] == "Quit":
-		case m[2] == "Query" && m[3] == "SELECT @@external_user, CURRENT_USER()":
-		case m[2] == "Query" && m[3] == "SHOW CREATE USER CURRENT_USER" && sv.before116:
+		case m[2] == "Query" && m[3] == firstQuestion:
+		case m[2] == "Query" && m[3] == "SHOW CREATE USER CURRENT_USER":
 		default:
 			t.Errorf("connection %s received %s %q", m[1], m[2], m[3])
 		}
@@ -139,9 +139,11 @@ func (sv *nopwServer) nothingRan(t *testing.T, from int) []string {
 // Before 11.6, unix_socket ignores the name after AS: the system user (root,
 // as the tests run) passes it only for an account of its own name, so the
 // server itself refuses the accounts named otherwise where only unix_socket
-// would let them in; and an account whose methods include unix_socket is
-// refused on the socket even when its password was right, as the server does
-// not say which method signed it in (identifiedByPasswords).
+// would let them in. On every version an account whose methods include
+// unix_socket is refused on the socket even when its password was right: the
+// driver asks how the account is identified whatever the server says it is
+// (identifiedByPasswords), so on 11.6 and later too, where @@external_user
+// would tell that the password signed it in.
 func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 	sv := startNoPasswordServer(t)
 	ctx := context.Background()
@@ -192,7 +194,7 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 		{"unix_socket OR mysql_native_password on the socket, the right password", sv.socketAs("cdmtest_nopw_either"), pw["either"], refused},
 		{"unix_socket OR mysql_native_password on 127.0.0.1, the right password", sv.networkAs("cdmtest_nopw_either"), pw["either"], allowed},
 		{"unix_socket OR mysql_native_password on 127.0.0.1, a wrong password", sv.networkAs("cdmtest_nopw_either"), throwawayPassword(), wrongPassword},
-		{"mysql_native_password OR unix_socket on the socket, the right password", sv.socketAs("cdmtest_nopw_rev"), pw["rev"], by(allowed, refused)},
+		{"mysql_native_password OR unix_socket on the socket, the right password", sv.socketAs("cdmtest_nopw_rev"), pw["rev"], refused},
 		{"mysql_native_password OR unix_socket on the socket, a wrong password", sv.socketAs("cdmtest_nopw_rev"), throwawayPassword(), by(refused, wrongPassword)},
 		{"an account without a password, a password given", sv.socketAs("cdmtest_nopw_empty"), throwawayPassword(), wrongPassword},
 	} {
@@ -328,7 +330,7 @@ func TestASignInWithoutAPasswordIsRefused(t *testing.T) {
 // ends, before privateServerWith's own clean-up runs.
 func (sv *nopwServer) restart(t *testing.T, options ...string) {
 	t.Helper()
-	if out, err := exec.Command("mariadb-admin", "-S", sv.socket, "-u", "root", "shutdown").CombinedOutput(); err != nil {
+	if out, err := rootRun(shutdownLimit, "mariadb-admin", sv.socket, "shutdown"); err != nil {
 		t.Fatalf("shutdown: %v\n%s", err, out)
 	}
 	pid := filepath.Join(sv.dir, "pid")
@@ -349,20 +351,8 @@ func (sv *nopwServer) restart(t *testing.T, options ...string) {
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = exec.Command("mariadb-admin", "-S", sv.socket, "-u", "root", "shutdown").Run()
-		_ = daemon.Wait()
-	})
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		if exec.Command("mariadb", "-S", sv.socket, "-u", "root", "-e", "SELECT 1").Run() == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			log, _ := os.ReadFile(filepath.Join(sv.dir, "err"))
-			t.Fatalf("the private server did not start again:\n%s", log)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	t.Cleanup(func() { stopServer(t, daemon, sv.socket, pid) })
+	waitReady(t, sv.dir, sv.socket)
 }
 
 // noPasswordLogins are the sign-ins the conformance suite must see refused:
@@ -382,11 +372,10 @@ func noPasswordLogins(env map[string]string, login engine.Target) func(t *testin
 // TestTheSystemAccountsOwnAccountIsRefused proves, on a private server, that
 // the database account of the system user the tests run as (root) is refused
 // on the socket where unix_socket is one of its methods: alone, after a
-// password that is right or wrong, and before it. Before 11.6 the server does
-// not say which method signed the connection in, and the driver asks how the
-// account is identified (identifiedByPasswords): every one is refused. From
-// 11.6 @@external_user tells, and a password tried first and right signs in,
-// as the password was checked. It proves too that an account of a password alone signs in over the
+// password that is right or wrong, and before it. The driver asks how the
+// account is identified on every version (identifiedByPasswords): every one
+// is refused, on 11.6 and later also a password tried first and right, which
+// @@external_user would tell apart there. It proves too that an account of a password alone signs in over the
 // socket and over 127.0.0.1, that unix_socket does not sign in over TCP, and
 // it counts the statements a sign-in sends before the session's own: each one
 // is time inside the panel's deadline of a registration.
@@ -404,12 +393,11 @@ func TestTheSystemAccountsOwnAccountIsRefused(t *testing.T) {
 
 	for _, cs := range []struct {
 		name, identified, pw string
-		// allowed: from 11.6 a password tried first and right signs in,
-		// as @@external_user tells that it, not unix_socket, did.
+		// allowed: the sign-in passes.
 		allowed bool
 	}{
 		{"unix_socket alone", "VIA unix_socket", throwawayPassword(), false},
-		{"a password OR unix_socket, the right password", "VIA mysql_native_password USING PASSWORD('" + pw + "') OR unix_socket", pw, !sv.before116},
+		{"a password OR unix_socket, the right password", "VIA mysql_native_password USING PASSWORD('" + pw + "') OR unix_socket", pw, false},
 		{"a password OR unix_socket, a wrong password", "VIA mysql_native_password USING PASSWORD('" + pw + "') OR unix_socket", throwawayPassword(), false},
 		{"unix_socket OR a password, the right password", "VIA unix_socket OR mysql_native_password USING PASSWORD('" + pw + "')", pw, false},
 		{"unix_socket OR a password, a wrong password", "VIA unix_socket OR mysql_native_password USING PASSWORD('" + pw + "')", throwawayPassword(), false},
@@ -463,8 +451,8 @@ func TestTheSystemAccountsOwnAccountIsRefused(t *testing.T) {
 			}
 			_ = s.Close()
 			checks := sv.signInStatements(t, from)
-			want := []string{"SELECT @@external_user, CURRENT_USER()"}
-			if via == viaSocket && sv.before116 {
+			want := []string{firstQuestion}
+			if via == viaSocket {
 				want = append(want, "SHOW CREATE USER CURRENT_USER")
 			}
 			want = append(want, "SELECT @@character_set_client, @@character_set_connection, @@character_set_results")

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,7 +59,7 @@ func lowerPage(rows int) func() {
 func asRoot(t *testing.T, env map[string]string, statements ...string) {
 	t.Helper()
 	for _, st := range statements {
-		if out, err := exec.Command("mariadb", "-S", env["MARIADB_SOCKET"], "-u", "root", "-e", st).CombinedOutput(); err != nil {
+		if out, err := rootRun(rootCallLimit, "mariadb", env["MARIADB_SOCKET"], "-e", st); err != nil {
 			t.Fatalf("as root: %v: %s", err, out)
 		}
 	}

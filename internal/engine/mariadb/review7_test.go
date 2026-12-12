@@ -52,7 +52,12 @@ func TestTheGridRunsNothingOfAnotherUsers(t *testing.T) {
 	conformance.Exec(t, c, "CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(20), n INT, d DATE, e ENUM('a','b'), j JSON, b BLOB)",
 		"INSERT INTO t VALUES (1, 'x', 1, '2024-01-01', 'a', '{}', 'q'), (2, NULL, NULL, NULL, NULL, NULL, NULL)",
 		"DELETE FROM log")
-	// The log works: a function of the user's named with its database runs.
+	// The log works: a function of the user's named with its database runs,
+	// once the person has said yes (the first run, as a read, is refused and
+	// asks from then on: readOnlyRun).
+	if _, _, err := outcomeOf(c, splitOne(t, c, "SELECT "+db+".`left`('x')")); engine.CodeOf(err) != engine.CodeStatement {
+		t.Errorf("the qualified call, as a read: %v, want code %q", err, engine.CodeStatement)
+	}
 	result(t, c, "SELECT "+db+".`left`('x')")
 	if got := result(t, c, "SELECT COUNT(*) FROM log"); got[0][0] != "1" {
 		t.Fatalf("the qualified call did not run: %v", got)
@@ -100,7 +105,9 @@ func TestTheGridRunsNothingOfAnotherUsers(t *testing.T) {
 func (sv server) as(user, pw string, statements ...string) (string, error) {
 	var out []byte
 	for _, st := range statements {
-		cmd := exec.Command("mariadb", "-S", sv.socket, "-u", user, "-N", "-B", "-e", st)
+		ctx, cancel := context.WithTimeout(context.Background(), rootCallLimit)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "mariadb", append(clientArgs(sv.socket, user), "-N", "-B", "-e", st)...)
 		cmd.Env = append(os.Environ(), "MYSQL_PWD="+pw)
 		var err error
 		out, err = cmd.CombinedOutput()

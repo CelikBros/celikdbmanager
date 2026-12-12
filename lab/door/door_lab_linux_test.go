@@ -185,8 +185,21 @@ func doorFlow(t *testing.T, env map[string]string, driver string, values map[str
 	}
 	t.Cleanup(func() {
 		if cmd.ProcessState == nil {
+			// Closing start.sh's input ends it; if it has not ended
+			// within two minutes it is killed, and the test says so.
 			_ = stdin.Close()
-			_ = cmd.Wait()
+			exited := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(exited) }()
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Minute):
+				_ = cmd.Process.Kill()
+				t.Log("start.sh did not end within two minutes of its input closing, and was killed")
+				select {
+				case <-exited:
+				case <-time.After(10 * time.Second):
+				}
+			}
 		}
 	})
 	lines := make(chan string, 64)

@@ -12,7 +12,9 @@
 # It installs the program and the units under names of its own (cdmtest_panel,
 # so that nothing of a real installation is touched), filled in with two test
 # accounts: cdmtest_ppanel, the panel's, and cdmtest_pother, a member of the
-# panel's group whom only the program's peer check keeps out. It starts the
+# panel's group whom only the program's peer check keeps out, and with a
+# MariaDB database and account of its own (cdmtest_pcheck) granted as the
+# panel grants a customer's, which the MariaDB sign-ins use. It starts the
 # socket units, lets the first connection start the service, shows what the
 # sandbox holds and that the program listens on nothing but the two sockets
 # it was handed, tries both sockets from three accounts, registers sign-ins
@@ -71,6 +73,14 @@ done
 for a in $panel $other; do
 	if getent passwd $a >/dev/null || getent group $a >/dev/null; then echo "refused: the account $a exists" >&2; exit 1; fi
 done
+# The MariaDB database and account the sign-ins are made for (one name for
+# both), asked of the server as its root over its socket.
+maria=cdmtest_pcheck
+maria_left() {
+	mariadb --protocol=socket -N -e "SELECT CONCAT((SELECT COUNT(*) FROM mysql.global_priv WHERE User = '$maria'), ' ', (SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = '$maria'))"
+}
+left=$(maria_left) || { echo "refused: MariaDB cannot be asked as its root" >&2; exit 1; }
+[ "$left" = "0 0" ] || { echo "refused: the MariaDB account or database $maria exists" >&2; exit 1; }
 
 started=$(date +%s)
 work=$(mktemp -d /tmp/cdmtest-panel-check.XXXXXX)
@@ -105,6 +115,13 @@ cleanup() {
 	for a in $other $panel; do
 		if getent passwd "$a" >/dev/null || getent group "$a" >/dev/null; then say "STILL THERE: the account $a"; status=1; else say "gone: the account $a"; fi
 	done
+	printf "DROP USER IF EXISTS '%s'@'%%';\nDROP DATABASE IF EXISTS \`%s\`;\n" "$maria" "$maria" | mariadb --protocol=socket 2>&1 | sed 's/^/  /' || true
+	case "$(maria_left 2>/dev/null || echo unknown)" in
+	"0 0") say "gone: the MariaDB account $maria"; say "gone: the MariaDB database $maria" ;;
+	"0 "*) say "gone: the MariaDB account $maria"; say "STILL THERE: the MariaDB database $maria"; status=1 ;;
+	*" 0") say "STILL THERE: the MariaDB account $maria"; say "gone: the MariaDB database $maria"; status=1 ;;
+	*) say "STILL THERE: the MariaDB account and database $maria, or MariaDB could not be asked"; status=1 ;;
+	esac
 	if systemctl list-units --all --no-legend "$name*" | grep -q .; then
 		say "STILL LOADED:"; systemctl list-units --all --no-legend "$name*"; status=1
 	else
@@ -119,6 +136,20 @@ trap 'exit 1' INT TERM HUP
 set -a
 . /root/celikdbmanager-lab.env
 set +a
+
+# The MariaDB sign-ins are made for an account of the check's own, which holds
+# what a customer's account holds: its one grant names its database with "_"
+# and "%" escaped by a backslash, as the panel grants ("GRANT", "Database
+# Privileges": at that level "_" and "%" are wildcards). The lab's own test
+# user would not do: its grant is a pattern, which a sign-in bound to a list
+# of databases refuses. Its password is made here, passed to panelcheck in its
+# environment only, and never printed.
+maria_grant=$(printf '%s' "$maria" | sed 's/[_%]/\\&/g')
+say "the MariaDB database and account $maria, granted on \`$maria_grant\`"
+CDM_CHECK_MARIADB_PASSWORD=$(od -An -N18 -tx1 /dev/urandom | tr -d ' \n')
+printf "CREATE DATABASE \`%s\`;\nCREATE USER '%s'@'%%' IDENTIFIED BY '%s';\nGRANT ALL PRIVILEGES ON \`%s\`.* TO '%s'@'%%';\n" \
+	"$maria" "$maria" "$CDM_CHECK_MARIADB_PASSWORD" "$maria_grant" "$maria" | mariadb --protocol=socket
+export CDM_CHECK_MARIADB_USER="$maria" CDM_CHECK_MARIADB_DATABASE="$maria" CDM_CHECK_MARIADB_PASSWORD
 
 say "the accounts: $panel (the panel's) and $other (in the panel's group)"
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin $panel
@@ -263,12 +294,12 @@ for s in http control; do
 done
 
 # The users the sign-ins are made for (panelcheck's flow): PostgreSQL's plain
-# user, MariaDB's test user.
+# user, and the check's own MariaDB account.
 pg_sessions() {
 	runuser -u postgres -- psql -X -p "$CDM_LAB_PG_PORT" -qAt -c "SELECT count(*) FROM pg_stat_activity WHERE usename = '$CDM_LAB_PLAIN_USER'"
 }
 maria_sessions() {
-	mariadb --protocol=socket -N -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '$CDM_LAB_USER'"
+	mariadb --protocol=socket -N -e "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '$maria'"
 }
 pg0=$(pg_sessions)
 maria0=$(maria_sessions)

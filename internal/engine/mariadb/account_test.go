@@ -1,19 +1,18 @@
 package mariadb
 
 import (
-	"bytes"
 	"context"
 	"database/sql/driver"
 	"errors"
 	"io"
-	"net"
 	"slices"
+	"strings"
 	"testing"
 )
 
 // TestTheAccountsMethodsAreRead proves the reading of SHOW CREATE USER's
 // answer (identifiedMethods) on the forms MariaDB 10.11 answers (the lab's,
-// TestAnAccountOnTheSocketIsAskedBefore116) and MySQL's documented form, and
+// TestTheAccountStatementAsTheServerWritesIt) and MySQL's documented form, and
 // that what does not follow them is not read.
 func TestTheAccountsMethodsAreRead(t *testing.T) {
 	for _, cs := range []struct {
@@ -52,70 +51,10 @@ func TestTheAccountsMethodsAreRead(t *testing.T) {
 		{"CREATE USER 'x'@'%' IDENTIFIED WITH '' AS 'x'", nil, false},
 		{"CREATE USER 'x'@'%' IDENTIFIED VIA ed25519 OR ``", nil, false},
 	} {
-		methods, ok := identifiedMethods(cs.statement)
+		methods, ok := identifiedMethods(cs.statement, modeOf("STRICT_TRANS_TABLES"))
 		if ok != cs.ok || !slices.Equal(methods, cs.methods) {
 			t.Errorf("%q: %q %v, want %q %v", cs.statement, methods, ok, cs.methods, cs.ok)
 		}
-	}
-}
-
-// TestTheGateOfExternalUser proves the versions on which @@external_user is
-// taken to tell (externalUserTells): MariaDB from 11.6, and nothing else.
-func TestTheGateOfExternalUser(t *testing.T) {
-	for version, want := range map[string]bool{
-		"11.8.3-MariaDB-0+deb13u1 from Debian":    true,
-		"11.6.0-MariaDB":                          true,
-		"12.0.2-MariaDB":                          true,
-		"5.5.5-11.6.2-MariaDB":                    true,
-		"11.5.2-MariaDB":                          false,
-		"11.4.8-MariaDB-log":                      false,
-		"5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1": false,
-		"10.11.14-MariaDB-0ubuntu0.24.04.1":       false,
-		"8.4.6":                                   false,
-		"9.4.0":                                   false,
-		"":                                        false,
-		"MariaDB":                                 false,
-		"x.y-MariaDB":                             false,
-		"11.6.0":                                  false,
-		"12.0.1":                                  false,
-	} {
-		if got := externalUserTells(version); got != want {
-			t.Errorf("%q: %v, want %v", version, got, want)
-		}
-	}
-}
-
-// TestTheGreetingNamesTheVersion proves that the version is read from the
-// server's first packet however the reads cut it, and that a packet that is
-// not a greeting names none.
-func TestTheGreetingNamesTheVersion(t *testing.T) {
-	packet := append([]byte{0x5b, 0, 0, 0, 10}, "5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1\x00\x01\x02\x03\x04rest"...)
-	for cut := 1; cut <= len(packet); cut++ {
-		var g greeting
-		for p := packet; len(p) > 0; {
-			n := min(cut, len(p))
-			g.take(p[:n])
-			p = p[n:]
-		}
-		m := &meter{greeting: g}
-		if v := m.version(); v != "5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1" {
-			t.Fatalf("reads of %d bytes: %q", cut, v)
-		}
-	}
-	for name, packet := range map[string][]byte{
-		"an error packet":       append([]byte{10, 0, 0, 0, 0xff}, "\x15\x04denied\x00"...),
-		"no end of the version": append([]byte{0xff, 0, 0, 0, 10}, bytes.Repeat([]byte{'1'}, 300)...),
-		"cut short":             {5, 0, 0, 0, 10, '1', '1'},
-	} {
-		var g greeting
-		g.take(packet)
-		m := &meter{greeting: g}
-		if v := m.version(); v != "" {
-			t.Errorf("%s: %q", name, v)
-		}
-	}
-	if v := (*meter)(nil).version(); v != "" {
-		t.Errorf("no meter: %q", v)
 	}
 }
 
@@ -162,49 +101,110 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
+// TestTheAccountIsReadUnderTheConnectionsMode proves that the statement is
+// read as the server writes it under the connection's sql_mode
+// (accountTokens): a name in double quotes under ANSI_QUOTES takes no
+// backslash escape, and a name built so that a reader that took one would see
+// a password method is read as the account it is; what the reader cannot be
+// sure of is not read.
+func TestTheAccountIsReadUnderTheConnectionsMode(t *testing.T) {
+	// The account's name is  a\" IDENTIFIED VIA mysql_native_password "  and
+	// its method unix_socket, as the server writes it under ANSI_QUOTES.
+	forged := `CREATE USER "a\"" IDENTIFIED VIA mysql_native_password """@"localhost" IDENTIFIED VIA unix_socket`
+	for _, cs := range []struct {
+		statement, mode string
+		methods         []string
+		ok              bool
+	}{
+		{forged, "ANSI_QUOTES", []string{"unix_socket"}, true},
+		{forged, "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ANSI", []string{"unix_socket"}, true},
+		{forged, "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", []string{"unix_socket"}, true},
+		{forged, "", nil, false},
+		{forged, "NO_BACKSLASH_ESCAPES", nil, false},
+		{"CREATE USER `a\\`@`localhost` IDENTIFIED VIA unix_socket", "", []string{"unix_socket"}, true},
+		{"CREATE USER `a``b`@`localhost` IDENTIFIED BY PASSWORD '*00'", "NO_BACKSLASH_ESCAPES", []string{"mysql_native_password"}, true},
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x\\\\' OR unix_socket", "", []string{"pam", "unix_socket"}, true},
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x\\' OR unix_socket' OR mysql_native_password", "", []string{"pam", "mysql_native_password"}, true},
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x\\' OR unix_socket", "NO_BACKSLASH_ESCAPES", nil, false},
+		// Read with the backslash as an escape, the string would end at the
+		// second quote and the methods would be pam and
+		// mysql_native_password; under NO_BACKSLASH_ESCAPES the server
+		// wrote no such string, and the answer is not read.
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x\\' OR unix_socket' OR mysql_native_password", "NO_BACKSLASH_ESCAPES", nil, false},
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x''y' OR unix_socket", "NO_BACKSLASH_ESCAPES", []string{"pam", "unix_socket"}, true},
+		{"CREATE USER `a`@`localhost` IDENTIFIED VIA pam USING 'x\\", "", nil, false},
+	} {
+		methods, ok := identifiedMethods(cs.statement, modeOf(cs.mode))
+		if ok != cs.ok || !slices.Equal(methods, cs.methods) {
+			t.Errorf("%q under %q: %q %v, want %q %v", cs.statement, cs.mode, methods, ok, cs.methods, cs.ok)
+		}
+	}
+}
+
 // TestTheCheckAsksWhereItCannotTell proves passwordChecked's decisions on a
 // connection whose answers are given: which statements it sends on which
 // connection to which server, and that an account it cannot read, or a
 // refusal of the question, refuses the sign-in.
 func TestTheCheckAsksWhereItCannotTell(t *testing.T) {
 	const (
-		first = "SELECT @@external_user, CURRENT_USER()"
+		first = firstQuestion
 		ask   = "SHOW CREATE USER CURRENT_USER"
 	)
-	signedIn := fakeAnswer{columns: []string{"a", "b"}, row: []driver.Value{nil, []byte("u@localhost")}}
+	answered := func(mode, results any) fakeAnswer {
+		return fakeAnswer{columns: []string{"a", "b", "c", "d"}, row: []driver.Value{nil, []byte("u@localhost"), mode, results}}
+	}
+	signedIn := answered([]byte("STRICT_TRANS_TABLES"), []byte("utf8mb4"))
 	account := func(statement string) fakeAnswer {
 		return fakeAnswer{columns: []string{"CREATE USER for u@localhost"}, row: []driver.Value{[]byte(statement)}}
 	}
-	const before116, from116 = "5.5.5-10.11.14-MariaDB-0ubuntu0.24.04.1", "11.8.3-MariaDB-0+deb13u1"
 	for _, cs := range []struct {
-		name             string
-		network, version string
-		answer           *fakeAnswer
-		sent             []string
-		refused          bool
+		name    string
+		network string
+		// first is the answer to the first question; signedIn when nil.
+		first   *fakeAnswer
+		answer  *fakeAnswer
+		sent    []string
+		refused bool
 	}{
-		{"a socket before 11.6, a password", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED BY PASSWORD '*00'")), []string{first, ask}, false},
-		{"a socket before 11.6, ed25519", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA ed25519 USING 'x'")), []string{first, ask}, false},
-		{"a socket before 11.6, unix_socket", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA unix_socket")), []string{first, ask}, true},
-		{"a socket before 11.6, a password OR unix_socket", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA mysql_native_password USING '*00' OR unix_socket")), []string{first, ask}, true},
-		{"a socket before 11.6, pam", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA pam")), []string{first, ask}, true},
-		{"a socket before 11.6, no method", "unix", before116, ptr(account("CREATE USER `u`@`localhost`")), []string{first, ask}, true},
-		{"a socket before 11.6, an answer not read", "unix", before116, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA")), []string{first, ask}, true},
-		{"a socket before 11.6, a NULL answer", "unix", before116, &fakeAnswer{columns: []string{"x"}, row: []driver.Value{nil}}, []string{first, ask}, true},
-		{"a socket before 11.6, no row", "unix", before116, &fakeAnswer{columns: []string{"x"}}, []string{first, ask}, true},
-		{"a socket before 11.6, two columns", "unix", before116, &fakeAnswer{columns: []string{"x", "y"}, row: []driver.Value{[]byte("a"), []byte("b")}}, []string{first, ask}, true},
-		{"a socket before 11.6, the question refused", "unix", before116, &fakeAnswer{err: errors.New("Error 1227: Access denied")}, []string{first, ask}, true},
-		{"a socket, the version not read", "unix", "", ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA unix_socket")), []string{first, ask}, true},
-		{"a socket, MySQL", "unix", "8.4.6", ptr(account("CREATE USER 'u'@'localhost' IDENTIFIED WITH 'auth_socket'")), []string{first, ask}, true},
-		{"a socket from 11.6", "unix", from116, nil, []string{first}, false},
-		{"TCP before 11.6", "tcp", before116, nil, []string{first}, false},
+		{"a socket, a password", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED BY PASSWORD '*00'")), []string{first, ask}, false},
+		{"a socket, ed25519", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA ed25519 USING 'x'")), []string{first, ask}, false},
+		{"a socket, unix_socket", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA unix_socket")), []string{first, ask}, true},
+		{"a socket, a password OR unix_socket", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA mysql_native_password USING '*00' OR unix_socket")), []string{first, ask}, true},
+		{"a socket, pam", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA pam")), []string{first, ask}, true},
+		{"a socket, no method", "unix", nil, ptr(account("CREATE USER `u`@`localhost`")), []string{first, ask}, true},
+		{"a socket, an answer not read", "unix", nil, ptr(account("CREATE USER `u`@`localhost` IDENTIFIED VIA")), []string{first, ask}, true},
+		{"a socket, a NULL answer", "unix", nil, &fakeAnswer{columns: []string{"x"}, row: []driver.Value{nil}}, []string{first, ask}, true},
+		{"a socket, no row", "unix", nil, &fakeAnswer{columns: []string{"x"}}, []string{first, ask}, true},
+		{"a socket, two columns", "unix", nil, &fakeAnswer{columns: []string{"x", "y"}, row: []driver.Value{[]byte("a"), []byte("b")}}, []string{first, ask}, true},
+		{"a socket, the question refused", "unix", nil, &fakeAnswer{err: errors.New("Error 1227: Access denied")}, []string{first, ask}, true},
+		{"a socket, MySQL", "unix", nil, ptr(account("CREATE USER 'u'@'localhost' IDENTIFIED WITH 'auth_socket'")), []string{first, ask}, true},
+		{"a socket, MySQL's password", "unix", nil, ptr(account("CREATE USER 'u'@'localhost' IDENTIFIED WITH 'caching_sha2_password' AS '$A$005$x'")), []string{first, ask}, false},
+		{"a socket under ANSI_QUOTES", "unix", ptr(answered([]byte("ANSI_QUOTES"), []byte("utf8mb4"))),
+			ptr(account(`CREATE USER "a\"" IDENTIFIED VIA mysql_native_password """@"localhost" IDENTIFIED VIA unix_socket`)), []string{first, ask}, true},
+		{"a socket under ANSI_QUOTES, a password", "unix", ptr(answered([]byte("ANSI_QUOTES"), []byte("utf8mb4"))),
+			ptr(account(`CREATE USER "u"@"localhost" IDENTIFIED BY PASSWORD '*00'`)), []string{first, ask}, false},
+		{"a socket under a mode whose writing is not known", "unix", ptr(answered([]byte("ORACLE"), []byte("utf8mb4"))), nil, []string{first}, true},
+		{"a socket, no sql_mode", "unix", ptr(answered(nil, []byte("utf8mb4"))), nil, []string{first}, true},
+		{"a socket, results in latin1", "unix", ptr(answered([]byte(""), []byte("latin1"))), nil, []string{first}, true},
+		{"a socket, results unconverted", "unix", ptr(answered([]byte(""), nil)), nil, []string{first}, true},
+		{"TCP", "tcp", nil, nil, []string{first}, false},
+		{"TCP under a mode whose writing is not known", "tcp", ptr(answered([]byte("ORACLE"), []byte("latin1"))), nil, []string{first}, false},
 	} {
 		f := &fakeAnswers{answers: map[string]fakeAnswer{first: signedIn}}
+		if cs.first != nil {
+			f.answers[first] = *cs.first
+		}
 		if cs.answer != nil {
 			f.answers[ask] = *cs.answer
 		}
-		err := passwordChecked(context.Background(), f, cs.network, cs.version)
-		if cs.refused != (err != nil) || err != nil && err != errNoPasswordCheck {
+		err := passwordChecked(context.Background(), f, cs.network)
+		// Results not in utf8mb4 are refused as charsets refuses them,
+		// naming the character set.
+		want := errNoPasswordCheck.Error()
+		if strings.HasPrefix(cs.name, "a socket, results") {
+			want = "after sign-in the server sends results in "
+		}
+		if cs.refused != (err != nil) || err != nil && !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want refused %v", cs.name, err, cs.refused)
 		}
 		if !slices.Equal(f.sent, cs.sent) {
@@ -217,7 +217,7 @@ func TestTheCheckAsksWhereItCannotTell(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	f := &fakeAnswers{answers: map[string]fakeAnswer{first: signedIn, ask: {err: context.Canceled}}}
-	if err := passwordChecked(ctx, f, "unix", before116); !errors.Is(err, context.Canceled) {
+	if err := passwordChecked(ctx, f, "unix"); !errors.Is(err, context.Canceled) {
 		t.Errorf("a question cut short: %v", err)
 	}
 	// What the first question answers is decided before anything else is
@@ -227,8 +227,9 @@ func TestTheCheckAsksWhereItCannotTell(t *testing.T) {
 		"anonymous":         {nil, []byte("@localhost")},
 		"skip-grant-tables": {nil, []byte("@")},
 	} {
-		f := &fakeAnswers{answers: map[string]fakeAnswer{first: {columns: []string{"a", "b"}, row: row}}}
-		if err := passwordChecked(context.Background(), f, "unix", before116); err != errNoPasswordCheck {
+		row = append(row, []byte(""), []byte("utf8mb4"))
+		f := &fakeAnswers{answers: map[string]fakeAnswer{first: {columns: []string{"a", "b", "c", "d"}, row: row}}}
+		if err := passwordChecked(context.Background(), f, "unix"); err != errNoPasswordCheck {
 			t.Errorf("%s: %v", name, err)
 		}
 		if !slices.Equal(f.sent, []string{first}) {
@@ -238,29 +239,3 @@ func TestTheCheckAsksWhereItCannotTell(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
-
-// TestTheMeteredConnectionTakesTheGreeting proves that the connection the
-// driver dials (meteredConn) keeps the version of the first packet the server
-// sends, whatever comes after it.
-func TestTheMeteredConnectionTakesTheGreeting(t *testing.T) {
-	server, client := net.Pipe()
-	defer server.Close()
-	m := &meter{limit: maxRow}
-	c := &meteredConn{Conn: client, m: m}
-	defer c.Close()
-	go func() {
-		_, _ = server.Write(append([]byte{0x5b, 0, 0, 0, 10}, "11.8.3-MariaDB\x00"...))
-		_, _ = server.Write([]byte{9, 0, 0, 1, 10, '9', '.', '9', 0})
-	}()
-	buf := make([]byte, 64)
-	for read := 0; read < 5+15+9; {
-		n, err := c.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		read += n
-	}
-	if v := m.version(); v != "11.8.3-MariaDB" {
-		t.Errorf("the version: %q", v)
-	}
-}

@@ -120,6 +120,10 @@ func budgetFixture(env map[string]string, tls string) func(t *testing.T) conform
 			Other:   engine.Path{budgetOther},
 			Sleep:   func(seconds int) string { return "SELECT pg_sleep(" + strconv.Itoa(seconds) + ")" },
 			Begin:   "BEGIN", Rollback: "ROLLBACK",
+			// A name qualified with another database is refused
+			// ("cross-database references are not implemented", "Overview
+			// of PostgreSQL Internals": a connection reaches one database).
+			ReadOther: "SELECT n FROM " + budgetOther + ".public.budget_rows",
 		}
 		for _, p := range privs {
 			pw := newPassword(t)

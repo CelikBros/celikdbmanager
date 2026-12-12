@@ -52,8 +52,27 @@ func privateServerNamed(t *testing.T, prefix string) server {
 }
 
 // privateServerWith starts a private server whose directory and account are
-// named with prefix, with more options for the server.
+// named with prefix, with more options for the server. It is installed without
+// the test database and the anonymous account's rights on it (--skip-test-db).
 func privateServerWith(t *testing.T, prefix string, options ...string) server {
+	t.Helper()
+	return startPrivateServer(t, prefix, []string{"--skip-test-db"}, options...)
+}
+
+// privateServerAsInstalled starts a private server as the server's installer
+// makes one by default: with the test database, and with the rights on test
+// and test_% that its rows of mysql.db give the anonymous account
+// ("mariadb-install-db": "As long as records in mysql.db for the anonymous
+// user exists, each new user created will have the privileges for the test
+// and test_% databases").
+func privateServerAsInstalled(t *testing.T, prefix string) server {
+	t.Helper()
+	return startPrivateServer(t, prefix, nil)
+}
+
+// startPrivateServer starts a private server installed with the installer's
+// arguments install, and the server's options.
+func startPrivateServer(t *testing.T, prefix string, install []string, options ...string) server {
 	t.Helper()
 	lab(t)
 	if _, err := os.Stat("/usr/sbin/mariadbd"); err != nil || os.Geteuid() != 0 {
@@ -86,8 +105,8 @@ func privateServerWith(t *testing.T, prefix string, options ...string) server {
 		}
 	}
 	data := filepath.Join(dir, "data")
-	if out, err := exec.Command("mariadb-install-db", "--user=mysql", "--datadir="+data,
-		"--auth-root-authentication-method=socket", "--skip-test-db").CombinedOutput(); err != nil {
+	if out, err := exec.Command("mariadb-install-db", append([]string{"--user=mysql", "--datadir=" + data,
+		"--auth-root-authentication-method=socket"}, install...)...).CombinedOutput(); err != nil {
 		t.Fatalf("mariadb-install-db: %v\n%s", err, out)
 	}
 	daemon := exec.Command("runuser", append([]string{"-u", "mysql", "--", "/usr/sbin/mariadbd", "--no-defaults",
@@ -97,20 +116,8 @@ func privateServerWith(t *testing.T, prefix string, options ...string) server {
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = exec.Command("mariadb-admin", "-S", sv.socket, "-u", "root", "shutdown").Run()
-		_ = daemon.Wait()
-	})
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		if exec.Command("mariadb", "-S", sv.socket, "-u", "root", "-e", "SELECT 1").Run() == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			log, _ := os.ReadFile(filepath.Join(dir, "err"))
-			t.Fatalf("the private server did not start:\n%s", log)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	t.Cleanup(func() { stopServer(t, daemon, sv.socket, filepath.Join(dir, "pid")) })
+	waitReady(t, dir, sv.socket)
 	secret := make([]byte, 24)
 	_, _ = rand.Read(secret)
 	pw := hex.EncodeToString(secret)
@@ -140,7 +147,7 @@ func (sv server) root(t *testing.T, statements ...string) string {
 	var out []byte
 	for _, st := range statements {
 		var err error
-		out, err = exec.Command("mariadb", "-S", sv.socket, "-u", "root", "-N", "-B", "-e", st).CombinedOutput()
+		out, err = rootRun(rootCallLimit, "mariadb", sv.socket, "-N", "-B", "-e", st)
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", st, err, out)
 		}

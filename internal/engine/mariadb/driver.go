@@ -199,6 +199,13 @@ type settings struct {
 	listed *engine.Listed
 }
 
+// protected reports whether the connection is one the password itself may
+// cross (signin.go): the Unix socket, or TLS with the server's certificate
+// verified.
+func (st settings) protected() bool {
+	return st.network == "unix" || st.tls != nil && !st.tls.InsecureSkipVerify
+}
+
 func invalid(format string, args ...any) error {
 	return &engine.Error{Code: engine.CodeUnreachable, Message: fmt.Sprintf(format, args...), Position: -1}
 }
@@ -240,11 +247,10 @@ func readTarget(target engine.Target, secrets engine.Secrets) (settings, error) 
 			st.tls = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 		case tlsEncrypt:
 			// Encrypts without checking who answers. The person chose it
-			// for a server whose certificate no authority has signed.
-			// Whoever answers in the server's place could read the
-			// password: an account whose sign-in needs the password itself
-			// (caching_sha2_password on its slow path) sends it inside the
-			// TLS connection.
+			// for a server whose certificate no authority has signed. A
+			// sign-in that would hand the password itself to the server
+			// (sha256_password, the full sign-in of caching_sha2_password)
+			// is refused on it, as without TLS (signin.go).
 			st.tls = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
 		case tlsOff:
 		default:
@@ -289,7 +295,11 @@ func (st settings) config() *mysql.Config {
 	// mysql_native_password is a challenge and a response: the password does
 	// not cross the network. MariaDB accounts made with a password use it
 	// (the lab's do), so it must be allowed. The cleartext plugin (the password itself on the
-	// wire) and the pre-4.1 scheme (broken) are refused.
+	// wire) and the pre-4.1 scheme (broken) are refused. The two methods
+	// that hand the password itself to the server, in clear or under a key
+	// the server names (sha256_password, the full sign-in of
+	// caching_sha2_password), do so only on a protected connection
+	// (signin.go).
 	cfg.AllowNativePasswords = true
 	cfg.AllowCleartextPasswords = false
 	cfg.AllowOldPasswords = false
@@ -357,14 +367,10 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 	ctx, done := s.bind(ctx)
 	defer done()
 	var version, user string
+	// A privileged user, and under a list an account whose rights reach
+	// outside it, are refused on every connection, this first one
+	// included, before the pool hands it out (checked, grantsChecked).
 	err = s.withConn(ctx, func(p *pinned) error {
-		if st.refuse {
-			// The first question asked as the user, after the checks
-			// every connection passes (checked).
-			if err := s.privileged(ctx, p); err != nil {
-				return err
-			}
-		}
 		// VERSION() names MariaDB in its text; MySQL's does not
 		// ("VERSION", both manuals). USER() is the name the sign-in was
 		// made with and the host it came from.
@@ -428,7 +434,7 @@ func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 	if err != nil {
 		return nil, invalid("the connection settings could not be prepared")
 	}
-	db := sql.OpenDB(checked{Connector: connector, network: st.network})
+	db := sql.OpenDB(checked{Connector: connector, network: st.network, protected: st.protected(), refuse: st.refuse, listed: st.listed})
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(maxIdle)
 	db.SetConnMaxIdleTime(2 * time.Minute)
@@ -454,26 +460,37 @@ func newPool(st settings, maxOpen, maxIdle int) (*sql.DB, error) {
 //
 // Before that, each connection must rest on the person's password
 // (passwordChecked); one that does not is closed before anything else runs
-// on it.
+// on it. After it, under engine.OpenOptions.RefusePrivileged or
+// engine.OpenOptions.Databases, the account's grants are read and the
+// connection refused when they reach beyond its own databases or the list
+// (grantsChecked): on every connection, so that a grant made after the
+// sign-in is seen at the next connection.
 type checked struct {
 	driver.Connector
 	// network is "tcp" or "unix", the way every connection is made.
 	network string
+	// protected: the password itself may be handed to the server
+	// (signin.go, settings.protected).
+	protected bool
+	// refuse and listed are the sign-in's (settings).
+	refuse bool
+	listed *engine.Listed
 }
 
 func (c checked) Connect(ctx context.Context) (driver.Conn, error) {
-	// The connection made here leaves its meter in d (dial), which read the
-	// server's version in its first packet.
-	d := &dialed{}
-	conn, err := c.Connector.Connect(context.WithValue(ctx, checkedKey{}, d))
+	conn, err := c.Connector.Connect(context.WithValue(ctx, protectedKey{}, c.protected))
 	if err != nil {
 		return nil, err
 	}
-	if err := passwordChecked(ctx, conn, c.network, d.m.version()); err != nil {
+	if err := passwordChecked(ctx, conn, c.network); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	if err := charsets(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := grantsChecked(ctx, conn, c.refuse, c.listed); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}

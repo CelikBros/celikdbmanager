@@ -63,7 +63,9 @@ func summary(a runAnswer) string {
 }
 
 func TestThePanelsTimesOnTheRealEngines(t *testing.T) {
+	needRoot(t) // the administrator makes the panel way's MariaDB account
 	env := lab(t)
+	makePanelDatabase(t, env)
 	signInTests[t.Name()] = true
 	r := runPanelInMemory(t)
 	engines := panelEngines(t, env)

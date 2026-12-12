@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/CelikBros/celikdbmanager/internal/budget"
 	"github.com/CelikBros/celikdbmanager/internal/engine"
 )
 
@@ -95,6 +96,7 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 	if err != nil {
 		return nil, err
 	}
+	s.watchClient(&cfg.Config)
 	// Under a budget of connections the console holds a place of its own
 	// for as long as its connection stands (count ties it to the
 	// connection), waiting for one at most the budget's wait. What holds it
@@ -109,6 +111,21 @@ func (s *session) Console(ctx context.Context, scope engine.Path) (engine.Consol
 			place.Leave()
 		}
 	}()
+	// A sign-in that refuses privileged users connects a console only to a
+	// database whose pool was made, and so asked (privilegedThere), under the
+	// console's own place (budget.Within); a refused console leaves its place
+	// (above) and no connection.
+	if s.settings.refuse {
+		if _, err := s.pool(budget.Within(ctx, place), s.database(scope)); err != nil {
+			return nil, err
+		}
+	}
+	// The defaults the session would start with are read on a connection of
+	// the pool, under the console's own place (budget.Within), so that the
+	// read needs no place of its own beside it.
+	if err := s.defaultsReportable(budget.Within(ctx, place), s.database(scope)); err != nil {
+		return nil, err
+	}
 	s.settings.count(&cfg.Config, place)
 	// A console sends and reads UTF-8, as every connection of the driver
 	// does (fill): neither a default of the database or the role nor a
@@ -213,7 +230,11 @@ func (c *console) Split(script string) ([]engine.Statement, error) {
 	c.mu.Lock()
 	r := c.known.reading
 	c.mu.Unlock()
-	return split(script, r), nil
+	out := split(script, r)
+	for i := range out {
+		out[i].Effect = c.s.wrote.Class(out[i].Text, out[i].Effect)
+	}
+	return out, nil
 }
 
 func (c *console) InTransaction() bool {
@@ -312,7 +333,26 @@ var effectNames = map[engine.Effect]string{
 // check reads a statement's text again under the connection's settings of the
 // moment and says why it must not be sent, if it must not.
 func check(stmt engine.Statement, r reading) error {
+	_, err := checkWith(stmt, r, nil)
+	return err
+}
+
+// checkWith is check with the texts the session remembers as reads that wrote
+// (engine.Wrote), which Split classes unknown; it returns the statement as
+// read now.
+func checkWith(stmt engine.Statement, r reading, wrote *engine.Wrote) (statement, error) {
 	sts := statements(stmt.Text, r)
+	if len(sts) == 1 {
+		sts[0].Effect = wrote.Class(sts[0].Text, sts[0].Effect)
+	}
+	err := checkRead(stmt, sts)
+	if err != nil {
+		return statement{}, err
+	}
+	return sts[0], nil
+}
+
+func checkRead(stmt engine.Statement, sts []statement) error {
 	if len(sts) != 1 || sts[0].Offset != 0 || sts[0].Text != stmt.Text {
 		return rejected("nothing was run: under the connection's present settings the text does not read as " +
 			"exactly one statement. If a setting that changes how SQL text is read (standard_conforming_strings, " +
@@ -460,7 +500,8 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 		return fail(c.s.wrap(ctx, err))
 	}
 	k := c.note()
-	if err := check(stmt, k.reading); err != nil {
+	st, err := checkWith(stmt, k.reading, &c.s.wrote)
+	if err != nil {
 		return fail(err)
 	}
 	idle := k.tx == 'I'
@@ -472,9 +513,143 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// row limit. Anything else runs to its end, because stopping it would
 	// undo what it did.
 	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
+	if idle && readOnlyRun(st) {
+		// A read outside the person's transaction runs inside a read-only
+		// transaction of the console's own (readOnlyRun), ended when the
+		// statement has ended (endReadOnly).
+		if _, err := c.conn.Exec(ctx, beginReadOnlyText).ReadAll(); err != nil {
+			if c.conn.TxStatus() != 'I' && !c.conn.IsClosed() {
+				_ = c.conn.Close(context.Background())
+			}
+			return fail(c.s.wrap(ctx, err))
+		}
+		o.readOnly = true
+	}
 	c.started(stmt.Text)
 	o.reader = send(ctx, c.conn, stmt.Text)
 	return o, nil
+}
+
+// readOnlyRun reports whether a statement the person sends outside a
+// transaction of their own runs inside a read-only transaction of the
+// console's. The rule it keeps, for every statement this driver classes a
+// read or a change of the session: such a statement either runs in that
+// transaction, or cannot evaluate an expression or run a query, or is not
+// classed so and asks. A statement may call a function, or read a view whose
+// rules or functions act, that another account wrote (engine.Wrote): the
+// driver does not look into a function the person or anyone wrote (acting),
+// so the server is made to refuse what writes. Kind by kind (classify.go):
+//
+//   - SELECT, VALUES, TABLE, WITH that changes no data, a query in
+//     parentheses, EXPLAIN without ANALYZE (the planner may still evaluate a
+//     function it may fold): classed a read, run in the transaction.
+//   - the same made a change of the session by a call of set_config or of an
+//     advisory lock (calls), whatever their first token, a parenthesis or
+//     EXPLAIN included: run in the transaction. Every statement classed a
+//     change of the session is run so but those whose first word is one of
+//     the kinds below that evaluate no expression: a form this list does not
+//     know is wrapped, not let out. A cursor declared WITH HOLD,
+//     whose query the server runs whole when the transaction that declared it
+//     ends ("DECLARE": "the rows represented by a held cursor are copied into
+//     a temporary file or memory area"): run in the transaction.
+//   - DECLARE without HOLD: the server refuses it outside a transaction
+//     ("DECLARE CURSOR can only be used in transaction blocks"); FETCH and
+//     MOVE outside a transaction reach only a held cursor, whose rows were
+//     made in the read-only transaction that declared it; CLOSE: no
+//     expression.
+//   - SET, SET LOCAL, RESET, SET ROLE, SET SESSION AUTHORIZATION, SET
+//     TRANSACTION, SET CONSTRAINTS: the value is a constant, a name or a list
+//     of them ("SET": "value: New value of parameter. Values can be specified
+//     as string constants, identifiers, numbers, or comma-separated lists of
+//     these"), and no expression is evaluated. SET CONSTRAINTS outside a
+//     transaction changes nothing ("SET CONSTRAINTS": it works on the current
+//     transaction only).
+//   - SHOW: the value of a setting.
+//   - LISTEN, UNLISTEN, DEALLOCATE, DISCARD PLANS and SEQUENCES: no
+//     expression.
+//   - DO, CALL, PREPARE, EXECUTE, COPY, EXPLAIN ANALYZE and every other
+//     statement: classed unknown, asked.
+//
+// "BEGIN" with READ ONLY, "SET TRANSACTION": "When a transaction is
+// read-only, the following SQL commands are disallowed: INSERT, UPDATE,
+// DELETE, MERGE, and COPY FROM if the table they would write to is not a
+// temporary table; all CREATE, ALTER, and DROP commands; COMMENT, GRANT,
+// REVOKE, TRUNCATE; and EXPLAIN ANALYZE and EXECUTE if the command they would
+// execute is among those listed. This is a high-level notion of read-only
+// that does not prevent all writes to disk." The server answers what it
+// refuses with SQLSTATE 25006, read_only_sql_transaction ("PostgreSQL Error
+// Codes"), raised before the change is made. Run on the lab's 16.15, 17.12
+// and 18.7 on a private cluster (TestAReadThatWritesIsAsked), from inside a
+// function the statement calls: refused, and nothing changed, a write to a
+// table, also from a function SECURITY DEFINER and from a view whose function
+// writes, nextval of a sequence, GRANT, a write through a foreign table
+// (postgres_fdw), and a row lock (SELECT ... FOR UPDATE, refused itself); let
+// through, known, a write to a temporary table, NOTIFY, an advisory lock,
+// COPY ... TO a file of the server, a write over another connection (dblink),
+// and a read of a foreign table whose remote view writes (the remote
+// transaction postgres_fdw opens is not read-only, as the dblink
+// connection's is not). What a function does outside the database (a
+// program, a signal to another backend) is let through as well; not run.
+// The query in parentheses with an advisory lock beside a writing function
+// (TestAQueryInParenthesesThatWritesIsAsked) is run on 16 and 17.
+//
+// The statement is the first query of the transaction, so the read-only mode
+// cannot be undone by it ("SET TRANSACTION": transaction_read_only "cannot
+// be changed after the first query"). Inside a transaction of the person's
+// own nothing changes: the statement runs in it as written.
+func readOnlyRun(st statement) bool {
+	switch st.Effect {
+	case engine.EffectRead:
+		return true
+	case engine.EffectSession:
+		if len(st.tokens) == 0 {
+			return false
+		}
+		switch first := st.tokens[0]; {
+		case isWord(first, "SET"), isWord(first, "RESET"), isWord(first, "LISTEN"), isWord(first, "UNLISTEN"),
+			isWord(first, "DEALLOCATE"), isWord(first, "DISCARD"), isWord(first, "FETCH"), isWord(first, "MOVE"),
+			isWord(first, "CLOSE"):
+			return false
+		case isWord(first, "DECLARE"):
+			for i := 1; i+1 < len(st.tokens); i++ {
+				if isWord(st.tokens[i], "FOR") {
+					break
+				}
+				if isWord(st.tokens[i], "WITH") && isWord(st.tokens[i+1], "HOLD") {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// endReadOnly ends the console's read-only transaction once the statement has
+// ended: with COMMIT when it ended well, so that what a read-only
+// transaction lets through stands as it would have without it, and with
+// ROLLBACK otherwise. A connection that cannot be brought back outside a
+// transaction is given up: the person never sits in the console's own.
+func (o *outcome) endReadOnly(err error) error {
+	conn := o.c.conn
+	if conn.IsClosed() {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err == nil && conn.TxStatus() == 'T' {
+		if _, cerr := conn.Exec(ctx, commitText).ReadAll(); cerr != nil {
+			err = cerr
+		}
+	}
+	if conn.TxStatus() != 'I' {
+		_, _ = conn.Exec(ctx, rollbackText).ReadAll()
+	}
+	if conn.TxStatus() != 'I' {
+		_ = conn.Close(context.Background())
+	}
+	return err
 }
 
 // send sends one statement with the extended query protocol, without
@@ -534,7 +709,10 @@ type outcome struct {
 	rows        *consoleRows
 	stopAtLimit bool
 	stopped     bool // the driver itself stopped the statement at the row limit
-	done        bool
+	// readOnly: the statement runs inside the console's own read-only
+	// transaction (readOnlyRun).
+	readOnly bool
+	done     bool
 	// encoding is the client_encoding the server reported before the
 	// statement was sent (encodingNote).
 	encoding string
@@ -557,9 +735,16 @@ func (o *outcome) fail(err error) error {
 	if err == nil {
 		return nil
 	}
+	var pgErr *pgconn.PgError
+	if o.readOnly && errors.As(err, &pgErr) && pgErr.Code == "25006" {
+		// The server refused the statement in the console's read-only
+		// transaction (readOnlyRun): nothing was changed, and the text asks
+		// from now on.
+		o.c.s.wrote.Add(o.text)
+		return engine.ReadWrote(bound(pgErr.Message), pgErr.Code)
+	}
 	wrapped := o.c.s.wrap(o.ctx, err)
 	var e *engine.Error
-	var pgErr *pgconn.PgError
 	if errors.As(wrapped, &e) && errors.As(err, &pgErr) {
 		e.Position = inStatement(o.text, pgErr.Position, o.server, o.encoding)
 	}
@@ -706,6 +891,9 @@ func (o *outcome) finish() error {
 		if errors.As(err, &pg) && pg.Code == "57014" {
 			err = nil
 		}
+	}
+	if o.readOnly {
+		err = o.endReadOnly(err)
 	}
 	// The error is classed while the request's context still says why the
 	// statement ended; only then is the context given up.

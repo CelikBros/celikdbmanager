@@ -133,7 +133,7 @@ func TestTheLibrarysRefusalIsRecognised(t *testing.T) {
 			if engine.CodeOf(s.wrap(nil, err)) != cs.refused {
 				t.Errorf("%s: %v, want code %q", cs.name, err, cs.refused)
 			}
-			if got := <-after; len(got) != 0 {
+			if got := received(t, after); len(got) != 0 {
 				t.Errorf("%s: the client sent %v after the refusal", cs.name, got)
 			}
 			continue
@@ -143,7 +143,20 @@ func TestTheLibrarysRefusalIsRecognised(t *testing.T) {
 			continue
 		}
 		_ = conn.Close(context.Background())
-		<-after
+		received(t, after)
+	}
+}
+
+// received is what the stand-in server (fakeSignIn) reports, waited for at most
+// 15 seconds: a client that never reached it does not hold the test.
+func received(t *testing.T, after chan []string) []string {
+	t.Helper()
+	select {
+	case got := <-after:
+		return got
+	case <-time.After(15 * time.Second):
+		t.Fatal("the stand-in server never finished")
+		return nil
 	}
 }
 
@@ -235,8 +248,10 @@ func (cl *nopwCluster) rules(t *testing.T, first string) {
 	if err := os.WriteFile(filepath.Join(cl.data, "pg_hba.conf"), []byte(first+nopwRules), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("runuser", "-u", "postgres", "--", cl.bin+"/pg_ctl", "-D", cl.data,
-		"-l", cl.log, "-m", "fast", "-w", "restart")
+	ctx, cancel := context.WithTimeout(context.Background(), clusterCallLimit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "runuser", "-u", "postgres", "--", cl.bin+"/pg_ctl", "-D", cl.data,
+		"-l", cl.log, "-m", "fast", "-w", "-t", "60", "restart")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("restart: %v\n%s", err, out)
 	}

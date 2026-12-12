@@ -891,6 +891,60 @@ func TestAnEndIsRememberedAndRefusesALateRegistration(t *testing.T) {
 	e.mustStatus(e.post(PathRegister, early), http.StatusCreated)
 }
 
+// The door sends one more end for a binding the program already ended (a
+// registration that connected after its window had ended), and relies on two
+// answers: that end, and every one after it, answers 200 with remembered, never
+// an error; and an ended sign-in stays ended under the same binding for at
+// least 120 seconds: no request brings it back. Here: the sign-in is ended,
+// ended again at once and at 119 and 120 seconds; at each moment a touch finds
+// no sign-in, Lookup finds none, and a registration with the binding is
+// refused as ended. Only past EndRemembered (300 seconds) is it registered.
+func TestASecondEndIsRememberedAndAnEndedSignInStaysEnded(t *testing.T) {
+	e := newEnv(t, panel.Options{})
+	r := e.registration("ended")
+	e.mustStatus(e.post(PathRegister, r), http.StatusCreated)
+	b, _ := base64.RawURLEncoding.DecodeString(r["binding"].(string))
+	end := func() string {
+		t.Helper()
+		a := e.post(PathEnd, map[string]any{"binding": r["binding"]})
+		e.mustStatus(a, http.StatusOK)
+		return strings.TrimSpace(a.body)
+	}
+	if got := end(); got != `{"ended":1,"remembered":true}` {
+		t.Fatalf("the end of the live sign-in: %s", got)
+	}
+	stillEnded := func(when string) {
+		t.Helper()
+		a := e.post(PathTouch, map[string]any{"binding": r["binding"]})
+		e.mustStatus(a, http.StatusOK)
+		if got := strings.TrimSpace(a.body); got != `{"touched":0}` {
+			t.Fatalf("%s: a touch: %s", when, got)
+		}
+		if e.reg.Lookup(b) != nil {
+			t.Fatalf("%s: the ended sign-in is found", when)
+		}
+		a = e.post(PathRegister, r)
+		e.mustStatus(a, http.StatusConflict)
+		if got := a.errorOf(t); got.Code != CodeEnded {
+			t.Fatalf("%s: a registration with the ended binding: %+v", when, got)
+		}
+	}
+	if got := end(); got != `{"ended":0,"remembered":true}` {
+		t.Fatalf("a second end of the ended binding: %s", got)
+	}
+	stillEnded("at once")
+	e.clock.Add(119 * time.Second)
+	stillEnded("at 119 seconds")
+	if got := end(); got != `{"ended":0,"remembered":true}` {
+		t.Fatalf("one more end at 119 seconds: %s", got)
+	}
+	// That end started the binding's time again (rememberLocked).
+	e.clock.Add(120 * time.Second)
+	stillEnded("120 seconds after the last end")
+	e.clock.Add(panel.EndRemembered)
+	e.mustStatus(e.post(PathRegister, r), http.StatusCreated)
+}
+
 // The door's presence: a live sign-in's idle limit restarts and the seconds
 // left are said; a binding no live sign-in holds is answered touched 0, and
 // nothing is made.

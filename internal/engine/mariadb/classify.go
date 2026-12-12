@@ -685,6 +685,17 @@ var laterVariables = []string{
 	"SYSTEM_VERSIONING_INSERT_HISTORY",
 }
 
+// transactionVariables are the variables whose SET cannot run inside the
+// console's read-only transaction: autocommit, whose change from 0 to 1
+// commits the open transaction ("autocommit", "Server System Variables"),
+// and the characteristics of a transaction, which the server refuses to
+// change for the next transaction while one is open (error 1568,
+// ER_CANT_CHANGE_TX_CHARACTERISTICS, "SET TRANSACTION"), in their present
+// and their old names.
+var transactionVariables = []string{
+	"AUTOCOMMIT", "TRANSACTION_ISOLATION", "TX_ISOLATION", "TRANSACTION_READ_ONLY", "TX_READ_ONLY",
+}
+
 // names reports whether the statement holds one of the names, as a word or
 // quoted, in any case.
 func (v view) names(names ...string) bool {
@@ -706,9 +717,14 @@ func (v view) names(names ...string) bool {
 // CHARACTER SET, TRANSACTION, ROLE. GLOBAL, PERSIST and PERSIST_ONLY (MySQL)
 // outlive the connection; PASSWORD and DEFAULT ROLE change an account;
 // RESOURCE GROUP (MySQL) may move another thread; laterVariables change what
-// later statements do.
+// later statements do. A SET whose values may call a function or run a query
+// (evaluates) runs in the console's read-only transaction (readOnlyRun); one
+// of transactionVariables cannot run there, and with such a value asks.
 func set(v view) engine.Effect {
 	if v.has("GLOBAL", "PERSIST", "PERSIST_ONLY", "PASSWORD", "RESOURCE") || v.names(laterVariables...) {
+		return engine.EffectUnknown
+	}
+	if evaluates(v) && v.names(transactionVariables...) {
 		return engine.EffectUnknown
 	}
 	switch v.word(1) {

@@ -536,6 +536,12 @@ func scanValues(scan func(...any) error, columns []engine.Column, maxCell int) (
 
 // readEncoding is the encoding a Read asks the text of a cell in: UTF8, and in
 // a SQL_ASCII database SQL_ASCII, which leaves the bytes as they are.
+//
+// A known limit: a database of another encoding may hold a character with no
+// UTF-8 form too (a byte a single-byte encoding leaves undefined, as WIN1252's
+// 0x81, which the server stores unchecked). convert_to to UTF8 then fails with
+// the server's 22P05 (untranslatable_character), and the Read answers that
+// error instead of the rows; the grid does not show such a cell as bytes.
 const readEncoding = "CASE current_setting('server_encoding') WHEN 'SQL_ASCII' THEN 'SQL_ASCII' ELSE 'UTF8' END"
 
 func (r *tableRows) Close() error {

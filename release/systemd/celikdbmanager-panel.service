@@ -6,6 +6,17 @@
 # and starts this service at the first connection to either. Nothing is
 # stored: no data folder, no password; every sign-in ends when it stops.
 #
+# One instance. These three units start ONE instance of the program: one
+# process, under one account, with one set of limits and one memory. Every
+# sign-in registered with that instance shares them; nothing inside the
+# process stands between two sign-ins as the kernel stands between two
+# processes. The limits below are sized for one customer. A hosting service
+# that serves several customers runs one instance per customer: for each, a
+# copy of the three units with names and paths of its own (the unit names,
+# ListenStream=, Requires=, After=, Sockets=, Service= and ExecStart='s
+# -panel-user, and the customer's panel account and group), so that the
+# kernel stands between customers.
+#
 # A template. Two values must be filled in by whoever installs it; until they
 # are, the program does not start (an unknown account) and systemd does not
 # make the sockets (an unknown group):
@@ -96,7 +107,10 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=any
 IPAddressAllow=localhost
 
-# Limits: one instance per customer. Memory: the panel mode bounds its large
+# Limits, sized for one customer: the one instance these units start, which
+# every sign-in registered with it shares (see "One instance" above); a
+# service with several customers runs one instance per customer, from copies
+# of the three units. Memory: the panel mode bounds its large
 # answers to 2 at once and their rows, which keeps the program well under
 # 256 MiB (release/RELEASE.md says how); the Go runtime is told to keep its
 # heap under three quarters of MemoryMax=. No swap, so that opened passwords

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -147,6 +148,24 @@ type Harness struct {
 	// Definitions returns the fixture of the changes of definitions
 	// (DefinitionsFixture), for an engine whose sessions offer them.
 	Definitions func(t *testing.T) DefinitionsFixture
+	// ReadThatWrites returns a read that writes (ReadThatWrites) in the
+	// fixture's container. Every driver whose consoles run a read outside the
+	// person's transaction read-only (engine.ReadWrote) gives one.
+	ReadThatWrites func(scope engine.Path) ReadThatWrites
+}
+
+// ReadThatWrites is a statement the driver classes as a read that writes one
+// row when it runs: it calls a function or reads a view that Setup makes,
+// which writes a row into a table Setup makes.
+type ReadThatWrites struct {
+	// Setup makes the table and what writes into it, replacing older ones.
+	Setup []string
+	// Text is the statement, classed engine.EffectRead.
+	Text string
+	// Count is a query whose one cell is the number of rows written.
+	Count string
+	// Cleanup removes what Setup made.
+	Cleanup []string
 }
 
 // Move is one way to change a console's place.
@@ -167,14 +186,34 @@ const MaxText = 16 << 10
 var Limits = engine.Limits{Timeout: 30 * time.Second, MaxRows: 1000, MaxCellBytes: 4096}
 
 // Exec runs statements in a console and fails the test on the first error. A
-// harness uses it to build its fixture.
+// harness uses it to build its fixture. A statement the driver refuses as a
+// read that would write (engine.ReadWrote, marked engine.DetailReadWrote) is
+// run once more, as the person who confirms it would; any other error, also
+// another engine.CodeStatement, fails at once.
 func Exec(t *testing.T, c engine.Console, statements ...string) {
 	t.Helper()
 	for _, text := range statements {
-		if _, err := run(c, context.Background(), text, Limits); err != nil {
+		if err := execOne(c, text); err != nil {
 			t.Fatalf("fixture statement failed: %v\n%s", err, text)
 		}
 	}
+}
+
+// execOne runs one statement of Exec, and once more when the driver refused
+// it as a read that would write.
+func execOne(c engine.Console, text string) error {
+	_, err := run(c, context.Background(), text, Limits)
+	if readWrote(err) {
+		_, err = run(c, context.Background(), text, Limits)
+	}
+	return err
+}
+
+// readWrote reports whether err is a console's answer to a read the server
+// refused for writing: engine.CodeStatement marked engine.DetailReadWrote.
+func readWrote(err error) bool {
+	var e *engine.Error
+	return errors.As(err, &e) && e.Code == engine.CodeStatement && slices.Contains(e.Details, engine.DetailReadWrote)
 }
 
 // Run runs the whole suite.
@@ -930,8 +969,8 @@ func console(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		}
 
 		_, err = run(c, ctx, "SELEC 1", Limits)
-		if engine.CodeOf(err) != engine.CodeStatement {
-			t.Errorf("a misspelt statement: %v, want code %q", err, engine.CodeStatement)
+		if engine.CodeOf(err) != engine.CodeStatement || readWrote(err) {
+			t.Errorf("a misspelt statement: %v, want code %q without the mark %q", err, engine.CodeStatement, engine.DetailReadWrote)
 		}
 		_, err = run(c, ctx, "SELECT * FROM no_such_table_here", Limits)
 		if engine.CodeOf(err) != engine.CodeNotFound {
@@ -939,6 +978,55 @@ func console(t *testing.T, h Harness, s engine.Session, scope engine.Path) {
 		}
 		if out, err := run(c, ctx, "SELECT 1", Limits); err != nil || len(out.results) != 1 {
 			t.Errorf("the console is not usable after an error: %v", err)
+		}
+	})
+
+	t.Run("a read that would write is refused, marked, changes nothing, and run again asks", func(t *testing.T) {
+		if h.ReadThatWrites == nil {
+			t.Skip("the harness offers no read that writes")
+		}
+		rw := h.ReadThatWrites(scope)
+		own := open(t, s, scope)
+		Exec(t, own, rw.Setup...)
+		t.Cleanup(func() { Exec(t, own, rw.Cleanup...) })
+		written := func() string {
+			t.Helper()
+			out, err := run(own, ctx, rw.Count, Limits)
+			if err != nil || len(out.results) != 1 || len(out.results[0].rows) != 1 {
+				t.Fatalf("the count of rows written: %+v %v", out, err)
+			}
+			return out.results[0].rows[0][0].Text
+		}
+		classOf := func() engine.Effect {
+			t.Helper()
+			st, err := own.Split(rw.Text)
+			if err != nil || len(st) != 1 {
+				t.Fatalf("%q splits into %+v %v", rw.Text, st, err)
+			}
+			return st[0].Effect
+		}
+		if e := classOf(); e != engine.EffectRead {
+			t.Fatalf("%q is classed %d, want a read", rw.Text, e)
+		}
+		_, err := run(own, ctx, rw.Text, Limits)
+		var e *engine.Error
+		if !errors.As(err, &e) || e.Code != engine.CodeStatement || !slices.Equal(e.Details, []string{engine.DetailReadWrote}) {
+			t.Fatalf("a read that would write: %v, want code %q with the details [%s]", err, engine.CodeStatement, engine.DetailReadWrote)
+		}
+		if n := written(); n != "0" {
+			t.Errorf("the refused read wrote %s rows", n)
+		}
+		if own.InTransaction() {
+			t.Error("the refused read left a transaction open")
+		}
+		if e := classOf(); e != engine.EffectUnknown {
+			t.Errorf("run again, %q is classed %d, want unknown, which asks", rw.Text, e)
+		}
+		if _, err := run(own, ctx, rw.Text, Limits); err != nil {
+			t.Errorf("confirmed, the statement runs as written: %v", err)
+		}
+		if n := written(); n != "1" {
+			t.Errorf("confirmed, the statement wrote %s rows, want 1", n)
 		}
 	})
 

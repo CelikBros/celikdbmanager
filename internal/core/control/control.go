@@ -17,7 +17,10 @@
 // Nothing a request carries or an answer holds is logged: the package writes
 // no log line. A password or a binding is decoded into bytes only (never a Go
 // string), handed to the registry, which takes a copy, and cleared; it never
-// appears in an answer or an error.
+// appears in an answer or an error. The package clears the buffers it owns,
+// and only those: the HTTP server's per-connection read buffer keeps the
+// request's bytes until it is reused, and the drivers hold the password for
+// the life of the sign-in (strict.go).
 //
 // The routes and their shapes are a proposal the panel has not yet agreed to.
 // They are kept in this file only: the paths, the members of each body and
@@ -127,6 +130,11 @@ const (
 	// CodePrivilegedUser: the database user's rights reach beyond its own
 	// databases (422); rights names each way, in the driver's words.
 	CodePrivilegedUser = "privileged_user"
+	// CodeDatabaseNotListed: the database user holds a right that reaches a
+	// database outside the registration's databases (422); rights names
+	// each kind of such a right, in the driver's words, as with
+	// privileged_user.
+	CodeDatabaseNotListed = "database_not_listed"
 	// CodeConnectionLimit: the database server refused the connection at a
 	// limit on connections, the user's (which the customer's own programs
 	// share), the database's or the server's (503). Nothing is wrong with
@@ -156,9 +164,10 @@ type errorJSON struct {
 	Field   string `json:"field,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 	Cap     string `json:"cap,omitempty"`
-	// Rights, with privileged_user only: each way the database user's
-	// rights reach beyond its own databases, as stable words of lower-case
-	// letters and "_" (the driver's).
+	// Rights, with privileged_user and database_not_listed only: each way the
+	// database user's rights reach beyond its own databases, or beyond the
+	// registration's, as stable words of lower-case letters and "_" (the
+	// driver's).
 	Rights []string `json:"rights,omitempty"`
 	// EngineCode, with sign_in_failed only: the driver's stable code for
 	// why the sign-in failed (an engine.Code).
@@ -549,8 +558,8 @@ func databases(f fields) ([]string, error) {
 // answer is 201 with registerAnswer; a refusal is invalid_field (422),
 // binding_in_use (409) or cap_reached (409), or, when the sign-in to the
 // database failed, one of the sign-in's codes (password_refused,
-// no_password_check, privileged_user, connection_limit, unreachable,
-// tls_failed, time_limit, sign_in_failed, ended).
+// no_password_check, privileged_user, database_not_listed, connection_limit,
+// unreachable, tls_failed, time_limit, sign_in_failed, ended).
 func (h *Handler) register(f fields) (int, any) {
 	var in panel.Registration
 	// The registry clears the binding and the secrets it is handed; a

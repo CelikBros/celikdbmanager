@@ -47,6 +47,17 @@ type BudgetFixture struct {
 	// Begin and Rollback are the engine's statements that open and end a
 	// transaction in a console.
 	Begin, Rollback string
+	// ReadOther is a statement that, run in a console in Scope, reads the
+	// table budget_rows of Other's database, written as the engine writes a
+	// name qualified with its database. Limited may read it there.
+	ReadOther string
+	// Inside, when set, signs in as a user like Limited (at most one
+	// connection at a time, its sessions counted by InsideSessions) whose
+	// rights are all inside Scope's database: the sign-ins bound to a list
+	// of Scope's database use it, for a driver that refuses Limited bound
+	// to that list. Unset, they use Limited.
+	Inside         Login
+	InsideSessions func() int
 }
 
 // PrivilegedLogin is a sign-in the driver must refuse as privileged, and the
@@ -405,10 +416,14 @@ func budget(t *testing.T, h Harness) {
 }
 
 // listedDatabases proves engine.OpenOptions.Databases: a sign-in bound to Scope's
-// database lists only it among the server's databases, counts only it, works
-// in it, and refuses a place, a plan or a console in Other's database with
-// engine.CodeDatabaseNotListed without a connection more; a list that does not
-// hold the database the target's values name refuses the sign-in.
+// database never reads a table of a database outside its list (either the
+// sign-in of Limited, whose rights reach Other's database, is refused with
+// engine.CodeDatabaseNotListed, or its console's read of Other's table is
+// refused); it lists only Scope's database among the server's databases,
+// counts only it, works in it, and refuses a place, a plan or a console in
+// Other's database with engine.CodeDatabaseNotListed without a connection
+// more; a list that does not hold the database the target's values name
+// refuses the sign-in.
 func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 	ctx := context.Background()
 	scopeDB, otherDB := f.Scope[0], f.Other[0]
@@ -416,14 +431,43 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 		t.Fatal("the fixture's Scope and Other are in the same database")
 	}
 	o := engine.OpenOptions{Connections: 1, Wait: budgetWait, Databases: []string{scopeDB}}
-	if home, has := engine.DatabaseOf(h.Driver.ConnectionForm(), f.Limited.Target.Values); has && home != "" {
+	if f.ReadOther == "" {
+		t.Fatal("the fixture names no statement that reads Other's table")
+	}
+
+	// Limited's rights reach Other's database: bound to Scope's, it never
+	// reads Other's table.
+	reached := false
+	if s, err := engine.OpenWith(ctx, h.Driver, f.Limited.Target, f.Limited.Secrets, o); err != nil {
+		wantCode(t, "a sign-in bound to a list, whose user's rights reach outside it", err, engine.CodeDatabaseNotListed)
+	} else {
+		reached = true
+		c, err := s.Console(ctx, f.Scope)
+		if err != nil {
+			t.Fatalf("a console in the listed database: %v", err)
+		}
+		if got, err := run(c, ctx, f.ReadOther, Limits); err == nil {
+			t.Fatalf("a console bound to a list read a table of a database outside it: %+v", got)
+		}
+		_ = c.Close()
+		_ = s.Close()
+	}
+
+	in, sessions := f.Limited, f.Sessions
+	if f.Inside.Target.Driver != "" {
+		in, sessions = f.Inside, f.InsideSessions
+	}
+	if home, has := engine.DatabaseOf(h.Driver.ConnectionForm(), in.Target.Values); has && home != "" {
 		bad := o
 		bad.Databases = []string{otherDB}
-		_, err := engine.OpenWith(ctx, h.Driver, f.Limited.Target, f.Limited.Secrets, bad)
+		_, err := engine.OpenWith(ctx, h.Driver, in.Target, in.Secrets, bad)
 		wantCode(t, "a list without the target's database", err, engine.CodeDatabaseNotListed)
 	}
-	s := openWith(t, h, f.Limited, o)
-	watch := sample(f.Sessions)
+	for deadline := time.Now().Add(10 * time.Second); sessions() > 0 && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	s := openWith(t, h, in, o)
+	watch := sample(sessions)
 
 	var names []string
 	for after := ""; ; {
@@ -531,6 +575,13 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 	if most := watch.end(); most > 1 {
 		t.Fatalf("the user held %d sessions: a connection was made beside the listed database's", most)
 	}
+	if !reached {
+		// What follows needs a sign-in of Limited bound to the list, which
+		// the driver refused.
+		_ = s.Close()
+		t.Log("the activity and the stop under a list are not checked: the driver refuses a user whose rights reach outside the list")
+		return
+	}
 
 	// The activity names no database outside the list: a statement the same
 	// user runs in Other's database, through a sign-in without a list, is not
@@ -549,7 +600,9 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 	stmtCtx, stop := context.WithCancel(ctx)
 	ran := make(chan error, 1)
 	go func() { _, err := run(fc, stmtCtx, f.Sleep(6), Limits); ran <- err }()
-	defer func() { stop(); <-ran }()
+	var once sync.Once
+	end := func() { once.Do(func() { stop(); <-ran }) }
+	defer end()
 	time.Sleep(time.Second)
 	running, err := s.Activity(ctx)
 	if err != nil {
@@ -565,6 +618,68 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 		ran <- err
 		t.Fatalf("the statement in the other database was not running when the activity was read: %v", err)
 	default:
+	}
+	end()
+
+	// Stop stops only what the activity shows: a statement in Other's
+	// database, named by the ID a sign-in without a list reads for it, is
+	// not found by the listed sign-in, and runs on; the sign-in without a
+	// list stops it with the same ID. The user's two connections are the
+	// statement's and the one that reads or stops, one sign-in at a time.
+	_ = s.Close()
+	settle := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); f.Sessions() > n; {
+			if time.Now().After(deadline) {
+				t.Fatalf("the user still holds %d sessions, want %d", f.Sessions(), n)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	settle(1)
+	stmtCtx, stop = context.WithCancel(ctx)
+	defer stop()
+	ran2 := make(chan error, 1)
+	go func() { _, err := run(fc, stmtCtx, f.Sleep(8), Limits); ran2 <- err }()
+	time.Sleep(time.Second)
+	reader := openWith(t, h, f.Limited, engine.OpenOptions{Connections: 1, Wait: budgetWait})
+	all, err := reader.Activity(ctx)
+	if err != nil {
+		t.Fatalf("the activity without a list: %v", err)
+	}
+	id := ""
+	for _, a := range all.Entries {
+		if a.Container == otherDB {
+			id = a.ID
+		}
+	}
+	if id == "" {
+		t.Fatalf("the activity without a list does not show the statement in %q: %+v", otherDB, all.Entries)
+	}
+	_ = reader.Close()
+	settle(1)
+	listed := openWith(t, h, f.Limited, o)
+	err = listed.Stop(ctx, id)
+	wantCode(t, "a stop, under a list, of a statement in a database outside it", err, engine.CodeNotFound)
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-ran2:
+		t.Fatalf("the statement in the other database ended after the listed sign-in's stop: %v", err)
+	default:
+	}
+	_ = listed.Close()
+	settle(1)
+	reader = openWith(t, h, f.Limited, engine.OpenOptions{Connections: 1, Wait: budgetWait})
+	if err := reader.Stop(ctx, id); err != nil {
+		t.Fatalf("the stop without a list, with the same ID: %v", err)
+	}
+	select {
+	case err := <-ran2:
+		if engine.CodeOf(err) != engine.CodeStopped {
+			t.Fatalf("the statement stopped without a list ended with %v, want %s", err, engine.CodeStopped)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the statement did not end after the stop without a list")
 	}
 }
 

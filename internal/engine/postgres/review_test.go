@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -488,7 +489,9 @@ func startCluster(t *testing.T, prefix string, port int, encoding string, settin
 	}
 	as := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("runuser", append([]string{"-u", "postgres", "--"}, args...)...)
+		ctx, cancel := context.WithTimeout(context.Background(), clusterCallLimit)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "runuser", append([]string{"-u", "postgres", "--"}, args...)...)
 		cmd.Dir = dir
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v\n%s", filepath.Base(args[0]), err, out)
@@ -502,12 +505,73 @@ func startCluster(t *testing.T, prefix string, port int, encoding string, settin
 	for _, setting := range settings {
 		options += " -c " + setting
 	}
-	as(bin+"/pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "-o", options, "start")
-	t.Cleanup(func() {
-		cmd := exec.Command("runuser", "-u", "postgres", "--", bin+"/pg_ctl", "-D", data, "-m", "immediate", "-w", "stop")
-		_ = cmd.Run()
-	})
+	as(bin+"/pg_ctl", "-D", data, "-l", filepath.Join(dir, "log"), "-w", "-t", "60", "-o", options, "start")
+	t.Cleanup(func() { stopCluster(t, bin, data) })
 	return c
+}
+
+// clusterCallLimit bounds one call of a private cluster's programs (initdb,
+// pg_ctl), whose own waits are bounded too (pg_ctl -t: "the maximum number of
+// seconds to wait when waiting for an operation to complete"; its default is
+// 60).
+const clusterCallLimit = 2 * time.Minute
+
+// stopCluster stops a private cluster within bounds: pg_ctl stop in immediate
+// mode, waiting at most 30 seconds; if that fails, the postmaster named in
+// postmaster.pid ("Database File Layout": its first line is the postmaster's
+// process ID) and its children are resumed (a test may have stopped one with
+// SIGSTOP), the postmaster is sent SIGQUIT, its immediate shutdown ("Shutting
+// Down the Server"), and after 10 seconds more SIGKILL. Nothing waits without a
+// bound. Having to signal is said with t.Log, and does not fail the test.
+func stopCluster(t *testing.T, bin, data string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "runuser", "-u", "postgres", "--", bin+"/pg_ctl", "-D", data,
+		"-m", "immediate", "-w", "-t", "30", "stop").CombinedOutput()
+	if err == nil {
+		return
+	}
+	b, rerr := os.ReadFile(filepath.Join(data, "postmaster.pid"))
+	if rerr != nil {
+		t.Logf("pg_ctl stop: %v %s; no postmaster.pid: %v", err, bytes.TrimSpace(out), rerr)
+		return
+	}
+	first, _, _ := strings.Cut(string(b), "\n")
+	pid := strings.TrimSpace(first)
+	if _, perr := strconv.Atoi(pid); perr != nil {
+		t.Logf("pg_ctl stop: %v %s; postmaster.pid names %q", err, bytes.TrimSpace(out), pid)
+		return
+	}
+	t.Logf("the private cluster did not stop when asked (%v %s); its postmaster %s is signalled", err, bytes.TrimSpace(out), pid)
+	run := func(name string, args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, name, args...).Run()
+	}
+	_ = run("pkill", "-CONT", "-P", pid)
+	_ = run("kill", "-CONT", pid)
+	_ = run("kill", "-QUIT", pid)
+	alive := func(limit time.Duration) bool {
+		for deadline := time.Now().Add(limit); time.Now().Before(deadline); {
+			if run("kill", "-0", pid) != nil {
+				return false
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return run("kill", "-0", pid) == nil
+	}
+	if !alive(10 * time.Second) {
+		t.Log("the private cluster ended after SIGQUIT")
+		return
+	}
+	_ = run("pkill", "-KILL", "-P", pid)
+	_ = run("kill", "-KILL", pid)
+	if alive(10 * time.Second) {
+		t.Logf("the postmaster %s did not end after SIGKILL", pid)
+		return
+	}
+	t.Log("the private cluster was killed (SIGKILL)")
 }
 
 // labMajor is the lab server's major version, so that a private cluster runs

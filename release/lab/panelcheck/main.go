@@ -15,6 +15,7 @@
 // says what became of it (ANSWERED with the status line, or RESET or EPIPE for
 // a connection closed with the request unread); flow registers a sign-in for
 // each engine over loopback TCP with a password (the lab's settings, CDM_LAB_*,
+// and the MariaDB account panel-service-check.sh made, CDM_CHECK_MARIADB_*,
 // come from the environment), uses it through the HTTP socket as the panel's
 // door does, opens it, tries the registrations the program refuses, and
 // leaves the last sign-in alive with its binding in F (a file of the panel's
@@ -168,6 +169,9 @@ func newBinding() string {
 type target struct {
 	name, driver, password string
 	values                 map[string]string
+	// databases is the list a registration of the target sends, the only
+	// databases the sign-in may reach.
+	databases []string
 	// big is a statement whose answer is as large as the program's bounds
 	// allow: rows of two values of 4,096 characters (the most of a value an
 	// answer holds) that each take six bytes written ("<" is written
@@ -179,8 +183,12 @@ type target struct {
 
 // labTargets are the lab's databases over loopback TCP, as the panel reaches
 // a customer's: PostgreSQL as the lab's plain user (its test user may make
-// databases, and the panel way refuses it), MariaDB as the lab's test user,
-// whose rights are on its own databases only.
+// databases, and the panel way refuses it), listing the database the values
+// name; MariaDB as the account panel-service-check.sh made for the check
+// (CDM_CHECK_MARIADB_*), whose one grant names its database with "_" and "%"
+// escaped, as the panel grants, listing that database. The lab's own MariaDB
+// test user would not do: its grant is a pattern, which a sign-in bound to a
+// list refuses.
 func labTargets() []target {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
@@ -193,18 +201,22 @@ func labTargets() []target {
 			fail("the lab's settings are not in the environment")
 		}
 	}
-	secrets = append(secrets, env["PASSWORD"], env["PLAIN_PASSWORD"])
+	mUser, mPassword, mDatabase := os.Getenv("CDM_CHECK_MARIADB_USER"), os.Getenv("CDM_CHECK_MARIADB_PASSWORD"), os.Getenv("CDM_CHECK_MARIADB_DATABASE")
+	if mUser == "" || mPassword == "" || mDatabase == "" {
+		fail("the check's MariaDB account is not in the environment")
+	}
+	secrets = append(secrets, env["PASSWORD"], env["PLAIN_PASSWORD"], mPassword)
 	return []target{
 		{"PostgreSQL over loopback TCP", "postgresql", env["PLAIN_PASSWORD"], map[string]string{"via": "network",
-			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["PLAIN_USER"], "database": "postgres"},
+			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["PLAIN_USER"], "database": "postgres"}, []string{"postgres"},
 			"SELECT g, repeat('<', 4096) AS a, repeat('<', 4096) AS b FROM generate_series(1, 1000) g", "SELECT repeat('x', 15000000)"},
-		{"MariaDB over loopback TCP", "mariadb", env["PASSWORD"], map[string]string{"via": "network",
-			"host": env["MARIADB_HOST"], "port": env["MARIADB_PORT"], "tls": "off", "user": env["USER"]},
+		{"MariaDB over loopback TCP", "mariadb", mPassword, map[string]string{"via": "network",
+			"host": env["MARIADB_HOST"], "port": env["MARIADB_PORT"], "tls": "off", "user": mUser}, []string{mDatabase},
 			"WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 1000) SELECT n, REPEAT('<', 4096) AS a, REPEAT('<', 4096) AS b FROM s",
 			"SELECT REPEAT('x', 15000000)"},
 		// The lab's test user on PostgreSQL may make databases: refused.
 		{"PostgreSQL as a user that may make databases", "postgresql", env["PASSWORD"], map[string]string{"via": "network",
-			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["USER"], "database": "postgres"}, "", ""},
+			"host": env["PG_HOST"], "port": env["PG_PORT"], "tls": "off", "user": env["USER"], "database": "postgres"}, []string{"postgres"}, "", ""},
 	}
 }
 
@@ -215,18 +227,8 @@ func registration(binding string, tg target, password string) map[string]any {
 		"binding": binding, "panel_session": "check-session-" + binding[:8], "account": "check-account", "origin": origin,
 		"return_link": "https://panel.example/", "language": "en", "idle": 1800, "life": 3600,
 		"driver": tg.driver, "values": tg.values, "secrets": map[string]string{"password": password},
-		"databases": databasesOf(tg),
+		"databases": tg.databases,
 	}
-}
-
-// databasesOf is the list a registration of tg sends, the only databases the
-// sign-in may reach: the database the values name, or else one of the test
-// user's own (MariaDB names none: its consoles here have no database).
-func databasesOf(tg target) []string {
-	if db := tg.values["database"]; db != "" {
-		return []string{db}
-	}
-	return []string{"cdmtest_check"}
 }
 
 // register registers a sign-in and says its connection.

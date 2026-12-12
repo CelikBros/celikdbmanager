@@ -283,7 +283,7 @@ func engineSessions(t *testing.T, env map[string]string) (pg, maria int) {
 	pg = count("runuser", "-u", "postgres", "--", "psql", "-p", env["PG_PORT"], "-qAt", "-c",
 		"SELECT count(*) FROM pg_stat_activity WHERE usename = '"+plainUser()+"'")
 	maria = count("mariadb", "--protocol=socket", "-N", "-e",
-		"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '"+env["USER"]+"'")
+		"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '"+panelMariaUser+"'")
 	return pg, maria
 }
 
@@ -599,6 +599,8 @@ func TestPanelLabChild(t *testing.T) {
 		childIdle(t, lab(t))
 	case "register":
 		childRegister(t)
+	case "shapes":
+		childShapes(t)
 	default:
 		t.Skip("only run by the panel way's lab tests")
 	}
@@ -776,7 +778,7 @@ func childIdle(t *testing.T, env map[string]string) {
 
 // childFlow is the panel and its people: for each engine, a sign-in
 // registered over the control socket, used through the HTTP socket (open, a
-// database and a table made, listed, read, removed), and ended; the
+// table made in the user's database, listed, read, removed), and ended; the
 // registrations the drivers refuse, with their codes; then two sign-ins held
 // open, one with a statement running, until the program stops. Each sign-in
 // has one connection to its server (the registration's default), so each
@@ -839,9 +841,6 @@ func childFlow(t *testing.T, env map[string]string) {
 		if opened.Server.User != e.values["user"] {
 			t.Fatalf("%s: open: %+v", e.name, opened)
 		}
-		if e.makes {
-			run(b, id, nil, e.drop+";\nCREATE DATABASE "+panelDatabase)
-		}
 		run(b, id, e.scope, e.table+";\nINSERT INTO items VALUES (1, 'alpha', NULL), (2, 'beta', 'b')")
 		var objects struct {
 			Objects []struct{ Name, Kind string }
@@ -862,11 +861,7 @@ func childFlow(t *testing.T, env map[string]string) {
 		if len(read.Rows) != 2 || read.Rows[1][1].Text != "beta" {
 			t.Fatalf("%s: read: %+v", e.name, read)
 		}
-		if e.makes {
-			run(b, id, nil, e.drop)
-		} else {
-			run(b, id, e.scope, "DROP TABLE items")
-		}
+		run(b, id, e.scope, "DROP TABLE items")
 		if status, out := post(control.PathEnd, map[string]any{"binding": binding}); status != http.StatusOK || out["ended"] != float64(1) {
 			t.Fatalf("%s: end: %d %v", e.name, status, out)
 		}
@@ -950,7 +945,7 @@ func childFlow(t *testing.T, env map[string]string) {
 		all = append(all, b.bodies...)
 		b.mu.Unlock()
 	}
-	for _, secret := range append(bindings, env["PASSWORD"], env["PLAIN_PASSWORD"]) {
+	for _, secret := range append(bindings, env["PASSWORD"], env["PLAIN_PASSWORD"], os.Getenv(envPanelMariaPassword)) {
 		for _, text := range all {
 			if strings.Contains(text, secret) {
 				t.Fatal("a binding or a password appears in an answer")

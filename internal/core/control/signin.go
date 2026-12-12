@@ -37,6 +37,22 @@ func whole(f fields, field string) (int, error) {
 // a code itself: lower-case letters and "_".
 var stableWord = regexp.MustCompile(`^[a-z_]{1,40}$`)
 
+// stableDetails are the details of the engine error err (engine.Error.Details)
+// that are stable words of lower-case letters and "_"; nil when none is.
+func stableDetails(err error) []string {
+	var ee *engine.Error
+	if !errors.As(err, &ee) {
+		return nil
+	}
+	var out []string
+	for _, w := range ee.Details {
+		if stableWord.MatchString(w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 // signInAnswer is the answer refusing a registration whose sign-in to the
 // database failed. The code is chosen by the driver's code; the message is the
 // program's own, never the server's text.
@@ -57,17 +73,17 @@ func signInAnswer(e *panel.SignInError) (int, any) {
 			Message: "the database server let the user in without checking the password, or no password was given; " +
 				"its rule for this user and address must ask for the password. Nothing was registered"})
 	case code == engine.CodePrivileged:
-		var ee *engine.Error
-		errors.As(e.Err, &ee)
-		var rights []string
-		for _, w := range ee.Details {
-			if stableWord.MatchString(w) {
-				rights = append(rights, w)
-			}
-		}
-		return answer(http.StatusUnprocessableEntity, errorJSON{Code: CodePrivilegedUser, Rights: rights,
+		return answer(http.StatusUnprocessableEntity, errorJSON{Code: CodePrivilegedUser, Rights: stableDetails(e.Err),
 			Message: "the database user's rights reach beyond its own databases, so it is not one customer's user; " +
 				"this tool signs in only as a user without such rights. Nothing was registered"})
+	case code == engine.CodeDatabaseNotListed:
+		// The registration's databases hold the database the connection is
+		// made to (register), so the driver refused the sign-in for a right
+		// of the database user's that reaches a database outside them.
+		return answer(http.StatusUnprocessableEntity, errorJSON{Code: CodeDatabaseNotListed, Rights: stableDetails(e.Err),
+			Message: "the database user holds a right outside the databases this registration lists, so the sign-in could " +
+				"reach a database that is not the customer's; this tool signs in under a list of databases only as a user " +
+				"whose rights stay inside it. Nothing was registered"})
 	case code == engine.CodeConnectionLimit:
 		return answer(http.StatusServiceUnavailable, errorJSON{Code: CodeConnectionLimit,
 			Message: "the database server refused the connection because a limit on connections is reached (the user's, " +

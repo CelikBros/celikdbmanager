@@ -435,7 +435,12 @@ func TestTheCautionForASuperuser(t *testing.T) {
 		if got := strings.Join(must(t, admin, "SELECT count(*) FROM s.written"), ""); got != "0" {
 			t.Errorf("the reads wrote %s rows", got)
 		}
-		// The control: the console runs the view, and its function writes.
+		// The control: the console runs the view once the person has said
+		// yes (the first run, as a read, is refused and asks from then on:
+		// readOnlyRun), and its function writes.
+		if err := try(admin, "SELECT count(*) FROM s.v_write"); engine.CodeOf(err) != engine.CodeStatement {
+			t.Errorf("the console's read of the view, as a read: %v, want code %q", err, engine.CodeStatement)
+		}
 		must(t, admin, "SELECT count(*) FROM s.v_write")
 		if got := strings.Join(must(t, admin, "SELECT count(*) FROM s.written"), ""); got != "2" {
 			t.Errorf("the console's read of the view wrote %s rows, want 2", got)

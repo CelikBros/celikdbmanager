@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,14 @@ type session struct {
 	closed   bool
 	pools    map[string]*poolEntry
 	consoles map[*console]struct{}
+
+	// wrote holds the texts its consoles ran as reads that the server
+	// refused for writing (readOnlyRun).
+	wrote engine.Wrote
+
+	// checksClient is set once Open has read a server version that has
+	// client_connection_check_interval (watchClient).
+	checksClient atomic.Bool
 }
 
 // poolEntry is the pool of one database. The first caller that asks for the
@@ -181,14 +190,21 @@ func (s *session) connect(ctx context.Context, database string) (*pgxpool.Pool, 
 	s.settings.fill(&cfg.ConnConfig.Config, database, s.application)
 	cfg.ConnConfig.RuntimeParams["search_path"] = ownSearchPath
 	cfg.MaxConns = 4
-	if b := s.settings.budget; b != nil {
+	b := s.settings.budget
+	if b != nil {
 		// Each connection of the pool holds a slot of the budget (count);
 		// the pool holds no more than the budget.
 		cfg.MaxConns = int32(b.Max())
-		cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+	}
+	cfg.BeforeConnect = func(_ context.Context, cc *pgx.ConnConfig) error {
+		if b != nil {
 			s.settings.count(&cc.Config, nil)
-			return nil
 		}
+		s.watchClient(&cc.Config)
+		if cc.RuntimeParams["client_connection_check_interval"] == "" {
+			cc.AfterConnect = s.watchClientLate
+		}
+		return nil
 	}
 	cfg.MinConns = 0
 	cfg.MaxConnIdleTime = 2 * time.Minute
@@ -199,6 +215,17 @@ func (s *session) connect(ctx context.Context, database string) (*pgxpool.Pool, 
 	if err := p.Ping(ctx); err != nil {
 		p.Close()
 		return nil, s.wrap(ctx, err)
+	}
+	// A sign-in that refuses privileged users asks, in every database other
+	// than its own (where Open asks privileged), whether the role may call
+	// there a function only a superuser may call (privilegedThere). A pool so
+	// refused is closed with its connections and not kept: the next caller
+	// asks again.
+	if s.settings.refuse && database != s.settings.database {
+		if err := s.privilegedThere(ctx, held{s: s, p: p}); err != nil {
+			p.Close()
+			return nil, err
+		}
 	}
 	return p, nil
 }
@@ -1024,13 +1051,16 @@ func (s *session) Stop(ctx context.Context, id string) error {
 	// statement and leaves the connection and its transaction to their owner.
 	// A statement of the session's own console that the ID names (its stamp,
 	// activity.go) is cancelled while the console runs it, whatever its start
-	// says now; any other only where all three still match.
+	// says now; any other only where all three still match. A sign-in bound
+	// to a list of databases stops only what Activity shows it: a statement
+	// in a database outside the list is not found (listedOnly).
 	text := `
 		SELECT pg_cancel_backend(a.pid)
 		FROM pg_stat_activity a
 		WHERE a.pid = $1 AND a.state = 'active'
 		  AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = $2
-		  AND (extract(epoch FROM a.query_start) * 1000000)::bigint = $3`
+		  AND (extract(epoch FROM a.query_start) * 1000000)::bigint = $3
+		  AND ` + listedOnly("a.datname", "$4")
 	if c := s.ownConsole(pid); c != nil {
 		c.stampMu.Lock()
 		defer c.stampMu.Unlock()
@@ -1039,11 +1069,12 @@ func (s *session) Stop(ctx context.Context, id string) error {
 		SELECT pg_cancel_backend(a.pid)
 		FROM pg_stat_activity a
 		WHERE a.pid = $1 AND a.state = 'active'
-		  AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = $2 AND $3::bigint IS NOT NULL`
+		  AND (extract(epoch FROM a.backend_start) * 1000000)::bigint = $2 AND $3::bigint IS NOT NULL
+		  AND ` + listedOnly("a.datname", "$4")
 		}
 	}
 	var sent bool
-	err = conn.QueryRow(ctx, text, pid, backend, query).Scan(&sent)
+	err = conn.QueryRow(ctx, text, pid, backend, query, s.settings.listed.Names()).Scan(&sent)
 	if err == pgx.ErrNoRows {
 		return notFound("there is no running statement %s", id)
 	}

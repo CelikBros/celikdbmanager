@@ -345,6 +345,11 @@ func TestABuiltInNamesAreTheServers(t *testing.T) {
 		t.Fatal("no function could take a built-in's name: the test proves nothing")
 	}
 	// The control: the function is there, and reached with its database's name.
+	// Its write is refused at first, in the console's read-only transaction,
+	// and runs once the person confirms it (readOnlyRun).
+	if _, _, _, err := run6(c, "SELECT `"+db+"`.ROW_COUNT()"); engine.CodeOf(err) != engine.CodeStatement {
+		t.Fatalf("the stored ROW_COUNT, called by its database's name, at first: %v, want %s", err, engine.CodeStatement)
+	}
 	if cells, _, _, err := run6(c, "SELECT `"+db+"`.ROW_COUNT()"); err != nil || len(cells) != 1 || cells[0] != "7" {
 		t.Fatalf("the stored ROW_COUNT, called by its database's name: %q %v", cells, err)
 	}

@@ -396,6 +396,80 @@ func (st settings) fill(cfg *pgconn.Config, database, application string) {
 	}
 }
 
+// clientCheckInterval is the value of client_connection_check_interval each
+// connection of a session sends at start-up on a server that has the setting
+// (checksClient).
+//
+// "Connection Settings" (PostgreSQL 14 to 18): "Sets the time interval
+// between optional checks that the client is still connected, while running
+// queries. The check is performed by polling the socket, and allows
+// long-running queries to be aborted sooner if the kernel reports that the
+// connection is closed. ... The default value is 0, which disables connection
+// checks. Without connection checks, the server will detect the loss of the
+// connection only at the next interaction with the socket, when it waits for,
+// receives or sends data." The setting may be set by any user, so a setting
+// sent at start-up is taken ("Setting Parameters"); the person may change it
+// in a console, as any setting of their session.
+//
+// Why it is needed: a cancel and statement_timeout both arrive as
+// query_canceled, which a function can catch (PL/pgSQL "Trapping Errors").
+// The tool asks the server to stop a statement when the person's limit or
+// request ends, and gives the connection up when the server has not answered
+// within five seconds (BuildContextWatcherHandler, below): the backend then
+// runs on, with its locks and its transaction, until it next touches the
+// socket. The library closes the socket itself only after it has drained what
+// the server still sends, for at most 15 seconds (pgconn's asyncClose); a
+// backend that sends nothing holds the socket that long. With the check the
+// backend ends within one interval of the socket's close, without it never
+// (TestABackendEndsWhenTheToolLetsGo, on the lab's 16, 17 and 18).
+//
+// Why one second: the tool's limits are counted in seconds, and the five
+// seconds the tool waits are already the wait that matters; one more second
+// at most adds little to it. What the check costs is one poll of the socket
+// per second while a statement runs, and nothing while the connection is
+// idle. A shorter interval buys nothing the tool can show; a longer one
+// holds the locks of a backend nobody waits for longer. What it cannot see:
+// a peer gone without closing the connection (a network that fails between
+// the two) is seen only when the kernel says so, through TCP keepalives,
+// which this driver does not change.
+const clientCheckInterval = "1s"
+
+// checksClient reports whether a server of the version it reports
+// (server_version) has client_connection_check_interval: 14 and later ("Release
+// 14": "Add server parameter client_connection_check_interval"). A version that
+// cannot be read is not sent the setting, which an older server refuses at
+// start-up as a parameter it does not know.
+func checksClient(version string) bool {
+	first, _, _ := strings.Cut(version, ".")
+	major, err := strconv.Atoi(first)
+	return err == nil && major >= 14
+}
+
+// watchClient adds client_connection_check_interval to the start-up settings
+// of a connection of s, once a connection has shown that the server has it
+// (watchClientLate).
+func (s *session) watchClient(cfg *pgconn.Config) {
+	if s.checksClient.Load() {
+		cfg.RuntimeParams["client_connection_check_interval"] = clientCheckInterval
+	}
+}
+
+// watchClientLate sets client_connection_check_interval on a connection of
+// the session's pool made before the session knew whether the server has it:
+// the first, which signs in. The server reports its version at start-up
+// (server_version, "Message Flow", "Start-up": ParameterStatus); when it has
+// the setting, the connection sets it with SET (watchClientText) and every
+// later connection of the session sends it at start-up (watchClient). The
+// pool's connections are the driver's own, on which no text of the person runs.
+func (s *session) watchClientLate(ctx context.Context, pc *pgconn.PgConn) error {
+	if !checksClient(pc.ParameterStatus("server_version")) {
+		return nil
+	}
+	s.checksClient.Store(true)
+	_, err := pc.Exec(ctx, watchClientText).ReadAll()
+	return err
+}
+
 // checkEncoding refuses a connection on which the server reports a
 // client_encoding other than UTF8 after start-up ("Message Flow", "Start-up":
 // the server reports client_encoding with ParameterStatus before it is ready).

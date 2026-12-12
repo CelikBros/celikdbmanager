@@ -1,5 +1,10 @@
 # The panel mode's control socket: the panel registers and ends sign-ins on it.
 # Part of celikdbmanager-panel.service; its header says how to install it.
+# With it, these units start ONE instance of the program, which every sign-in
+# registered with it shares (process, account, limits and memory), sized for
+# one customer; for several customers, one instance per customer from copies
+# of the three units with names and paths of their own (the service's header,
+# "One instance").
 #
 # A template: fill in @PANEL_GROUP@, a group of the panel's account.
 

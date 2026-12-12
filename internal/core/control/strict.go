@@ -17,6 +17,14 @@ import (
 // object whose members are found without decoding their values, so that a
 // password or a binding is decoded once, into bytes the package clears, and
 // never into a Go string.
+//
+// What this clears is only the buffers this package owns. Other copies of a
+// request's bytes are beyond it: the HTTP server reads each connection
+// through a read buffer of its own (net/http's per-connection bufio.Reader,
+// which the server keeps in a pool and reuses), and that buffer keeps the
+// request's bytes, a password among them, until a later read overwrites them;
+// and the drivers hold the password the registry hands them, as a Go string,
+// for the life of the sign-in (panel.Signin.Resolve, engine.Secret).
 
 // track, when set (tests only), is told of every buffer the package makes for
 // a request's body or for a string decoded from it, at its whole capacity, so

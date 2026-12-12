@@ -122,8 +122,9 @@ type Error struct {
 	Caution *Caution
 	// Details are stable words that qualify the code, never the engine's
 	// text: with CodeConnectionBusy what holds the connections, with
-	// CodePrivileged each way the user's rights reach further (budget.go);
-	// nil otherwise.
+	// CodePrivileged each way the user's rights reach further (budget.go),
+	// with CodeStatement DetailReadWrote for a read the server refused for
+	// writing (wrote.go); nil otherwise.
 	Details []string
 }
 

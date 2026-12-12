@@ -126,7 +126,11 @@ func (c *console) Split(script string) ([]engine.Statement, error) {
 	c.mu.Lock()
 	m := c.mode
 	c.mu.Unlock()
-	return splitScript(script, m)
+	out, err := splitScript(script, m)
+	for i := range out {
+		out[i].Effect = c.s.wrote.Class(out[i].Text, out[i].Effect)
+	}
+	return out, err
 }
 
 // InTransaction says what the server held after the console's last statement
@@ -201,12 +205,12 @@ func (c *console) failed(err error) error {
 func (c *console) refresh(ctx context.Context, effect engine.Effect, text string) (int64, []string, error) {
 	query := c.refreshText()
 	var (
-		affected, warnings, flag int64
-		sqlMode, charset         string
-		database, results        sql.NullString
+		affected, warnings, flag, autocommit int64
+		sqlMode, charset                     string
+		database, results                    sql.NullString
 	)
 	read := func() error {
-		found, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag, &results)
+		found, err := c.p.one(ctx, query, nil, &affected, &warnings, &sqlMode, &charset, &database, &flag, &results, &autocommit)
 		if err == nil && !found {
 			err = &engine.Error{Code: engine.CodeEngine, Message: "the server did not say what the statement left behind", Position: -1}
 		}
@@ -437,19 +441,195 @@ var effectNames = map[engine.Effect]string{
 // text that holds a semicolon outside a routine's body is unknown both when it
 // is split and here, and the server refuses it.
 func check(stmt engine.Statement, m mode) error {
+	_, err := checkWith(stmt, m, nil)
+	return err
+}
+
+// checkWith is check with the texts the session remembers as reads that wrote
+// (engine.Wrote), which Split classes unknown; it returns the statement's
+// tokens.
+func checkWith(stmt engine.Statement, m mode, wrote *engine.Wrote) ([]token, error) {
 	tokens := whole(stmt.Text, m)
 	if len(tokens) == 0 || tokens[0].start != 0 || tokens[len(tokens)-1].end != len(stmt.Text) {
-		return rejected("nothing was run: under the connection's present settings the text does not read as " +
+		return nil, rejected("nothing was run: under the connection's present settings the text does not read as " +
 			"one statement from its first character to its last. If a setting that changes how SQL text is read " +
 			"(sql_mode, the character set, the default database) was changed after the script was checked, run the rest of the script again")
 	}
-	if e := classifyText(stmt.Text, tokens, m); e != stmt.Effect {
-		return rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
+	if e := wrote.Class(stmt.Text, classifyText(stmt.Text, tokens, m)); e != stmt.Effect {
+		return nil, rejected("nothing was run: under the connection's present settings this statement reads as %s, "+
 			"not as %s as it was checked. A setting that changes how SQL text is read (sql_mode, the character "+
 			"set, the default database) was changed after the script was checked; run the rest of the script again",
 			effectNames[e], effectNames[stmt.Effect])
 	}
-	return nil
+	return tokens, nil
+}
+
+// readOnlyRun reports whether a statement the person sends outside a
+// transaction runs inside a read-only transaction of the console's own. The
+// rule it keeps, for every statement this driver classes a read or a change
+// of the session: such a statement either runs in that transaction, or
+// cannot evaluate an expression or run a query, or is not classed so and
+// asks. A read or a session statement may call a stored function, or read a
+// view, that the person or another account wrote, which this driver does not
+// look into (engine.Wrote); the transaction makes the server refuse what such
+// code writes. Kind by kind (classify.go):
+//
+//   - SELECT, VALUES, TABLE, WITH; SHOW in every form, with a WHERE or LIKE
+//     as well; HELP; HANDLER (its READ ... WHERE evaluates an expression);
+//     CHECK TABLE and CHECK VIEW; CHECKSUM TABLE; EXPLAIN and DESCRIBE of a
+//     table or of a query (the plan only; the optimizer may still evaluate a
+//     constant subquery); EXPLAIN FOR CONNECTION: classed a read, run in the
+//     transaction. CHECK TABLE commits implicitly ("Implicit Commits") and so
+//     runs as without it; it evaluates no expression of the person's.
+//   - the same statements made a change of the session by what they call or
+//     set (SELECT ... INTO @v, MySQL's EXPLAIN ... INTO @v, an assignment
+//     with :=, GET_LOCK, RELEASE_LOCK, LAST_INSERT_ID(n): classify, into and
+//     calls), whatever their first word: run in the transaction.
+//   - SET of a user variable, of a variable of the session, NAMES,
+//     CHARACTER SET, ROLE, TRANSACTION: run in the transaction when the
+//     statement holds a parenthesis (a call, a subquery: the second round's
+//     review, SET @x = wr(), SET @y = (SELECT n FROM v),
+//     SET @@session.sql_select_limit = wr() + 100) or the word NEXTVAL (a
+//     sequence's next value written seq.nextval under sql_mode ORACLE);
+//     without either, its values are literals, variables and operators, and
+//     the built-in functions written without parentheses (CURRENT_USER,
+//     CURRENT_TIMESTAMP and the like), which call nothing stored and run no
+//     query. A SET of autocommit or of a transaction's characteristics
+//     (transaction_isolation, tx_isolation, transaction_read_only,
+//     tx_read_only) cannot run in a transaction (autocommit = 1 commits it;
+//     the server refuses a change of the next transaction's characteristics
+//     while one is open, "SET TRANSACTION"): with a parenthesis it asks (set).
+//     Every other SET that outlives the session or changes later statements
+//     asks already (set, laterVariables).
+//   - SET STATEMENT ... FOR: as the statement after FOR, whose class it has.
+//   - USE, DEALLOCATE PREPARE, DROP PREPARE, UNLOCK TABLES: no expression.
+//   - DO, CALL, PREPARE, EXECUTE, EXECUTE IMMEDIATE, a compound statement
+//     (BEGIN NOT ATOMIC, and IF, CASE, LOOP, WHILE, REPEAT outside a
+//     routine), LOAD, and everything else: classed unknown, asked.
+//
+// "START TRANSACTION" (MariaDB): "READ ONLY ... the transaction is not
+// permitted to modify any table that is visible to other transactions" and
+// such a change fails with ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, 1792
+// ("Cannot execute statement in a READ ONLY transaction", "MariaDB Error Code
+// Reference"); a temporary table may still be changed. A stored function
+// cannot end the transaction ("Stored Routine Limitations": no COMMIT, no
+// statement that commits implicitly). Run on the lab's 11.8.9 and 10.11.14
+// on a private server (TestAReadThatWritesIsAsked, and for the session's
+// statements TestASessionStatementThatWritesIsAsked), from inside a stored
+// function the statement calls: refused, and nothing changed, a write to an
+// InnoDB, an Aria or a MyISAM table, also from a function of SQL SECURITY
+// DEFINER, from a view whose function writes, from SELECT ... INTO @v and
+// from a SET, NEXTVAL of a sequence, a write through a table of the
+// FEDERATEDX engine, and a locking read (SELECT ... FOR UPDATE, refused
+// itself); let through, known, a write to a temporary table, GET_LOCK, a
+// function's own SET of a user variable, and a read of a FEDERATEDX table
+// whose remote view writes (the remote server runs it on a connection of its
+// own, outside this transaction). A statement that commits implicitly ends
+// the transaction before it runs, and runs as without it.
+//
+// With autocommit off the same holds: a read or such a change of the session
+// sent outside a transaction runs in the console's read-only transaction,
+// which COMMIT or ROLLBACK ends (endReadOnly), and it does not open a
+// transaction of the person's. Their own transaction begins at their first
+// statement that is not such a read, as "SET autocommit" says of any
+// statement that touches a table (TestAReadWithAutocommitOffRunsReadOnly, by
+// the person's SET and by the server's own default, with an Aria and a MyISAM
+// table, which cannot roll back). Inside a transaction of the person's own
+// nothing changes: the statement runs in it as written, and what a function
+// writes there to a table that cannot roll back stays.
+func readOnlyRun(effect engine.Effect, tokens []token) bool {
+	switch effect {
+	case engine.EffectRead:
+		return true
+	case engine.EffectSession:
+		v := make(view, 0, len(tokens))
+		for _, t := range tokens {
+			if t.kind != tokMarker {
+				v = append(v, t)
+			}
+		}
+		for len(v) > 1 && v.word(0) == "SET" && v.word(1) == "STATEMENT" {
+			at := statementSettings(v)
+			if at < 0 || at+1 >= len(v) {
+				return true
+			}
+			v = v[at+1:]
+		}
+		switch v.word(0) {
+		case "USE", "DEALLOCATE", "DROP", "UNLOCK":
+			return false
+		case "SET":
+			return evaluates(v)
+		}
+		return true
+	}
+	return false
+}
+
+// evaluates reports whether a SET holds a parenthesis or the word NEXTVAL,
+// through which its values may call a function or run a query (readOnlyRun).
+func evaluates(v view) bool {
+	for _, t := range v {
+		if isOther(t, "(") || isWord(t, "NEXTVAL") {
+			return true
+		}
+	}
+	return false
+}
+
+// listedStill asks again, on the console's connection, the databases the
+// server lists to the account (information_schema.SCHEMATA), under a list of
+// databases, after a statement that may have made one: every statement that is
+// not classed a read, and a read the server refused as a write (finish). The
+// sign-in's check of the grants (grantsChecked) sees only the databases that
+// exist when a connection is made: a right of the anonymous account on a
+// pattern (an old installer's test\_%) or a right on a database that does
+// not exist yet reaches it once the console makes the database (the second
+// round's review: CREATE DATABASE test_x in a listed console, then a table
+// filled in it). A database outside the list returns the refusal the
+// sign-in gives (wayShown), and finish ends the console; every later
+// connection of the session is refused by its own check, which now sees the
+// database. What stays is the one statement that made the database, and any
+// statement after it in the same text of the server's (none: the server runs
+// one statement a text, see check). The question runs on the person's
+// connection under the rules of the driver's own questions (owntexts.go):
+// no string, a LIMIT, the names unconverted, and on MariaDB without the
+// person's max_statement_time or max_join_size.
+func (c *console) listedStill(ctx context.Context) (outside, err error) {
+	listed := c.s.settings.listed
+	if listed == nil {
+		return nil, nil
+	}
+	err = c.p.each(ctx, c.shownText(), nil, func(rows *sql.Rows) error {
+		var name []byte
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if outside == nil && string(name) != "information_schema" && !listed.Allows(string(name)) {
+			outside = &engine.Error{Code: engine.CodeDatabaseNotListed, Position: -1, Details: []string{wayShown}, Message: bound(
+				"the statement ran, and afterwards the server lists to the database user the database " + quoteSchema(string(name)) +
+					", which is outside the databases this sign-in is bound to; this console's connection was closed, and the " +
+					"sign-in's new connections are refused")}
+		}
+		return nil
+	})
+	return outside, err
+}
+
+// errReadOnly is the engine's refusal of a change in a read-only transaction
+// (readOnlyRun).
+const errReadOnly = 1792
+
+// refusedWrite answers a statement that the server refused in the console's
+// read-only transaction (readOnlyRun): nothing was changed, and the text asks
+// from now on.
+func (o *outcome) refusedWrite(err error) (error, bool) {
+	my, ok := engineError(err)
+	if !o.readOnly || !ok || my.Number != errReadOnly {
+		return err, false
+	}
+	o.c.s.wrote.Add(o.stmt.Text)
+	return engine.ReadWrote(bound(o.c.s.scrub(my.Message)), strconv.Itoa(errReadOnly)), true
 }
 
 func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.Limits) (engine.Outcome, error) {
@@ -467,11 +647,12 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// The statement is read again under the connection's settings of this
 	// moment: a statement before it in the same script may have changed
 	// sql_mode or the character set after the script was split.
+	var tokens []token
 	m, limit, err := c.reading(ctx)
 	if err != nil {
 		err = c.failed(err)
 	} else {
-		err = check(stmt, m)
+		tokens, err = checkWith(stmt, m, &c.s.wrote)
 	}
 	if err != nil {
 		cancel()
@@ -518,6 +699,17 @@ func (c *console) Run(ctx context.Context, stmt engine.Statement, limits engine.
 	// MyISAM, MEMORY) stays as far as it got, as it would when the statement
 	// is stopped at its time limit.
 	o.stopAtLimit = idle && stmt.Effect == engine.EffectRead
+	if idle && readOnlyRun(stmt.Effect, tokens) {
+		// Ended when the statement has ended (endReadOnly).
+		if err := c.p.each(ctx, "START TRANSACTION READ ONLY", nil, ignoreRows); err != nil {
+			// No transaction was begun: the connection is as it was.
+			err = c.failed(c.s.wrap(ctx, err))
+			cancel()
+			c.run.Unlock()
+			return nil, err
+		}
+		o.readOnly = true
+	}
 	lib, g := c.s.watch(ctx, c.id)
 	o.g = g
 	c.mu.Lock()
@@ -577,6 +769,31 @@ func (c *console) Close() error {
 	return nil
 }
 
+// endReadOnly ends the console's read-only transaction (readOnlyRun): with
+// COMMIT when the statement ended well, so that what a read-only transaction
+// lets through stands as it would have without it, and with ROLLBACK
+// otherwise. A kill meant for the statement that arrives after it ended stops
+// the end instead, which is asked once more. Afterwards the connection is
+// outside a transaction: a stored function cannot open one, and the end
+// closed the console's. It is called with c.run held.
+func (o *outcome) endReadOnly(ctx context.Context, ok bool) error {
+	end := "ROLLBACK"
+	if ok {
+		end = "COMMIT"
+	}
+	err := o.c.p.each(ctx, end, nil, ignoreRows)
+	if isNumber(err, errQueryInterrupted) {
+		err = o.c.p.each(ctx, end, nil, ignoreRows)
+	}
+	if err != nil {
+		return err
+	}
+	o.c.mu.Lock()
+	o.c.inTx = false
+	o.c.mu.Unlock()
+	return nil
+}
+
 // outcome is what one statement produced.
 type outcome struct {
 	c      *console
@@ -591,10 +808,13 @@ type outcome struct {
 	started     bool
 	stopAtLimit bool
 	stopped     bool // the driver itself stopped the statement at the row limit
-	done        bool
-	err         error
-	affected    int64
-	messages    []string
+	// readOnly: the statement runs inside the console's own read-only
+	// transaction (readOnlyRun).
+	readOnly bool
+	done     bool
+	err      error
+	affected int64
+	messages []string
 	// results is the connection's character_set_results before the
 	// statement was sent (unconverted).
 	results sql.NullString
@@ -626,15 +846,35 @@ func (o *outcome) finish(err error) error {
 	if o.stopped && isNumber(err, errQueryInterrupted) {
 		err = nil
 	}
+	refused, wrote := o.refusedWrite(err)
 	// The request may have ended while the statement ran; what came back
 	// may be incomplete (MySQL answers a killed SLEEP() with a row), or, when
 	// no kill could be sent, the statement ran on to its end (answer).
 	err = o.g.answer(o.ctx, err, o.c.p.wrap)
+	if wrote {
+		err = refused
+	}
 	o.cancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	// What the statement left behind is asked inside the console's
+	// read-only transaction, before it ends: its end would be the statement
+	// ROW_COUNT() and the warnings describe.
 	affected, messages, rerr := o.c.refresh(ctx, o.stmt.Effect, o.stmt.Text)
+	if rerr == nil && o.readOnly {
+		rerr = o.endReadOnly(ctx, err == nil)
+	}
+	var outside error
+	if rerr == nil && (o.stmt.Effect != engine.EffectRead || wrote) {
+		outside, rerr = o.c.listedStill(ctx)
+	}
 	cancel()
+	if outside != nil {
+		// The statement ran; the console's connection reaches a database
+		// outside the list, and is given up with whatever it held.
+		o.c.lose()
+		err = outside
+	}
 	if rerr != nil {
 		// The connection did not answer, or the server would not say what the
 		// statement left behind: without that the console cannot say whether
@@ -888,6 +1128,9 @@ func (r *consoleRows) Close() error {
 // kill could be sent (guard.unsent), when the error is the statement's own,
 // its time limit among them.
 func (o *outcome) rowsErr(err error) error {
+	if refused, wrote := o.refusedWrite(err); wrote {
+		return refused
+	}
 	ctx := o.ctx
 	if o.g.unsent(ctx) {
 		ctx = context.WithoutCancel(ctx)
