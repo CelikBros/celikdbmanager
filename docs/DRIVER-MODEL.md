@@ -24,8 +24,8 @@ work (`internal/core/work`) and the JSON API (`internal/core/httpapi`) serve bot
 `cmd/celikdbmanager`; its tests through HTTP pass on the real engines. The web screens are
 written (`web`) and built into the program: a tree on the left, a tabbed editor per open
 object on the right, a dense grid and the console, one page for both ways. The tools that
-build, sign and verify a release are in `release` (`release/RELEASE.md`); no release has been
-published. The statement check, the drivers, the core and the screens have each been
+build, sign and verify a release are in `release` (`release/RELEASE.md`); the first release
+is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`). The statement check, the drivers, the core and the screens have each been
 reviewed independently more than once; what the reviews found, what was closed and what is
 still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
@@ -1176,7 +1176,7 @@ review of that round is owed.
   and verified with the tools in `release` (`build.sh`, `export.sh`, `cmd/release-tool`,
   `cmd/release-verify`); the service units of both ways are in `release/systemd`.
   `release/RELEASE.md` is the authority for the procedure, the files of a release and the
-  units. No release has been published.
+  units. The first release is `v0.1.0-beta.1`.
 
 ### What the panel way does, and its known limits
 
