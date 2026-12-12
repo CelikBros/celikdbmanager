@@ -55,8 +55,7 @@ const ENGINE_REFUSALS: ReadonlySet<string> = new Set(['warning', 'statement_reje
  */
 export function refusedOp(error: ApiError): { op: number | null; words: string } {
   const m = /^ops\[(\d+)\]: ([\s\S]*)$/.exec(error.detail);
-  const given = (error as unknown as { index?: unknown }).index;
-  const op = typeof given === 'number' && Number.isSafeInteger(given) && given >= 0 ? given : m ? Number(m[1]) : null;
+  const op = error.index ?? (m ? Number(m[1]) : null);
   return { op, words: m ? m[2]! : error.detail };
 }
 

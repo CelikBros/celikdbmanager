@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText } from '../i18n/i18n.ts';
@@ -7,6 +7,7 @@ import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
 import { ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { closeDocs, docKey, docsOf, findDoc, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { warningText } from '../lib/doorClock.ts';
 import { engineMark } from '../lib/engines.ts';
 import { FEATURE, has } from '../lib/features.ts';
 import { CONSOLE_ROWS, CONSOLE_SECONDS, PAGE_SIZE, READ_SECONDS } from '../lib/limits.ts';
@@ -20,7 +21,9 @@ import { Connections } from '../screens/Connections.tsx';
 import { Explorer, kindIcon, type Picked } from '../screens/Explorer.tsx';
 import { ObjectDoc } from '../screens/ObjectDoc.tsx';
 import { SqlConsole } from '../screens/SqlConsole.tsx';
-import { StartPage } from '../screens/StartPage.tsx';
+import { PanelStart, StartPage } from '../screens/StartPage.tsx';
+import type { PanelLive } from '../lib/way.ts';
+import { PanelBack } from '../ui/PanelBack.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Guidance } from '../ui/Guidance.tsx';
@@ -67,19 +70,47 @@ type Ask =
 
 type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
 
-export function Shell({ client, drivers, product, version, look, onSettings, onSignOut, warnLeft, idleLimit, unreachable }: {
+export function Shell({ client, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, panel = null, panelUser = null, onPanelEnded, notice }: {
   client: Client;
   drivers: Driver[];
   product: string;
   version: string;
   look: LookChoice;
   onSettings: () => void;
-  onSignOut: () => void;
+  /** Stand-alone way only. */
+  onSignOut?: () => void;
   warnLeft: number | null;
+  /**
+   * Panel way: while the warning is about the window's time limit (which no
+   * input moves), the whole minutes its sentence says; null while it is
+   * about the idle end.
+   */
+  warnLife?: number | null;
   idleLimit: number | null;
   unreachable: boolean;
+  /**
+   * The panel way's sign-in; null in the stand-alone way. In the panel way
+   * the one connection opens by itself, and what leads to a route this way
+   * lacks is not there: the connections list and its form, test, edit and
+   * delete, and sign-out. The way back to the panel's databases and the
+   * databases the panel opened the window for are there instead.
+   */
+  panel?: PanelLive | null;
+  /** Panel way: the panel user whose window this is, as the door names it; shown as text beside the connection. */
+  panelUser?: string | null;
+  /**
+   * Panel way: the program answers for no connection of this window's
+   * sign-in (its one connection is not listed, or said deleted or changed).
+   * That answer is the program's own (unmarked), so it does not end the
+   * window: the page reads the door's state and otherwise says the problem
+   * with its fix (app/App.tsx, panelProblem).
+   */
+  onPanelEnded?: () => void;
+  /** A notice above the documents (the panel way's "cannot pass this on right now"). */
+  notice?: ReactNode;
 }) {
   const { t, lang } = useI18n();
+  const sentence = warningText(warnLife);
   const [, bump] = useReducer((n: number) => n + 1, 0);
 
   // --- the saved connections ------------------------------------------------
@@ -242,6 +273,19 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
       for (const d of docsOf(docs, ctl.id)) sessions.current.get(d.id)?.connectionClosed();
     }
   }, [phases, docs]);
+  // The panel way: the connection said deleted or changed is another
+  // sign-in's doing (see panelConnId below): the program's problem, said by
+  // the page (onPanelEnded), which ends nothing.
+  useEffect(() => {
+    if (panel === null) return;
+    for (const ctl of ctls.current.values()) {
+      const kind = ctl.state.phase.kind;
+      if (kind === 'gone' || kind === 'changed') {
+        onPanelEnded?.();
+        return;
+      }
+    }
+  }, [phases, panel, onPanelEnded]);
 
   // --- connections: open, close, edit ---------------------------------------
   const [ask, setAsk] = useState<Ask>(null);
@@ -278,6 +322,31 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     },
     [ensureCtl],
   );
+
+  // The panel way: the one connection opens by itself once listed, once in
+  // the page's life (closed here, it opens again only when asked). Its
+  // identifier is this sign-in's: a list without it, or the program saying it
+  // does not know it (deleted, as the checks of lib/openConn.ts read it), means
+  // that the program answers for another sign-in now: the program's problem,
+  // said by the page (onPanelEnded), which ends nothing.
+  const panelWay = panel !== null;
+  const panelConnId = useRef<string | null>(null);
+  const endedRef = useRef(onPanelEnded);
+  endedRef.current = onPanelEnded;
+  useEffect(() => {
+    if (!panelWay || conns.list === null) return;
+    if (panelConnId.current === null) {
+      const first = conns.list[0];
+      if (!first) {
+        endedRef.current?.();
+        return;
+      }
+      panelConnId.current = first.id;
+      openConnection(first);
+      return;
+    }
+    if (!conns.list.some((c) => c.id === panelConnId.current)) endedRef.current?.();
+  }, [panelWay, conns.list, openConnection]);
 
   const reallyClose = async (connId: string) => {
     const ctl = ctls.current.get(connId);
@@ -395,10 +464,12 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   const topActions = (
     <div className="group">
-      <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'connections' })} title={t('conn.title')} aria-label={t('conn.title')} data-testid="open-connections">
-        <Icon name="plug" />
-        <span className="tl">{t('conn.title')}</span>
-      </button>
+      {!panelWay && (
+        <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'connections' })} title={t('conn.title')} aria-label={t('conn.title')} data-testid="open-connections">
+          <Icon name="plug" />
+          <span className="tl">{t('conn.title')}</span>
+        </button>
+      )}
       {currentOpened && has(currentOpened.features, FEATURE.sqlRun) && (
         <button type="button" className="btn btn-icon" onClick={newConsole} title={t('doc.new_sql')} aria-label={t('doc.new_sql')} data-testid="new-sql">
           <Icon name="sqlnew" />
@@ -443,7 +514,15 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   return (
     <div className={`app sw-${side}`}>
-      <TopBar product={product} version={version} look={look} onSettings={onSettings} actions={topActions} onSignOut={onSignOut} />
+      <TopBar
+        product={product}
+        version={version}
+        look={look}
+        onSettings={onSettings}
+        actions={topActions}
+        onSignOut={onSignOut}
+        back={panel ? <PanelBack /> : undefined}
+      />
 
       <aside className="side" aria-label={t('tree.label')} hidden={unreachable}>
         <Explorer
@@ -455,8 +534,8 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           versions={versions}
           onOpen={openConnection}
           onClose={closeConnection}
-          onEdit={editConnection}
-          onAdd={() => setForm({ kind: 'new' })}
+          onEdit={panelWay ? undefined : editConnection}
+          onAdd={panelWay ? undefined : () => setForm({ kind: 'new' })}
           onReloadList={() => void loadList()}
           onOpenObject={openObject}
           onPicked={setPicked}
@@ -494,7 +573,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
         <div className={warnLeft !== null ? 'idle-warning' : 'idle-quiet'} data-testid={warnLeft !== null ? 'idle-warning' : undefined}>
           <Icon name="clock" />
           <p role="status" className="idle-sentence">
-            {warnLeft !== null ? t('idle.warning') : ''}
+            {warnLeft === null ? '' : sentence.key === 'panel.life.warning' ? t(sentence.key, { minutes: sentence.minutes }) : t(sentence.key)}
           </p>
           {warnLeft !== null && (
             <p className="idle-left" data-testid="idle-left">
@@ -502,6 +581,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             </p>
           )}
         </div>
+        {notice}
         {unreachable && (
           <div className="cover" data-testid="not-answering">
             <Guidance tone="failed" title={t('gone.title')} why={t('gone.why')} next={t('gone.next')} />
@@ -548,7 +628,8 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             </div>
           )}
           <main id="main" className="doc-area" tabIndex={-1}>
-            {docs.list.length === 0 && (
+            {docs.list.length === 0 && panel && <PanelStart product={product} version={version} drivers={drivers} conns={conns} idleLimit={idleLimit} databases={panel.databases} ctlOf={ctlOf} />}
+            {docs.list.length === 0 && !panel && (
               <StartPage
                 product={product}
                 version={version}
@@ -567,12 +648,12 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
               const phase = ctl?.state.phase;
               const away = ctl && phase && phase.kind !== 'open' ? (
                 <div className="doc-away">
-                  <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={editConnection} onDismiss={() => void reallyClose(ctl.id)} />
+                  <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
                 </div>
               ) : null;
               return (
                 <section key={doc.id} id={`pane-${doc.id}`} role="tabpanel" aria-labelledby={`tab-${doc.id}`} className="doc-pane" hidden={!on} data-testid="doc" data-kind={doc.kind}>
-                  {doc.kind === 'connections' && (
+                  {doc.kind === 'connections' && !panelWay && (
                     <Connections client={client} drivers={drivers} conns={conns} onReload={() => loadList()} onAdd={() => setForm({ kind: 'new' })} onEdit={editConnection} onOpen={openConnection} onDeleted={(name) => setNote({ key: 'conn.deleted', name, where: 'connections' })} ctlOf={ctlOf} active={on} note={note?.where === 'connections' ? noteShown : null} />
                   )}
                   {away}
@@ -631,6 +712,12 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           <span className="cell">
             <span className={`dot${openCount > 0 ? '' : ' off'}`} aria-hidden="true" />
             {openCount > 0 ? t('status.open_n', { n: openCount }) : t('status.none_open')}
+          </span>
+        )}
+        {panelUser && (
+          <span className="cell" data-testid="status-panel-user">
+            <span className="muted">{t('status.panel_user')}</span>
+            <Shown text={panelUser} oneLine className="strong" />
           </span>
         )}
         {currentOpened && (
@@ -714,7 +801,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           onClose={() => setTableAct(null)}
         />
       )}
-      {form && (
+      {form && !panelWay && (
         <ConnectionDialog
           key={form.kind === 'edit' ? `${form.connection.id} ${form.round}` : 'new'}
           client={client}

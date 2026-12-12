@@ -13,8 +13,9 @@
 // Why, Who acts and Next step; an unknown code gets a neutral sentence and the
 // code under the technical details.
 
-import { ApiError, NO_ANSWER } from './api.ts';
+import { ApiError, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER } from './api.ts';
 import type { TextKey } from '../i18n/i18n.ts';
+import type { DoorWords } from './door.ts';
 import type { ErrorBody } from './wire.ts';
 
 export type Who = 'you' | 'dbadmin' | 'nobody';
@@ -30,6 +31,14 @@ export interface Explained {
   /** For the technical details. */
   code: string;
   state: string;
+  /** With privileged_user: each way the database user's rights reach further, in the driver's words. */
+  rights: string[];
+  /**
+   * With DOOR_HOLD: the door's own sentence, said in place of the title and
+   * the next step when it gives one in the person's language (lib/door.ts,
+   * doorSentence); null otherwise.
+   */
+  doorWords: DoorWords | null;
 }
 
 const TOOL: Record<string, Who> = {
@@ -41,6 +50,13 @@ const TOOL: Record<string, Who> = {
   too_many_attempts: 'nobody',
   password_too_short: 'you',
   password_too_long: 'you',
+  // A new administrator password (setup) that is one character repeated, or
+  // holds fewer than five different characters (422, with field).
+  password_one_character: 'you',
+  password_few_characters: 'you',
+  // The password is right, but the store of saved connections was changed
+  // outside the program; nothing of it was opened (409, at sign-in).
+  store_changed: 'you',
   too_many_requests: 'nobody',
   // Eight answers that may be large are being made already (429).
   too_many_answers: 'you',
@@ -81,6 +97,20 @@ const TOOL: Record<string, Who> = {
   request_timeout: 'you',
   internal_error: 'you',
   [NO_ANSWER]: 'you',
+  // The panel way: the sign-in's connections to the database are all in use
+  // (409); details say what holds them, and choose the fix (busyNext).
+  connection_busy: 'you',
+  // The panel way: the server refused a new connection at a limit on
+  // connections (503): wait, then the server's administrator.
+  connection_limit: 'nobody',
+  // The panel way: a place, a plan or a console in a database the
+  // registration did not list (403; internal/engine/listed.go).
+  database_not_listed: 'you',
+  // The page's own, from the door's marked answers (lib/door.ts, lib/api.ts).
+  [DOOR_HOLD]: 'nobody',
+  [DOOR_LEFT]: 'nobody',
+  // The page's own: a body over 1 MiB, not sent (lib/api.ts, BODY_MAX).
+  [BODY_TOO_LARGE]: 'you',
 };
 
 const ENGINE: Record<string, Who> = {
@@ -98,16 +128,24 @@ const ENGINE: Record<string, Who> = {
   constraint_violated: 'you',
   time_limit: 'you',
   stopped: 'nobody',
+  // The request ended (stopped, or its time ran out) while a statement ran,
+  // and the statement could not be stopped (engine.CodeNotStopped): it ran on
+  // to its end, and what it did outside a transaction stands. Not the
+  // person's doing: the engine's limit (a stop needs a free connection).
+  not_stopped: 'nobody',
   connection_lost: 'you',
   not_supported: 'nobody',
   engine_error: 'you',
   // Set by the tool on a statement whose result passed the size the tool
   // returns; it arrives among a run's statement results.
   result_too_large: 'you',
+  // The panel way: the database user's rights reach further than the tool
+  // accepts there (422); details name each way, shown beside the fix.
+  privileged_user: 'you',
 };
 
 /** The tool's own codes that come with status 422. */
-const TOOL_422 = new Set(['password_too_short', 'password_too_long', 'secret_required', 'script_too_long']);
+const TOOL_422 = new Set(['password_too_short', 'password_too_long', 'password_one_character', 'password_few_characters', 'secret_required', 'script_too_long', 'database_not_listed']);
 
 export const TOOL_CODES = Object.keys(TOOL);
 export const ENGINE_CODES = Object.keys(ENGINE);
@@ -123,12 +161,18 @@ const QUIET = new Set([
   'too_many_requests',
   'password_too_short',
   'password_too_long',
+  'password_one_character',
+  'password_few_characters',
+  'store_changed',
   'not_open',
   'caution',
   'changed_elsewhere',
   'record_damaged',
   'edited_elsewhere',
   NO_ANSWER,
+  DOOR_HOLD,
+  DOOR_LEFT,
+  BODY_TOO_LARGE,
 ]);
 
 export function isEngineError(err: ApiError): boolean {
@@ -146,11 +190,32 @@ export interface ExplainContext {
 }
 
 export const NO_PASSWORD_CHECK = 'no_password_check';
+export const CONNECTION_BUSY = 'connection_busy';
+export const PRIVILEGED_USER = 'privileged_user';
+
+/** What holds a busy sign-in's connections, in the order the fix is chosen by. */
+export const BUSY_DETAILS = ['console_transaction', 'console', 'request'] as const;
+
+/** The fix of connection_busy, chosen by what holds the connections. */
+function busyNext(details: string[]): TextKey {
+  const d = BUSY_DETAILS.find((w) => details.includes(w));
+  return d ? (`err.tool.connection_busy.next_${d}` as TextKey) : 'err.tool.connection_busy.next';
+}
 export const LOCKED = 'locked';
+
+/**
+ * The detail of statement_rejected that marks a statement the tool ran as a
+ * read, inside a read-only transaction, which the server refused because it
+ * would write: nothing was changed, and the same statement run again is asked
+ * about in the confirmation window (engine.DetailReadWrote,
+ * internal/engine/wrote.go). Any other statement_rejected failed of itself.
+ */
+export const STATEMENT_REJECTED = 'statement_rejected';
+export const READ_WROTE = 'read_wrote';
 
 export function explain(err: unknown, context: ExplainContext = {}): Explained {
   if (!(err instanceof ApiError)) {
-    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '' };
+    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '', rights: [], doorWords: null };
   }
   const engine = isEngineError(err);
   const table = engine ? ENGINE : TOOL;
@@ -166,21 +231,41 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       wordsFrom: 'program',
       code: err.code,
       state: err.state,
+      rights: [],
+      doorWords: null,
+    };
+  }
+  if (engine && err.code === STATEMENT_REJECTED && err.details.includes(READ_WROTE)) {
+    // The message is the driver's sentence with the server's words in it.
+    return {
+      title: 'err.engine.statement_rejected.read_wrote.title',
+      next: 'err.engine.statement_rejected.read_wrote.next',
+      who: 'you',
+      words: err.detail,
+      wordsFrom: 'program',
+      code: err.code,
+      state: err.state,
+      rights: [],
+      doorWords: null,
     };
   }
   return {
     title: `err.${family}.${code}.title` as TextKey,
-    next: `err.${family}.${code}.next` as TextKey,
+    next: !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
     // result_too_large arrives among the engine's answers but is the
     // program's own; no_password_check is said in the driver's words, not
-    // the database's. locked comes with 409, not 422, but its message is the
-    // engine's own (engine.Error.Message, written as it is by the core's
-    // fail for CodeLocked, with the engine's state).
-    wordsFrom: (engine && err.code !== 'result_too_large' && err.code !== NO_PASSWORD_CHECK) || err.code === LOCKED ? 'database' : 'program',
+    // the database's, and so is privileged_user (the driver's refusal after
+    // its own question about the user's rights). locked comes with 409, not
+    // 422, but its message is the engine's own (engine.Error.Message, written
+    // as it is by the core's fail for CodeLocked, with the engine's state).
+    wordsFrom:
+      (engine && err.code !== 'result_too_large' && err.code !== NO_PASSWORD_CHECK && err.code !== PRIVILEGED_USER) || err.code === LOCKED ? 'database' : 'program',
     code: err.code,
     state: err.state,
+    rights: engine && err.code === PRIVILEGED_USER ? err.details : [],
+    doorWords: !engine && err.code === DOOR_HOLD ? err.doorWords : null,
   };
 }
 
@@ -206,5 +291,8 @@ export function allExplainKeys(): string[] {
     for (const code of codes) keys.push(`err.${family}.${code}.title`, `err.${family}.${code}.next`);
   }
   keys.push('err.engine.no_password_check.none.title', 'err.engine.no_password_check.none.next');
+  for (const d of BUSY_DETAILS) keys.push(`err.tool.connection_busy.next_${d}`);
+  keys.push('err.engine.privileged_user.rights');
+  keys.push('err.engine.statement_rejected.read_wrote.title', 'err.engine.statement_rejected.read_wrote.next');
   return keys;
 }

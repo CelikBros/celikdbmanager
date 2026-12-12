@@ -52,6 +52,17 @@ export function effectiveLang(stored: string | null, browserLanguage: string | u
   return (browserLanguage ?? '').toLowerCase().startsWith('tr') ? 'tr' : 'en';
 }
 
+/**
+ * The language in effect in the panel way: a choice made in this tool on this
+ * origin wins; without one, the sign-in's language, when the screens have it;
+ * without that, the same default as everywhere (effectiveLang).
+ */
+export function panelLang(stored: string | null, signinLanguage: string | null, browserLanguage: string | undefined): Lang {
+  if (isLang(stored)) return stored;
+  if (isLang(signinLanguage)) return signinLanguage;
+  return effectiveLang(null, browserLanguage);
+}
+
 function local(): Storage | null {
   try {
     return window.localStorage;
@@ -122,6 +133,18 @@ export function storedLang(): Lang {
 export function chooseLang(lang: Lang): void {
   write(LANG_STORAGE, lang);
   document.documentElement.setAttribute('lang', lang);
+}
+
+/** Whether a language was chosen in this tool on this origin (kept in this browser). */
+export function langChosen(): boolean {
+  return isLang(read(LANG_STORAGE));
+}
+
+/** The panel way's language (panelLang), applied to <html> and not kept: it is not the person's choice. */
+export function signinLang(signinLanguage: string | null): Lang {
+  const lang = panelLang(read(LANG_STORAGE), signinLanguage, typeof navigator === 'undefined' ? undefined : navigator.language);
+  document.documentElement.setAttribute('lang', lang);
+  return lang;
 }
 
 export function storedDensity(): Density {

@@ -1,0 +1,1241 @@
+// The panel way's screens, checked in an installed browser against the real
+// program started the panel way inside the lab machine, behind the stand-in
+// door (lab/door), which serves the built screens, on the lab's real
+// PostgreSQL and MariaDB. A window is entered as the panel does it: the
+// stand-in panel's page posts a form to the door, which answers 303 to
+// /#s=<start code>; the page trades the code, once, for the window's key
+// (POST /.celikpanel/start).
+//
+// What is checked: the start exchange is the page's first request, and a
+// second use of the code is refused; the address keeps no fragment, and the
+// browser's history holds no key and no code that is still alive; the
+// window's key goes with every request of the page to /api/v1/ and
+// /.celikpanel/ and with no other; the panel user is shown as text; the
+// workspace at once with nothing of the stand-alone way; the language; the
+// way back ends the window at the door and at the program; closing the tab,
+// a reload and going back after leaving end it too (the end beacon) and show
+// the door's page; a second window in the same browser acts only on its own;
+// the warning before the door's idle end, and its going away on input; the
+// door's end while a document is open and a statement runs; the program's
+// own end (the door ends the window), and the door's end crossing an answer
+// of the program (the door's page wins); an answer of the program that copies
+// a door's code is not followed; each passing answer of the door keeps the
+// page and says the door's own sentence, and Try again works; an answer that
+// is not passing leaves; a statement over 1 MiB is not sent; a database that
+// refuses the sign-in; storage after a whole visit; no call to the presence
+// route; the policy header on and no violation; no service worker; the page
+// asks the door only for its embedded files, /api/v1/ and the door's routes
+// (the harness's guard), and the door answers no 404 in a whole run. And what
+// the program's panel way answers: the door's touch restarts the program's
+// own idle clock (its state answer says so), while the page's requests do
+// not; an object in a database the panel did not name is refused
+// (database_not_listed); with one connection the console says it holds it,
+// and what waits is told what holds it (connection_busy); the server's own
+// limit on connections (connection_limit); a database user that came to hold
+// more rights is refused when the connection is opened again
+// (privileged_user). Run with `npm run e2e:panel` after `npm run build`.
+
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { after, afterEach, before, describe, test } from 'node:test';
+
+import { chromium, type Locator, type Page } from 'playwright-core';
+
+import {
+  buildPanelBins,
+  cspViolations,
+  current,
+  cutFixtureSessions,
+  dropFixture,
+  expandPath,
+  fixtureSessions,
+  keyedPath,
+  leftovers,
+  makeFixture,
+  openBrowser,
+  openRelationDoc,
+  openWindow,
+  prefs,
+  removePanelBins,
+  setFixtureConnectionLimit,
+  setFixturePassword,
+  setFixtureReach,
+  shot,
+  startPanel,
+  textMatches,
+  toConsole,
+  visible,
+  work,
+  type DoorCounts,
+  type DoorWindow,
+  type Fixture,
+  type Guarded,
+  type PanelRun,
+} from './harness.ts';
+
+// The door's policy (lab/door), the same as the program's.
+const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const OTHER_DB = 'panel_named_other';
+const MARK = 'x-celikpanel-door';
+/** The panel user's name the door gives: markup and quotes in it are text. */
+const PANEL_USER = 'Ayşe <b>Öz</b> & "Co" \'x\'';
+/** The stand-in door's sentence for a passing code, in Turkish (lab/door/main.go, words). */
+const heldWords = (code: string) => `Deneme kapısı bu isteği şimdilik bekletiyor (${code}). Bir şey yapmanız gerekmez; biraz bekleyin, sonra yeniden deneyin.`;
+const heldWordsEn = (code: string) => `The stand-in door holds this request for now (${code}). Nothing to do; wait a moment, then try again.`;
+/** A pattern that finds the text s, as it is, inside another. */
+const within = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+interface Engine {
+  id: 'postgresql' | 'mariadb';
+  label: string;
+  home: (f: Fixture) => string[];
+  sleep: string;
+  /** A second database the fixture's user may open, for a second window; null when the engine's connection names none. */
+  second: string | null;
+}
+
+const ENGINES: Engine[] = [
+  { id: 'postgresql', label: 'PostgreSQL', home: (f) => [f.name, 'public'], sleep: 'SELECT pg_sleep(120)', second: 'postgres' },
+  { id: 'mariadb', label: 'MariaDB', home: (f) => [f.name], sleep: 'SELECT SLEEP(120)', second: null },
+];
+
+/** Controls only the stand-alone way has. */
+const STANDALONE_IDS = ['setup', 'signin', 'sign-out', 'open-connections', 'connections', 'tree-add', 'add-connection', 'start-manage', 'conn-form', 'conn-edit', 'conn-delete', 'conn-test', 'ws-edit', 'doc-edit'];
+
+let fixture: Fixture | null = null;
+
+before(() => {
+  buildPanelBins();
+  fixture = makeFixture();
+});
+
+after(() => {
+  removePanelBins();
+  const problems = dropFixture(fixture);
+  const left = leftovers();
+  assert.deepEqual(problems, [], 'dropping the fixture');
+  assert.equal(left, '', 'something the run made is left in the lab');
+});
+
+for (const e of ENGINES) {
+  describe(`the panel way on ${e.label}`, () => {
+    let run: PanelRun;
+    let g: Guarded;
+    let page: Page;
+    let passwordChanged = false;
+    let reached = false;
+    let limited = false;
+    const byId = (id: string, p: Page = page): Locator => p.locator(`[data-testid=${JSON.stringify(id)}]:not([hidden] *)`);
+    const f = () => {
+      assert.ok(fixture);
+      return fixture;
+    };
+
+    async function clean(label: string, expected: RegExp[] = [], p: Page = page) {
+      const csp = await cspViolations(p);
+      const left = g.problems.filter((x) => !expected.some((re) => re.test(x)));
+      g.problems.length = 0;
+      assert.deepEqual([...left, ...csp.map((c) => `CSP violation: ${c}`)], [], `after ${label}`);
+    }
+
+    /** The workspace of a live window: the one connection open, its tree shown. */
+    async function workspace(p: Page = page, db: string = f().name) {
+      await visible(byId('start', p), 40_000);
+      assert.equal(await byId('start', p).getAttribute('data-way'), 'panel');
+      await visible(byId('server', p), 40_000);
+      await visible(p.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(db)}]`), 40_000);
+    }
+
+    /** The page leaves the screens, every window still open is ended, and a new one is entered in it. */
+    async function fresh(p: Page = page, db: string = f().name) {
+      await p.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      await run.enter(p);
+      await workspace(p, db);
+    }
+
+    /** The door's page for a window that is over, with the code it was given. */
+    async function atDoorsEnd(p: Page, code: string | null, timeout = 30_000) {
+      await p.waitForURL((u) => u.pathname === '/.celikpanel/ended', { timeout });
+      assert.equal(new URL(p.url()).search, code === null ? '' : `?c=${code}`);
+      await textMatches(p.locator('h1'), /^This window is over$/);
+    }
+
+    const storage = (p: Page = page) =>
+      p.evaluate(() => ({
+        session: Object.keys(sessionStorage).sort(),
+        local: Object.keys(localStorage).sort(),
+        lang: localStorage.getItem('cdm.lang'),
+      }));
+
+    /** Nothing of the stand-alone way in the page, and no password field at all. */
+    async function nothingStandalone(where: string, p: Page = page) {
+      assert.equal(await p.locator('input[type="password"]').count(), 0, `${where}: no password is asked`);
+      for (const id of STANDALONE_IDS) assert.equal(await p.locator(`[data-testid=${JSON.stringify(id)}]`).count(), 0, `${where}: ${id}`);
+    }
+
+    /** Runs a script in the SQL console shown, and waits until it no longer runs. */
+    async function runSql(script: string) {
+      await current(page).locator('[data-testid="sql-area"]').fill(script);
+      await current(page).locator('[data-testid="sql-run"]').click();
+      await page.locator('[data-testid="sql-running"]').waitFor({ state: 'detached', timeout: 60_000 });
+    }
+
+    /**
+     * The program's own idle clock for the page's window, as its state answer
+     * says it (idle_remaining_seconds): read by the page, through the door,
+     * with the window's key the page last sent.
+     */
+    async function programIdle(p: Page = page): Promise<number> {
+      const key = g.requests.filter((r) => r.page === p && r.key !== null).at(-1)?.key;
+      assert.ok(key, 'the page sent its window’s key');
+      const a = await p.evaluate(async (k) => {
+        const res = await fetch('/api/v1/state', { headers: { Accept: 'application/json', 'X-CDM-Window': k } });
+        return { status: res.status, marked: res.headers.get('X-CelikPanel-Door'), body: (await res.json()) as { idle_remaining_seconds?: unknown } };
+      }, key);
+      assert.equal(a.status, 200);
+      assert.equal(a.marked, null, 'the program’s answer');
+      const n = a.body.idle_remaining_seconds;
+      assert.ok(typeof n === 'number' && Number.isSafeInteger(n), `the state answer’s idle_remaining_seconds: ${String(n)}`);
+      return n;
+    }
+
+    /** The requests of one page since a moment. */
+    const requestsOf = (p: Page, since: number) => g.requests.filter((r) => r.page === p && r.at >= since);
+
+    /** Window n as the door's hook lists it. */
+    async function windowOf(n: number): Promise<DoorWindow> {
+      const w = (await run.windows()).find((x) => x.n === n);
+      assert.ok(w, `the door lists window ${n}`);
+      return w;
+    }
+
+    /** Window n once it is over (it may end a moment after the page went: the end beacon). */
+    async function endedWindow(n: number, timeout = 15_000): Promise<DoorWindow> {
+      const until = Date.now() + timeout;
+      let w = await windowOf(n);
+      while (w.ended === '' && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 200));
+        w = await windowOf(n);
+      }
+      return w;
+    }
+
+    /** The page's window was ended by the page itself (its end route or its beacon), and the program ended its live sign-in. */
+    async function endedByPage(n: number, what: string) {
+      let w = await endedWindow(n);
+      // The door marks the window ended first and then asks the program to end
+      // its sign-in: the program's answer may come a moment later.
+      const until = Date.now() + 10_000;
+      while (w.ended !== '' && w.program_end === -1 && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 200));
+        w = await windowOf(n);
+      }
+      assert.deepEqual({ ended: w.ended, by: w.by, program_end: w.program_end }, { ended: 'DBM_OPEN_AGAIN', by: 'page', program_end: 1 }, what);
+    }
+
+    /**
+     * The program's own problem page of the panel way: what it said it no
+     * longer holds, with its fix and the way back; the workspace and its
+     * data off the screen; the door's state read once (n's state count
+     * since stateBefore); the window alive at the door, and no end sent.
+     */
+    async function problemShown(kind: 'signin' | 'connection', n: number, stateBefore: number, before: DoorCounts, since: number) {
+      const shown = await visible(byId('panel-problem'), 60_000);
+      assert.equal(await shown.getAttribute('data-kind'), kind);
+      // Without the sign-in the page never learns the registration's language,
+      // so it speaks the browser's own (English here); with it, the registration's.
+      if (kind === 'signin') {
+        await textMatches(shown, within('The program no longer holds this window’s sign-in.'));
+        await textMatches(shown, within('Open the database again from the panel.'));
+      } else {
+        await textMatches(shown, within('Programda bu pencerenin bağlantısı artık yok'));
+        await textMatches(shown, within('Veritabanını panelden yeniden açın.'));
+      }
+      await visible(shown.getByTestId('panel-back'));
+      assert.equal(await page.locator('[data-testid="server"]').count(), 0, 'the workspace is off the screen');
+      assert.equal(await page.locator('[data-testid="doc-tab"]').count(), 0, 'no document is shown');
+      assert.equal(await page.locator('[data-testid="tree-container"]').count(), 0, 'no tree is shown');
+      const until = Date.now() + 10_000;
+      while ((await windowOf(n)).state <= stateBefore && Date.now() < until) await page.waitForTimeout(200);
+      await page.waitForTimeout(1_000);
+      const w = await windowOf(n);
+      assert.equal(w.state - stateBefore, 1, 'the door’s state was read once');
+      assert.equal(w.ended, '', 'the window lives at the door');
+      assert.equal(new URL(page.url()).pathname, '/', 'the page stays');
+      assert.equal((await run.counts()).end_route - before.end_route, 0, 'no end was sent');
+      assert.deepEqual(requestsOf(page, since).filter((r) => r.path === '/.celikpanel/end'), []);
+    }
+
+    before(async () => {
+      run = await startPanel(e.id, { driver: e.id, fixture: f(), language: 'tr', databases: [OTHER_DB], panelUser: PANEL_USER });
+      // The browser's own language is English: the registration's must win.
+      g = await openBrowser(run, { panel: true, locale: 'en-GB' });
+      page = g.page;
+    });
+
+    after(async () => {
+      try {
+        if (passwordChanged) setFixturePassword(e.id, f(), f().password);
+        if (reached) setFixtureReach(e.id, f(), false);
+        if (limited) setFixtureConnectionLimit(e.id, f(), null);
+        if (g) await g.close();
+        // The page asked the door for no address it does not serve, in the whole run.
+        if (run) assert.equal((await run.counts()).not_found, 0, 'the door’s 404s over the whole run');
+      } finally {
+        if (run) await run.stop();
+      }
+    });
+
+    afterEach(async (t) => {
+      if (t.passed) return;
+      await shot(page, `failed-panel-${e.id}-${t.name.slice(0, 40).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
+      await run.hold(null).catch(() => undefined);
+      await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
+      if (passwordChanged) {
+        setFixturePassword(e.id, f(), f().password);
+        passwordChanged = false;
+      }
+      if (reached) {
+        setFixtureReach(e.id, f(), false);
+        reached = false;
+      }
+      if (limited) {
+        setFixtureConnectionLimit(e.id, f(), null);
+        limited = false;
+      }
+      g.problems.length = 0;
+    });
+
+    test('with no window: the screens’ address leads to the door’s page; every answer carries the policy and no-store', async () => {
+      const res = await page.goto('/');
+      assert.equal(res?.headers()['content-security-policy'], CSP, 'the screens’ document');
+      assert.equal(res?.headers()['cache-control'], 'no-store');
+      await atDoorsEnd(page, 'DBM_OPEN_AGAIN');
+      const state = await fetch(`${run.base}/.celikpanel/state`);
+      assert.equal(state.status, 401);
+      assert.equal(state.headers.get(MARK), '1');
+      assert.equal(state.headers.get('content-security-policy'), CSP);
+      assert.equal(state.headers.get('cache-control'), 'no-store');
+      assert.equal(((await state.json()) as { error: { code: string } }).error.code, 'DBM_OPEN_AGAIN');
+      await clean('no window');
+    });
+
+    test('opened from the panel: the start code traded first, no fragment in the address, the key only where it may go, the panel user as text, the workspace at once, the panel’s language, its databases, and the way back ends the window at the door and at the program', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      const since = Date.now();
+      await run.enter(page);
+      await workspace();
+      const w = await run.last();
+      assert.equal(w.started, true, 'the start code was traded');
+      const code = run.lastStart()?.replace(/^\/#s=/, '') ?? '';
+      assert.match(code, /^[A-Za-z0-9_-]{43}$/, 'the door answered 303 to /#s=<code>');
+      assert.equal(new URL(page.url()).hash, '', 'the fragment is gone from the address');
+      assert.equal(await page.evaluate(() => location.hash), '');
+      await nothingStandalone('signed in');
+      assert.equal(await page.locator('html').getAttribute('lang'), 'tr', 'the registration’s language');
+      // The first request of the page is the start, with the code and no key;
+      // every later fetch of the page's own /api/v1/ and /.celikpanel/
+      // carried one and the same key; nothing else carried one, and the code
+      // went with nothing else (the harness's guard).
+      const seen = requestsOf(page, since);
+      const fetched = seen.filter((r) => r.type === 'fetch' || r.type === 'xhr');
+      assert.deepEqual(
+        { path: fetched[0]?.path, method: fetched[0]?.method, start: fetched[0]?.start, key: fetched[0]?.key, size: fetched[0]?.size },
+        { path: '/.celikpanel/start', method: 'POST', start: code, key: null, size: 0 },
+        'the first request is the door’s start: the code in its header, no key, no body',
+      );
+      assert.deepEqual(seen.filter((r) => r.start !== null).length, 1, 'the code went once');
+      const keyed = fetched.slice(1).filter((r) => keyedPath(r.path));
+      assert.ok(keyed.length >= 2, `the page asked the program (${keyed.length})`);
+      const keys = new Set(keyed.map((r) => r.key));
+      assert.equal(keys.size, 1, 'one key');
+      const key = [...keys][0];
+      assert.ok(typeof key === 'string' && /^[A-Za-z0-9_-]{43}$/.test(key));
+      assert.deepEqual(seen.filter((r) => !(keyedPath(r.path) && r.type === 'fetch') && r.key !== null), []);
+      const content = await page.content();
+      assert.equal(content.includes(key), false, 'the key is not in the page');
+      assert.equal(content.includes(code), false, 'the code is not in the page');
+      // The panel user the door names: shown beside the connection, as text.
+      const user = await visible(byId('status-panel-user'));
+      assert.equal(await user.locator('.shown').textContent(), PANEL_USER);
+      assert.equal(await user.locator('b').count(), 0, 'no markup of it became an element');
+      const kept = await storage();
+      assert.deepEqual(kept.session, [], 'nothing in session storage');
+      assert.equal(JSON.stringify(await page.evaluate(() => ({ ...localStorage }))).includes(key), false);
+      assert.equal(kept.lang, null, 'the registration’s language is not stored as a choice');
+      // The way back: an ordinary link to the door's fixed address, in the door's words.
+      const back = await visible(byId('panel-back'));
+      assert.equal(await back.evaluate((el) => el.tagName), 'A');
+      assert.equal(await back.getAttribute('href'), '/.celikpanel/back');
+      assert.equal(await back.getAttribute('target'), null, 'an ordinary link, in this window');
+      await textMatches(back, /^Panelin veritabanlarına dön$/);
+      assert.deepEqual(await page.getByTestId('panel-database').allTextContents(), [f().name, OTHER_DB]);
+      // Both layouts and both looks: the way back is a control of the bar's
+      // own height, never an underlined text link.
+      for (const density of ['dense', 'roomy'] as const) {
+        for (const look of ['light', 'dark'] as const) {
+          await prefs(page, { look, density });
+          const [b, s] = await Promise.all([back.boundingBox(), byId('settings').boundingBox()]);
+          assert.ok(b && s && Math.abs(b.height - s.height) < 0.5 && Math.abs(b.y - s.y) < 0.5, `${density} ${look}: the same height as the settings button`);
+          assert.equal(await back.evaluate((el) => getComputedStyle(el).textDecorationLine), 'none');
+          await shot(page, `panel-${e.id}-workspace-tr-${density}-${look}`);
+        }
+      }
+      await prefs(page, { look: 'device', density: 'dense' });
+      assert.equal((await storage()).lang, null, 'saving the looks chose no language');
+      assert.deepEqual(g.presence, [], 'no call to the presence route');
+      assert.equal((await run.counts()).presence_refused, 0);
+      // The way back: the window ends at the door (its end route, the key in
+      // its header) and so at the program, then the door's way back leads to
+      // the panel's page.
+      const before = await run.counts();
+      const leaving = Date.now();
+      await back.click();
+      await page.waitForURL((u) => u.origin === run.panel && u.pathname === '/databases');
+      await endedByPage(w.n, 'the way back ended the window at the door and at the program');
+      const now = await run.counts();
+      assert.equal(now.end_route_ended - before.end_route_ended, 1, 'one end, by the end route');
+      const ends = requestsOf(page, leaving).filter((r) => r.path === '/.celikpanel/end');
+      assert.deepEqual(ends.map((r) => [r.type, r.method, r.key]), [['fetch', 'POST', key]], 'the end route, with the key in its header');
+      await clean('workspace');
+    });
+
+    test('the start code is taken once: a second use is refused (410) and changes nothing', async () => {
+      await fresh();
+      const w = await run.last();
+      const code = run.lastStart()?.replace(/^\/#s=/, '') ?? '';
+      assert.match(code, /^[A-Za-z0-9_-]{43}$/);
+      const before = await run.counts();
+      const again = await page.evaluate(async (c) => {
+        const res = await fetch('/.celikpanel/start', { method: 'POST', headers: { 'X-CDM-Start': c } });
+        return { status: res.status, marked: res.headers.get('X-CelikPanel-Door'), body: (await res.json()) as { error?: { code?: string } } };
+      }, code);
+      assert.deepEqual({ status: again.status, marked: again.marked, code: again.body.error?.code }, { status: 410, marked: '1', code: 'DBM_OPEN_AGAIN' });
+      assert.equal((await run.counts()).start_refused - before.start_refused, 1);
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      assert.equal(new URL(page.url()).pathname, '/');
+      await clean('second use');
+    });
+
+    test('the browser’s history holds no key, and any start code it keeps is spent', async () => {
+      // A browser with a profile on disk, so that its history is written
+      // where it can be read; the same guards on the hosts it may ask.
+      const profile = join(work, `history-${process.pid}-${e.id}`);
+      rmSync(profile, { recursive: true, force: true });
+      const ctx = await chromium.launchPersistentContext(profile, { channel: process.env.CDM_WEB_BROWSER ?? 'msedge', headless: true, locale: 'en-GB', args: ['--lang=en-GB'] });
+      const hosts = new Set([new URL(run.base).host, new URL(run.panel).host]);
+      const elsewhere: string[] = [];
+      const keys = new Set<string>();
+      ctx.on('request', (r) => {
+        const u = new URL(r.url());
+        if (u.protocol !== 'data:' && !hosts.has(u.host)) elsewhere.push(r.url());
+        const k = r.headers()['x-cdm-window'];
+        if (k) keys.add(k);
+      });
+      let urls: string[] = [];
+      try {
+        const p = ctx.pages()[0] ?? (await ctx.newPage());
+        await run.endOpen();
+        await run.enter(p);
+        await workspace(p);
+        await expandPath(p, e.home(f()));
+        await openRelationDoc(p, 'items');
+        await byId('panel-back', p).click();
+        await p.waitForURL((u) => u.origin === run.panel);
+      } finally {
+        await ctx.close();
+      }
+      try {
+        const db = new DatabaseSync(join(profile, 'Default', 'History'), { readOnly: true });
+        try {
+          urls = db.prepare('SELECT url FROM urls').all().map((row) => String(row.url));
+        } finally {
+          db.close();
+        }
+      } finally {
+        rmSync(profile, { recursive: true, force: true });
+      }
+      assert.deepEqual(elsewhere, []);
+      assert.equal(keys.size, 1, 'the page sent one key');
+      const key = [...keys][0]!;
+      assert.ok(urls.some((u) => u.startsWith(run.base)), 'the history holds the screens’ address');
+      assert.deepEqual(urls.filter((u) => u.includes(key)), [], 'no address in the history holds the key');
+      const codes = urls.flatMap((u) => {
+        const m = /[#&]s=([A-Za-z0-9_-]+)/.exec(u);
+        return m ? [m[1]!] : [];
+      });
+      // What the browser recorded before the page's first script ran: the
+      // door takes such a code once, so it opens nothing again.
+      for (const c of codes) {
+        const res = await fetch(`${run.base}/.celikpanel/start`, { method: 'POST', headers: { 'X-CDM-Start': c } });
+        assert.equal(res.status, 410, 'a code the history holds is spent');
+        assert.equal(((await res.json()) as { error: { code: string } }).error.code, 'DBM_OPEN_AGAIN');
+      }
+      console.log(`history: ${urls.length} addresses, ${codes.length} of them with a spent start code`);
+    });
+
+    test('Try again on the drivers’ reading clears the error once the reading succeeds', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      await page.route('**/api/v1/drivers', (route) => route.abort());
+      await run.enter(page);
+      const error = await visible(byId('error'), 30_000);
+      await textMatches(error, /Araca şu anda panel üzerinden ulaşılamıyor\./);
+      await page.unroute('**/api/v1/drivers');
+      await byId('setup-try-again').click();
+      await workspace();
+      assert.equal(await page.locator('[data-testid="error"]').count(), 0, 'the earlier error is gone');
+      await clean('drivers again', [/ERR_FAILED/]);
+    });
+
+    test('a language chosen here wins over the panel’s; without a choice, the panel’s again', async () => {
+      await fresh();
+      await prefs(page, { lang: 'en' });
+      assert.equal(await page.locator('html').getAttribute('lang'), 'en');
+      assert.equal((await storage()).lang, 'en');
+      await fresh();
+      assert.equal(await page.locator('html').getAttribute('lang'), 'en', 'the choice made here wins in the next window');
+      await page.evaluate(() => localStorage.removeItem('cdm.lang'));
+      await fresh();
+      assert.equal(await page.locator('html').getAttribute('lang'), 'tr', 'without a choice, the registration’s language again');
+      await clean('language');
+    });
+
+    test('a reload: the window ends as the page goes (the end beacon), and the reloaded page shows the door’s page; the key lived in memory only', async () => {
+      await fresh();
+      const w = await run.last();
+      const since = Date.now();
+      await page.reload();
+      await atDoorsEnd(page, 'DBM_OPEN_AGAIN');
+      await endedByPage(w.n, 'the end beacon ended the window at the door and at the program');
+      const state = requestsOf(page, since).filter((r) => r.path === '/api/v1/state');
+      assert.equal(state.length, 1, 'the page asked the program’s state as the stand-alone way does');
+      assert.equal(state[0]?.key, null, 'with no key: there was none left');
+      assert.equal(requestsOf(page, since).some((r) => r.key !== null || r.start !== null), false);
+      await clean('reload');
+    });
+
+    test('closing the tab ends its window at the door and at the program (the end beacon); the other tab’s window lives', async () => {
+      await fresh();
+      const first = await run.last();
+      await run.prepare({ database: e.second ?? OTHER_DB });
+      const other = await openWindow(g);
+      try {
+        await run.enter(other);
+        await workspace(other, e.second ?? f().name);
+      } catch (err) {
+        await other.close();
+        throw err;
+      }
+      const w = await run.last();
+      assert.notEqual(w.n, first.n);
+      const before = await run.counts();
+      await other.close({ runBeforeUnload: true });
+      await endedByPage(w.n, 'the closed tab’s window');
+      assert.equal((await run.counts()).end_route_ended - before.end_route_ended, 1);
+      assert.equal((await windowOf(first.n)).ended, '', 'the first tab’s window lives');
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      assert.equal((await windowOf(first.n)).ended, '');
+      await clean('tab closed');
+    });
+
+    test('going back to the screens after leaving them without the way back: the window ended as the page went, and the page shows the door’s page', async () => {
+      await fresh();
+      const w = await run.last();
+      await page.goto(`${run.panel}/databases`);
+      await endedByPage(w.n, 'leaving ended the window (the end beacon)');
+      const since = Date.now();
+      await page.goBack();
+      // The browser loads the screens again (their answers are no-store, so
+      // it keeps no copy to restore): no code and no key, the door's page.
+      // Were the page restored as it was, it would drop its key and show the
+      // door's page as well (src/boot.ts, pageshow).
+      await page.waitForURL((u) => u.pathname === '/.celikpanel/ended', { timeout: 30_000 });
+      const search = new URL(page.url()).search;
+      assert.ok(search === '' || search === '?c=DBM_OPEN_AGAIN', `the door's page for no window (${search})`);
+      await textMatches(page.locator('h1'), /^This window is over$/);
+      assert.equal(requestsOf(page, since).some((r) => r.key !== null || r.start !== null), false, 'nothing went with a key or a code');
+      console.log(`going back: ${search === '' ? 'restored, then the door’s page' : 'loaded again, then the door’s page'}`);
+      await clean('going back');
+    });
+
+    test('a second window in the same browser acts only on its own', async () => {
+      await fresh();
+      const first = await run.last();
+      // Another database: a window of the same set for the same database replaces the first.
+      await run.prepare({ language: 'en', database: e.second ?? OTHER_DB });
+      const other = await openWindow(g);
+      const since = Date.now();
+      try {
+        await run.enter(other);
+        await workspace(other, e.second ?? f().name);
+        const second = await run.last();
+        assert.equal(second.n, first.n + 1);
+        assert.equal(second.database, e.second ?? OTHER_DB);
+        assert.equal((await windowOf(first.n)).ended, '', 'not replaced: another database');
+        assert.equal(await other.locator('html').getAttribute('lang'), 'en', 'the second window’s own sign-in');
+        assert.equal(await page.locator('html').getAttribute('lang'), 'tr', 'the first window’s, unchanged');
+        assert.deepEqual(
+          await other.getByTestId('panel-database').allTextContents(),
+          e.second ? [e.second, f().name, OTHER_DB] : [f().name, OTHER_DB],
+          'the databases the panel named for the second window',
+        );
+        assert.deepEqual(await page.getByTestId('panel-database').allTextContents(), [f().name, OTHER_DB]);
+        const keyOf = (p: Page) => new Set(requestsOf(p, since).filter((r) => r.key !== null).map((r) => r.key));
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        const k1 = keyOf(page);
+        const k2 = keyOf(other);
+        assert.equal(k1.size, 1);
+        assert.equal(k2.size, 1);
+        assert.notDeepEqual([...k1], [...k2], 'each window sends its own key');
+        // The door ends the second window: only the second page leaves; the
+        // first goes on.
+        await run.end(second.n);
+        await other.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(e.second ?? f().name)}]`).first().getByTestId('tree-twisty').click();
+        await atDoorsEnd(other, 'DBM_ENDED_REFUSED');
+        await openRelationDoc(page, 'items_view');
+        assert.equal(new URL(page.url()).pathname, '/');
+        assert.equal((await run.windows()).find((w) => w.n === first.n)?.ended, '');
+      } finally {
+        await other.close();
+      }
+      await clean('second window');
+    });
+
+    test('the warning two minutes before the door’s idle end, without a request of the page’s own; input takes it away at once', async () => {
+      // A registered idle of 270 seconds: the window's own is 150; the warning
+      // comes 30 seconds after the window opened.
+      await run.prepare({ idle: 270 });
+      await fresh();
+      const w = await run.last();
+      const warning = await visible(byId('idle-warning'), 90_000);
+      await textMatches(warning, /Bu pencere 2 dakika kullanılmazsa kapanacak\. Açık tutmak için imleci oynatın ya da bir tuşa basın\./);
+      let now = (await run.windows()).find((x) => x.n === w.n);
+      assert.equal(now?.activity, 0, 'no activity without the person');
+      // The start answered the first; the state is read before the warning,
+      // once more when the door's whole seconds give a little more time, and at
+      // most once again when a read lands on the second's edge.
+      assert.ok(now !== undefined && now.state >= 1 && now.state <= 3, `the state read before the warning (${now?.state})`);
+      await shot(page, `panel-${e.id}-warning`);
+      await page.mouse.move(300, 300);
+      await page.mouse.move(320, 340);
+      await byId('idle-warning').waitFor({ state: 'detached', timeout: 10_000 });
+      for (let i = 0; i < 6; i++) {
+        await page.mouse.move(100 + i * 20, 200);
+        await page.keyboard.press('Shift');
+        await page.waitForTimeout(200);
+      }
+      now = (await run.windows()).find((x) => x.n === w.n);
+      assert.equal(now?.activity, 1, 'one activity call, at once, and no more within the minute');
+      assert.equal(now?.ended, '');
+      assert.deepEqual(g.presence, []);
+      await clean('warning');
+    });
+
+    test('the door ends the window while a document is open and a statement runs: the page leaves for the door’s page and the engine session ends', async () => {
+      const mark = `door-end-${Math.random().toString(36).slice(2)}`;
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      await current(page).locator('[data-testid="sql-area"]').fill(`/* ${mark} */ ${e.sleep}`);
+      await byId('sql-run').click();
+      const started = Date.now();
+      await visible(byId('sql-running'));
+      assert.ok(fixtureSessions(e.id, f()) >= 1, 'the statement runs in the engine');
+      await run.end(w.n, 'DBM_ENDED_IDLE');
+      await atDoorsEnd(page, 'DBM_ENDED_IDLE', 60_000);
+      assert.equal((await page.content()).includes(mark), false);
+      // PostgreSQL cancels the statement without a connection of the
+      // sign-in's own. MariaDB stops it only with KILL QUERY on another
+      // connection, which the window's one connection (the panel's default)
+      // leaves no room for: the driver ends the session, and the statement
+      // goes on in the server until its time limit, the console's 60 seconds
+      // and two more (internal/engine/mariadb/budget.go and change.go).
+      const consoleSeconds = 60; // CONSOLE_SECONDS in src/lib/limits.ts
+      const deadline = e.id === 'postgresql' ? Date.now() + 30_000 : started + (consoleSeconds + 15) * 1000;
+      while (fixtureSessions(e.id, f()) > 0 && Date.now() < deadline) await page.waitForTimeout(500);
+      assert.equal(fixtureSessions(e.id, f()), 0, `no engine session is left (${Math.round((Date.now() - started) / 1000)} s after the statement started)`);
+      await clean('door end');
+    });
+
+    test('the program’s end that crosses the door’s end: the door is asked, and its page wins over the screens’ own', async () => {
+      // An answer already under way when the door ended the window comes back
+      // as the program's own 401. Here every answer of the program is that 401
+      // once the door has ended the window; only the door's state can say why.
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      let ended = false;
+      await page.route('**/api/v1/**', (route) =>
+        ended ? route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":{"code":"sign_in_required"}}' }) : route.continue(),
+      );
+      await run.end(w.n, 'DBM_ENDED_IDLE');
+      ended = true;
+      try {
+        await page.locator(`[data-testid="tree-relation"][data-name="items_view"]`).first().dblclick();
+        await atDoorsEnd(page, 'DBM_ENDED_IDLE');
+        assert.equal(await page.locator('[data-testid="panel-end"]').count(), 0);
+      } finally {
+        await page.unroute('**/api/v1/**');
+      }
+      await clean('crossing ends');
+    });
+
+    test('the program ends the window’s sign-in on its own: the door ends the window, and the page leaves for the door’s page', async () => {
+      // The door answers the program's 401 sign_in_required itself, marked
+      // (DBM_OPEN_AGAIN), and ends the window first: the program's own 401
+      // never reaches the page behind the door.
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await run.endProgram(w.n);
+      await page.locator(`[data-testid="tree-relation"][data-name="items_view"]`).first().dblclick();
+      await atDoorsEnd(page, 'DBM_OPEN_AGAIN');
+      const now = await windowOf(w.n);
+      assert.deepEqual({ ended: now.ended, by: now.by, program_end: now.program_end }, { ended: 'DBM_OPEN_AGAIN', by: 'door', program_end: 0 }, 'the program held no sign-in any more');
+      assert.equal(await page.locator('[data-testid="panel-end"]').count(), 0);
+      await clean('program end');
+    });
+
+    test('an answer of the program that copies a door’s code is the program’s own, never followed', async () => {
+      // Unmarked 403 with the code IDLE: an error of the program, said in place.
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      await page.route('**/api/v1/drivers', (route) => route.fulfill({ status: 403, contentType: 'application/json', body: '{"error":{"code":"IDLE"}}' }));
+      await run.enter(page);
+      await visible(byId('error'), 30_000);
+      await page.waitForTimeout(1_000);
+      assert.equal(new URL(page.url()).pathname, '/', 'not followed');
+      await page.unroute('**/api/v1/drivers');
+      await byId('setup-try-again').click();
+      await workspace();
+      // Unmarked 401 with the code IDLE: the program's own problem, said in
+      // place; only a marked answer ends a window, so nothing leaves or ends.
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      await page.route('**/api/v1/drivers', (route) => route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":{"code":"IDLE"}}' }));
+      await run.enter(page);
+      const w = await run.last();
+      await visible(byId('error'), 30_000);
+      await page.waitForTimeout(1_000);
+      assert.equal(new URL(page.url()).pathname, '/', 'not followed');
+      assert.equal(await page.locator('[data-testid="panel-end"]').count(), 0, 'not the screens’ end page either');
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await page.unroute('**/api/v1/drivers');
+      await byId('setup-try-again').click();
+      await workspace();
+      await clean('copied code');
+    });
+
+    test('an unmarked 401 sign_in_required of the program: its own problem in place, with its fix; nothing leaves and nothing ends', async () => {
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      const before = await run.counts();
+      await page.route('**/api/v1/connections/**', (route) =>
+        route.request().postData()?.includes('items_view')
+          ? route.fulfill({ status: 401, contentType: 'application/json', body: '{"error":{"code":"sign_in_required","message":"m"}}' })
+          : route.continue(),
+      );
+      try {
+        await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+        await visible(current(page).getByText('Oturumunuz sona erdi.'), 30_000);
+        await visible(current(page).getByText('Veritabanını panelden yeniden açın.'));
+        await page.waitForTimeout(1_000);
+      } finally {
+        await page.unroute('**/api/v1/connections/**');
+      }
+      await shot(page, `panel-${e.id}-unmarked-401`);
+      assert.equal(new URL(page.url()).pathname, '/', 'the page stays');
+      assert.equal(await page.locator('[data-testid="panel-end"]').count(), 0, 'no end page');
+      assert.ok((await page.locator('[data-testid="doc-tab"]').count()) > 0, 'the documents are still open');
+      const now = await windowOf(w.n);
+      assert.equal(now.ended, '', 'the window lives at the door');
+      assert.equal((await run.counts()).end_route - before.end_route, 0, 'the page did not end it');
+      await openRelationDoc(page, 'Mixed Case  Table');
+      await clean('unmarked 401', [/status of 401/]);
+    });
+
+    test('a state of the program without the window’s sign-in (unmarked): its problem in place with its fix and the way back; the door is asked once, nothing ends until the person takes the way back', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      const before = await run.counts();
+      const since = Date.now();
+      await page.route('**/api/v1/state', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.json()) as Record<string, unknown>;
+        delete body.panel;
+        await route.fulfill({ status: res.status(), contentType: 'application/json', body: JSON.stringify(body) });
+      });
+      let w: DoorWindow | null = null;
+      try {
+        await run.enter(page);
+        w = await run.last();
+        await problemShown('signin', w.n, 0, before, since);
+      } finally {
+        await page.unroute('**/api/v1/state');
+      }
+      assert.ok(w);
+      await shot(page, `panel-${e.id}-problem-signin`);
+      // The way back ends the window, when the person takes it.
+      const leaving = Date.now();
+      await byId('panel-back').click();
+      await page.waitForURL((u) => u.origin === run.panel && u.pathname === '/databases');
+      await endedByPage(w.n, 'the way back from the problem page ended the window');
+      assert.equal((await run.counts()).end_route_ended - before.end_route_ended, 1);
+      assert.deepEqual(
+        requestsOf(page, leaving)
+          .filter((r) => r.path === '/.celikpanel/end')
+          .map((r) => [r.type, r.method, r.key !== null]),
+        [['fetch', 'POST', true]],
+      );
+      await clean('state without the sign-in');
+    });
+
+    test('the window’s connection said deleted or changed elsewhere by the program (unmarked): its problem in place, the workspace off the screen; the door is asked once and nothing ends', async () => {
+      for (const how of ['gone', 'changed'] as const) {
+        await page.goto(`${run.base}/.celikpanel/back`);
+        await run.endOpen();
+        const before = await run.counts();
+        const since = Date.now();
+        // The program's reading of the one connection, as the page checks it before it opens it.
+        await page.route('**/api/v1/connections/*', async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          if (how === 'gone') return route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":{"code":"not_found","message":"m"}}' });
+          const res = await route.fetch();
+          const body = (await res.json()) as { version?: number };
+          return route.fulfill({ status: res.status(), contentType: 'application/json', body: JSON.stringify({ ...body, version: (body.version ?? 0) + 1 }) });
+        });
+        try {
+          await run.enter(page);
+          const w = await run.last();
+          await problemShown('connection', w.n, 0, before, since);
+        } finally {
+          await page.unroute('**/api/v1/connections/*');
+        }
+        await shot(page, `panel-${e.id}-problem-${how}`);
+      }
+      await clean('connection gone or changed');
+    });
+
+    test('a list of the program without the window’s connection (unmarked), at first or later: its problem in place; a marked refusal of the door’s state is followed', async () => {
+      // At first: the list holds nothing.
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      const before = await run.counts();
+      const since = Date.now();
+      await page.route('**/api/v1/connections', (route) =>
+        route.request().method() === 'GET' ? route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }) : route.continue(),
+      );
+      try {
+        await run.enter(page);
+        const w = await run.last();
+        await problemShown('connection', w.n, 0, before, since);
+      } finally {
+        await page.unroute('**/api/v1/connections');
+      }
+      // Later: the list read again (every 30 seconds) no longer holds it, and
+      // the door ended the window meanwhile. Nothing of the program's reaches
+      // the door here, so only the door's state can say that the window is
+      // over: the page follows it, never the program's list.
+      await fresh();
+      const w = await run.last();
+      await page.route('**/api/v1/**', (route) => {
+        const u = new URL(route.request().url());
+        if (u.pathname === '/api/v1/connections' && route.request().method() === 'GET') return route.fulfill({ status: 200, contentType: 'application/json', body: '[]' });
+        return route.abort();
+      });
+      try {
+        await run.end(w.n);
+        await atDoorsEnd(page, 'DBM_ENDED_REFUSED', 60_000);
+      } finally {
+        await page.unroute('**/api/v1/**');
+      }
+      assert.equal(await page.locator('[data-testid="panel-problem"]').count(), 0);
+      await clean('list without the connection', [/ERR_FAILED/]);
+    });
+
+    test('a start code arriving in the live page (a changed fragment) leaves the address at once and is neither traded nor kept', async () => {
+      await fresh();
+      const w = await run.last();
+      const since = Date.now();
+      await page.evaluate((c) => {
+        location.hash = `s=${c}`;
+      }, 'A'.repeat(43));
+      await page.waitForFunction(() => location.hash === '', undefined, { timeout: 10_000 });
+      assert.equal(new URL(page.url()).hash, '');
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      assert.deepEqual(requestsOf(page, since).filter((r) => r.start !== null || r.path === '/.celikpanel/start'), [], 'nothing was traded');
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await clean('a start code later');
+    });
+
+    test('a start code that loses (a marked 410 DBM_OPEN_AGAIN at the start): the page leaves for the door’s page, which says the door’s sentence, and never tries the code again', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      const before = await run.counts();
+      const since = Date.now();
+      await run.hold('DBM_OPEN_AGAIN', 410);
+      try {
+        await run.enter(page);
+        await atDoorsEnd(page, 'DBM_OPEN_AGAIN');
+      } finally {
+        await run.hold(null);
+      }
+      await page.waitForTimeout(1_000);
+      const starts = requestsOf(page, since).filter((r) => r.start !== null);
+      assert.equal(starts.length, 1, 'the code went once');
+      assert.equal((await run.counts()).start - before.start, 1, 'the door saw one start');
+      const w = await run.last();
+      assert.deepEqual({ ended: w.ended, started: w.started }, { ended: 'DBM_OPEN_AGAIN', started: false });
+      // The door's page says the door's own sentence for its code.
+      await textMatches(page.locator('p').first(), /^The stand-in door holds no open window for this page\. Open the database again from the panel\.$/);
+      await clean('start lost');
+    });
+
+    test('each passing answer of the door keeps the page and says the door’s own sentence in place; Try again works once the door passes requests on', async () => {
+      for (const code of ['DBM_CHECK_UNAVAILABLE', 'DBM_TOO_MANY']) {
+        await fresh();
+        const w = await run.last();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await run.hold(code);
+        await page.locator(`[data-testid="tree-relation"][data-name="items_view"]`).first().dblclick();
+        const held = await visible(byId('door-hold'), 30_000);
+        await textMatches(held, within(heldWords(code)));
+        assert.equal((await held.textContent())?.includes('Panel bunu şu anda iletemiyor'), false, `${code}: the door’s sentence, not the page’s own`);
+        assert.equal(new URL(page.url()).pathname, '/', `${code}: the page stays`);
+        await shot(page, `panel-${e.id}-held-${code}`);
+        await byId('door-hold-retry').click();
+        await page.waitForTimeout(1_000);
+        assert.equal(await byId('door-hold').count(), 1, `${code}: still held, still said`);
+        await run.hold(null);
+        await byId('door-hold-retry').click();
+        await byId('door-hold').waitFor({ state: 'detached', timeout: 10_000 });
+        assert.ok((await page.locator('[data-testid="doc-tab"]').count()) > 0, `${code}: the documents are still open`);
+        await openRelationDoc(page, 'Mixed Case  Table');
+        assert.equal((await windowOf(w.n)).ended, '', `${code}: the window lives`);
+      }
+      // The start itself held: the code is kept for Try again within its minute.
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      await run.hold('DBM_BUSY');
+      const heldSince = Date.now();
+      await run.enter(page);
+      const held = await visible(byId('door-hold'), 30_000);
+      const said = (await held.textContent()) ?? '';
+      assert.ok(said.includes(heldWords('DBM_BUSY')) || said.includes(heldWordsEn('DBM_BUSY')), `the door’s sentence at the start: ${said}`);
+      assert.equal((await run.last()).started, false, 'the code is not traded yet');
+      await run.hold(null);
+      await byId('door-hold-retry').click();
+      await workspace();
+      assert.equal((await run.last()).started, true);
+      const code = run.lastStart()?.replace(/^\/#s=/, '') ?? '';
+      assert.deepEqual(
+        requestsOf(page, heldSince)
+          .filter((r) => r.start !== null)
+          .map((r) => r.start),
+        [code, code],
+        'the held start kept its code, and Try again sent the same one',
+      );
+      await clean('held', [/status of 503/]);
+    });
+
+    test('an answer of the door that is not passing ends the window: the page leaves for the door’s page', async () => {
+      for (const [code, status] of [
+        ['DBM_ENDED_REFUSED', undefined],
+        ['DBM_DID_NOT_START', 409],
+      ] as const) {
+        await fresh();
+        const w = await run.last();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await run.hold(code, status);
+        try {
+          await page.locator(`[data-testid="tree-relation"][data-name="items_view"]`).first().dblclick();
+          await atDoorsEnd(page, code);
+        } finally {
+          await run.hold(null);
+        }
+        const now = await windowOf(w.n);
+        assert.deepEqual({ ended: now.ended, by: now.by, program_end: now.program_end }, { ended: code, by: 'door', program_end: 1 }, code);
+      }
+      await clean('over');
+    });
+
+    test('a statement larger than 1 MiB is not sent: the problem and its fix in place, and the window lives', async () => {
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      const before = await run.counts();
+      const since = Date.now();
+      // 600 000 letters, 1.2 MB in UTF-8: the bound is the encoded body's bytes, not its characters.
+      await current(page).locator('[data-testid="sql-area"]').fill(`SELECT '${'ş'.repeat(600_000)}'`);
+      await byId('sql-run').click();
+      // The console measures its own request first (lib/consoleSession.ts,
+      // runRequestBytes) and says it with the size; the client's bound behind
+      // it (lib/api.ts) is held by the unit tests.
+      const said = await visible(current(page).locator('[data-testid="sql-too-large"]'), 30_000);
+      await textMatches(said, /^Bu SQL bir kerede gönderilemeyecek kadar büyük: 1,1 MB\. Program bir çalıştırmada en fazla 1 MiB kabul eder\..*Hiçbir şey gönderilmedi\.$/s);
+      assert.deepEqual(requestsOf(page, since).filter((r) => r.size > 1 << 20).map((r) => r.path), [], 'nothing that large was sent');
+      const now = await run.counts();
+      assert.equal(now.too_large, before.too_large, 'the door saw no body over its bound');
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await shot(page, `panel-${e.id}-too-large`);
+      await runSql('SELECT 1');
+      await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+      await clean('too large');
+    });
+
+    test('a database that refuses the sign-in inside an open window: said in the panel way’s words', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      setFixturePassword(e.id, f(), randomBytes(18).toString('hex'));
+      passwordChanged = true;
+      cutFixtureSessions(e.id, f());
+      await page.locator(`[data-testid="tree-relation"][data-name="items_view"]`).first().dblclick();
+      const said = await visible(page.getByText('Veritabanı girişi kabul etmedi.'), 40_000);
+      await textMatches(said.locator('xpath=..'), /Veritabanını panelden yeniden açın\./);
+      await shot(page, `panel-${e.id}-db-refused`);
+      setFixturePassword(e.id, f(), f().password);
+      passwordChanged = false;
+      await clean('database refused');
+    });
+
+    test('the door’s touch restarts the program’s own idle clock: the page’s requests do not, the person’s input does', { timeout: 240_000 }, async () => {
+      await fresh();
+      const w = await run.last();
+      const first = await programIdle();
+      assert.ok(first > 1770 && first <= 1800, `the registered 1800 seconds at the start (${first})`);
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      // More than the page's minute between two activity calls passes with
+      // the page's own requests and no input: the program's clock runs on.
+      await page.waitForTimeout(65_000);
+      const quiet = await programIdle();
+      assert.ok(quiet <= first - 60, `the program's idle clock ran while nobody used the window (${first} -> ${quiet})`);
+      let now = (await run.windows()).find((x) => x.n === w.n);
+      assert.equal(now?.activity, 0, 'no activity without the person');
+      assert.equal(now?.touches, 0, 'no touch without activity');
+      // The person moves the pointer: the page tells the door, the door
+      // touches the program, and the program's own clock starts again.
+      await page.mouse.move(250, 260);
+      await page.mouse.move(270, 290);
+      const deadline = Date.now() + 15_000;
+      while (((now = (await run.windows()).find((x) => x.n === w.n))?.activity ?? 0) < 1 && Date.now() < deadline) await page.waitForTimeout(200);
+      const touched = await programIdle();
+      assert.ok(touched >= 1790 && touched - quiet >= 55, `the program's idle clock started again (${quiet} -> ${touched})`);
+      now = (await run.windows()).find((x) => x.n === w.n);
+      assert.equal(now?.activity, 1, 'one activity call');
+      assert.equal(now?.touches, 1, 'one touch, answered');
+      assert.equal(now?.touched, 1, 'a live sign-in held the binding');
+      assert.equal(now?.touch_idle, 1800, 'the program restarted its whole idle limit');
+      assert.ok((now?.touch_life ?? 0) > 43_000 && (now?.touch_life ?? 0) <= 43_200, `its life is not moved (${now?.touch_life})`);
+      assert.equal((await run.counts()).touch_failed, 0);
+      assert.deepEqual(g.presence, [], 'no call to the presence route');
+      await clean('touch');
+    });
+
+    test('an object in a database the panel did not name: the program refuses it, said in the panel way’s words', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      const outside = e.id === 'postgresql' ? 'postgres' : 'mysql';
+      assert.equal(await page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(outside)}]`).count(), 0, 'the tree lists only the databases the panel named');
+      // The page is made to ask for items_view in that database instead of
+      // its own, in every request that names it; what the program answers
+      // comes back through the door.
+      let moved = 0;
+      const move = (v: unknown): boolean => {
+        if (!v || typeof v !== 'object') return false;
+        let any = false;
+        for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+          if (k === 'path' && Array.isArray(x) && x[0] === f().name) {
+            x[0] = outside;
+            any = true;
+          } else if (move(x)) any = true;
+        }
+        return any;
+      };
+      await page.route('**/api/v1/connections/**', async (route) => {
+        const r = route.request();
+        const body = r.method() === 'POST' ? r.postData() : null;
+        if (body !== null && body.includes('items_view')) {
+          const j: unknown = JSON.parse(body);
+          if (move(j)) {
+            moved++;
+            return route.continue({ postData: JSON.stringify(j) });
+          }
+        }
+        return route.continue();
+      });
+      const answered = page.waitForResponse((res) => res.status() === 403 && new URL(res.url()).pathname.startsWith('/api/v1/'), { timeout: 30_000 });
+      try {
+        await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+        const res = await answered;
+        assert.equal(res.headers()[MARK], undefined, 'the program’s answer, not the door’s');
+        assert.equal(((await res.json()) as { error: { code: string } }).error.code, 'database_not_listed');
+        await visible(current(page).getByText('Bu veritabanı, panelin bu pencereyi açtığı veritabanlarından biri değil.'), 20_000);
+        await visible(current(page).getByText('Onu panelin veritabanlarından açın: panel her veritabanı için bir pencere açar.'));
+        await shot(page, `panel-${e.id}-not-listed`);
+      } finally {
+        await page.unroute('**/api/v1/connections/**');
+      }
+      assert.ok(moved >= 1);
+      assert.equal(await current(page).getByText('item 001', { exact: true }).count(), 0, 'no row of it is shown');
+      assert.equal(new URL(page.url()).pathname, '/', 'the page stays');
+      assert.equal((await run.last()).ended, '');
+      await clean('not listed');
+    });
+
+    test('a window that may hold one connection: the console says so, and what waits for it is told what holds it; with two, no note', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      const note = await visible(byId('sql-one-connection'));
+      await textMatches(note, /^Bu konsol açık olduğu sürece bu pencerenin veritabanına tek bağlantısını tutar\. İşiniz bitince kapatın ki ağaç ve diğer sekmeler yeniden okuyabilsin\.$/);
+      await shot(page, `panel-${e.id}-one-connection`);
+      // A statement run in the console: it holds the window's only connection.
+      await runSql('SELECT 1');
+      await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+      await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+      await visible(current(page).getByText('Bu pencerenin veritabanına açabileceği bağlantıların hepsi kullanımda.'), 40_000);
+      await visible(current(page).getByText('Açık bir SQL konsolu bağlantıyı tutuyor. Kullanmadığınız SQL konsolunu kapatın, sonra yeniden deneyin.'));
+      await shot(page, `panel-${e.id}-busy-console`);
+      // A transaction open in the console: the fix names it.
+      await toConsole(page);
+      await runSql(e.id === 'postgresql' ? 'BEGIN' : 'START TRANSACTION');
+      await visible(byId('tx-open'));
+      await page.locator('[data-testid="tree-relation"][data-name="Mixed Case  Table"]').first().dblclick();
+      await visible(current(page).getByText('Bir SQL konsolunda açık bir işlem (transaction) var. Onu orada COMMIT ya da ROLLBACK ile bitirin veya o konsolu kapatın, sonra yeniden deneyin.'), 40_000);
+      await toConsole(page);
+      await runSql('ROLLBACK');
+      await current(page).locator('[data-testid="tx-open"]').waitFor({ state: 'detached' });
+      await page.locator('[data-testid="doc-tab"][data-kind="sql"]').first().getByTestId('doc-close').click();
+      // The console closed, the tree reads again.
+      await page.locator('[data-testid="doc-tab"]').filter({ hasText: 'items_view' }).first().getByTestId('doc-close').click();
+      await openRelationDoc(page, 'items_view');
+      await clean('one connection');
+
+      // A window that may hold two: no note, and the tree reads while the console holds one.
+      await run.prepare({ connections: 2 });
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      await runSql('SELECT 1');
+      await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+      assert.equal(await byId('sql-one-connection').count(), 0, 'no note with two connections');
+      await openRelationDoc(page, 'items_view');
+      await clean('two connections');
+    });
+
+    test('the database server refuses a further connection at the user’s own limit: said as such', async () => {
+      await run.prepare({ connections: 2 });
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      // The window may hold two connections; from now on the server allows
+      // the user one. Its sessions are cut, so that the program connects
+      // again: the first connection is let in, the second, for the console or
+      // for the tree, is refused.
+      setFixtureConnectionLimit(e.id, f(), 1);
+      limited = true;
+      cutFixtureSessions(e.id, f());
+      const title = 'Veritabanı sunucusu yeni bir bağlantıyı reddetti: bağlantı sayısı sınırına ulaşıldı.';
+      await runSql('SELECT 1');
+      await current(page).getByText(title).or(current(page).locator('[data-testid="result-rows"]')).first().waitFor({ state: 'visible', timeout: 40_000 });
+      if ((await current(page).getByText(title).count()) === 0) await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+      await visible(current(page).getByText(title), 40_000);
+      await visible(current(page).getByText(/^Biraz bekleyip yeniden deneyin\. Sık oluyorsa veritabanı kullanıcısı, veritabanı ya da sunucu çok az bağlantıya izin veriyordur/));
+      await shot(page, `panel-${e.id}-connection-limit`);
+      setFixtureConnectionLimit(e.id, f(), null);
+      limited = false;
+      assert.equal((await run.last()).ended, '');
+      await clean('connection limit', [/status of 503/]);
+    });
+
+    test('a database user that came to hold more rights: opened again, the sign-in is refused with those rights, in the panel way’s words', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await page.getByTestId('ws-close').first().click();
+      await page.locator('[data-testid="tree-container"]').first().waitFor({ state: 'detached', timeout: 20_000 });
+      setFixtureReach(e.id, f(), true);
+      reached = true;
+      const conn = page.getByTestId('tree-conn').first();
+      if ((await conn.getAttribute('aria-expanded')) === 'true') await conn.getByTestId('tree-twisty').click();
+      await conn.getByTestId('tree-twisty').click();
+      await visible(page.getByText('Veritabanı kullanıcısının yetkileri, araç panelden açıldığında kabul ettiğinden fazla.'), 40_000);
+      await visible(page.getByText('Veritabanını panelden, yalnızca gereken yetkileri olan bir veritabanı kullanıcısıyla açın.'));
+      await textMatches(byId('error-rights'), e.id === 'postgresql' ? /^Daha ileri giden yetkileri: create_database$/ : /^Daha ileri giden yetkileri: global_right$/);
+      await shot(page, `panel-${e.id}-privileged`);
+      setFixtureReach(e.id, f(), false);
+      reached = false;
+      await byId('ws-try-again').click();
+      await visible(page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`), 40_000);
+      assert.equal((await run.last()).ended, '');
+      await clean('privileged');
+    });
+
+    test('a whole visit: session storage stays empty and local storage holds the look, the language and the density only; no presence call, no service worker, no policy violation', async () => {
+      // What an earlier visit of the stand-alone way on this origin left in
+      // this tab is neither used nor left (the door's own page is on that origin).
+      await page.goto(`${run.base}/.celikpanel/ended`);
+      await page.evaluate(() => {
+        sessionStorage.setItem('cdm.key', 'left-from-before');
+        sessionStorage.setItem('cdm.presence', String(Date.now()));
+      });
+      await run.endOpen();
+      await run.enter(page);
+      await workspace();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      await current(page).locator('[data-testid="sql-area"]').fill('SELECT 1');
+      await byId('sql-run').click();
+      await byId('sql-running').waitFor({ state: 'detached', timeout: 30_000 });
+      await prefs(page, { look: 'dark', density: 'roomy', lang: 'en' });
+      const kept = await storage();
+      assert.deepEqual(kept.session, []);
+      assert.deepEqual(kept.local, ['cdm.density', 'cdm.lang', 'cdm.look']);
+      assert.deepEqual(g.presence, []);
+      assert.equal((await run.counts()).presence_refused, 0);
+      const sw = await page.evaluate(async () => {
+        let registered = 'no';
+        try {
+          await navigator.serviceWorker.register('/sw.js');
+          registered = 'yes';
+        } catch {
+          registered = 'refused';
+        }
+        return { registered, count: (await navigator.serviceWorker.getRegistrations()).length };
+      });
+      assert.deepEqual(sw, { registered: 'refused', count: 0 });
+      await prefs(page, { look: 'device', density: 'dense' });
+      await page.evaluate(() => localStorage.removeItem('cdm.lang'));
+      // The door refused the worker's script itself (the Service-Worker header), as the browser says.
+      const refusedScript = /bad HTTP response code \(403\) was received when fetching the script/;
+      assert.ok(g.problems.some((p) => refusedScript.test(p)), 'the door refused the script');
+      // The script the test asked for is no file of the build: the guard says so, as it should.
+      await clean('whole visit', [refusedScript, /did not embed: \w+ GET \/sw\.js$/]);
+    });
+  });
+}

@@ -19,6 +19,7 @@ import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { EngineTag, Icon } from '../ui/Icon.tsx';
+import { usePanelInfo } from '../ui/panelInfo.ts';
 import { Shown } from '../ui/Shown.tsx';
 
 // An SQL console as a document: an editor, Run and Stop, and below it the
@@ -98,6 +99,9 @@ export function SqlConsole({ session, place, connection, drivers }: {
   drivers: Driver[];
 }) {
   const { t, locale, lang } = useI18n();
+  // The panel way, when the window may hold one connection to the database:
+  // the console says so before anything is refused (ui/panelInfo.ts).
+  const panelInfo = usePanelInfo();
   const view = useSyncExternalStore(session.subscribe, () => session.state);
   const [now, setNow] = useState(Date.now());
   const reasonId = useId();
@@ -186,6 +190,12 @@ export function SqlConsole({ session, place, connection, drivers }: {
           <span className="muted">{t('status.limits.sql', { rows: numberText(CONSOLE_ROWS, lang), seconds: CONSOLE_SECONDS })}</span>
         </div>
       </div>
+      {panelInfo?.connections === 1 && (
+        <p className="note one-connection" data-testid="sql-one-connection">
+          <Icon name="info" size="s" />
+          <span>{t('panel.one_connection')}</span>
+        </p>
+      )}
       {view.inTransaction && (
         <div className="note tx-bar" role="status" data-testid="tx-open">
           <Icon name="warn" size="s" />

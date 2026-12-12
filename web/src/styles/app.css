@@ -3070,6 +3070,69 @@ pre.detail-body {
   margin: 0;
   color: var(--text-muted);
 }
+/* The panel way's start: the databases the panel named, one thin row each. */
+.panel-dbs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.panel-dbs li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--row);
+  padding: 0 6px;
+  border-bottom: 1px solid var(--grid-line);
+}
+
+.panel-dbs li .ic {
+  flex: none;
+  color: var(--k-db);
+}
+
+.panel-dbs li .name {
+  min-width: 0;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The panel way's link back, in the top bar and on the end page: a button of
+   the bar's height, not a text link. */
+a.panel-back {
+  color: var(--text);
+  text-decoration: none;
+}
+
+a.panel-back .ic {
+  color: var(--accent);
+}
+
+/* The panel cannot pass requests on right now: one band above the documents,
+   the page under it stays as it is. */
+.door-hold,
+.sign-in-notice {
+  flex: none;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.door-hold .guide,
+.sign-in-notice .guide {
+  margin: 0;
+}
+
+/* The console's note when the window holds one connection to the database. */
+.one-connection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 2px 8px;
+  font-size: var(--fs-s);
+}
 
 /* --- documents: activity and connections ----------------------------- */
 

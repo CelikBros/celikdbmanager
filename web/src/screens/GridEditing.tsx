@@ -120,6 +120,10 @@ export function useGridEditing({ client, connId, relation, described, page, page
   const [focusAt, setFocusAt] = useState<GridPos | null>(null);
   const at = useRef<GridPos>({ row: 0, col: 0 });
   const planRef = useRef<HTMLButtonElement>(null);
+  // While the rows are read again after a refusal (row_changed), the page
+  // still shows them as they were: nothing is planned against them, and the
+  // status line says the rows are read again only once the page holds them.
+  const rereading = useRef(false);
 
   const ids = useMemo(() => {
     const cols = page?.columns ?? [];
@@ -207,8 +211,25 @@ export function useGridEditing({ client, connId, relation, described, page, page
   }
 
   function plan(body: ChangeBody) {
+    if (rereading.current) return;
     setNote(null);
     void flow.plan(body);
+  }
+
+  /** Read the rows again after a refusal; the input stays where it is. */
+  async function reread() {
+    flow.close();
+    rereading.current = true;
+    setNote({ key: 'edit.note.rereading', tone: 'info' });
+    let fresh: ReadAnswer | null = null;
+    try {
+      fresh = await read();
+    } finally {
+      rereading.current = false;
+    }
+    // The page is set before read() answers (Grid.tsx), so the render that
+    // says this already holds the rows read again.
+    setNote(fresh ? { key: 'edit.note.reread', tone: 'info' } : { key: 'edit.note.reread_failed', tone: 'warn' });
   }
 
   /** Edits a cell in place where it can be; else opens the row form on its column. */
@@ -528,11 +549,7 @@ export function useGridEditing({ client, connId, relation, described, page, page
       onRun={() => void flow.run()}
       onAgain={flow.again}
       onAccept={flow.accept}
-      onReread={() => {
-        flow.close();
-        setNote({ key: 'edit.note.reread', tone: 'info' });
-        void read();
-      }}
+      onReread={() => void reread()}
       onBack={() => {
         const problem = flow.flow?.problem ?? null;
         flow.close();

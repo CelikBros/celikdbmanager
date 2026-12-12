@@ -63,15 +63,81 @@ const code = files(src, /\.(ts|tsx)$/)
   .filter((p) => !p.endsWith('.test.ts'))
   .map((p) => ({ p, text: stripComments(readFileSync(p, 'utf8')) }));
 
-/** An address of another site: with a scheme, or scheme-relative. */
-const OTHER_SITE = /https?:\/\/|\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\//i;
+/**
+ * An address of another site: with a scheme (also a scheme alone, as an
+ * address joined from strings begins), scheme-relative with a host, or a
+ * scheme-relative "//" that a string ends with, so that a host is joined to it.
+ */
+const OTHER_SITE = /https?:\/\/|\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\/|(['"`])\/\/\1|`\/\/\$\{/i;
+
+/**
+ * The panel way's two addresses, both the door's fixed ones (lib/door.ts):
+ * the link back, in ui/PanelBack.tsx, only as href={DOOR_BACK}; and the door's
+ * page for a window that is over, only through goToDoorPage in lib/door.ts.
+ */
+const PANEL_BACK = join('ui', 'PanelBack.tsx');
+const isPanelBack = (p: string) => p.endsWith(PANEL_BACK);
+const DOOR = join('lib', 'door.ts');
+const isDoor = (p: string) => p.endsWith(DOOR);
 
 test('nothing from a database is read as markup, address or code', () => {
   for (const { p, text } of code) {
     assert.doesNotMatch(text, /dangerouslySetInnerHTML|\.innerHTML|\.outerHTML|insertAdjacentHTML|document\.write/, p);
     assert.doesNotMatch(text, /\beval\s*\(|new Function\s*\(|setTimeout\(\s*['"`]/, p);
-    assert.doesNotMatch(text, /\bhref=\{|\bsrc=\{|window\.open\(|location\.(href|assign|replace)/, `${p}: an address made from data`);
+    let checked = isPanelBack(p) ? text.replace('href={DOOR_BACK}', '') : text;
+    if (isDoor(p)) checked = checked.replace('window.location.assign(to);', '');
+    assert.doesNotMatch(checked, /\bhref=\{|\bsrc=\{|window\.open\(|location\.(href|assign|replace)/, `${p}: an address made from data`);
   }
+});
+
+test('the panel way goes only to the door\'s fixed addresses', () => {
+  const back = code.find((c) => isPanelBack(c.p))!.text;
+  assert.equal(back.match(/\bhref=\{/g)?.length, 1, 'one href from an expression');
+  assert.match(back, /href=\{DOOR_BACK\}/);
+  assert.match(back, /import \{ DOOR_BACK \} from '\.\.\/lib\/door\.ts'/);
+  assert.doesNotMatch(back, /\btarget=|window\.open|rel=\{/, 'an ordinary link in the same window');
+  const door = code.find((c) => isDoor(c.p))!.text;
+  assert.match(door, /export const DOOR_BACK = '\/\.celikpanel\/back';/);
+  assert.match(door, /export const DOOR_ENDED = '\/\.celikpanel\/ended';/);
+  const go = door.slice(door.indexOf('export function goToDoorPage'));
+  const guard = 'if (!isEndedAddress(to) && to !== DOOR_BACK) return;';
+  assert.ok(go.indexOf(guard) >= 0 && go.indexOf(guard) < go.indexOf('window.location.assign(to);'), 'the address is checked before it is used');
+  assert.equal(door.match(/location\.assign/g)?.length, 1);
+});
+
+test('the window\'s start code and key are held by one module and leave it only as request headers and the end beacon\'s form', () => {
+  const own = code.find((c) => c.p.endsWith(join('lib', 'windowKey.ts')))!.text;
+  assert.doesNotMatch(own, /Storage|console\.|document\.|fetch\(|XMLHttpRequest|sendBeacon/);
+  assert.match(own, /let key: string \| null = null;/);
+  assert.match(own, /let start: string \| null = null;/);
+  assert.match(own, /return \{ \[WINDOW_HEADER\]: key \};/);
+  assert.match(own, /return start === null \? \{\} : \{ \[START_HEADER\]: start \};/);
+  assert.equal(own.match(/new URLSearchParams\(\{ k: key \}\)/g)?.length, 1, 'the beacon\'s form, once');
+  assert.match(own, /replace\(withoutFragment\(place\.href\)\)/, 'the fragment leaves the address');
+  for (const { p, text } of code) {
+    if (p.endsWith(join('lib', 'windowKey.ts'))) continue;
+    assert.doesNotMatch(text, /X-CDM-Window|X-CDM-Start|location\.hash|\.hash\b/i, `${p} reads the key, the code or the fragment`);
+  }
+  // The one beacon: in src/boot.ts, through the module's own endBeacon.
+  for (const { p, text } of code) {
+    const n = text.match(/sendBeacon/g)?.length ?? 0;
+    if (p.endsWith('boot.ts')) assert.equal(n, 1, p);
+    else assert.equal(n, 0, `${p} sends a beacon`);
+  }
+  const boot = code.find((c) => c.p.endsWith('boot.ts'))!.text;
+  assert.match(boot, /endBeacon\(\(address, body\) => navigator\.sendBeacon\(address, body\)\)/);
+  assert.match(
+    boot,
+    /if \(restoredFromCache\(event\.persisted, \(\) => void new Client\(\)\.raw\('POST', END_ROUTE, \{ noBody: true, keepalive: true \}\)\)\) goToDoorPage\(DOOR_ENDED\);/,
+    'a page brought back from the back/forward cache ends a window it still holds, then leaves',
+  );
+  assert.match(boot, /window\.addEventListener\('hashchange', \(\) => startArrivedInBrowser\(\)\);/, 'a start code arriving later leaves the address');
+  // The code leaves the address first of all: the first statement of src/boot.ts.
+  const first = stripComments(boot).split('\n').map((l) => l.trim()).filter((l) => l !== '' && !l.startsWith('import '));
+  assert.equal(first[0], 'takeStartFromBrowser();', 'the boot takes the start code before anything else');
+  // It runs first: src/main.tsx imports src/boot.ts before anything else.
+  const main = readFileSync(join(src, 'main.tsx'), 'utf8');
+  assert.match(stripComments(main).trimStart(), /^import '\.\/boot\.ts';/);
 });
 
 /** Every JSX tag in a source: its name and the text between its name and its closing ">". */
@@ -134,9 +200,11 @@ test('no value reaches an element as a style or an address, directly or through 
       const { named, spreads } = expressionAttrs(tag.attrs);
       assert.equal(spreads, 0, `${p}: <${tag.name} {...}> spreads values into an element's properties`);
       // A native element (lower-case name) takes no address or style from an
-      // expression; a literal like href="#main" is the page's own.
+      // expression; a literal like href="#main" is the page's own. The one
+      // exception is the link back to the panel (PANEL_BACK, checked above).
       if (/^[a-z]/.test(tag.name)) {
-        for (const n of named) assert.ok(!ADDRESS_OR_STYLE.has(n), `${p}: <${tag.name} ${n}={...}> takes a style or an address from a value`);
+        const allowed = isPanelBack(p) && tag.name === 'a' && /\bhref=\{DOOR_BACK\}/.test(tag.attrs) ? ['href'] : [];
+        for (const n of named) assert.ok(!ADDRESS_OR_STYLE.has(n) || allowed.includes(n), `${p}: <${tag.name} ${n}={...}> takes a style or an address from a value`);
         assert.doesNotMatch(tag.attrs, /\bstyle\s*=/, `${p}: <${tag.name} style=...>`);
       }
     }
@@ -171,6 +239,9 @@ test('the session hook holds no timer and sends nothing itself: lib/watch.ts doe
   const hook = code.find((c) => c.p.endsWith(join('app', 'session.ts')))!.text;
   assert.doesNotMatch(hook, /setTimeout|setInterval|requestAnimationFrame|\.post\(|\.get\(|fetch\(|sendBeacon/);
   assert.match(hook, /new SessionWatcher\(/);
+  const door = code.find((c) => c.p.endsWith(join('app', 'doorWatch.ts')))!.text;
+  assert.doesNotMatch(door, /setTimeout|setInterval|requestAnimationFrame|\.post\(|\.get\(|fetch\(|sendBeacon|\/api\/v1\/presence/);
+  assert.match(door, /new DoorClock\(/);
 });
 
 test('the confirmation window starts on Cancel, never on the button that does it', () => {
@@ -219,6 +290,15 @@ const b = "//cdn.example.com/x.js"; /* https://c.example.org/ */`);
   assert.match(stripComments('const t = `see //cdn.example.com/lib.js`;'), OTHER_SITE);
   assert.doesNotMatch(stripComments("const a = 1; // https://cdn.example.com/lib.js"), OTHER_SITE);
   assert.match(stripComments("const q = 'it\\'s'; const a = 'https://cdn.example.com/lib.js';"), OTHER_SITE, 'an escaped quote does not end the string');
+  assert.match("const a = 'https://x';", OTHER_SITE);
+  assert.match('const t = `https://${host}/`;', OTHER_SITE, 'an address built in a template is found');
+  // Addresses joined from strings.
+  assert.match(stripComments("fetch('https://' + host + '/x.js')"), OTHER_SITE);
+  assert.match(stripComments('const u = "http://" + cdn;'), OTHER_SITE);
+  assert.match(stripComments("new URL('//' + host)"), OTHER_SITE);
+  assert.match(stripComments('new URL(`//${host}/x.js`)'), OTHER_SITE);
+  // The page's own paths are not taken for one.
+  assert.doesNotMatch(stripComments("const a = '/api/v1/state'; const b = '/.celikpanel/ended';"), OTHER_SITE);
 });
 
 test('the source names no other site', () => {

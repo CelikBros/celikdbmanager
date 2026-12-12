@@ -93,7 +93,7 @@ test('each refusal has its fix: changed elsewhere, locked, gone, stopped, refuse
 });
 
 test('the operation of a refusal comes from the answer’s index where it is given, else from the program’s message', () => {
-  const withIndex = Object.assign(new ApiError(400, { code: 'invalid_request', message: 'ops[3]: x' }), { index: 2 });
+  const withIndex = new ApiError(400, { code: 'invalid_request', message: 'ops[3]: x', index: 2 });
   assert.deepEqual(refusedOp(withIndex), { op: 2, words: 'x' });
   assert.deepEqual(refusedOp(new ApiError(400, { code: 'invalid_request', message: 'ops[0]: gives a name' })), { op: 0, words: 'gives a name' });
   assert.deepEqual(refusedOp(new ApiError(400, { code: 'invalid_request', message: 'table: has a name longer than 63 bytes' })), { op: null, words: 'table: has a name longer than 63 bytes' });

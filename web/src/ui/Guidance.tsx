@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
+import { doorSentence } from '../lib/door.ts';
 import { explain, type Who } from '../lib/explain.ts';
 import { Shown } from './Shown.tsx';
 
@@ -89,15 +90,18 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
   children?: ReactNode;
   passwordGiven?: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const whoText = useWho();
   const e = explain(error, { passwordGiven });
+  // The door's own sentence of a passing answer, as text, in the person's
+  // language; the page's own title and next step only when it gives none.
+  const door = doorSentence(e.doorWords, lang);
   return (
     <Guidance
       tone="failed"
-      title={t(e.title)}
+      title={door !== '' ? <Shown text={door} /> : t(e.title)}
       who={whoText(e.who)}
-      next={t(e.next)}
+      next={door !== '' ? undefined : t(e.next)}
       action={action}
       testId={testId ?? 'error'}
       details={
@@ -112,6 +116,12 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
         </p>
       }
     >
+      {e.rights.length > 0 && (
+        <p className="guide-words" data-testid="error-rights">
+          <span className="muted">{t('err.engine.privileged_user.rights')} </span>
+          <Shown text={e.rights.join(', ')} oneLine />
+        </p>
+      )}
       {e.words !== '' && (
         <p className="guide-words">
           <span className="muted">{t(e.wordsFrom === 'database' ? 'guide.words_db' : 'guide.words')} </span>

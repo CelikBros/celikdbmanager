@@ -33,6 +33,9 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$win_out/celikdbmanager" ./cm
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$win_out/door" ./lab/door
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$win_out/door.test" ./lab/door
 cp lab/door/start.sh "$out/start.sh"
+# The door serves a folder of screen files; the test needs only an index.
+mkdir -p "$out/web"
+printf '<!doctype html><title>door check</title>\n' >"$out/web/index.html"
 
 export MSYS_NO_PATHCONV=1
 win_script="$(cd "$root/lab/door" && pwd -W)/check.sh"

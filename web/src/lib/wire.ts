@@ -427,6 +427,18 @@ export interface ErrorBody {
   bound?: string;
   /** With caution only: the caution that refused the read or count, as it stands now. */
   caution?: Caution;
+  /**
+   * Words a screen chooses its guidance by (lower-case letters and "_"): with
+   * connection_busy, what holds the sign-in's connections (console_transaction,
+   * console, request); with privileged_user, each way the database user's
+   * rights reach further, in the driver's words.
+   */
+  details?: string[];
+  /**
+   * With an invalid_request about one entry of a list of a change's plan
+   * (field "rows" or "set"): its place in the list, from 0.
+   */
+  index?: number;
 }
 
 export interface ResultSet {

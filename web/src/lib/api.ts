@@ -16,8 +16,32 @@
 //
 // No request here extends the sign-in; only POST /presence does, and only the
 // presence reporter (presence.ts) sends it.
+//
+// In the panel way (lib/way.ts) the page stands behind the panel's door:
+//
+//   - every request to /api/v1/ and /.celikpanel/ carries the window's key
+//     (lib/windowKey.ts, the header X-CDM-Window), and no other request does;
+//   - an answer the door marks as its own is read by lib/door.ts and only
+//     such an answer is followed: the window over (DOOR_LEFT), or the panel
+//     unable to pass the request on right now (DOOR_HOLD, with the door's own
+//     sentence). A marked 401 is the door's, not the program's, and does not
+//     end the sign-in here;
+//   - at most six requests of the screens are under way at once (the door
+//     takes eight of a window and answers the ninth 429); the others wait
+//     their turn, in the order they were asked (inFlightLimit);
+//   - nothing goes to session storage (memoryOnly), and once the sign-in is
+//     over (close) nothing more is sent and a late answer changes nothing.
+//
+// In both ways a request's body is a string of known length, measured in
+// UTF-8 bytes before it is sent: over 1 MiB (the program's bound; the door
+// ends the window on a body much over it, or of unknown length) nothing is
+// sent and the request fails with the page's own code BODY_TOO_LARGE, said in
+// place with its fix.
 
+import { isMarked, readDoorAnswer, type DoorReading, type DoorWords } from './door.ts';
 import type { Caution, ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
+import type { Timers } from './watch.ts';
+import { windowHeaders } from './windowKey.ts';
 
 export const PAGE_KEY_HEADER = 'X-CDM-Key';
 /** The sessionStorage entry that holds the page key. */
@@ -56,11 +80,20 @@ export class ApiError extends Error {
   readonly target: ConfirmTarget | null;
   /** With caution: the caution that refused the read or count; null when absent or not whole. */
   readonly caution: Caution | null;
+  /** With connection_busy and privileged_user: the words the guidance is chosen by (lower-case letters and _ only). */
+  readonly details: string[];
+  /**
+   * With an invalid_request about one entry of a list of a change's plan: its
+   * place in the list, from 0; null when not said or not a whole number.
+   */
+  readonly index: number | null;
+  /** With DOOR_HOLD: the door's own sentence, shown as text in the person's language; null when it gave none. */
+  readonly doorWords: DoorWords | null;
 
   constructor(
     status: number,
     body: Partial<ErrorBody>,
-    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire } = {},
+    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire; doorWords?: DoorWords | null } = {},
   ) {
     super(body.code ?? 'unknown');
     this.name = 'ApiError';
@@ -78,6 +111,9 @@ export class ApiError extends Error {
     this.statementsTotal = typeof extra.statementsTotal === 'number' ? extra.statementsTotal : null;
     this.target = confirmTarget(extra.target);
     this.caution = cautionOf(body.caution);
+    this.details = Array.isArray(body.details) ? body.details.filter((d): d is string => typeof d === 'string' && /^[a-z_]{1,64}$/.test(d)).slice(0, 32) : [];
+    this.index = typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0 ? body.index : null;
+    this.doorWords = extra.doorWords ?? null;
   }
 }
 
@@ -116,13 +152,54 @@ export function confirmTarget(wire: ConfirmTargetWire | undefined): ConfirmTarge
 /** The code used when the program does not answer at all. */
 export const NO_ANSWER = 'no_answer';
 
+/**
+ * The page's own codes for an answer of the door (the panel way, lib/door.ts):
+ * the panel cannot pass the request on right now (a marked 429, or a marked
+ * 503 with Retry-After), or the window is over and the page is leaving for
+ * the door's page. The door's own words are never kept or shown.
+ */
+export const DOOR_HOLD = 'door_hold';
+export const DOOR_LEFT = 'door_left';
+
+/** The page's own code: a body over BODY_MAX, which was not sent. */
+export const BODY_TOO_LARGE = 'body_too_large';
+/** The largest body the page sends, in UTF-8 bytes: the program's own bound (maxBody, internal/core/httpapi/server.go). */
+export const BODY_MAX = 1 << 20;
+
+/** A body's size as it is sent: UTF-8 bytes, not characters. */
+export function bodyBytes(body: string): number {
+  return new TextEncoder().encode(body).length;
+}
+
+/** The most requests of the screens under way at once in the panel way (the door takes eight of a window). */
+export const PANEL_IN_FLIGHT = 6;
+
 export type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 /** What the client needs from the browser; tests give their own. */
 export interface Env {
   fetch: (input: string, init: RequestInit) => Promise<Response>;
   storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
+  /** The window's headers for a request (lib/windowKey.ts); none when absent. */
+  windowHeaders?: (path: string) => Record<string, string>;
+  /** The timers raw()'s time limit runs on; the browser's when absent. */
+  timers?: Pick<Timers, 'setTimeout' | 'clearTimeout'>;
 }
+
+/**
+ * How long a raw read (the way's first request, the door's clock, the end
+ * before the way back) may take, its answer's body included. Past it the
+ * read is stopped and counts as no answer: a read that never answers never
+ * holds the page (lib/doorClock.ts).
+ */
+export const RAW_LIMIT_MS = 15_000;
+
+const ownTimers: Pick<Timers, 'setTimeout' | 'clearTimeout'> = {
+  setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+  clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
+};
+
+const NOTHING: RawAnswer = { status: 0, marked: false, retryAfter: false, data: null };
 
 function browserEnv(): Env {
   let storage: Env['storage'] = null;
@@ -131,21 +208,137 @@ function browserEnv(): Env {
   } catch {
     storage = null;
   }
-  return { fetch: (input, init) => window.fetch(input, init), storage };
+  return { fetch: (input, init) => window.fetch(input, init), storage, windowHeaders };
+}
+
+/** One answer as the way and the door's clock read it: status 0 when nothing answered. */
+export interface RawAnswer {
+  status: number;
+  marked: boolean;
+  retryAfter: boolean;
+  data: unknown;
+}
+
+export interface RawOptions {
+  /** Sent even after close(): the door's state, asked once after the program's own end. */
+  evenClosed?: boolean;
+  /** Headers of the request's own (the start code, lib/windowKey.ts). */
+  headers?: Record<string, string>;
+  /** A POST with no body at all (the door's start and end routes). */
+  noBody?: boolean;
+  /** The request goes on when the page leaves (the end before the way back). */
+  keepalive?: boolean;
 }
 
 export class Client {
   private readonly env: Env;
+  private storage: Env['storage'];
   private memoryKey: string | null = null;
   private readonly endedListeners = new Set<() => void>();
+  private readonly doorListeners = new Set<(reading: DoorReading) => void>();
+  /** Requests of the screens asked and not yet answered: under way, or waiting their turn. */
+  private inFlight = 0;
+  /** Requests of the screens under way. */
+  private active = 0;
+  private limit = Number.POSITIVE_INFINITY;
+  private readonly waiting: Array<() => void> = [];
+  private closed = false;
 
   constructor(env?: Env) {
     this.env = env ?? browserEnv();
+    this.storage = this.env.storage;
+  }
+
+  /**
+   * The panel way: nothing of this client goes to session storage from now
+   * on, and what an earlier run of the stand-alone way on this origin kept
+   * there is neither used nor left.
+   */
+  memoryOnly(): void {
+    this.forgetKey();
+    this.storage = null;
+  }
+
+  /** The sign-in is over for this page: nothing more is sent, and a late answer changes nothing. */
+  close(): void {
+    this.closed = true;
+    this.forgetKey();
+  }
+
+  /** The panel way: at most n requests of the screens under way at once; the others wait their turn, in order. */
+  inFlightLimit(n: number): void {
+    this.limit = n;
+  }
+
+  /** Whether a request of the screens is under way (or waits its turn). */
+  busy(): boolean {
+    return this.inFlight > 0;
+  }
+
+  /** Called with the door's reading of a marked answer to a request of the screens (lib/door.ts). */
+  onDoor(listener: (reading: DoorReading) => void): () => void {
+    this.doorListeners.add(listener);
+    return () => this.doorListeners.delete(listener);
+  }
+
+  /**
+   * One request whose answer the caller reads itself, mark and all: the
+   * first request that learns the way (lib/way.ts), the door's clock
+   * (lib/doorClock.ts) and the end before the way back. It is not a request
+   * of the screens: busy() does not count it, it waits for no turn, and no
+   * listener hears it. After close() it sends nothing, except the one read
+   * asked with evenClosed: the door's state, asked once after the program's
+   * own end to learn whether the door ended the window. Every raw read has
+   * a time limit (RAW_LIMIT_MS): past it, it is stopped and answers as no
+   * answer (status 0). A redirect is never followed: it fails as no answer.
+   */
+  async raw(method: 'GET' | 'POST', path: string, options: RawOptions = {}): Promise<RawAnswer> {
+    if (this.closed && !options.evenClosed) return NOTHING;
+    const headers: Record<string, string> = { Accept: 'application/json', ...this.env.windowHeaders?.(path), ...options.headers };
+    const stopper = new AbortController();
+    const init: RequestInit = { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: stopper.signal };
+    if (options.keepalive) init.keepalive = true;
+    if (method !== 'GET' && !options.noBody) {
+      headers['Content-Type'] = 'application/json';
+      headers['X-CDM-Request'] = '1';
+      init.body = '{}';
+    }
+    const timers = this.env.timers ?? ownTimers;
+    let late: unknown = null;
+    // The limit holds even against a fetch that does not heed the stop.
+    const limit = new Promise<RawAnswer>((resolve) => {
+      late = timers.setTimeout(() => {
+        stopper.abort();
+        resolve(NOTHING);
+      }, RAW_LIMIT_MS);
+    });
+    try {
+      return await Promise.race([this.rawAnswer(path, init), limit]);
+    } finally {
+      timers.clearTimeout(late);
+    }
+  }
+
+  private async rawAnswer(path: string, init: RequestInit): Promise<RawAnswer> {
+    let res: Response;
+    try {
+      res = await this.env.fetch(path, init);
+    } catch {
+      return NOTHING;
+    }
+    let data: unknown = null;
+    try {
+      const text = await res.text();
+      data = text === '' ? null : JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    return { status: res.status, marked: isMarked(res.headers), retryAfter: res.headers.get('Retry-After') !== null, data };
   }
 
   private key(): string | null {
     try {
-      return this.env.storage?.getItem(PAGE_KEY_STORAGE) ?? this.memoryKey;
+      return this.storage?.getItem(PAGE_KEY_STORAGE) ?? this.memoryKey;
     } catch {
       return this.memoryKey;
     }
@@ -154,7 +347,7 @@ export class Client {
   private keepKey(value: string): void {
     this.memoryKey = value;
     try {
-      this.env.storage?.setItem(PAGE_KEY_STORAGE, value);
+      this.storage?.setItem(PAGE_KEY_STORAGE, value);
     } catch {
       // Storage refused (a private window may): the key lives in memory
       // until the page is reloaded.
@@ -165,7 +358,7 @@ export class Client {
   forgetKey(): void {
     this.memoryKey = null;
     try {
-      this.env.storage?.removeItem(PAGE_KEY_STORAGE);
+      this.storage?.removeItem(PAGE_KEY_STORAGE);
     } catch {
       // Nothing to forget.
     }
@@ -178,15 +371,71 @@ export class Client {
   }
 
   async request<T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+    // The body is measured before the request waits or goes: one over the
+    // bound never leaves the page.
+    let text: string | null = null;
+    if (method !== 'GET') {
+      text = JSON.stringify(body ?? {});
+      if (bodyBytes(text) > BODY_MAX) throw new ApiError(413, { code: BODY_TOO_LARGE, message: '' });
+    }
+    this.inFlight += 1;
+    try {
+      // With room, the request goes at once (in this same turn of the event
+      // loop); otherwise it waits behind the ones asked before it.
+      if (this.active < this.limit && this.waiting.length === 0) this.active += 1;
+      else await this.turn(signal);
+      try {
+        if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+        return await this.send<T>(method, path, text, signal);
+      } finally {
+        // A request stopped under way frees its place at once, though the
+        // door may count it a moment longer. Kept so on purpose: at worst
+        // the door answers a request over its eight a 429, which is passing
+        // (shown in place, the window kept), and the screens are not held
+        // back by a request nobody waits for.
+        this.done();
+      }
+    } finally {
+      this.inFlight -= 1;
+    }
+  }
+
+  /** Waits for the request's turn, after the ones asked before it. */
+  private turn(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new DOMException('The request was stopped.', 'AbortError'));
+    return new Promise<void>((resolve, reject) => {
+      const go = () => {
+        signal?.removeEventListener('abort', stop);
+        this.active += 1;
+        resolve();
+      };
+      const stop = () => {
+        const at = this.waiting.indexOf(go);
+        if (at >= 0) this.waiting.splice(at, 1);
+        reject(new DOMException('The request was stopped.', 'AbortError'));
+      };
+      signal?.addEventListener('abort', stop, { once: true });
+      this.waiting.push(go);
+    });
+  }
+
+  /** A request is answered (or failed): the next one waiting takes its turn. */
+  private done(): void {
+    this.active -= 1;
+    if (this.active < this.limit) this.waiting.shift()?.();
+  }
+
+  private async send<T>(method: Method, path: string, text: string | null, signal?: AbortSignal): Promise<T> {
+    const headers: Record<string, string> = { Accept: 'application/json', ...this.env.windowHeaders?.(path) };
     const key = this.key();
     if (key) headers[PAGE_KEY_HEADER] = key;
     const init: RequestInit = { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error' };
     if (signal) init.signal = signal;
-    if (method !== 'GET') {
+    if (text !== null) {
       headers['Content-Type'] = 'application/json';
       headers['X-CDM-Request'] = '1';
-      init.body = JSON.stringify(body ?? {});
+      init.body = text;
     }
 
     let res: Response;
@@ -197,19 +446,29 @@ export class Client {
       throw new ApiError(0, { code: NO_ANSWER, message: '' });
     }
 
+    // An answer that comes after the page's sign-in is over changes nothing.
+    if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+
     const newKey = res.headers.get(PAGE_KEY_HEADER);
     if (newKey) this.keepKey(newKey);
 
-    if (res.status === 204) return undefined as T;
     let data: unknown = null;
-    const text = await res.text();
-    if (text !== '') {
+    const answered = res.status === 204 ? '' : await res.text();
+    if (answered !== '') {
       try {
-        data = JSON.parse(text);
+        data = JSON.parse(answered);
       } catch {
         data = null;
       }
     }
+    // The door's answer (lib/door.ts): only a marked one is followed, and
+    // never reaches the program's error handling below.
+    const door = readDoorAnswer(res.status, res.headers, data);
+    if (door.kind === 'hold' || door.kind === 'leave') {
+      for (const listener of this.doorListeners) listener(door);
+      throw new ApiError(res.status, { code: door.kind === 'hold' ? DOOR_HOLD : DOOR_LEFT, message: '' }, { doorWords: door.kind === 'hold' ? door.words : null });
+    }
+    if (res.status === 204) return undefined as T;
     if (res.ok) return data as T;
 
     const answer = (data ?? {}) as { error?: Partial<ErrorBody>; statements?: Statement[]; confirmation?: string; statements_total?: number; target?: ConfirmTargetWire };

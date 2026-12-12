@@ -64,8 +64,12 @@ export class PresenceReporter {
   }
 }
 
-/** Listens for the person's events on target; returns the function that stops listening. */
-export function listenForPerson(target: EventTarget, reporter: PresenceReporter): () => void {
+/**
+ * Listens for the person's events on target; returns the function that stops
+ * listening. The hearer is the presence report, or in the panel way the
+ * door's clock (doorClock.ts).
+ */
+export function listenForPerson(target: EventTarget, reporter: { onEvent(event: PersonEvent): unknown }): () => void {
   const handler = (event: Event) => {
     reporter.onEvent(event);
   };

@@ -1,3 +1,6 @@
+// The window's key leaves the address first (src/boot.ts).
+import './boot.ts';
+
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 

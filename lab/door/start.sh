@@ -5,17 +5,21 @@
 #
 #   start.sh DIR
 #
-# DIR holds two programs built for the lab: celikdbmanager (./cmd/celikdbmanager)
-# and door (./lab/door). The connection comes from the environment, never from
+# DIR holds two programs built for the lab, celikdbmanager (./cmd/celikdbmanager)
+# and door (./lab/door), and the folder web: the screens' files as the build
+# wrote them, which the door serves. The connection comes from the environment, never from
 # the command line: CDM_DOOR_DRIVER, CDM_DOOR_VALUES, CDM_DOOR_SECRET, and
-# optionally CDM_DOOR_LISTEN (default 127.0.0.1:8490) and the door's other
-# variables (lab/door/main.go). From Windows, pass them with WSLENV.
+# optionally CDM_DOOR_LISTEN (default 127.0.0.1:8490), CDM_DOOR_HOOKS and
+# CDM_DOOR_PANEL (default 127.0.0.1:0) and the door's other variables
+# (lab/door/main.go). From Windows, pass them with WSLENV.
 #
 # It makes two accounts, cdmtest_dtool (the program's) and cdmtest_dpanel (the
 # panel's, the only one the program lets in), a folder of its own under /tmp,
 # starts the program as the first and the door as the second, and prints the
-# door's line "DOOR READY http://127.0.0.1:PORT/": the address the browser
-# opens. It runs until its standard input is closed (or it is stopped, or the
+# door's line "DOOR READY http://127.0.0.1:PORT/ HOOKS http://127.0.0.1:PORT/
+# PANEL http://127.0.0.1:PORT/": the door's address, the tests' hooks, and the
+# stand-in panel's page the browser enters from. It runs until its standard
+# input is closed (or it is stopped, or the
 # door or the program ends); then it stops the door (which ends its sign-in)
 # and the program, removes the accounts and the folder, and says what is gone.
 set -euo pipefail
@@ -27,6 +31,9 @@ for v in CDM_DOOR_DRIVER CDM_DOOR_VALUES CDM_DOOR_SECRET; do
 	[ -n "${!v:-}" ] || { echo "start.sh: $v is not set" >&2; exit 2; }
 done
 export CDM_DOOR_LISTEN="${CDM_DOOR_LISTEN:-127.0.0.1:8490}"
+export CDM_DOOR_HOOKS="${CDM_DOOR_HOOKS:-127.0.0.1:0}"
+export CDM_DOOR_PANEL="${CDM_DOOR_PANEL:-127.0.0.1:0}"
+[ -f "$dir/web/index.html" ] || { echo "start.sh: $dir/web/index.html is missing" >&2; exit 2; }
 tool=cdmtest_dtool
 panel=cdmtest_dpanel
 for a in $tool $panel; do
@@ -72,6 +79,8 @@ for a in $tool $panel; do
 done
 chmod 0755 "$work"
 install -m 0755 "$dir/celikdbmanager" "$dir/door" "$work/"
+cp -R "$dir/web" "$work/web"
+chmod -R u=rwX,go=rX "$work/web"
 # The program's folder for its sockets: its own, in the panel's group, with
 # the setgid bit, so that its sockets are the panel's group's (mode 0660).
 install -d -o $tool -g $panel -m 2750 "$work/sock"
@@ -92,7 +101,7 @@ say "$(head -n 1 "$work/program.log")"
 
 # The door gets the connection's variables (and the secret) from this
 # environment; the program got none of them.
-CDM_DOOR_CONTROL="$work/sock/control.sock" CDM_DOOR_HTTP="$work/sock/http.sock" \
+CDM_DOOR_CONTROL="$work/sock/control.sock" CDM_DOOR_HTTP="$work/sock/http.sock" CDM_DOOR_WEB="$work/web" \
 	setpriv --reuid=$panel --regid=$panel --init-groups "$work/door" &
 door_pid=$!
 unset CDM_DOOR_SECRET

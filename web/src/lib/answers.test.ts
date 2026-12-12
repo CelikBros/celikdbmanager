@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApiError } from './api.ts';
+import { ApiError, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT } from './api.ts';
 import { BUSY_AFTER, nextRefusals, saysBusy, tooManyAnswers } from './busy.ts';
-import { explain, needsPassword } from './explain.ts';
+import { explain, needsPassword, statementError } from './explain.ts';
 import { anySecretGiven, saveProblem, STORE_FALLBACK_BYTES, STORE_FALLBACK_SAVED, storeFull } from './form.ts';
 import { MAX_PASSWORD_BYTES, refusedTooLong } from './password.ts';
 
@@ -148,4 +148,103 @@ test('locked (409) is the tool’s family, but its words are the database’s: t
   assert.equal(e.words, 'canceling statement due to lock timeout');
   assert.equal(e.wordsFrom, 'database');
   assert.equal(explain(new ApiError(409, { code: 'not_now', message: 'a statement of this console is running' })).wordsFrom, 'program', 'not_now keeps the program’s lead-in');
+});
+
+test('the panel way\'s answers: what holds a busy sign-in chooses the fix; the rights words are shown; the others have their own texts', () => {
+  const busy = (details?: string[]) => explain(new ApiError(409, { code: 'connection_busy', message: 'm', details }));
+  assert.equal(busy(['console_transaction']).next, 'err.tool.connection_busy.next_console_transaction');
+  assert.equal(busy(['request', 'console']).next, 'err.tool.connection_busy.next_console', 'a console comes before a request');
+  assert.equal(busy(['console_transaction', 'console']).next, 'err.tool.connection_busy.next_console_transaction');
+  assert.equal(busy(['request']).next, 'err.tool.connection_busy.next_request');
+  assert.equal(busy().next, 'err.tool.connection_busy.next');
+  assert.equal(busy(['other_word']).next, 'err.tool.connection_busy.next');
+  assert.equal(busy().title, 'err.tool.connection_busy.title');
+
+  const limit = explain(new ApiError(503, { code: 'connection_limit', message: 'm' }));
+  assert.equal(limit.title, 'err.tool.connection_limit.title');
+  assert.equal(limit.who, 'nobody');
+
+  const priv = explain(new ApiError(422, { code: 'privileged_user', message: 'm', details: ['superuser', 'create_role'] }));
+  assert.equal(priv.title, 'err.engine.privileged_user.title');
+  assert.deepEqual(priv.rights, ['superuser', 'create_role']);
+  assert.equal(priv.wordsFrom, 'program', 'the driver’s refusal, not the database’s words');
+  assert.deepEqual(busy(['console']).rights, [], 'only privileged_user shows rights');
+
+  for (const status of [403, 404, 409, 422]) {
+    const nl = explain(new ApiError(status, { code: 'database_not_listed', message: 'm' }));
+    assert.equal(nl.title, 'err.tool.database_not_listed.title', String(status));
+  }
+  const many = explain(new ApiError(429, { code: 'too_many_answers', message: 'm' }));
+  assert.equal(many.title, 'err.tool.too_many_answers.title');
+  for (const code of [DOOR_HOLD, DOOR_LEFT]) {
+    const d = explain(new ApiError(503, { code, message: 'the door\'s words' }));
+    assert.equal(d.title, `err.tool.${code}.title`);
+    assert.equal(d.words, '', 'the door\'s words are never shown');
+  }
+});
+
+test('a body over 1 MiB the page did not send: its own title and fix, the person’s to change, nothing of the program’s words', () => {
+  const big = explain(new ApiError(413, { code: BODY_TOO_LARGE, message: '' }));
+  assert.equal(big.title, 'err.tool.body_too_large.title');
+  assert.equal(big.next, 'err.tool.body_too_large.next');
+  assert.equal(big.who, 'you');
+  assert.equal(big.words, '');
+  assert.equal(big.doorWords, null);
+});
+
+test('a passing answer of the door: its own sentence is carried apart from the program’s words', () => {
+  const words = { en: 'Wait a moment.', tr: 'Biraz bekleyin.' };
+  const held = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, { doorWords: words }));
+  assert.deepEqual(held.doorWords, words);
+  assert.equal(held.words, '');
+  assert.equal(explain(new ApiError(503, { code: DOOR_HOLD, message: '' })).doorWords, null);
+});
+
+test('a statement run as a read that the server refused for writing has its own title and next step; any other refused statement keeps the usual ones', () => {
+  const body = { code: 'statement_rejected', message: 'nothing was changed: the statement reads as a read, and the console ran it in a read-only transaction', state: '25006', position: -1 };
+  const wrote = explain(statementError({ ...body, details: ['read_wrote'] }));
+  assert.equal(wrote.title, 'err.engine.statement_rejected.read_wrote.title');
+  assert.equal(wrote.next, 'err.engine.statement_rejected.read_wrote.next');
+  assert.equal(wrote.who, 'you');
+  assert.equal(wrote.words, body.message, 'the words stay under the technical details');
+  assert.equal(wrote.wordsFrom, 'program', 'the driver’s sentence, the server’s words inside it');
+  assert.equal(wrote.code, 'statement_rejected');
+  assert.equal(wrote.state, '25006');
+  const other = explain(statementError(body));
+  assert.equal(other.title, 'err.engine.statement_rejected.title');
+  assert.equal(other.next, 'err.engine.statement_rejected.next');
+  assert.equal(other.wordsFrom, 'database');
+  // The detail word alone decides, and only on that code.
+  assert.equal(explain(statementError({ ...body, details: ['console'] })).title, 'err.engine.statement_rejected.title');
+  assert.equal(explain(statementError({ ...body, code: 'engine_error', details: ['read_wrote'] })).title, 'err.engine.engine_error.title');
+  assert.equal(explain(new ApiError(409, { ...body, details: ['read_wrote'] })).title, 'err.tool.unknown.title', 'not an engine’s answer');
+});
+
+test('a statement that could not be stopped (not_stopped): its own title and fix, the engine’s limit and not the person’s, with the database’s words beside it; never said as stopped', async () => {
+  const { changeProblem } = await import('./change.ts');
+  const { tableProblem } = await import('./tableFlow.ts');
+  const { translate } = await import('../i18n/i18n.ts');
+  const body = { code: 'not_stopped', message: 'the statement could not be stopped and ran to its end', state: '', position: -1 };
+  // As the whole request's answer (a change's run, a structure run, a run of the console) and as one statement's.
+  for (const err of [new ApiError(422, body), statementError(body)]) {
+    const e = explain(err);
+    assert.equal(e.title, 'err.engine.not_stopped.title');
+    assert.equal(e.next, 'err.engine.not_stopped.next');
+    assert.equal(e.who, 'nobody', 'the engine’s limit, not the person’s doing');
+    assert.equal(e.words, body.message, 'the engine’s words beside it');
+    assert.equal(e.wordsFrom, 'database');
+    assert.equal(e.code, 'not_stopped');
+  }
+  for (const lang of ['en', 'tr'] as const) {
+    const title = translate(lang, 'err.engine.not_stopped.title');
+    const next = translate(lang, 'err.engine.not_stopped.next');
+    assert.notEqual(title, translate(lang, 'err.engine.stopped.title'), `${lang}: not said as stopped`);
+    assert.match(title, lang === 'en' ? /may have finished/ : /bitmiş olabilir/, `${lang}: it may have finished`);
+    assert.match(next, lang === 'en' ? /Read the rows or the structure again/ : /satırları ya da yapıyı yeniden okuyun/, `${lang}: read again before trying again`);
+    assert.doesNotMatch(`${title} ${next}`, lang === 'en' ? /[Nn]othing (was )?(changed|done)/ : /hiçbir şey (değişmedi|yapılmadı)/, `${lang}: never said as a failure with nothing done`);
+  }
+  // A change's run and a structure run explain it as every failure is (its own title and fix), never as their stop.
+  const err = new ApiError(422, body);
+  assert.equal(changeProblem(err, 'run').fix, 'general');
+  assert.equal(tableProblem(err, 'run').fix, 'general', 'not the time limit’s “what the plan said”');
 });

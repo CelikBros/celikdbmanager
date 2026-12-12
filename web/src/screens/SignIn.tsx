@@ -5,6 +5,7 @@ import { clockText } from '../i18n/i18n.ts';
 import { ApiError, type Client } from '../lib/api.ts';
 import type { State } from '../lib/wire.ts';
 import { MAX_PASSWORD_BYTES, MIN_PASSWORD, refusedTooLong, tooLong } from '../lib/password.ts';
+import { localTime, readWrongPasswords, type WrongPasswords } from '../lib/wrongPasswords.ts';
 import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 
 
@@ -15,6 +16,30 @@ export interface EndNote {
 
 function characters(s: string): number {
   return [...s].length;
+}
+
+/**
+ * Said once after a sign-in whose answer counts wrong passwords tried since
+ * the last one: how many, when the last was (the person's local time), and
+ * what to do if it was not them. Closed with its own button; never a dialog
+ * of the browser.
+ */
+export function WrongPasswordsNote({ wrong, onClose }: { wrong: WrongPasswords; onClose: () => void }) {
+  const { t, locale } = useI18n();
+  return (
+    <Guidance
+      tone="neutral"
+      testId="wrong-passwords"
+      title={wrong.count === 1 ? t('signin.tried.one') : t('signin.tried.many', { count: wrong.count })}
+      why={wrong.last ? t('signin.tried.last', { time: localTime(wrong.last, locale) }) : undefined}
+      next={t('signin.tried.next')}
+      action={
+        <button type="button" className="btn" onClick={onClose} data-testid="wrong-passwords-close">
+          {t('action.close')}
+        </button>
+      }
+    />
+  );
 }
 
 
@@ -34,7 +59,8 @@ export function SignIn({ client, mode, product, codeRequired = true, endNote, on
   /** Setup: whether the program asks this page for the setup code. */
   codeRequired?: boolean;
   endNote: EndNote | null;
-  onSignedIn: () => void;
+  /** Signed in; with what the answer says of wrong passwords tried since the last sign-in (null: none). */
+  onSignedIn: (wrong: WrongPasswords | null) => void;
 }) {
   const { t } = useI18n();
   /** Whether the code field is shown: as the program said, or asked after a setup without it was refused. */
@@ -132,11 +158,13 @@ export function SignIn({ client, mode, product, codeRequired = true, endNote, on
     setProblem(null);
     setBusy(true);
     try {
-      if (mode === 'setup') await client.post('/api/v1/setup', needCode ? { password, setup_code: code.trim() } : { password });
-      else await client.post('/api/v1/sign-in', { password });
+      const answer =
+        mode === 'setup'
+          ? await client.post<unknown>('/api/v1/setup', needCode ? { password, setup_code: code.trim() } : { password })
+          : await client.post<unknown>('/api/v1/sign-in', { password });
       setPassword('');
       setRepeat('');
-      onSignedIn();
+      onSignedIn(readWrongPasswords(answer));
     } catch (err) {
       // A wrong password is typed again from the start; a refused setup
       // keeps what was typed, so that only the setup code needs fixing.

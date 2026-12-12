@@ -6,15 +6,18 @@ import { Icon, Logo } from '../ui/Icon.tsx';
 
 // The window's top bar: the product on the left over the explorer's width,
 // then the workspace's actions (when signed in), and on the right the
-// settings and Sign out. It stays usable when the page below is covered.
+// settings and Sign out (stand-alone way), or "Back to the panel" (panel way,
+// in place). It stays usable when the page below is covered.
 
-export function TopBar({ product, version, look, onSettings, actions, onSignOut }: {
+export function TopBar({ product, version, look, onSettings, actions, onSignOut, back }: {
   product: string;
   version: string;
   look: LookChoice;
   onSettings: () => void;
   actions?: ReactNode;
   onSignOut?: () => void;
+  /** The panel way's way back (ui/PanelBack.tsx), shown before the settings. */
+  back?: ReactNode;
 }) {
   const { t, lang } = useI18n();
   return (
@@ -26,6 +29,7 @@ export function TopBar({ product, version, look, onSettings, actions, onSignOut 
       </div>
       {actions}
       <span className="spacer" />
+      {back && <div className="group">{back}</div>}
       <div className="group">
         <button type="button" className="btn" onClick={onSettings} title={t('settings.title')} aria-label={t('settings.title')} data-testid="settings">
           <Icon name="globe" />

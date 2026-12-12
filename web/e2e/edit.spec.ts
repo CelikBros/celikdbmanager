@@ -13,7 +13,7 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 
-import type { Locator, Page, Response } from 'playwright-core';
+import type { Locator, Page, Request, Response } from 'playwright-core';
 
 import {
   connAct,
@@ -483,12 +483,34 @@ for (const e of [PG, MDB]) {
     assert.match((await problem.textContent()) ?? '', /changed or deleted elsewhere/);
     assert.equal(await win().getByTestId('confirm-yes').textContent(), 'Read the rows again');
     await shot(page, `edit-row-changed-${e.id}`);
+    // The page's read is held: until it answers, the page shows the rows as
+    // they were, so Enter plans nothing and the status line does not yet say
+    // the rows were read again.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    await page.route('**/read', async (route) => {
+      await held;
+      await route.continue().catch(() => undefined);
+    });
+    const plans: string[] = [];
+    const seenPlan = (r: Request) => {
+      if (r.url().endsWith('/changes/plan')) plans.push(r.url());
+    };
+    page.on('request', seenPlan);
     await win().getByTestId('confirm-yes').click();
     await win().waitFor({ state: 'detached' });
-    await textMatches(status(), /read again and your input is kept/);
-    assert.equal(lab(e, `SELECT name FROM ${t} WHERE id = 2`), 'theirs', 'nothing was changed');
+    await textMatches(status(), /^Reading the rows again/);
     const kept = inDoc('[data-testid="cell-editor-input"]');
     await visible(kept);
+    await kept.press('Enter');
+    await page.waitForTimeout(800);
+    assert.deepEqual(plans, [], 'nothing is planned against the rows as they were');
+    assert.equal(await status().getAttribute('data-note'), 'edit.note.rereading', 'not yet said read again');
+    release();
+    await textMatches(status(), /read again and your input is kept/);
+    page.off('request', seenPlan);
+    await page.unroute('**/read');
+    assert.equal(lab(e, `SELECT name FROM ${t} WHERE id = 2`), 'theirs', 'nothing was changed');
     assert.equal(await kept.inputValue(), 'mine', 'the input is kept');
     const p = await planned(() => kept.press('Enter'));
     assert.ok(p.statements.flatMap((s) => s.params).some((x) => x.role === 'read' && x.text === 'theirs'), 'the row as read again');

@@ -351,6 +351,18 @@ test('a run stopped before anything ran (the error "stopped" in place of an answ
   assert.equal(s.state.running, false);
 });
 
+test('a run whose statement could not be stopped (not_stopped) is never said as stopped before it ran: its error is shown, with its own words', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('UPDATE t SET a = 1');
+  p.refuse(new ApiError(422, { code: 'not_stopped', message: 'the statement could not be stopped and ran to its end' }));
+  s.run([]);
+  await settle();
+  assert.equal(s.state.note, null, 'not "stopped before anything ran"');
+  assert.ok(s.state.error instanceof ApiError && s.state.error.code === 'not_stopped');
+  assert.equal(s.state.running, false);
+});
+
 test('an engine error with another code is still shown as an error', async () => {
   const p = fakeProgram();
   const s = new ConsoleSession(p.client, 'c');

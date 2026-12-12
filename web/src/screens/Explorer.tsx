@@ -87,8 +87,10 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   versions: Record<string, number>;
   onOpen: (c: Connection) => void;
   onClose: (connId: string) => void;
-  onEdit: (c: Connection) => void;
-  onAdd: () => void;
+  /** Absent in the panel way, where a connection is never edited: no Edit is offered. */
+  onEdit?: (c: Connection) => void;
+  /** Absent in the panel way, where no connection is added: no + is shown. */
+  onAdd?: () => void;
   onReloadList: () => void;
   /** Opens an object as a document, on the tab of a part when one is named ('columns' or a section's feature). */
   onOpenObject: (connId: string, ref: Ref, tab?: string) => void;
@@ -553,9 +555,11 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         >
           <Icon name="refresh" />
         </button>
-        <button type="button" className="btn btn-icon" onClick={onAdd} title={t('conn.add')} aria-label={t('conn.add')} data-testid="tree-add">
-          <Icon name="plus" />
-        </button>
+        {onAdd && (
+          <button type="button" className="btn btn-icon" onClick={onAdd} title={t('conn.add')} aria-label={t('conn.add')} data-testid="tree-add">
+            <Icon name="plus" />
+          </button>
+        )}
       </div>
       {note}
       {pickedGone && shownRef && (
@@ -726,7 +730,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
   ctlOf: (id: string) => OpenConnection | undefined;
   kindName: (kind: string, connId: string) => string;
   onClose: (connId: string) => void;
-  onEdit: (c: Connection) => void;
+  onEdit?: (c: Connection) => void;
   onRetry: (d: Extract<Item, { t: 'status' }>) => void;
   listOf: (connId: string, path: string[], kind?: string) => ListState | undefined;
   onMore: (connId: string, path: string[], kind?: string) => void;
