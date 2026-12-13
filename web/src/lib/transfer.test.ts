@@ -1,0 +1,269 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { en } from '../i18n/en.ts';
+import { tr } from '../i18n/tr.ts';
+import {
+  canCancel,
+  canDownload,
+  canRemove,
+  canRun,
+  canStop,
+  CONTENTS,
+  ended,
+  exportBody,
+  FAILURE_CODES,
+  failureCode,
+  formsOf,
+  importBody,
+  jobPath,
+  keepsWhatRan,
+  listTables,
+  notStopped,
+  optionsOf,
+  removedAt,
+  ROUTE_CODES,
+  routeCode,
+  runBody,
+  saidOf,
+  shownFields,
+  startValues,
+  stopAsks,
+  tooLarge,
+  transferActs,
+  treeAfter,
+  working,
+  type ImportPlan,
+  type Job,
+  type JobState,
+  type Said,
+  type TransferForms,
+} from './transfer.ts';
+import type { Feature, Field } from './wire.ts';
+
+const plan = (atomic: boolean): ImportPlan => ({
+  program: 'client',
+  args: ['--x'],
+  env: [],
+  database: ['db'],
+  user: 'u',
+  atomic,
+  note: 'drv.transfer.note',
+  code: '',
+  unknown: false,
+});
+
+function job(over: Partial<Job> = {}): Job {
+  return {
+    id: '0123456789abcdef0123456789abcdef',
+    kind: 'import',
+    connection: 'c1',
+    path: ['db'],
+    state: 'ready',
+    created: '2026-12-13T10:00:00Z',
+    started: '',
+    ended: '',
+    expires: '',
+    progress: { bytes: 0, total: 0 },
+    tables: [],
+    content: '',
+    compress: false,
+    options: {},
+    file: { name: 'import-0123456789ab', size: 10, sha256: 'ab', compressed: false },
+    log: [],
+    log_cut: 0,
+    error: null,
+    inspection: { statements: 2, kinds: [{ words: 'CREATE TABLE', count: 1 }], kinds_cut: false, rows: 0, destructive: 0, code: 0, refusals: [], refusals_cut: false, blank: [] },
+    plan: plan(true),
+    confirmation: 'conf-1',
+    ...over,
+  };
+}
+
+const supported = (id: string): Feature => ({ id, support: 'supported' }) as Feature;
+
+test('Export and Import are offered on a database alone, each only with its feature', () => {
+  const both = [supported('transfer.export'), supported('transfer.import')];
+  assert.deepEqual(transferActs(both, ['db']), ['export', 'import']);
+  assert.deepEqual(transferActs([supported('transfer.export')], ['db']), ['export']);
+  assert.deepEqual(transferActs([supported('transfer.import')], ['db']), ['import']);
+  assert.deepEqual(transferActs([], ['db']), []);
+  assert.deepEqual(transferActs([{ id: 'transfer.export', support: 'not_supported' } as Feature], ['db']), [], 'a feature said not supported offers nothing');
+  assert.deepEqual(transferActs(null, ['db']), []);
+  assert.deepEqual(transferActs(both, []), [], 'not on the connection');
+  assert.deepEqual(transferActs(both, ['db', 'public']), [], 'not on a schema');
+});
+
+test('a driver\'s forms are found by its identifier', () => {
+  const forms: TransferForms = {
+    offered: true,
+    limits: { max_file_bytes: 1, max_expanded_bytes: 1, export_seconds: 1, inspect_seconds: 1, import_seconds: 1, keep_seconds: 1, max_jobs: 8, max_working: 2, max_disk_bytes: 1 },
+    drivers: [{ driver: 'a', export: [], import: [] }],
+  };
+  assert.equal(formsOf(forms, 'a')?.driver, 'a');
+  assert.equal(formsOf(forms, 'b'), null);
+  assert.equal(formsOf(null, 'a'), null);
+  assert.equal(formsOf(forms, null), null);
+});
+
+test('a job\'s state says what may be done: a run only from ready with its plan, its confirmation and no refusal', () => {
+  assert.ok(canRun(job()));
+  assert.ok(!canRun(job({ state: 'inspecting' })));
+  assert.ok(!canRun(job({ state: 'refused' })));
+  assert.ok(!canRun(job({ state: 'running' })));
+  assert.ok(!canRun(job({ plan: null })));
+  assert.ok(!canRun(job({ confirmation: '' })));
+  assert.ok(!canRun(job({ kind: 'export' })));
+  const refused = job().inspection!;
+  assert.ok(!canRun(job({ inspection: { ...refused, refusals: [{ line: 3, rule: 'r', reason: 'k', excerpt: 'x' }] } })), 'a refusal keeps the file from running');
+  assert.deepEqual(runBody(job({ confirmation: 'c-9' })), { confirmation: 'c-9' }, 'the run carries the job\'s present confirmation, nothing else');
+
+  const states: JobState[] = ['awaiting_file', 'inspecting', 'ready', 'refused', 'running', 'done', 'failed', 'cancelled'];
+  for (const s of states) {
+    const j = job({ state: s });
+    assert.equal(working(j), s === 'running' || s === 'inspecting', s);
+    assert.equal(canStop(j), s === 'running' || s === 'inspecting', s);
+    assert.equal(canRemove(j), !(s === 'running' || s === 'inspecting'), s);
+    assert.equal(canCancel(j), s === 'awaiting_file' || s === 'ready', s);
+    assert.equal(ended(j), s === 'done' || s === 'failed' || s === 'cancelled' || s === 'refused', s);
+  }
+  assert.ok(canDownload(job({ kind: 'export', state: 'done' })));
+  assert.ok(!canDownload(job({ kind: 'export', state: 'done', file: null })));
+  assert.ok(!canDownload(job({ kind: 'export', state: 'running' })));
+  assert.ok(!canDownload(job({ kind: 'import', state: 'done' })));
+});
+
+test('a job\'s time of removal is said only where it holds: never while it works, when its time is set again at its end', () => {
+  const at = '2026-12-13T11:00:00Z';
+  assert.equal(removedAt(job({ state: 'running', expires: at })), '');
+  assert.equal(removedAt(job({ state: 'inspecting', expires: at })), '');
+  for (const s of ['awaiting_file', 'ready', 'refused', 'done', 'failed', 'cancelled'] as const) assert.equal(removedAt(job({ state: s, expires: at })), at, s);
+  assert.equal(removedAt(job({ state: 'done', expires: '' })), '');
+});
+
+test('a stop whose end could not be confirmed is said as its own end, never as cancelled or done', () => {
+  const failure = { code: 'not_stopped', message: '', state: '', fix: '', program: '', found: '', least: '', details: [] };
+  const j = job({ state: 'failed', error: failure });
+  assert.ok(notStopped(j));
+  assert.equal(saidOf(j), 'not_stopped');
+  assert.equal(saidOf(job({ state: 'failed', error: { ...failure, code: 'client_failed' } })), 'failed');
+  assert.equal(saidOf(job({ state: 'cancelled' })), 'cancelled');
+  assert.equal(saidOf(job({ state: 'done' })), 'done');
+  assert.ok(!notStopped(job({ state: 'cancelled', error: failure })), 'only a failed job carries it');
+});
+
+test('Stop asks first only where what ran is kept', () => {
+  assert.ok(keepsWhatRan(job({ plan: plan(false) })));
+  assert.ok(!keepsWhatRan(job({ plan: plan(true) })));
+  assert.ok(keepsWhatRan(job({ plan: null })), 'without a plan nothing is known: the page says what keeps more');
+  assert.ok(!keepsWhatRan(job({ kind: 'export', plan: null })));
+  assert.ok(stopAsks(job({ state: 'running', plan: plan(false) })));
+  assert.ok(!stopAsks(job({ state: 'running', plan: plan(true) })));
+  assert.ok(!stopAsks(job({ state: 'inspecting', plan: null })), 'nothing runs while the file is read');
+  assert.ok(!stopAsks(job({ kind: 'export', state: 'running', plan: null })));
+});
+
+test('the tree reads the database again after an import seen running has ended, where something may have changed', () => {
+  const running = job({ state: 'running' });
+  assert.ok(treeAfter(running, job({ state: 'done' })));
+  assert.ok(treeAfter(running, job({ state: 'failed' })));
+  assert.ok(treeAfter(running, job({ state: 'failed', error: { code: 'not_stopped', message: '', state: '', fix: '', program: '', found: '', least: '', details: [] } })));
+  assert.ok(treeAfter(job({ state: 'running', plan: plan(false) }), job({ state: 'cancelled', plan: plan(false) })), 'cancelled where what ran is kept');
+  assert.ok(!treeAfter(running, job({ state: 'cancelled', plan: plan(true) })), 'cancelled where nothing is kept');
+  assert.ok(!treeAfter(running, job({ state: 'running' })));
+  assert.ok(!treeAfter(job({ state: 'ready' }), job({ state: 'done' })), 'not seen running: no claim');
+  assert.ok(!treeAfter(null, job({ state: 'done' })));
+  assert.ok(!treeAfter(job({ kind: 'export', state: 'running' }), job({ kind: 'export', state: 'done' })), 'an export changes no database');
+});
+
+test('a file past the program\'s bound is refused before it is sent', () => {
+  assert.ok(tooLarge(11, 10));
+  assert.ok(!tooLarge(10, 10));
+  assert.ok(!tooLarge(10, null));
+  assert.ok(!tooLarge(10, 0));
+});
+
+const toggle = (key: string, def = ''): Field => ({ key, kind: 'toggle', label: `l.${key}`, help: '', required: false, default: def, choices: [], shown_when: null });
+
+test('a form starts with each field\'s default and sends the values of the fields shown', () => {
+  const fields: Field[] = [
+    toggle('drop_first', 'false'),
+    toggle('routines', 'true'),
+    toggle('bare'),
+    { key: 'mode', kind: 'choice', label: 'l', help: '', required: false, default: '', choices: [{ value: 'a', label: 'la' }, { value: 'b', label: 'lb' }], shown_when: null },
+    { ...toggle('only_b'), shown_when: { key: 'mode', values: ['b'] } },
+  ];
+  const start = startValues(fields);
+  assert.deepEqual(start, { drop_first: 'false', routines: 'true', bare: 'false', mode: 'a', only_b: 'false' });
+  assert.deepEqual(shownFields(fields, start).map((f) => f.key), ['drop_first', 'routines', 'bare', 'mode']);
+  assert.deepEqual(optionsOf(fields, start), { drop_first: 'false', routines: 'true', bare: 'false', mode: 'a' }, 'a field not shown sends nothing');
+  assert.deepEqual(optionsOf(fields, { ...start, mode: 'b', only_b: 'true' }).only_b, 'true');
+});
+
+test('the bodies of a start carry what the routes take', () => {
+  assert.deepEqual(exportBody(['db'], 'data', null, true, { a: 'true' }), { path: ['db'], tables: [], content: 'data', compress: true, options: { a: 'true' } });
+  assert.deepEqual(exportBody(['db'], 'both', [{ path: ['db', 's'], kind: 'table', name: 't' }], false, {}).tables, [{ path: ['db', 's'], kind: 'table', name: 't' }]);
+  assert.deepEqual(importBody(['db'], {}), { path: ['db'], options: {} });
+  assert.deepEqual(CONTENTS, ['both', 'structure', 'data']);
+  assert.equal(jobPath('0123', '/file'), '/api/v1/transfers/0123/file');
+  assert.equal(jobPath('a/b'), '/api/v1/transfers/a%2Fb');
+});
+
+test('the codes the page says in its own words', () => {
+  assert.ok(routeCode('plan_changed'));
+  assert.ok(routeCode('too_large'));
+  assert.ok(!routeCode('permission_denied'));
+  assert.ok(failureCode('not_stopped'));
+  assert.ok(failureCode('privileged_user'));
+  assert.ok(!failureCode('wrong_state'));
+});
+
+test('every state, failure, refusal of a route and content has its text in both languages', () => {
+  const said: Said[] = ['awaiting_file', 'inspecting', 'ready', 'refused', 'running', 'done', 'failed', 'cancelled', 'not_stopped'];
+  const keys = [
+    ...said.map((s) => `xfer.state.${s}`),
+    ...FAILURE_CODES.flatMap((c) => [`xfer.fail.${c}.title`, `xfer.fail.${c}.next`]),
+    ...ROUTE_CODES.flatMap((c) => [`xfer.err.${c}.title`, `xfer.err.${c}.next`]),
+    ...CONTENTS.map((c) => `xfer.content.${c}`),
+  ];
+  for (const k of keys) {
+    assert.ok(k in en, `en ${k}`);
+    assert.ok(k in tr, `tr ${k}`);
+    assert.notEqual((tr as Record<string, string>)[k], (en as Record<string, string>)[k], `tr ${k} is Turkish`);
+  }
+});
+
+test('every sentence of the export and import screens is written in Turkish, not copied from English', () => {
+  const turkish: Record<string, string> = tr;
+  const sentences = Object.entries(en).filter(([k, v]) => /^(xfer|jobs)\./.test(k) && v.includes(' '));
+  assert.ok(sentences.length > 100, `the screens' sentences: ${sentences.length}`);
+  for (const [k, v] of sentences) assert.notEqual(turkish[k], v, `tr ${k} is Turkish`);
+});
+
+test('the tables of a database are listed from the tree\'s reads, down to the driver\'s deepest level, page by page and within the bound', async () => {
+  // Two levels (database, schema): the schemas are listed, then the tables of each.
+  const asked: Array<{ path: string[]; kinds: string[] | null; after: string }> = [];
+  const pages: Record<string, { objects: { name: string; kind: string; container: boolean }[]; more?: boolean }[]> = {
+    db: [{ objects: [{ name: 'a', kind: 'schema', container: true }, { name: 'b', kind: 'schema', container: true }] }],
+    'db/a': [{ objects: [{ name: 't1', kind: 'table', container: false }, { name: 'v', kind: 'view', container: false }], more: true }, { objects: [{ name: 't2', kind: 'table', container: false }] }],
+    'db/b': [{ objects: [{ name: 't3', kind: 'table', container: false }] }],
+  };
+  const list = async (path: string[], kinds: string[] | null, after: string) => {
+    asked.push({ path, kinds, after });
+    const key = path.join('/');
+    const n = asked.filter((a) => a.path.join('/') === key).length - 1;
+    return pages[key]![n]!;
+  };
+  const out = await listTables(list, ['db'], 2, 1000);
+  assert.deepEqual(out.tables.map((r) => `${r.path.join('.')}.${r.name}`), ['db.a.t1', 'db.a.t2', 'db.b.t3']);
+  assert.equal(out.cut, false);
+  assert.deepEqual(asked[0], { path: ['db'], kinds: null, after: '' });
+  assert.deepEqual(asked[1], { path: ['db', 'a'], kinds: ['table'], after: '' });
+  assert.deepEqual(asked[2], { path: ['db', 'a'], kinds: ['table'], after: 'v' }, 'the next page after the last name shown');
+
+  // One level (database): its tables, and a bound that cuts.
+  const one = await listTables(async () => ({ objects: [{ name: 'x', kind: 'table', container: false }, { name: 'y', kind: 'table', container: false }, { name: 'z', kind: 'table', container: false }] }), ['db'], 1, 2);
+  assert.deepEqual(one.tables.map((r) => r.name), ['x', 'y']);
+  assert.ok(one.cut);
+  assert.deepEqual(one.tables[0], { path: ['db'], kind: 'table', name: 'x' });
+});

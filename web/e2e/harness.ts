@@ -688,7 +688,10 @@ export async function startPanel(name: string, o: PanelOptions): Promise<PanelRu
       if (stopped) return;
       stopped = true;
       child.stdin?.end();
-      const code = await Promise.race([exited, new Promise<'late'>((r) => setTimeout(() => r('late'), 120_000))]);
+      // The timer is released once the stop has ended, so that a run ends
+      // when its tests end instead of waiting the timer out.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const code = await Promise.race([exited, new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), 120_000)))]).finally(() => clearTimeout(timer));
       log.end();
       if (code === 'late') {
         child.kill();

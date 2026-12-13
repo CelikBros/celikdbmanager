@@ -211,6 +211,25 @@ test('while unreached, a change is not sent: it fails at once with not sent, and
   reach.stop();
 });
 
+test('while unreached, a file is neither sent nor fetched: both fail at once with not sent, and never wait', async () => {
+  const { p, screens, reach } = setUp();
+  const JOB = '/api/v1/transfers/0123456789abcdef0123456789abcdef';
+  // Reached, a file is fetched as asked.
+  const got = await screens.download(`${JOB}/file`);
+  assert.ok(got.blob instanceof Blob);
+  assert.equal(p.count(`GET ${JOB}/file`), 1);
+  p.down = true;
+  await screens.get('/api/v1/state').catch(() => undefined);
+  p.down = false;
+  const before = p.sent.length;
+  const up = await screens.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(up instanceof ApiError && up.status === 0 && up.code === NOT_SENT, 'a file is never sent while unreached');
+  const down = await screens.download(`${JOB}/file`).catch((e: unknown) => e);
+  assert.ok(down instanceof ApiError && down.code === NOT_SENT, 'a file is fetched only when asked, never later by itself');
+  assert.equal(p.sent.length, before, 'nothing was sent');
+  reach.stop();
+});
+
 test('a read the screens show by itself waits while unreached, each the same read once, and is answered once an answer comes', async () => {
   const { p, timers, screens, reach } = setUp();
   p.down = true;

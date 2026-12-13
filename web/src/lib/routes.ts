@@ -21,18 +21,35 @@ export function connectionRest(path: string): string | null {
   return UNDER_CONNECTION.exec(path)?.[1] ?? null;
 }
 
+/** A job of exports and imports, its routes (internal/core/httpapi/transfer.go): 32 hex digits. */
+const JOB = /^\/api\/v1\/transfers\/([0-9a-f]{32})(\/.+)?$/;
+
+/**
+ * The reads of exports and imports the page shows by itself: the forms, the
+ * sign-in's jobs, and one job. A job's file is not one: it is fetched when
+ * the person asks, and never goes later by itself.
+ */
+export function transferRead(method: string, path: string): boolean {
+  if (method !== 'GET') return false;
+  if (path === '/api/v1/transfers' || path === '/api/v1/transfers/forms') return true;
+  const m = JOB.exec(path);
+  return m !== null && m[2] === undefined;
+}
+
 /**
  * Whether a request is a read the page shows by itself: the saved connections,
- * the drivers and their texts, a connection's activity list, and the POST
- * reads of a connection. Such a read may wait on the page while the program
- * cannot be reached, and be sent again once it answers (lib/reach.ts): sending
- * it again changes nothing, and none of them extends a sign-in (routes.go:
- * only POST /presence does; in the panel way only the door's activity call).
- * A connection read alone (GET /api/v1/connections/{id}) is not one: it is
- * the check before a change (lib/guard.ts), which must never wait and go later.
+ * the drivers and their texts, a connection's activity list, the POST reads of
+ * a connection, and the reads of exports and imports (transferRead). Such a
+ * read may wait on the page while the program cannot be reached, and be sent
+ * again once it answers (lib/reach.ts): sending it again changes nothing, and
+ * none of them extends a sign-in (routes.go: only POST /presence does; in the
+ * panel way only the door's activity call). A connection read alone (GET
+ * /api/v1/connections/{id}) is not one: it is the check before a change
+ * (lib/guard.ts), which must never wait and go later.
  */
 export function waitsForAnswer(method: string, path: string): boolean {
   const rest = connectionRest(path);
+  if (transferRead(method, path)) return true;
   if (method === 'GET') return path === '/api/v1/connections' || path === '/api/v1/drivers' || /^\/api\/v1\/texts\/[^/]+$/.test(path) || rest === 'activity';
   return method === 'POST' && rest !== null && CONNECTION_READS.has(rest);
 }
@@ -40,8 +57,10 @@ export function waitsForAnswer(method: string, path: string): boolean {
 /**
  * What a request that was sent and got no answer may have done:
  *   nothing  a read or a plan: nothing was changed by it;
- *   run      a run of a change or of a console's statements: it may or may not have run;
- *   done     anything else: it may or may not have been done.
+ *   run      a run of a change, of a console's statements, of an import, or
+ *            the start of an export: it may or may not have run;
+ *   done     anything else (the start of an import, a file sent, a stop, a
+ *            removal): it may or may not have been done.
  */
 export type Unanswered = 'nothing' | 'run' | 'done';
 
@@ -51,7 +70,8 @@ export function unansweredOf(method: string, path: string): Unanswered {
   const rest = connectionRest(path);
   if (method === 'POST' && rest !== null) {
     if (CONNECTION_READS.has(rest) || CONNECTION_PLANS.has(rest)) return 'nothing';
-    if (CONNECTION_RUNS.has(rest) || /^consoles\/[^/]+\/run$/.test(rest)) return 'run';
+    if (CONNECTION_RUNS.has(rest) || /^consoles\/[^/]+\/run$/.test(rest) || rest === 'exports') return 'run';
   }
+  if (method === 'POST' && JOB.exec(path)?.[2] === '/run') return 'run';
   return 'done';
 }

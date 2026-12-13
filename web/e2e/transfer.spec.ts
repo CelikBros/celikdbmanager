@@ -1,0 +1,897 @@
+// Exports and imports on the screens, checked in an installed browser against
+// the real program and the lab's real PostgreSQL and MariaDB. An export and an
+// import run the engines' own client programs, which the lab machine has: the
+// program is built for the lab and started there in its stand-alone way
+// (e2e/standalone.sh), and the browser reaches it through the lab's
+// forwarding of its loopback address.
+//
+// What is checked, on both engines: the entries on a database in the tree; an
+// export of a table with its rows, downloaded by the browser (no window of
+// ours) and its content read; the job found again in the jobs list after a
+// reload, its tab rebuilt from the job alone, and removed; an import into an
+// emptied database, asked in the tool's own window that names the database,
+// the file and the plan, sent with the plan's confirmation, done, the rows
+// there and the tree read again by itself; a refused file, every reason with
+// its line, nothing ran and nothing offered to run; a file with code, the
+// caution shown before the run and in the window; a sleeping import stopped
+// (asked first where the engine keeps what ran), cancelled, and nothing left
+// running on the server; no run without a ready plan (a job without its plan
+// offers none, a confirmation that is not the plan's runs nothing and says
+// so, and a run that got no answer offers nothing until the job is read
+// again); a user whose rights reach beyond the database refused with those
+// rights named; on one engine, the program's limits on jobs that work at once
+// and on jobs kept, each with its fix. Screenshots of each screen in each state, in English and
+// Turkish, in the dense and the roomy layout. Run with `npm run e2e` after
+// `npm run build`.
+
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { after, afterEach, before, describe, test } from 'node:test';
+
+import type { Locator, Page, Response, Route } from 'playwright-core';
+
+import { en } from '../src/i18n/en.ts';
+
+import {
+  buildPanelBins,
+  connAct,
+  css,
+  cspViolations,
+  current,
+  dropFixture,
+  expandPath,
+  labUntil,
+  labValue,
+  leftovers,
+  makeFixture,
+  mariadbIn,
+  MARIADB_PORT,
+  openBrowser,
+  PG_PORT,
+  pgAs,
+  prefs,
+  removePanelBins,
+  renewPage,
+  repo,
+  setFixtureReach,
+  shot,
+  shownId,
+  textMatches,
+  visible,
+  work,
+  type Fixture,
+  type Guarded,
+} from './harness.ts';
+
+// The lab machine, always named in full: a call without its name would start another machine.
+const LAB = 'CelikDBManager-Lab';
+const ADMIN_PASSWORD = `transfer-${Math.random().toString(36).slice(2)}-admin-password`;
+
+interface Engine {
+  id: 'postgresql' | 'mariadb';
+  label: string;
+  conn: string;
+  /** Where the tree lists the fixture's tables. */
+  home: (f: Fixture) => string[];
+}
+
+const PG: Engine = { id: 'postgresql', label: 'PostgreSQL', conn: 'PG transfer', home: (f) => [f.name, 'public'] };
+const MDB: Engine = { id: 'mariadb', label: 'MariaDB', conn: 'MariaDB transfer', home: (f) => [f.name] };
+
+let lab: StandAlone | null = null;
+let fixture: Fixture | null = null;
+let g: Guarded;
+let page: Page;
+let reached: Engine | null = null;
+
+const f = (): Fixture => {
+  assert.ok(fixture);
+  return fixture;
+};
+
+// --- the program in the lab ------------------------------------------------------
+
+interface StandAlone {
+  base: string;
+  setupCode: string;
+  stop: () => Promise<void>;
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = createServer();
+    s.listen(0, '127.0.0.1', () => {
+      const addr = s.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      s.close(() => resolve(port));
+    });
+    s.on('error', reject);
+  });
+}
+
+/** A Windows path as the lab machine sees it. */
+function labPath(p: string): string {
+  const r = spawnSync('wsl.exe', ['-d', LAB, '-u', 'root', '--exec', 'wslpath', '-a', p.replace(/\\/g, '/')], { encoding: 'utf8', timeout: 60_000 });
+  if (r.status !== 0) throw new Error(`wslpath: ${r.stderr || r.stdout}`);
+  return r.stdout.trim();
+}
+
+/** Starts the program built for the lab, in its stand-alone way, inside the lab (e2e/standalone.sh). */
+async function startStandAlone(): Promise<StandAlone> {
+  const dir = buildPanelBins();
+  const port = await freePort();
+  const script = join(repo, 'web', 'e2e', 'standalone.sh');
+  let out = '';
+  const child = spawn('wsl.exe', ['-d', LAB, '-u', 'root', '--exec', 'bash', labPath(script), labPath(join(dir, 'celikdbmanager')), String(port)], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdout?.on('data', (b: Buffer) => (out += b.toString('utf8')));
+  child.stderr?.on('data', (b: Buffer) => (out += b.toString('utf8')));
+  const exited = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
+  // The setup code is never written to the run's log.
+  const said = () => out.replace(/SETUP CODE \S+/g, 'SETUP CODE [not logged]');
+  const deadline = Date.now() + 90_000;
+  let ready: RegExpExecArray | null = null;
+  while (!(ready = /STANDALONE READY (http:\/\/127\.0\.0\.1:\d+)\/\r?\nSETUP CODE ([A-Za-z0-9_-]{6,})\r?\n/.exec(out))) {
+    if (child.exitCode !== null) throw new Error(`standalone.sh ended at start: ${said()}`);
+    if (Date.now() > deadline) {
+      child.stdin?.end();
+      throw new Error(`the program did not start in the lab: ${said()}`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const base = ready[1]!;
+  const setupCode = ready[2]!;
+  // The program listens inside the lab; its address is reached from this side once the lab forwards it.
+  const until = Date.now() + 30_000;
+  for (;;) {
+    try {
+      const res = await fetch(`${base}/`, { redirect: 'manual' });
+      if (res.ok) break;
+    } catch {
+      // not yet forwarded
+    }
+    if (Date.now() > until) {
+      child.stdin?.end();
+      throw new Error(`the program's address was not answered from this side: ${said()}`);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  let stopped = false;
+  return {
+    base,
+    setupCode,
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      child.stdin?.end();
+      // The timer is released once the stop has ended, so that a run ends
+      // when its tests end instead of waiting the timer out.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const code = await Promise.race([exited, new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), 120_000)))]).finally(() => clearTimeout(timer));
+      writeFileSync(join(work, 'transfer-standalone.log'), said());
+      if (code === 'late') {
+        child.kill();
+        throw new Error(`standalone.sh did not stop: ${said()}`);
+      }
+      if (code !== 0 || !out.includes('standalone.sh: gone:') || out.includes('STILL THERE')) throw new Error(`standalone.sh's stop: ${code} ${said()}`);
+    },
+  };
+}
+
+// --- the lab's side of the checks ------------------------------------------------------
+
+/** One value from the lab: in the fixture's PostgreSQL database as its user, or in MariaDB as the lab's administrator. */
+function value(e: Engine, pgSql: string, mariaSql: string): string {
+  return labValue(e.id, f(), e === PG ? pgSql : mariaSql);
+}
+
+/** Whether a table of that name is in the fixture's database (PostgreSQL: its public schema). */
+function hasTable(e: Engine, name: string): boolean {
+  return (
+    value(
+      e,
+      `SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public' AND tablename = '${name}';`,
+      `SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = '${f().name}' AND TABLE_NAME = '${name}';`,
+    ) !== '0'
+  );
+}
+
+/** The fixture's database emptied of what the fixture and these tests made. */
+function empty(e: Engine): void {
+  if (e === PG) {
+    pgAs(
+      f(),
+      `DROP VIEW IF EXISTS public.items_view;
+DROP TABLE IF EXISTS public.items, public."Mixed Case  Table", public.marker, public.t, public.t1, public.t2, public.plain_table CASCADE;
+DROP SCHEMA IF EXISTS "Özel Şema" CASCADE;
+DROP FUNCTION IF EXISTS public.cdm_double(integer);`,
+    );
+  } else {
+    mariadbIn(
+      f(),
+      `DROP VIEW IF EXISTS items_view;
+DROP TABLE IF EXISTS items, \`Müşteri "Kayıt" Tablosu\`, \`Mixed Case  Table\`, marker, t, plain_table;
+DROP FUNCTION IF EXISTS cdm_double;`,
+    );
+  }
+}
+
+/** The import's statement that sleeps, as the engine lists it while it runs. */
+function sleeping(e: Engine): string {
+  return value(
+    e,
+    `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE usename = '${f().name}' AND state = 'active' AND query LIKE '%pg_sleep(600)%' AND pid <> pg_backend_pid();`,
+    `SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '${f().name}' AND INFO LIKE '%SLEEP(600)%';`,
+  );
+}
+
+// --- the page --------------------------------------------------------------------------
+
+const byId = (id: string): Locator => shownId(page, id);
+const inDoc = (id: string): Locator => current(page).locator(`[data-testid=${css(id)}]`);
+const view = (): Locator => inDoc('transfer-view');
+
+/** The test's own pages (the first, and each one renewPage gives after a failure). */
+const ours = new WeakSet<Page>();
+/** Requests of the test's own pages to anything but the program's address (blob: and data: aside). */
+const offOrigin: string[] = [];
+
+/** The last answer the program gave the page for each job, as it came. */
+type JobAnswer = { plan?: { args?: unknown; env?: unknown } | null };
+const answers = new Map<string, JobAnswer>();
+
+/**
+ * The plan's arguments and environment as shown in a place (the tab, the
+ * confirmation window): each one a piece of its own, the same pieces in the
+ * same order as the program's answer, an argument with blanks inside still
+ * one piece, and their text not run together.
+ */
+async function piecesApart(scope: Locator, id: string, label: string) {
+  const plan = answers.get(id)?.plan;
+  assert.ok(plan && Array.isArray(plan.args) && Array.isArray(plan.env), `${label}: the program's answer holds the plan`);
+  const args = plan.args as string[];
+  const env = plan.env as string[];
+  assert.ok(args.length > 1, `${label}: the plan has several arguments (${args.length})`);
+  const facts = scope.getByTestId('xfer-plan-facts');
+  assert.deepEqual(await facts.getByTestId('xfer-arg').allInnerTexts(), args, `${label}: each argument a piece of its own`);
+  assert.deepEqual(await facts.getByTestId('xfer-env-entry').allInnerTexts(), env, `${label}: each environment entry a piece of its own`);
+  const shown = await facts.getByTestId('xfer-args').innerText();
+  for (let i = 1; i < args.length; i++) {
+    assert.ok(!shown.includes(args[i - 1]! + args[i]!), `${label}: two arguments run together: ${args[i - 1]}${args[i]}`);
+  }
+  // Drawn apart too: each piece is one framed box, never broken over two
+  // lines (so an argument with blanks inside reads as one), and no two
+  // pieces on one line touch.
+  const boxes = await facts.getByTestId('xfer-arg').evaluateAll((els) =>
+    els.map((el) => {
+      const b = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return { l: b.left, r: b.right, t: b.top, rects: el.getClientRects().length, display: s.display, border: parseFloat(s.borderLeftWidth) };
+    }),
+  );
+  boxes.forEach((b, i) => {
+    assert.ok(b.display !== 'inline' && b.rects === 1 && b.border >= 1, `${label}: argument ${i + 1} is not drawn as a piece of its own (${b.display}, ${b.rects} boxes, border ${b.border})`);
+  });
+  for (let i = 1; i < boxes.length; i++) {
+    const a = boxes[i - 1]!;
+    const b = boxes[i]!;
+    if (Math.abs(a.t - b.t) < 1) assert.ok(b.l - a.r >= 2, `${label}: arguments ${i} and ${i + 1} are drawn touching`);
+  }
+}
+
+/**
+ * When a file is saved, the browser opens its own page of downloads in the
+ * context by itself (edge://downloads-hub/ and its parts): the harness's guard
+ * counts those as requests to another host. They are the browser's, not the
+ * program's page's: they are let pass here only while no page of the test
+ * asked anything but the program's address (offOrigin, checked as well).
+ */
+const BROWSERS_OWN = /^request to another host: GET (edge|chrome):\/\//;
+
+async function clean(label: string, expected: RegExp[] = []) {
+  const csp = await cspViolations(page);
+  const left = g.problems.filter((p) => !BROWSERS_OWN.test(p) && !expected.some((re) => re.test(p)));
+  g.problems.length = 0;
+  const off = offOrigin.splice(0).map((u) => `a request of the page to another address: ${u}`);
+  assert.deepEqual([...left, ...off, ...csp.map((c) => `CSP violation: ${c}`)], [], `after ${label}`);
+}
+
+/** Removes the job of the tab shown: the tab says so. */
+async function removeJob() {
+  await inDoc('xfer-remove').click();
+  await visible(inDoc('xfer-removed'));
+}
+
+/** Every job of the sign-in stopped where it works and removed, through the jobs list. */
+async function clearJobs() {
+  await byId('open-jobs').click();
+  await visible(byId('jobs-view'));
+  await byId('jobs-refresh').click();
+  const rows = byId('jobs-view').locator('[data-testid="jobs-row"]');
+  const end = Date.now() + 120_000;
+  while ((await rows.count()) > 0) {
+    if (Date.now() > end) throw new Error('the jobs were not all removed');
+    const row = rows.first();
+    if ((await row.getByTestId('jobs-stop').count()) > 0) {
+      await row.getByTestId('jobs-stop').click();
+      await page.waitForTimeout(300);
+      if ((await byId('xfer-stop-confirm').count()) > 0) await byId('xfer-stop-confirm').getByTestId('confirm-yes').click();
+      await row.getByTestId('jobs-remove').waitFor({ state: 'visible', timeout: 60_000 });
+    }
+    const id = await row.getAttribute('data-id');
+    await row.getByTestId('jobs-remove').click();
+    await byId('jobs-view').locator(`[data-testid="jobs-row"][data-id=${css(id ?? '')}]`).waitFor({ state: 'detached', timeout: 20_000 });
+  }
+}
+
+async function addConnection(e: Engine) {
+  await byId('tree-add').click();
+  await visible(byId('conn-form'));
+  await byId(`driver-${e.id}`).check();
+  await page.locator('#conn-name').fill(e.conn);
+  await page.locator('#f-host').fill('127.0.0.1');
+  await page.locator('#f-port').fill(e === PG ? PG_PORT : MARIADB_PORT);
+  await page.locator('#f-tls').selectOption('encrypt');
+  await page.locator('#f-user').fill(f().name);
+  if (e === PG) await page.locator('#f-database').fill(f().name);
+  await page.locator('#f-password').fill(f().password);
+  await byId('conn-save').click();
+  await visible(byId('conn-note'));
+}
+
+/** Opens the engine's connection afresh (its tree lists what is there now) and expands it to its tables. */
+async function openConn(e: Engine) {
+  if ((await byId('ws-close').count()) > 0) {
+    await byId('ws-close').click();
+    await page.locator('[data-testid="server"]').waitFor({ state: 'detached' });
+  }
+  await connAct(page, e.conn, 'open');
+  await visible(byId('server'), 40_000);
+  await expandPath(page, e.home(f()));
+}
+
+const dbRow = (): Locator => page.locator(`[data-testid="tree-container"][data-name=${css(f().name)}]`).first();
+const relation = (name: string): Locator => page.locator(`[data-testid="tree-relation"][data-name=${css(name)}]`);
+
+/** The database's menu in the tree: both entries there, and one taken. */
+async function fromTree(what: 'export' | 'import') {
+  const row = dbRow();
+  await visible(row);
+  await row.locator('.lb').first().click();
+  await row.getByTestId('tree-act-menu').first().click();
+  await visible(byId('tree-menu'));
+  await textMatches(byId('tree-act-export'), /^Export…$/);
+  await textMatches(byId('tree-act-import'), /^Import…$/);
+  await byId(`tree-act-${what}`).click();
+  await visible(view());
+  assert.equal(await view().getAttribute('data-what'), what);
+  assert.equal(await view().getAttribute('data-state'), 'start');
+}
+
+/**
+ * Waits until the tab says one of the states, watching it all the while: Run
+ * is offered in no state but ready. Returns the states seen, in order.
+ */
+async function until(want: RegExp, timeout = 90_000): Promise<string[]> {
+  const seen: string[] = [];
+  const end = Date.now() + timeout;
+  for (;;) {
+    // The state and the offer are read in one look at the page: read apart,
+    // the tab may move from inspecting to ready between the two.
+    const [state, runs] = (await view()
+      .evaluate((el) => [el.getAttribute('data-state') ?? '', el.querySelectorAll('[data-testid="xfer-run"]').length] as const, undefined, { timeout: 5_000 })
+      .catch(() => null)) ?? ['', 0];
+    if (seen.at(-1) !== state) seen.push(state);
+    if (state !== 'ready') assert.equal(runs, 0, `Run is offered in the state ${state}`);
+    if (want.test(state)) return seen;
+    if (Date.now() > end) throw new Error(`the tab said ${seen.join(' → ')}, never ${want}`);
+    await page.waitForTimeout(100);
+  }
+}
+
+/** The job's id from the program's answer to a start. */
+function jobOf(res: Promise<Response>): Promise<string> {
+  return res.then(async (r) => {
+    const id = ((await r.json()) as { id?: unknown }).id;
+    assert.ok(typeof id === 'string' && /^[0-9a-f]{32}$/.test(id), `a job's id: ${String(id)}`);
+    return id;
+  });
+}
+
+const started = (kind: 'exports' | 'imports') =>
+  page.waitForResponse((r) => r.request().method() === 'POST' && new RegExp(`^/api/v1/connections/[^/]+/${kind}$`).test(new URL(r.url()).pathname), { timeout: 30_000 });
+
+/** A file of the test's own, written to the run's work folder. */
+function fileOf(name: string, text: string): string {
+  const path = join(work, name);
+  writeFileSync(path, text);
+  return path;
+}
+
+/** Chooses a file in the import's form and sends it; returns the job's id. */
+async function sendFile(path: string): Promise<string> {
+  await inDoc('xfer-file').setInputFiles(path);
+  await visible(inDoc('xfer-file-chosen'));
+  const made = jobOf(started('imports'));
+  await inDoc('xfer-send').click();
+  return made;
+}
+
+/** English sentences of the transfer screens left in a page that speaks Turkish. */
+function englishLeft(text: string): string[] {
+  return Object.entries(en)
+    .filter(([k, v]) => (k.startsWith('xfer.') || k.startsWith('jobs.') || k.startsWith('doc.export') || k.startsWith('doc.import')) && v.length >= 8 && v.includes(' ') && !v.includes('{'))
+    .map(([, v]) => v)
+    .filter((v) => text.includes(v));
+}
+
+/**
+ * Screenshots of what the page shows now, in English and Turkish, dense and
+ * roomy. In each, the shown screen of the transfers holds no line wider than
+ * itself, and the Turkish page none of the English sentences.
+ */
+async function shots(name: string) {
+  for (const density of ['dense', 'roomy'] as const) {
+    for (const lang of ['en', 'tr'] as const) {
+      await prefs(page, { lang, density });
+      await page.locator(`html[lang=${css(lang)}]`).waitFor({ state: 'attached' });
+      const shown = page.locator('[data-testid="transfer-view"]:not([hidden] *), [data-testid="jobs-view"]:not([hidden] *)').first();
+      if ((await shown.count()) > 0) {
+        const over = await shown.evaluate((el) => el.scrollWidth - el.clientWidth);
+        assert.ok(over <= 1, `${name} ${lang} ${density}: the screen is wider than its place by ${over} px`);
+      }
+      if (lang === 'tr') assert.deepEqual(englishLeft(await page.locator('body').innerText()), [], `${name} ${density}: English left in Turkish`);
+      await shot(page, `xfer-${name}-${lang}-${density}`);
+    }
+  }
+  await prefs(page, { lang: 'en', density: 'dense' });
+}
+
+// --- the run ----------------------------------------------------------------------------
+
+before(async () => {
+  lab = await startStandAlone();
+  fixture = makeFixture();
+  g = await openBrowser(lab);
+  page = g.page;
+  ours.add(page);
+  const base = lab.base;
+  g.context.on('request', (r) => {
+    let p: Page | null = null;
+    try {
+      p = r.frame().page();
+    } catch {
+      p = null;
+    }
+    const u = r.url();
+    if (p !== null && ours.has(p) && !u.startsWith(`${base}/`) && !/^(blob|data):/.test(u)) offOrigin.push(u);
+  });
+  g.context.on('response', (r) => {
+    const m = /^\/api\/v1\/transfers\/([0-9a-f]{32})$/.exec(new URL(r.url()).pathname);
+    if (m === null || r.request().method() !== 'GET' || r.status() !== 200) return;
+    r.json().then(
+      (job: unknown) => answers.set(m[1]!, job as JobAnswer),
+      () => {},
+    );
+  });
+  await page.goto('/');
+  await visible(byId('setup'));
+  // The browser reaches the program from another account of the lab (its forwarding): the code is asked.
+  await visible(page.locator('#setup-code'));
+  await page.locator('#setup-code').fill(lab.setupCode);
+  await page.locator('#pw').fill(ADMIN_PASSWORD);
+  await page.locator('#pw2').fill(ADMIN_PASSWORD);
+  await page.locator('form button[type="submit"]').click();
+  await visible(byId('start'), 40_000);
+  await addConnection(PG);
+  await addConnection(MDB);
+  await clean('setup');
+});
+
+after(async () => {
+  try {
+    if (reached) setFixtureReach(reached.id, f(), false);
+    if (g) await g.close();
+  } finally {
+    try {
+      if (lab) await lab.stop();
+    } finally {
+      removePanelBins();
+      const problems = dropFixture(fixture);
+      const left = leftovers();
+      assert.deepEqual(problems, [], 'dropping the fixture');
+      assert.equal(left, '', 'something the run made is left in the lab');
+    }
+  }
+});
+
+// A failed test leaves a picture of where it stopped and a new window of the
+// same sign-in for the next one, in English and the dense layout.
+afterEach(async (t) => {
+  await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
+  if (reached) {
+    setFixtureReach(reached.id, f(), false);
+    reached = null;
+  }
+  if (t.passed) return;
+  await shot(page, `failed-transfer-${t.name.slice(0, 48).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
+  page = await renewPage(g);
+  ours.add(page);
+  const now = await page.evaluate(() => ({ lang: document.documentElement.getAttribute('lang'), density: document.documentElement.getAttribute('data-density') }));
+  if (now.lang !== 'en' || now.density !== 'dense') await prefs(page, { lang: 'en', density: 'dense' }).catch(() => undefined);
+  // What the failed test left working or kept would hold the program's limits for the next one.
+  await clearJobs().catch(() => undefined);
+  offOrigin.length = 0;
+});
+
+for (const e of [PG, MDB]) {
+  describe(`exports and imports on ${e.label}`, () => {
+    /** The file the export saved, for the import into the emptied database. */
+    let exported: string | null = null;
+
+    test('an export: the entries on the database, the form, done, the file saved by the browser with the table and its rows; found again in the jobs list after a reload, its tab rebuilt from the job, and removed', async () => {
+      // The fixture's MariaDB view was made by the lab's administrator, so a
+      // dump names that account as its definer, and an import as the
+      // fixture's user is refused at that line (rightly: it would run as
+      // another account). The round trip goes without it.
+      if (e === MDB) mariadbIn(f(), 'DROP VIEW items_view;');
+      await openConn(e);
+      await fromTree('export');
+      await textMatches(inDoc('xfer-heading'), new RegExp(`^Export of ${f().name}$`));
+      await textMatches(inDoc('xfer-time-limit'), /^The program stops an export after .+\.$/);
+      await shots(`${e.id}-export-form`);
+      const made = jobOf(started('exports'));
+      await inDoc('xfer-start').click();
+      const id = await made;
+      await until(/^done$/);
+      await textMatches(inDoc('xfer-done-file'), /^export-[0-9a-f]{12}\.sql · /);
+      await visible(inDoc('xfer-expires'));
+      await shots(`${e.id}-export-done`);
+
+      // The browser saves the file itself: the page fetched it and hands it over, no window of ours.
+      const [download] = await Promise.all([page.waitForEvent('download', { timeout: 30_000 }), inDoc('xfer-download').click()]);
+      assert.match(download.suggestedFilename(), /^export-[0-9a-f]{12}\.sql$/);
+      exported = join(work, `${e.id}-${download.suggestedFilename()}`);
+      await download.saveAs(exported);
+      const text = readFileSync(exported, 'utf8');
+      assert.match(text, e === PG ? /CREATE TABLE public\.items/ : /CREATE TABLE `items`/, 'the table');
+      for (const row of ['item 001', 'item 250']) assert.ok(text.includes(row), `the row ${row}`);
+      assert.ok(text.includes('Ayşe Yılmaz'), 'the text beyond ASCII as it is');
+      await visible(inDoc('xfer-saved'));
+      assert.equal(await page.locator('dialog[open]').count(), 0, 'no window of ours');
+
+      // A reload: the sign-in stays, and the job is found again in the list.
+      await page.reload();
+      await visible(byId('start'), 40_000);
+      await byId('open-jobs').click();
+      await visible(byId('jobs-view'));
+      await textMatches(byId('jobs-lead'), /^Jobs and their files are removed when the sign-in ends, and .+ after they end\.$/);
+      const row = byId('jobs-view').locator(`[data-testid="jobs-row"][data-id=${css(id)}]`);
+      await visible(row);
+      assert.equal(await row.getAttribute('data-kind'), 'export');
+      assert.equal(await row.getAttribute('data-state'), 'done');
+      await visible(row.getByTestId('jobs-download'));
+      assert.equal(await row.getByTestId('jobs-stop').count(), 0, 'nothing to stop');
+      await shots(`${e.id}-jobs`);
+      // Its tab, rebuilt from the job alone.
+      await row.getByTestId('jobs-open').click();
+      await visible(view());
+      await until(/^done$/);
+      const [again] = await Promise.all([page.waitForEvent('download', { timeout: 30_000 }), inDoc('xfer-download').click()]);
+      const second = join(work, `${e.id}-again-${again.suggestedFilename()}`);
+      await again.saveAs(second);
+      assert.deepEqual(readFileSync(second), readFileSync(exported), 'the same file');
+      // Removed: the tab says so and the list no longer holds it.
+      await inDoc('xfer-remove').click();
+      await visible(inDoc('xfer-removed'));
+      await byId('open-jobs').click();
+      await byId('jobs-refresh').click();
+      await byId('jobs-view').locator(`[data-testid="jobs-row"][data-id=${css(id)}]`).waitFor({ state: 'detached', timeout: 20_000 });
+      await clean('export');
+    });
+
+    test('an import into the emptied database: inspected, the plan, asked in the tool’s window naming the database, the file and the plan, sent with the plan’s confirmation; done, the rows there and the tree read again by itself', async () => {
+      assert.ok(exported, 'the export saved its file');
+      empty(e);
+      assert.equal(hasTable(e, 'items'), false);
+      await openConn(e);
+      await page.waitForTimeout(500);
+      assert.equal(await relation('items').count(), 0, 'the tree lists no table items');
+      await fromTree('import');
+      await textMatches(inDoc('xfer-heading'), new RegExp(`^Import into ${f().name}$`));
+      await shots(`${e.id}-import-form`);
+      const id = await sendFile(exported);
+      const read = await until(/^(ready|refused|failed)$/);
+      assert.equal(read.at(-1), 'ready', `the states: ${read.join(' → ')}; ${await view().innerText()}`);
+      await visible(inDoc('xfer-inspection'));
+      await visible(inDoc('xfer-plan'));
+      assert.match(await inDoc('xfer-plan-facts').innerText(), new RegExp(f().name));
+      await piecesApart(view(), id, 'the tab');
+      await visible(inDoc('xfer-note'));
+      await shots(`${e.id}-import-ready`);
+
+      await inDoc('xfer-run').click();
+      const ask = await visible(byId('xfer-run-confirm'));
+      const what = await ask.getByTestId('xfer-confirm-what').innerText();
+      assert.ok(what.includes(f().name), 'the window names the database');
+      assert.match(what, /export-[0-9a-f]{12}\.sql/, 'the window names the file');
+      await visible(ask.getByTestId('xfer-plan-facts'));
+      await piecesApart(ask, id, 'the confirmation window');
+      await visible(ask.getByTestId('xfer-confirm-note'));
+      await shots(`${e.id}-import-confirm`);
+      const sent = page.waitForRequest((r) => r.method() === 'POST' && /^\/api\/v1\/transfers\/[0-9a-f]{32}\/run$/.test(new URL(r.url()).pathname));
+      await ask.getByTestId('confirm-yes').click();
+      const body = (await sent).postDataJSON() as Record<string, unknown>;
+      assert.deepEqual(Object.keys(body), ['confirmation'], 'the run sends the confirmation and nothing else');
+      assert.ok(typeof body.confirmation === 'string' && body.confirmation !== '');
+      await until(/^done$/, 120_000);
+      await visible(inDoc('xfer-done'));
+      assert.equal(value(e, 'SELECT count(*) FROM public.items;', `SELECT COUNT(*) FROM \`${f().name}\`.items;`), '250');
+      assert.equal(
+        value(e, `SELECT count(*) FROM "Özel Şema"."Müşteri ""Kayıt"" Tablosu" WHERE "Ad Soyad" = 'Ayşe Yılmaz';`, `SELECT COUNT(*) FROM \`${f().name}\`.\`Müşteri "Kayıt" Tablosu\` WHERE \`Ad Soyad\` = 'Ayşe Yılmaz';`),
+        '1',
+      );
+      // The tree read the database again by itself: the table is listed without opening the connection again.
+      await visible(relation('items'), 30_000);
+      await shots(`${e.id}-import-done`);
+      await removeJob();
+      await clean('import');
+    });
+
+    test('a refused file: every reason with its line, nothing ran and nothing is offered to run; the database unchanged', async () => {
+      const text = e === PG ? 'CREATE TABLE public.marker (a int);\n\\! echo cdmtest\n' : 'CREATE TABLE marker (a int);\nINSERT INTO marker VALUES (1);\n\\! echo cdmtest\n';
+      const line = e === PG ? '2' : '3';
+      await openConn(e);
+      await fromTree('import');
+      await sendFile(fileOf(`${e.id}-refused.sql`, text));
+      const seen = await until(/^(refused|ready|failed)$/);
+      assert.equal(seen.at(-1), 'refused', `the states: ${seen.join(' → ')}`);
+      await textMatches(inDoc('xfer-refused'), /The file was refused\. Nothing ran, and this file cannot be run\./);
+      const reasons = inDoc('xfer-refusal');
+      assert.ok((await reasons.count()) >= 1, 'at least one reason');
+      assert.equal(await reasons.first().getAttribute('data-line'), line);
+      assert.match(await reasons.first().innerText(), new RegExp(`^Line ${line}: .+`));
+      assert.equal(await inDoc('xfer-run').count(), 0);
+      assert.equal(await inDoc('xfer-plan').count(), 0, 'no plan of a refused file');
+      assert.equal(hasTable(e, 'marker'), false, 'nothing ran');
+      await shots(`${e.id}-import-refused`);
+      await removeJob();
+      await clean('refused');
+    });
+
+    test('a file with code: the caution shown before the run and in the tool’s window; cancelled, nothing ran', async () => {
+      const text =
+        e === PG
+          ? 'CREATE FUNCTION public.cdm_double(x integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT x * 2 $$;\n'
+          : 'CREATE FUNCTION cdm_double(x INT) RETURNS INT DETERMINISTIC RETURN x * 2;\n';
+      await openConn(e);
+      await fromTree('import');
+      const id = await sendFile(fileOf(`${e.id}-code.sql`, text));
+      await until(/^ready$/);
+      await textMatches(inDoc('xfer-code-caution'), /^The file defines code/);
+      await piecesApart(view(), id, 'the tab');
+      await shots(`${e.id}-import-code`);
+      await inDoc('xfer-run').click();
+      const ask = await visible(byId('xfer-run-confirm'));
+      await textMatches(ask.getByTestId('xfer-confirm-code'), /^The file defines code/);
+      await piecesApart(ask, id, 'the confirmation window');
+      await shots(`${e.id}-import-code-confirm`);
+      await ask.getByTestId('confirm-no').click();
+      await ask.waitFor({ state: 'detached' });
+      await inDoc('xfer-cancel').click();
+      await until(/^cancelled$/);
+      const defined = value(
+        e,
+        "SELECT count(*) FROM pg_catalog.pg_proc WHERE proname = 'cdm_double';",
+        `SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '${f().name}' AND ROUTINE_NAME = 'cdm_double';`,
+      );
+      assert.equal(defined, '0', 'nothing ran');
+      await removeJob();
+      await clean('code');
+    });
+
+    test('a sleeping import stopped: asked first where the engine keeps what ran, cancelled, and nothing left running on the server', { timeout: 240_000 }, async () => {
+      const text = e === PG ? 'CREATE TABLE public.t (a int);\nINSERT INTO public.t SELECT 1 FROM pg_catalog.pg_sleep(600);\n' : 'CREATE TABLE t (a int);\nINSERT INTO t SELECT SLEEP(600);\n';
+      await openConn(e);
+      await fromTree('import');
+      const id = await sendFile(fileOf(`${e.id}-sleep.sql`, text));
+      await until(/^ready$/);
+      // Whether what ran is kept is the driver's word (the plan's atomic): a
+      // file that is not plain is never run as one transaction.
+      const atomic = (await inDoc('xfer-atomic').getAttribute('data-atomic')) === 'true';
+      if (e === MDB) assert.equal(atomic, false, 'MariaDB runs a file statement by statement');
+      await inDoc('xfer-run').click();
+      await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
+      await until(/^running$/);
+      await labUntil(e.id, f(), e === PG ? `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE usename = '${f().name}' AND state = 'active' AND query LIKE '%pg_sleep(600)%';` : `SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = '${f().name}' AND INFO LIKE '%SLEEP(600)%';`, /^[1-9]/, 30_000);
+      await visible(inDoc('xfer-time-limit'));
+      await visible(inDoc('xfer-stop'));
+      await shots(`${e.id}-import-running`);
+      // The jobs list while it works: Stop offered there too.
+      await byId('open-jobs').click();
+      const row = byId('jobs-view').locator(`[data-testid="jobs-row"][data-id=${css(id)}]`);
+      await visible(row);
+      assert.equal(await row.getAttribute('data-state'), 'running');
+      await visible(row.getByTestId('jobs-stop'));
+      await shots(`${e.id}-jobs-running`);
+      await row.getByTestId('jobs-open').click();
+      await visible(view());
+
+      await inDoc('xfer-stop').click();
+      if (atomic) {
+        assert.equal(await byId('xfer-stop-confirm').count(), 0, 'nothing is kept: no question');
+      } else {
+        const ask = await visible(byId('xfer-stop-confirm'));
+        await visible(ask.getByTestId('xfer-stop-note'));
+        await shots(`${e.id}-import-stop-confirm`);
+        await ask.getByTestId('confirm-yes').click();
+      }
+      const seen = await until(/^(cancelled|not_stopped|failed|done)$/, 60_000);
+      assert.equal(seen.at(-1), 'cancelled', `the states: ${seen.join(' → ')}`);
+      await visible(inDoc('xfer-cancelled'));
+      assert.equal(await inDoc('xfer-kept').count(), atomic ? 0 : 1, 'what a stop leaves, where the engine keeps it');
+      assert.equal(sleeping(e), '0', 'nothing runs on the server');
+      // All or nothing: nothing is kept. Not so on PostgreSQL only says what
+      // may be kept (the file still goes in one transaction, which code could
+      // end earlier); MariaDB runs it statement by statement, and keeps what ran.
+      if (atomic) assert.equal(hasTable(e, 't'), false, 'one transaction: nothing of it is kept');
+      if (e === MDB) assert.equal(hasTable(e, 't'), true, 'statement by statement: what ran before the stop is kept, as the note said');
+      await shots(`${e.id}-import-cancelled`);
+      await removeJob();
+      await clean('stop');
+    });
+
+    test('no run without a ready plan: a job without its plan offers none; a confirmation that is not the plan’s runs nothing and says so; a run that got no answer offers nothing until the job is read again; the plan read again runs', async () => {
+      const text = e === PG ? 'CREATE TABLE public.plain_table (a int);\n' : 'CREATE TABLE plain_table (a int);\n';
+      await openConn(e);
+      await fromTree('import');
+      const id = await sendFile(fileOf(`${e.id}-plain.sql`, text));
+      await until(/^ready$/);
+      await visible(inDoc('xfer-run'));
+      const jobUrl = new RegExp(`/api/v1/transfers/${id}$`);
+      // The readings of the job answered reshaped. A reading still under way
+      // when its route is taken away is let through by the unroute itself;
+      // its own answer here then fails, and that is no error of the page's.
+      const reshaped = (change: (job: Record<string, unknown>) => Record<string, unknown>) => async (route: Route) => {
+        try {
+          if (route.request().method() !== 'GET') return await route.continue();
+          const res = await route.fetch();
+          const job = (await res.json()) as Record<string, unknown>;
+          await route.fulfill({ response: res, json: change(job) });
+        } catch {
+          // already let through by the unroute
+        }
+      };
+      // The job read without its plan: nothing to run.
+      await page.route(jobUrl, reshaped((job) => ({ ...job, plan: null })));
+      await inDoc('xfer-reread').click();
+      await inDoc('xfer-plan').waitFor({ state: 'detached', timeout: 20_000 });
+      assert.equal(await inDoc('xfer-run').count(), 0, 'no Run without a plan');
+      await page.unroute(jobUrl);
+      // The job read with a confirmation that is not the plan's: the program runs nothing.
+      await page.route(
+        jobUrl,
+        reshaped((job) => {
+          const c = String(job.confirmation);
+          return { ...job, confirmation: c.slice(0, -1) + (c.endsWith('a') ? 'b' : 'a') };
+        }),
+      );
+      await inDoc('xfer-reread').click();
+      await visible(inDoc('xfer-run'));
+      await inDoc('xfer-run').click();
+      await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
+      await visible(inDoc('xfer-nothing-ran'));
+      await page.unroute(jobUrl);
+      assert.equal(hasTable(e, 'plain_table'), false, 'nothing ran');
+      assert.equal(await view().getAttribute('data-state'), 'ready');
+      await shots(`${e.id}-import-nothing-ran`);
+      // Read again, the plan's own confirmation is offered again.
+      await inDoc('xfer-inspect-again').click();
+      await visible(inDoc('xfer-run'));
+      // A run that gets no answer (its connection cut): it may or may not
+      // have run, so nothing is offered until the job is read again, and then
+      // what the job says. The reading is held here to see the tab between.
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      await page.route(jobUrl, async (route) => {
+        if (route.request().method() === 'GET') await held;
+        // A reading held here may be let through by the unroute below
+        // before this goes on; it is then already on its way.
+        await route.continue().catch(() => {});
+      });
+      await page.route(new RegExp(`/api/v1/transfers/${id}/run$`), (route) => route.abort('connectionreset'), { times: 1 });
+      await inDoc('xfer-run').click();
+      await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
+      await visible(inDoc('xfer-unanswered'));
+      await visible(inDoc('xfer-rereading'));
+      await page.waitForTimeout(1_500);
+      assert.equal(await inDoc('xfer-run').count(), 0, 'no Run while the job is not read again');
+      assert.equal(await inDoc('xfer-stop').count(), 0, 'no Stop either');
+      await shots(`${e.id}-import-unanswered`);
+      release();
+      await page.unroute(jobUrl);
+      await inDoc('xfer-rereading').waitFor({ state: 'detached', timeout: 60_000 });
+      // The job says it is still ready: the run never reached the program.
+      assert.equal(await view().getAttribute('data-state'), 'ready');
+      assert.equal(hasTable(e, 'plain_table'), false, 'nothing ran');
+      await visible(inDoc('xfer-run'));
+      await inDoc('xfer-run').click();
+      await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
+      await until(/^done$/);
+      assert.equal(hasTable(e, 'plain_table'), true);
+      await removeJob();
+      await clean('no run without a plan', [/status of 409/, /net::ERR_CONNECTION_RESET/]);
+    });
+
+    test('a database user whose rights reach beyond the database: the import is refused with those rights named; nothing ran', async () => {
+      const text = e === PG ? 'CREATE TABLE public.marker (a int);\n' : 'CREATE TABLE marker (a int);\n';
+      await openConn(e);
+      setFixtureReach(e.id, f(), true);
+      reached = e;
+      await fromTree('import');
+      await sendFile(fileOf(`${e.id}-privileged.sql`, text));
+      const seen = await until(/^(refused|ready|failed)$/);
+      assert.equal(seen.at(-1), 'refused', `the states: ${seen.join(' → ')}`);
+      await visible(inDoc('xfer-rights'));
+      await visible(current(page).getByText('Import with a database user whose rights are on this database only.'));
+      assert.equal(await inDoc('xfer-run').count(), 0);
+      assert.equal(hasTable(e, 'marker'), false, 'nothing ran');
+      await shots(`${e.id}-import-privileged`);
+      setFixtureReach(e.id, f(), false);
+      reached = null;
+      await removeJob();
+      await clean('privileged');
+    });
+
+    // The limits are the program's own, the same for every engine: checked on one.
+    if (e === PG) {
+      test('the program’s limits said with their fix: a file sent while two imports run (too_many_working), and a job past the most kept (too_many_jobs) with the way to the list', { timeout: 280_000 }, async () => {
+        await openConn(e);
+        for (const n of [1, 2]) {
+          await fromTree('import');
+          await sendFile(fileOf(`${e.id}-sleep-${n}.sql`, `CREATE TABLE public.t${n} (a int);\nINSERT INTO public.t${n} SELECT 1 FROM pg_catalog.pg_sleep(600);\n`));
+          await until(/^ready$/);
+          await inDoc('xfer-run').click();
+          await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
+          await until(/^running$/);
+        }
+        const plain = fileOf(`${e.id}-limit.sql`, 'CREATE TABLE public.limit_table (a int);\n');
+        // A third file while two work: the job is made, its file refused, and it waits for it again.
+        await fromTree('import');
+        await sendFile(plain);
+        const problem = await visible(inDoc('xfer-problem'));
+        assert.equal(await inDoc('xfer-problem-code').getAttribute('data-code'), 'too_many_working');
+        await textMatches(problem, /At most 2 jobs may work at once, and that many are working\..*Wait for one of them to end, or stop one, then start again\./s);
+        await visible(inDoc('xfer-open-jobs'));
+        await until(/^awaiting_file$/);
+        await shots(`${e.id}-limit-working`);
+        // Up to the most jobs kept: each start makes a job that waits for its file.
+        const max = 8;
+        for (let n = 3; n < max; n++) {
+          await fromTree('import');
+          await sendFile(plain);
+          await visible(inDoc('xfer-problem'));
+        }
+        await fromTree('import');
+        await inDoc('xfer-file').setInputFiles(plain);
+        await inDoc('xfer-send').click();
+        await visible(inDoc('xfer-problem'));
+        assert.equal(await inDoc('xfer-problem-code').getAttribute('data-code'), 'too_many_jobs');
+        await textMatches(inDoc('xfer-problem'), /The program keeps at most 8 jobs, and that many are kept already\..*Remove a job you no longer need in the list of exports and imports, then start again\./s);
+        assert.equal(await view().getAttribute('data-state'), 'start', 'no job was made');
+        await shots(`${e.id}-limit-jobs`);
+        await inDoc('xfer-open-jobs').click();
+        await visible(byId('jobs-view'));
+        assert.equal(await byId('jobs-view').locator('[data-testid="jobs-row"]').count(), max);
+        await clearJobs();
+        assert.equal(sleeping(e), '0', 'nothing runs on the server');
+        assert.equal(hasTable(e, 'limit_table'), false, 'no file was run');
+        await clean('limits', [/status of 409/]);
+      });
+    }
+  });
+}

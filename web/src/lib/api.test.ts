@@ -7,16 +7,19 @@ import {
   BODY_TOO_LARGE,
   bodyBytes,
   Client,
+  clientProgramOf,
   confirmTarget,
   connectionPath,
   consolePath,
   DOOR_HOLD,
   DOOR_LEFT,
   NO_ANSWER,
+  offeredName,
   PAGE_KEY_STORAGE,
   PANEL_IN_FLIGHT,
   RAW_LIMIT_MS,
   type Env,
+  type UploadAnswer,
 } from './api.ts';
 import type { DoorReading } from './door.ts';
 import { changesStructure, confirmGroups, runScript } from './run.ts';
@@ -704,4 +707,101 @@ test('details are kept only as plain words', () => {
   const e = new ApiError(409, { code: 'connection_busy', message: 'm', details: ['console_transaction', 'Console', 'a b', 'request', 7 as unknown as string] });
   assert.deepEqual(e.details, ['console_transaction', 'request']);
   assert.deepEqual(new ApiError(409, { code: 'busy', message: 'm' }).details, []);
+});
+
+const JOB = '/api/v1/transfers/0123456789abcdef0123456789abcdef';
+
+test('a file is sent as the body of a PUT with the page key, its progress told, and its answer read as any other', async () => {
+  const sent: Array<{ path: string; headers: Record<string, string>; size: number }> = [];
+  const { env } = fakeEnv(() => json(200, []));
+  env.storage!.setItem(PAGE_KEY_STORAGE, 'k-1');
+  env.upload = async (path, headers, body, progress) => {
+    sent.push({ path, headers, size: body.size });
+    progress(2, 4);
+    progress(4, 4);
+    return { status: 202, headers: new Headers({ 'Content-Type': 'application/json' }), text: JSON.stringify({ id: 'j', state: 'inspecting' }) };
+  };
+  const c = new Client(env);
+  const told: string[] = [];
+  const out = await c.upload<{ state: string }>(`${JOB}/file`, new Blob(['abcd']), (s, n) => told.push(`${s}/${n}`), new AbortController().signal);
+  assert.equal(out.state, 'inspecting');
+  assert.deepEqual(told, ['2/4', '4/4']);
+  assert.equal(sent[0]!.headers['X-CDM-Key'], 'k-1');
+  assert.equal(sent[0]!.headers['Content-Type'], 'application/octet-stream');
+  assert.equal(sent[0]!.headers['X-CDM-Request'], '1');
+  assert.equal(sent[0]!.size, 4);
+  assert.equal(c.sent(), 1, 'counted as a request of the screens');
+});
+
+test('a file sent without an answer may or may not have arrived; one the page stopped is stopped; a refusal is the program\'s', async () => {
+  const { env } = fakeEnv(() => json(200, []));
+  let mode: 'none' | 'abort' | 'refuse' = 'none';
+  env.upload = async (): Promise<UploadAnswer> => {
+    if (mode === 'none') throw new TypeError('no answer');
+    if (mode === 'abort') throw new DOMException('stopped', 'AbortError');
+    return { status: 413, headers: new Headers(), text: JSON.stringify({ error: { code: 'too_large', message: 'm', limit: 1024 } }) };
+  };
+  const c = new Client(env);
+  const missed: number[] = [];
+  c.onMiss((n) => missed.push(n));
+  const none = await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(none instanceof ApiError && none.code === NO_ANSWER && none.unanswered === 'done', 'never said as failed, nor sent again');
+  assert.deepEqual(missed, [1]);
+  mode = 'abort';
+  const stopped = await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(stopped instanceof DOMException && stopped.name === 'AbortError');
+  assert.deepEqual(missed, [1], 'a stop of the page\'s own is not a miss');
+  mode = 'refuse';
+  const refused = await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(refused instanceof ApiError && refused.status === 413 && refused.code === 'too_large' && refused.limit === 1024);
+});
+
+test('a 401 to a file sent ends the page\'s sign-in, as any request\'s does', async () => {
+  const { env } = fakeEnv(() => json(200, []));
+  env.upload = async () => ({ status: 401, headers: new Headers(), text: JSON.stringify({ error: { code: 'sign_in_required', message: '' } }) });
+  const c = new Client(env);
+  let ended = 0;
+  c.onSignInEnded(() => ended++);
+  await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch(() => undefined);
+  assert.equal(ended, 1);
+});
+
+test('a file is fetched whole with the page key and the name the answer offers; an error answer is the program\'s', async () => {
+  const { env, seen } = fakeEnv((url) =>
+    url.endsWith('/file')
+      ? new Response('CREATE TABLE t (a int);\n', { status: 200, headers: { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="export-0123456789ab.sql"' } })
+      : json(404, { error: { code: 'not_found', message: 'gone' } }),
+  );
+  env.storage!.setItem(PAGE_KEY_STORAGE, 'k-2');
+  const c = new Client(env);
+  const got = await c.download(`${JOB}/file`);
+  assert.equal(got.name, 'export-0123456789ab.sql');
+  assert.equal(await got.blob.text(), 'CREATE TABLE t (a int);\n');
+  assert.equal(headersOf(seen[0]!)['X-CDM-Key'], 'k-2');
+  assert.equal(seen[0]!.init.method, 'GET');
+  const err = await c.download(`${JOB}/other`).catch((e: unknown) => e);
+  assert.ok(err instanceof ApiError && err.status === 404 && err.code === 'not_found');
+});
+
+test('a file fetched without an answer changed nothing', async () => {
+  const { env } = fakeEnv(() => {
+    throw new TypeError('Failed to fetch');
+  });
+  const c = new Client(env);
+  const err = await c.download(`${JOB}/file`).catch((e: unknown) => e);
+  assert.ok(err instanceof ApiError && err.code === NO_ANSWER && err.unanswered === 'nothing');
+});
+
+test('the offered name is taken only as the program makes it', () => {
+  assert.equal(offeredName('attachment; filename="export-0123456789ab.sql.gz"'), 'export-0123456789ab.sql.gz');
+  assert.equal(offeredName('attachment; filename="../x"'), '');
+  assert.equal(offeredName('attachment; filename="a b.sql"'), '');
+  assert.equal(offeredName(null), '');
+});
+
+test('a transfer route\'s client program is kept only when it names one', () => {
+  assert.deepEqual(clientProgramOf({ code: 'client_old', program: 'dump', found: '1.0', least: '2.0', fix: 'drv.fix' } as never), { program: 'dump', found: '1.0', least: '2.0', fix: 'drv.fix' });
+  assert.equal(clientProgramOf({ code: 'client_missing' }), null);
+  const e = new ApiError(422, { code: 'client_missing', message: '', program: 'dump', fix: 7 } as never);
+  assert.deepEqual(e.client, { program: 'dump', found: '', least: '', fix: '' }, 'a member that is not text is left empty');
 });

@@ -366,6 +366,16 @@ export class Reach {
         return this.wait<T>(key, send, signal);
       }
     };
+    // A file sent and a file fetched never wait and are never sent again by
+    // themselves: while the page is unreached they are not sent at all.
+    wrapped.upload = <T>(path: string, body: Blob, progress: (sent: number, total: number) => void, signal: AbortSignal): Promise<T> => {
+      if (this.running && this.after !== null) return Promise.reject(new ApiError(0, { code: NOT_SENT, message: '' }));
+      return inner.upload<T>(path, body, progress, signal);
+    };
+    wrapped.download = (path: string, signal?: AbortSignal) => {
+      if (this.running && this.after !== null) return Promise.reject(new ApiError(0, { code: NOT_SENT, message: '' }));
+      return inner.download(path, signal);
+    };
     return wrapped;
   }
 }

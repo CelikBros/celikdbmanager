@@ -1269,8 +1269,19 @@ for (const e of ENGINES) {
       await openRelationDoc(page, 'items');
       // More than the page's minute between two activity calls passes with
       // the page's own requests and no input: the program's clock runs on.
+      // The page's minute is this computer's, the program's clock the lab
+      // machine's, and the lab's steady clock can run several per cent slower
+      // (measured 59.98 s there for 65.29 s here). So both must pass: this
+      // computer's 65 seconds, then the program's own clock is read until it
+      // has run a minute, bounded generously. A clock that a page's request
+      // restarted would never get there.
       await page.waitForTimeout(65_000);
-      const quiet = await programIdle();
+      let quiet = await programIdle();
+      const bound = Date.now() + 120_000;
+      while (quiet > first - 60 && Date.now() < bound) {
+        await page.waitForTimeout(2_000);
+        quiet = await programIdle();
+      }
       assert.ok(quiet <= first - 60, `the program's idle clock ran while nobody used the window (${first} -> ${quiet})`);
       let now = (await run.windows()).find((x) => x.n === w.n);
       assert.equal(now?.activity, 0, 'no activity without the person');
@@ -1490,6 +1501,26 @@ for (const e of ENGINES) {
       await visible(page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`), 40_000);
       assert.equal((await run.last()).ended, '');
       await clean('privileged');
+    });
+
+    test('no export and no import anywhere: no entry on the database, no menu, no jobs button, and the page never asks the program’s transfer routes', async () => {
+      const since = Date.now();
+      await fresh();
+      await expandPath(page, e.home(f()));
+      const db = page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`).first();
+      await db.locator('.lb').first().click();
+      assert.equal(await db.getByTestId('tree-act-menu').count(), 0, 'no menu button on the database');
+      // The other mouse button on the database opens no menu of ours either.
+      await db.locator('.lb').first().click({ button: 'right' });
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByTestId('tree-menu').count(), 0, 'no menu on the database');
+      for (const id of ['tree-act-export', 'tree-act-import', 'open-jobs', 'transfer-view', 'jobs-view']) {
+        assert.equal(await page.locator(`[data-testid=${JSON.stringify(id)}]`).count(), 0, id);
+      }
+      await page.keyboard.press('Escape');
+      const asked = requestsOf(page, since).filter((r) => r.path.startsWith('/api/v1/transfers') || /\/(exports|imports)$/.test(r.path));
+      assert.deepEqual(asked.map((r) => `${r.method} ${r.path}`), [], 'no request to the transfer routes');
+      await clean('no transfers');
     });
 
     test('a whole visit: session storage stays empty and local storage holds the look, the language and the density only; no presence call, no service worker, no policy violation', async () => {

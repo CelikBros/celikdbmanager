@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { connectionRest, unansweredOf, waitsForAnswer } from './routes.ts';
+import { connectionRest, transferRead, unansweredOf, waitsForAnswer } from './routes.ts';
 
 const BASE = '/api/v1/connections/c1';
 
@@ -55,4 +55,43 @@ test('what a request sent without an answer may have done', () => {
   ] as const) {
     assert.equal(unansweredOf(m, p), 'done', `${m} ${p}`);
   }
+});
+
+const JOB = '/api/v1/transfers/0123456789abcdef0123456789abcdef';
+
+test('the reads of exports and imports wait for an answer; nothing else of them does', () => {
+  assert.ok(waitsForAnswer('GET', '/api/v1/transfers'));
+  assert.ok(waitsForAnswer('GET', '/api/v1/transfers/forms'));
+  assert.ok(waitsForAnswer('GET', JOB));
+  assert.ok(transferRead('GET', JOB));
+  // The file is fetched when the person asks: it never goes later by itself.
+  assert.ok(!waitsForAnswer('GET', `${JOB}/file`));
+  assert.ok(!transferRead('GET', `${JOB}/file`));
+  // Not a job's identifier: not a read of the page's own.
+  assert.ok(!waitsForAnswer('GET', '/api/v1/transfers/not-a-job'));
+  assert.ok(!waitsForAnswer('GET', '/api/v1/transfers/0123456789ABCDEF0123456789ABCDEF'));
+  for (const [m, p] of [
+    ['POST', `${BASE}/exports`],
+    ['POST', `${BASE}/imports`],
+    ['PUT', `${JOB}/file`],
+    ['POST', `${JOB}/run`],
+    ['POST', `${JOB}/cancel`],
+    ['DELETE', JOB],
+    ['POST', '/api/v1/transfers'],
+  ] as const) {
+    assert.ok(!waitsForAnswer(m, p), `${m} ${p}`);
+    assert.ok(!transferRead(m, p), `${m} ${p}`);
+  }
+});
+
+test('an export started or an import run without an answer may have run; the other transfer requests may have been done', () => {
+  assert.equal(unansweredOf('POST', `${BASE}/exports`), 'run');
+  assert.equal(unansweredOf('POST', `${JOB}/run`), 'run');
+  assert.equal(unansweredOf('POST', `${BASE}/imports`), 'done');
+  assert.equal(unansweredOf('PUT', `${JOB}/file`), 'done');
+  assert.equal(unansweredOf('POST', `${JOB}/cancel`), 'done');
+  assert.equal(unansweredOf('DELETE', JOB), 'done');
+  assert.equal(unansweredOf('GET', JOB), 'nothing');
+  assert.equal(unansweredOf('GET', `${JOB}/file`), 'nothing');
+  assert.equal(unansweredOf('GET', '/api/v1/transfers'), 'nothing');
 });

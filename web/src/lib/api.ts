@@ -95,6 +95,13 @@ export class ApiError extends Error {
    * (lib/routes.ts, unansweredOf); null when no request of the screens says.
    */
   readonly unanswered: Unanswered | null;
+  /**
+   * With client_missing and client_old (the transfer routes): the engine's
+   * client program, the version it said and the least the work needs, and a
+   * text key of the connection's driver that says how to get a fitting one;
+   * null otherwise.
+   */
+  readonly client: ClientProgram | null;
 
   constructor(
     status: number,
@@ -121,7 +128,25 @@ export class ApiError extends Error {
     this.index = typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0 ? body.index : null;
     this.doorWords = extra.doorWords ?? null;
     this.unanswered = extra.unanswered ?? null;
+    this.client = clientProgramOf(body);
   }
+}
+
+/** The client program an error of the transfer routes names (transferErrorJSON). */
+export interface ClientProgram {
+  program: string;
+  found: string;
+  least: string;
+  /** A text key of the connection's driver; '' when none is known. */
+  fix: string;
+}
+
+/** The client program of an error body, taken only when it names one and every member is text. */
+export function clientProgramOf(body: Partial<ErrorBody>): ClientProgram | null {
+  const b = body as Partial<Record<'program' | 'found' | 'least' | 'fix', unknown>>;
+  if (typeof b.program !== 'string' || b.program === '') return null;
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  return { program: b.program, found: text(b.found), least: text(b.least), fix: text(b.fix) };
 }
 
 const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === 'string');
@@ -190,6 +215,20 @@ export const PANEL_IN_FLIGHT = 6;
 
 export type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
+/** The answer to a file sent (Env.upload). */
+export interface UploadAnswer {
+  status: number;
+  headers: Headers;
+  text: string;
+}
+
+/**
+ * Sends a file as a PUT request's body, telling its progress: sent bytes of
+ * total. It rejects with a TypeError when no answer came, and with an
+ * AbortError when the signal stopped it.
+ */
+export type UploadFn = (path: string, headers: Record<string, string>, body: Blob, progress: (sent: number, total: number) => void, signal: AbortSignal) => Promise<UploadAnswer>;
+
 /** What the client needs from the browser; tests give their own. */
 export interface Env {
   fetch: (input: string, init: RequestInit) => Promise<Response>;
@@ -198,6 +237,49 @@ export interface Env {
   windowHeaders?: (path: string) => Record<string, string>;
   /** The timers raw()'s time limit runs on; the browser's when absent. */
   timers?: Pick<Timers, 'setTimeout' | 'clearTimeout'>;
+  /** Sends a file with its progress; the browser's XMLHttpRequest when absent (fetch tells no progress of a body). */
+  upload?: UploadFn;
+}
+
+/** The headers of an XMLHttpRequest's answer, as fetch's Headers. */
+function headersOf(raw: string): Headers {
+  const h = new Headers();
+  for (const line of raw.trim().split(/[\r\n]+/)) {
+    const at = line.indexOf(':');
+    if (at <= 0) continue;
+    try {
+      h.append(line.slice(0, at).trim(), line.slice(at + 1).trim());
+    } catch {
+      // A header fetch would not take is left out.
+    }
+  }
+  return h;
+}
+
+/** The browser's way to send a file with its progress. */
+const xhrUpload: UploadFn = (path, headers, body, progress, signal) =>
+  new Promise<UploadAnswer>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('The request was stopped.', 'AbortError'));
+      return;
+    }
+    const x = new XMLHttpRequest();
+    x.open('PUT', path);
+    for (const [k, v] of Object.entries(headers)) x.setRequestHeader(k, v);
+    x.upload.onprogress = (e) => progress(e.loaded, e.lengthComputable ? e.total : body.size);
+    x.onload = () => resolve({ status: x.status, headers: headersOf(x.getAllResponseHeaders()), text: x.responseText });
+    x.onerror = () => reject(new TypeError('no answer'));
+    x.onabort = () => reject(new DOMException('The request was stopped.', 'AbortError'));
+    signal.addEventListener('abort', () => x.abort(), { once: true });
+    x.send(body);
+  });
+
+/** The file name a download's answer offers (Content-Disposition), or ''. The program makes it of letters, digits, "-" and "." only. */
+export function offeredName(disposition: string | null): string {
+  // The quotes are written \x22: a quote before the expression's closing
+  // slash would read as a path to the check of the built page's addresses.
+  const m = /filename=\x22([A-Za-z0-9.-]{1,128})\x22/.exec(disposition ?? '');
+  return m ? m[1]! : '';
 }
 
 /**
@@ -425,6 +507,11 @@ export class Client {
       text = JSON.stringify(body ?? {});
       if (bodyBytes(text) > BODY_MAX) throw new ApiError(413, { code: BODY_TOO_LARGE, message: '' });
     }
+    return this.inTurn(signal, () => this.send<T>(method, path, text, signal));
+  }
+
+  /** Runs one request of the screens in its turn, counted as under way. */
+  private async inTurn<T>(signal: AbortSignal | undefined, go: () => Promise<T>): Promise<T> {
     this.inFlight += 1;
     try {
       // With room, the request goes at once (in this same turn of the event
@@ -433,7 +520,7 @@ export class Client {
       else await this.turn(signal);
       try {
         if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
-        return await this.send<T>(method, path, text, signal);
+        return await go();
       } finally {
         // A request stopped under way frees its place at once, though the
         // door may count it a moment longer. Kept so on purpose: at worst
@@ -445,6 +532,76 @@ export class Client {
     } finally {
       this.inFlight -= 1;
     }
+  }
+
+  /**
+   * Sends a file as the body of a PUT (the import's file, internal/core/
+   * httpapi/transfer.go: application/octet-stream), telling its progress. It
+   * is a request of the screens as any other: counted, heard by the
+   * listeners, its answer read as request() reads one. It is never sent again
+   * by itself: one that got no answer fails with NO_ANSWER, "done" (it may or
+   * may not have arrived).
+   */
+  upload<T>(path: string, body: Blob, progress: (sent: number, total: number) => void, signal: AbortSignal): Promise<T> {
+    if (this.closed) return Promise.reject(new ApiError(401, { code: 'sign_in_required', message: '' }));
+    return this.inTurn(signal, async () => {
+      const { headers, key } = this.headersFor(path);
+      headers['Content-Type'] = 'application/octet-stream';
+      headers['X-CDM-Request'] = '1';
+      const number = ++this.sentCount;
+      let a: UploadAnswer;
+      try {
+        a = await (this.env.upload ?? xhrUpload)(path, headers, body, progress, signal);
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        if (!this.closed) for (const listener of this.missListeners) listener(number, this.sentCount);
+        throw new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: unansweredOf('PUT', path) });
+      }
+      if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+      return this.answered<T>(a.status, a.headers, a.status === 204 ? '' : a.text, key, number);
+    });
+  }
+
+  /**
+   * Fetches a file the program offers (an export's, GET /transfers/{id}/file)
+   * whole, with the name the answer offers. A request of the screens as any
+   * other; an error answer is read as request() reads one.
+   */
+  download(path: string, signal?: AbortSignal): Promise<{ blob: Blob; name: string }> {
+    if (this.closed) return Promise.reject(new ApiError(401, { code: 'sign_in_required', message: '' }));
+    return this.inTurn(signal, async () => {
+      const { headers, key } = this.headersFor(path);
+      const init: RequestInit = { method: 'GET', headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error' };
+      if (signal) init.signal = signal;
+      const number = ++this.sentCount;
+      let res: Response;
+      let blob: Blob | null = null;
+      try {
+        res = await this.env.fetch(path, init);
+        if (res.ok && !isMarked(res.headers)) blob = await res.blob();
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        if (!this.closed) for (const listener of this.missListeners) listener(number, this.sentCount);
+        throw new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'nothing' });
+      }
+      if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+      if (blob !== null) {
+        const door = readDoorAnswer(res.status, res.headers, null);
+        for (const listener of this.answerListeners) listener(door, number, this.sentCount);
+        return { blob, name: offeredName(res.headers.get('Content-Disposition')) };
+      }
+      await this.answered<unknown>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number);
+      // An answer that is neither the file nor an error is not one the page can use.
+      throw new ApiError(res.status, { code: 'unknown', message: '' });
+    });
+  }
+
+  /** The headers of a request of the screens: the window's, and the page key. */
+  private headersFor(path: string): { headers: Record<string, string>; key: string | null } {
+    const headers: Record<string, string> = { Accept: 'application/json', ...this.env.windowHeaders?.(path) };
+    const key = this.key();
+    if (key) headers[PAGE_KEY_HEADER] = key;
+    return { headers, key };
   }
 
   /** Waits for the request's turn, after the ones asked before it. */
@@ -473,9 +630,7 @@ export class Client {
   }
 
   private async send<T>(method: Method, path: string, text: string | null, signal?: AbortSignal): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/json', ...this.env.windowHeaders?.(path) };
-    const key = this.key();
-    if (key) headers[PAGE_KEY_HEADER] = key;
+    const { headers, key } = this.headersFor(path);
     const init: RequestInit = { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error' };
     if (signal) init.signal = signal;
     if (text !== null) {
@@ -496,12 +651,15 @@ export class Client {
 
     // An answer that comes after the page's sign-in is over changes nothing.
     if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
+    return this.answered<T>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number);
+  }
 
-    const newKey = res.headers.get(PAGE_KEY_HEADER);
+  /** Reads one answer to a request of the screens: its key, the door's mark, the program's error, a 401. */
+  private answered<T>(status: number, resHeaders: Headers, answered: string, key: string | null, number: number): T {
+    const newKey = resHeaders.get(PAGE_KEY_HEADER);
     if (newKey) this.keepKey(newKey);
 
     let data: unknown = null;
-    const answered = res.status === 204 ? '' : await res.text();
     if (answered !== '') {
       try {
         data = JSON.parse(answered);
@@ -511,17 +669,17 @@ export class Client {
     }
     // The door's answer (lib/door.ts): only a marked one is followed, and
     // never reaches the program's error handling below.
-    const door = readDoorAnswer(res.status, res.headers, data);
+    const door = readDoorAnswer(status, resHeaders, data);
     for (const listener of this.answerListeners) listener(door, number, this.sentCount);
     if (door.kind === 'hold' || door.kind === 'leave') {
       for (const listener of this.doorListeners) listener(door);
-      throw new ApiError(res.status, { code: door.kind === 'hold' ? DOOR_HOLD : DOOR_LEFT, message: '' }, { doorWords: door.kind === 'hold' ? door.words : null });
+      throw new ApiError(status, { code: door.kind === 'hold' ? DOOR_HOLD : DOOR_LEFT, message: '' }, { doorWords: door.kind === 'hold' ? door.words : null });
     }
-    if (res.status === 204) return undefined as T;
-    if (res.ok) return data as T;
+    if (status === 204) return undefined as T;
+    if (status >= 200 && status < 300) return data as T;
 
     const answer = (data ?? {}) as { error?: Partial<ErrorBody>; statements?: Statement[]; confirmation?: string; statements_total?: number; target?: ConfirmTargetWire };
-    const err = new ApiError(res.status, answer.error ?? { code: 'unknown', message: '' }, {
+    const err = new ApiError(status, answer.error ?? { code: 'unknown', message: '' }, {
       statements: answer.statements,
       confirmation: answer.confirmation,
       statementsTotal: answer.statements_total,

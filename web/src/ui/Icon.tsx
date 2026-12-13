@@ -65,6 +65,11 @@ const ICONS = {
   sliders: [['p', 'M2.5 4h11M2.5 8h11M2.5 12h11'], ['c', 5.5, 4, 1.5], ['c', 10.5, 8, 1.5], ['c', 6.5, 12, 1.5]],
   dot: [['dot', 8, 8, 2]],
   props: [['p', 'M2.5 4h11M2.5 8h11M2.5 12h7']],
+  // A database's file going out, a file coming in, and the list of such jobs.
+  export: [['p', 'M2.5 10v3.5h11V10'], ['p', 'M8 10.5V2.5M5 5.25L8 2.5l3 2.75']],
+  import: [['p', 'M2.5 10v3.5h11V10'], ['p', 'M8 2.5v8M5 7.75l3 2.75 3-2.75']],
+  jobs: [['p', 'M2.5 3.5h6M2.5 7h4.5M2.5 10.5h3.5'], ['c', 11, 10, 3.25], ['p', 'M11 8.25V10l1.25.9']],
+  download: [['p', 'M2.5 13.5h11'], ['p', 'M8 2.5v8M5 7.75l3 2.75 3-2.75']],
 } satisfies Record<string, Shape[]>;
 
 export type IconName = keyof typeof ICONS;

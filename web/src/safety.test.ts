@@ -79,6 +79,9 @@ const PANEL_BACK = join('ui', 'PanelBack.tsx');
 const isPanelBack = (p: string) => p.endsWith(PANEL_BACK);
 const DOOR = join('lib', 'door.ts');
 const isDoor = (p: string) => p.endsWith(DOOR);
+/** The one link whose address is set from code: an object URL of a fetched file (lib/save.ts). */
+const SAVE = join('lib', 'save.ts');
+const isSave = (p: string) => p.endsWith(SAVE);
 
 test('nothing from a database is read as markup, address or code', () => {
   for (const { p, text } of code) {
@@ -210,8 +213,28 @@ test('no value reaches an element as a style or an address, directly or through 
     }
     assert.doesNotMatch(text, /\.style\b|\bcssText\b|setProperty\(|insertRule\(|adoptedStyleSheets|new CSSStyleSheet/, `${p}: a style set from code`);
     assert.doesNotMatch(text, /setAttribute(NS)?\(\s*['"`](href|src|srcset|srcdoc|action|formaction|style|on\w+|xlink:href|data|poster|ping)['"`]/i, `${p}: an address, a style or a handler set from code`);
-    assert.doesNotMatch(text, /\.(href|src|srcset|srcdoc|action|formAction|poster)\s*=[^=]/, `${p}: an address set from code`);
+    // The one exception: lib/save.ts points its hidden link at the bytes the
+    // page fetched (an object URL), checked below.
+    const own = isSave(p) ? text.replace('link.href = url;', '') : text;
+    assert.doesNotMatch(own, /\.(href|src|srcset|srcdoc|action|formAction|poster)\s*=[^=]/, `${p}: an address set from code`);
     assert.doesNotMatch(text, /\bcreateElement\s*\(|\bcloneElement\s*\(/, `${p}: an element made from code`);
+  }
+});
+
+test('the one address set from code is an object URL of bytes the page fetched itself', () => {
+  const save = code.find((c) => isSave(c.p))!.text;
+  assert.equal(save.match(/\.href\s*=[^=]/g)?.length, 1, 'one address set');
+  const made = save.indexOf('const url = urls.createObjectURL(blob);');
+  const set = save.indexOf('link.href = url;');
+  assert.ok(made >= 0 && set > made, 'the address is the object URL made just before');
+  assert.equal(save.match(/\burl\s*=[^=]/g)?.length, 1, 'url is never given another value');
+  assert.match(save, /urls\.revokeObjectURL\(url\)/, 'the address is given back');
+  // Only the file of a job is saved so: saveBlob takes a Blob, and only
+  // screens/Transfer.tsx calls it.
+  assert.match(save, /export function saveBlob\(link: HTMLAnchorElement, blob: Blob, name: string,/);
+  for (const { p, text } of code) {
+    if (isSave(p) || p.endsWith(join('screens', 'Transfer.tsx'))) continue;
+    assert.doesNotMatch(text, /saveBlob|createObjectURL/, `${p} makes an address of bytes`);
   }
 });
 

@@ -7,7 +7,11 @@ import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
 import { consolePlace, homeOf, noPlaceKey } from '../lib/consolePlace.ts';
 import { ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
-import { closeDocs, docKey, docsOf, findDoc, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { closeDocs, docKey, docsOf, findDoc, holdJob, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { JobStore } from '../lib/jobStore.ts';
+import { FORMS_PATH, type Job, type TransferForms, type TransferKind } from '../lib/transfer.ts';
+import { Jobs } from '../screens/Jobs.tsx';
+import { readJob, Transfer } from '../screens/Transfer.tsx';
 import { warningText } from '../lib/doorClock.ts';
 import { engineMark } from '../lib/engines.ts';
 import { FEATURE, has } from '../lib/features.ts';
@@ -51,6 +55,8 @@ import { TableActHost, type TableAct } from '../screens/TablePlan.tsx';
 const REFRESH_MS = 30_000;
 /** How often a console's state is read while nothing runs; reading extends nothing. */
 const CONSOLE_STATUS_MS = 20_000;
+/** How often an export or an import that works is read; reading extends nothing. */
+const JOB_READ_MS = 2_000;
 
 /** The explorer's widths: 200 px and then 24 px a step (styles/app.css, .sw-N). */
 export const SIDE_STEPS = 15;
@@ -360,6 +366,51 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     if (!conns.list.some((c) => c.id === panelConnId.current)) endedRef.current?.();
   }, [panelWay, conns.list, openConnection]);
 
+  // --- exports and imports (screens/Transfer.tsx, screens/Jobs.tsx) -----------
+  // The stand-alone way only: the panel way offers neither (no connection's
+  // features hold them there), and nothing of them is read. The program's
+  // forms and limits are read once; every reading of a job goes through the
+  // store, which re-reads a database's part of the tree once an import seen
+  // running has ended (lib/jobStore.ts). The jobs that work are read again on
+  // the window's own clock, whether a tab of theirs is open or not; reading
+  // extends nothing.
+  const [forms, setForms] = useState<TransferForms | null>(null);
+  const [formsProblem, setFormsProblem] = useState<unknown>(null);
+  const loadForms = useCallback(async () => {
+    if (panelWay) return;
+    setFormsProblem(null);
+    try {
+      setForms(await client.get<TransferForms>(FORMS_PATH));
+    } catch (err) {
+      setFormsProblem(err);
+    }
+  }, [client, panelWay]);
+  useEffect(() => {
+    void loadForms();
+  }, [loadForms]);
+  const jobStore = useMemo(() => new JobStore((job) => bumpVersion(job.connection)), [bumpVersion]);
+  useEffect(() => {
+    if (panelWay) return;
+    const reading = new Set<string>();
+    let tick = 0;
+    const timer = setInterval(() => {
+      tick += 1;
+      // A hidden page reads its working jobs less often.
+      if (document.visibilityState !== 'visible' && tick % 5 !== 0) return;
+      for (const id of jobStore.due(JOB_READ_MS - 500)) {
+        if (reading.has(id)) continue;
+        reading.add(id);
+        void readJob(client, jobStore, id).finally(() => reading.delete(id));
+      }
+    }, JOB_READ_MS);
+    return () => clearInterval(timer);
+  }, [client, jobStore, panelWay]);
+  const openTransfer = useCallback(
+    (what: TransferKind, connId: string, path: string[]) => open({ kind: 'transfer', what, connId, path, job: null }),
+    [open],
+  );
+  const openJob = (job: Job) => open({ kind: 'transfer', what: job.kind, connId: job.connection, path: job.path, job: job.id });
+
   const reallyClose = async (connId: string) => {
     const ctl = ctls.current.get(connId);
     dropDocs(docsOf(docs, connId).map((d) => d.id));
@@ -400,7 +451,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
   // --- what the window works on now -----------------------------------------
   const activeDoc = docs.list.find((d) => d.id === docs.active) ?? null;
   activeKind.current = activeDoc?.kind ?? null;
-  const currentConnId = activeDoc && activeDoc.kind !== 'connections' ? activeDoc.connId : picked?.connId ?? null;
+  const currentConnId = activeDoc && activeDoc.kind !== 'connections' && activeDoc.kind !== 'jobs' ? activeDoc.connId : picked?.connId ?? null;
   const currentCtl = currentConnId ? ctls.current.get(currentConnId) : undefined;
   const currentPhase = currentCtl?.state.phase;
   const currentOpened = currentPhase?.kind === 'open' ? currentPhase.opened : null;
@@ -507,6 +558,8 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     if (doc.kind === 'activity') return { icon: 'activity', name: t('activity.title'), where: [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'sql') return { icon: 'sql', name: t('doc.sql', { n: doc.n }), where: doc.place.length > 0 ? doc.place : [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'design') return { icon: 'edit', name: doc.fresh ? t('design.new_table') : doc.ref.name, where: doc.ref.path };
+    if (doc.kind === 'jobs') return { icon: 'jobs', name: t('jobs.title'), where: [] };
+    if (doc.kind === 'transfer') return { icon: doc.what, name: t(doc.what === 'export' ? 'doc.export' : 'doc.import'), where: doc.path };
     return { icon: kindIcon(doc.ref.kind), name: doc.ref.name, where: doc.ref.path };
   };
 
@@ -529,6 +582,12 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
         <button type="button" className="btn btn-icon" onClick={newConsole} title={t('doc.new_sql')} aria-label={t('doc.new_sql')} data-testid="new-sql">
           <Icon name="sqlnew" />
           <span className="tl">{t('doc.new_sql')}</span>
+        </button>
+      )}
+      {!panelWay && forms?.offered === true && (
+        <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'jobs' })} title={t('jobs.title')} aria-label={t('jobs.title')} data-testid="open-jobs">
+          <Icon name="jobs" />
+          <span className="tl">{t('jobs.short')}</span>
         </button>
       )}
       {currentOpened && currentConnId && has(currentOpened.features, FEATURE.activityList) && (
@@ -602,6 +661,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
             </>
           }
           onTableAct={onTableAct}
+          onTransfer={panelWay ? undefined : openTransfer}
           redescribe={redescribe}
         />
       </aside>
@@ -649,7 +709,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
               {docs.list.map((doc) => {
                 const title = docTitle(doc);
                 const on = doc.id === docs.active;
-                const ident = doc.kind === 'connections' ? null : identityOf(doc.connId);
+                const ident = doc.kind === 'connections' || doc.kind === 'jobs' ? null : identityOf(doc.connId);
                 const mark = ident ? engineMark(drivers, ident.driver) : null;
                 return (
                   <div key={doc.id} className={`doc${on ? ' on' : ''}`} data-testid="doc-tab" data-kind={doc.kind} data-name={title.name}>
@@ -700,9 +760,11 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
             )}
             {docs.list.map((doc) => {
               const on = doc.id === docs.active;
-              const ctl = doc.kind === 'connections' ? null : ctlOf(doc.connId);
+              const ctl = doc.kind === 'connections' || doc.kind === 'jobs' ? null : ctlOf(doc.connId);
               const phase = ctl?.state.phase;
-              const away = ctl && phase && phase.kind !== 'open' ? (
+              // A tab of a job stands on the job alone, whatever its connection's state.
+              const standsAlone = doc.kind === 'transfer' && doc.job !== null;
+              const away = !standsAlone && ctl && phase && phase.kind !== 'open' ? (
                 <div className="doc-away">
                   <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
                 </div>
@@ -746,6 +808,24 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
                       onRun={(id, was, result) => onTableRun(doc.connId, was, result, id)}
                     />
                   )}
+                  {!away && doc.kind === 'transfer' && !panelWay && (
+                    <Transfer
+                      key={doc.id}
+                      doc={doc}
+                      client={client}
+                      work={ctl && phase?.kind === 'open' ? ctl.work : null}
+                      connName={identityOf(doc.connId)?.name ?? ''}
+                      driver={driverOf(identityOf(doc.connId))}
+                      forms={forms}
+                      formsProblem={formsProblem}
+                      onRetryForms={() => void loadForms()}
+                      store={jobStore}
+                      active={on}
+                      onHold={(job) => setDocs((d) => holdJob(d, doc.id, job))}
+                      onJobs={() => open({ kind: 'jobs' })}
+                    />
+                  )}
+                  {doc.kind === 'jobs' && !panelWay && <Jobs client={client} store={jobStore} forms={forms} conns={conns.list} active={on} onOpen={openJob} />}
                 </section>
               );
             })}

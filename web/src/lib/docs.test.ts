@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { closeDocs, docKey, docsOf, NO_DOCS, openDoc, showDoc } from './docs.ts';
+import { closeDocs, docKey, docsOf, holdJob, NO_DOCS, openDoc, showDoc } from './docs.ts';
 
 const orders = { path: ['shop', 'sales'], kind: 'table', name: 'orders' };
 
@@ -63,4 +63,47 @@ test('keys move along the strip and go round', () => {
   assert.equal(docKey(d, b!, 'End'), c);
   assert.equal(docKey(d, b!, 'x'), null);
   assert.equal(showDoc(d, 'nope'), d);
+});
+
+test('each Export or Import opens a tab of its own; the list of jobs opens once; a job is shown in one tab at most', () => {
+  let d = openDoc(NO_DOCS, { kind: 'transfer', what: 'export', connId: 'a', path: ['shop'], job: null });
+  const first = d.active!;
+  d = openDoc(d, { kind: 'transfer', what: 'export', connId: 'a', path: ['shop'], job: null });
+  const second = d.active!;
+  assert.notEqual(first, second, 'several may be open');
+  d = openDoc(d, { kind: 'jobs' });
+  const jobs = d.active;
+  d = openDoc(d, { kind: 'jobs' });
+  assert.equal(d.active, jobs);
+  assert.equal(d.list.filter((x) => x.kind === 'jobs').length, 1);
+
+  // The first tab holds its job; the job opened again from the list shows that tab.
+  d = holdJob(d, first, 'j1');
+  const held = d.list.find((x) => x.id === first);
+  assert.ok(held?.kind === 'transfer' && held.job === 'j1');
+  d = openDoc(d, { kind: 'transfer', what: 'export', connId: 'a', path: ['shop'], job: 'j1' });
+  assert.equal(d.active, first);
+  const count = d.list.length;
+  // A second tab told of the same job shows the first and stays as it was.
+  d = holdJob(d, second, 'j1');
+  assert.equal(d.active, first);
+  assert.equal(d.list.length, count);
+  const other = d.list.find((x) => x.id === second);
+  assert.ok(other?.kind === 'transfer' && other.job === null);
+  // A job's tab opened from the list when none shows it.
+  d = openDoc(d, { kind: 'transfer', what: 'import', connId: 'b', path: ['crm'], job: 'j2' });
+  assert.equal(d.list.length, count + 1);
+});
+
+test('a tab of a job stands on the job alone: it does not close with its connection; a start form and the list of jobs do not belong to one either way', () => {
+  let d = openDoc(NO_DOCS, { kind: 'transfer', what: 'import', connId: 'a', path: ['shop'], job: null });
+  const form = d.active!;
+  d = openDoc(d, { kind: 'transfer', what: 'export', connId: 'a', path: ['shop'], job: 'j1' });
+  const ofJob = d.active!;
+  d = openDoc(d, { kind: 'jobs' });
+  d = openDoc(d, { kind: 'object', connId: 'a', ref: orders });
+  const belongs = docsOf(d, 'a').map((x) => x.id);
+  assert.ok(belongs.includes(form), 'the start form closes with its connection');
+  assert.ok(!belongs.includes(ofJob), 'the job\'s tab does not');
+  assert.ok(!d.list.filter((x) => x.kind === 'jobs').some((x) => belongs.includes(x.id)));
 });
