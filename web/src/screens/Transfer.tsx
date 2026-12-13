@@ -8,11 +8,13 @@ import { explain } from '../lib/explain.ts';
 import type { Held, JobStore } from '../lib/jobStore.ts';
 import { saveExport } from '../lib/save.ts';
 import {
+  afterStoppedSending,
   canCancel,
   canDownload,
   canRemove,
   canRun,
   canStop,
+  confirmSays,
   CONTENTS,
   exportBody,
   failureCode,
@@ -29,10 +31,8 @@ import {
   runToSend,
   saidOf,
   sendBlocked,
-  sendingStopped,
   shownFields,
   startValues,
-  stillOpened,
   stopAsks,
   stopMetArriving,
   tableLabel,
@@ -68,7 +68,11 @@ import '../styles/transfer.css';
 // caution on code set apart, and runs only after the tool's own confirmation
 // window, with the confirmation the job carries. A run or a stop that got no
 // answer may or may not have happened: the tab reads the job and says what
-// it says, and offers that run again only after a reading taken since.
+// it says, and offers that run again only after a reading taken since. A
+// sending this tab stopped is said as stopped in time, or as gone on, only
+// from a reading of the job asked after the stop; until one comes the stop is
+// said as being confirmed, and past a short wait as not known yet, the job
+// read again. A tab closed while it sends stops the sending and reads nothing.
 
 /** The most tables an export names (internal/core/transfer, MaxTables). */
 export const MAX_TABLES = 1000;
@@ -80,10 +84,15 @@ export function useHeld(store: JobStore, id: string | null): Held | null {
   return id === null ? null : store.get(id);
 }
 
-/** Reads a job once into the store; a job the program no longer has is forgotten. */
+/**
+ * Reads a job once into the store, with the mark it was asked with
+ * (JobStore.ask); a job the program no longer has is forgotten. Null when it
+ * was read, else the error.
+ */
 export async function readJob(client: Client, store: JobStore, id: string): Promise<unknown> {
+  const asked = store.ask();
   try {
-    store.seen(await client.get<Job>(jobPath(id)));
+    store.seen(await client.get<Job>(jobPath(id)), asked);
     return null;
   } catch (err) {
     if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') store.forget(id);
@@ -176,7 +185,7 @@ export function JobFailureGuide({ job, failure }: { job: Job; failure: JobFailur
         </p>
       }
     >
-      {failure.program !== '' && <ClientLine program={failure.program} found={failure.found} least={failure.least} fix={failure.fix} />}
+      {failure.program !== '' && <ClientLine code={failure.code} program={failure.program} found={failure.found} least={failure.least} fix={failure.fix} />}
       {failure.code === 'privileged_user' && failure.details.length > 0 && (
         <p className="guide-words" data-testid="xfer-rights">
           <span className="muted">{t('err.engine.privileged_user.rights')} </span>
@@ -200,9 +209,22 @@ export function JobFailureGuide({ job, failure }: { job: Job; failure: JobFailur
   );
 }
 
-/** The client program a failure names: which, the version found and the least needed, and the driver's fix. */
-function ClientLine({ program, found, least, fix }: { program: string; found: string; least: string; fix: string }) {
+/**
+ * The client program a failure names: which, the version found and the least
+ * needed, and the driver's fix. One the system did not let the tool start
+ * (client_blocked) is there: only its name is said, and no fix to install it.
+ */
+function ClientLine({ code, program, found, least, fix }: { code: string; program: string; found: string; least: string; fix: string }) {
   const { dt } = useI18n();
+  if (code === 'client_blocked') {
+    return (
+      <div className="guide-words" data-testid="xfer-client">
+        <p>
+          <Say k="xfer.client.blocked" data={{ program }} />
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="guide-words" data-testid="xfer-client">
       <p>
@@ -301,7 +323,7 @@ export function TransferProblem({ error, start = false, upload = false, limits, 
       }
     >
       <span hidden data-testid="xfer-problem-code" data-code={code} />
-      {error.client && <ClientLine program={error.client.program} found={error.client.found} least={error.client.least} fix={error.client.fix} />}
+      {error.client && <ClientLine code={code} program={error.client.program} found={error.client.found} least={error.client.least} fix={error.client.fix} />}
     </Guidance>
   );
 }
@@ -429,10 +451,26 @@ function OptionsShown({ fields, options }: { fields: Field[]; options: Record<st
 type Busy = 'start' | 'upload' | 'run' | 'stop' | 'cancel' | 'remove' | 'download' | 'read' | null;
 
 /** A note of the tab's own about the last thing done. */
-type Note = 'upload_stopped' | 'upload_went_on' | 'removed' | 'saved' | 'fetch_stopped' | 'nothing_ran' | 'stop_arriving' | null;
+type Note = 'removed' | 'saved' | 'fetch_stopped' | 'nothing_ran' | 'stop_arriving' | null;
 
 /** How long the tab waits, at most, for the program to find that a stopped sending ended. */
 const STOPPED_SENDING_MS = 5_000;
+/** How often the tab reads the job again while what a stopped sending came to is not known. */
+const STOPPED_REREAD_MS = 3_000;
+
+/**
+ * After this tab stopped its own sending: the store's mark taken at the stop
+ * (only readings asked after it decide, lib/transfer.ts afterStoppedSending),
+ * whether the wait for the program to find that the sending ended is over,
+ * and whether a reading of the tab's since the stop failed.
+ */
+interface StoppedSending {
+  mark: number;
+  timeUp: boolean;
+  failed: boolean;
+  /** What the first reading that settled it said; kept, whatever is read after (a file sent again from elsewhere is the job's own matter). */
+  settled?: 'stopped' | 'went_on' | 'none';
+}
 
 export function Transfer({ doc, client, work, connName, driver, forms, formsProblem, onRetryForms, store, active, onHold, onJobs }: {
   doc: { id: string; what: TransferKind; connId: string; path: string[]; job: string | null };
@@ -484,19 +522,25 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   const [sent, setSent] = useState<Sent | null>(null);
   /** When a run or a stop got no answer: nothing more is offered until a reading taken after it. */
   const [miss, setMiss] = useState<number | null>(null);
+  /** This tab stopped its own sending of the job's file: what that came to is said from the readings since. */
+  const [stoppedSending, setStoppedSending] = useState<StoppedSending | null>(null);
   const uploadStop = useRef<AbortController | null>(null);
   const saver = useSaveFile(client);
   const headRef = useRef<HTMLHeadingElement>(null);
+  /** The tab was closed: what was under way reads nothing more and sets nothing. */
+  const closed = useRef(false);
 
-  // A file being sent, and a file being fetched, stop with their tab.
+  // A file being sent, and a file being fetched, stop with their tab; a
+  // sending stopped so is not followed (nothing is read for a tab that is gone).
   const stopFetch = saver.stop;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    closed.current = false;
+    return () => {
+      closed.current = true;
       uploadStop.current?.abort();
       stopFetch();
-    },
-    [stopFetch],
-  );
+    };
+  }, [stopFetch]);
   const read = useCallback(async (id: string) => {
     const err = await readJob(client, store, id);
     if (err !== null && !(err instanceof ApiError && err.code === 'not_found')) {
@@ -524,6 +568,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     setBusy(what);
     setProblem(null);
     setNote(null);
+    setStoppedSending(null);
     return true;
   };
 
@@ -556,8 +601,9 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     if (!work || !begin('start')) return;
     try {
       const refs = allTables ? null : (tables?.list ?? []).filter((r) => chosen.has(tableKey(r)));
+      const asked = store.ask();
       const out = await work.post<Job>(connectionPath(doc.connId, '/exports'), exportBody(doc.path, content, refs, compress, optionsOf(fields, shownValues)));
-      store.seen(out);
+      store.seen(out, asked);
       onHold(out.id);
     } catch (err) {
       fail(err, 'start');
@@ -567,23 +613,37 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   };
 
   /**
-   * After this tab stopped its sending: the job is read until the program has
-   * found that the sending ended (bounded), then what it says is said. Only a
-   * job that still waits for its file was stopped in time.
+   * After this tab stopped its sending: the job is read until a reading asked
+   * since the stop says what came of it (lib/transfer.ts,
+   * afterStoppedSending), while the wait of STOPPED_SENDING_MS lasts;
+   * meanwhile the tab says the stop is being confirmed. The wait is the
+   * clock's, set at the stop (below), not a reading's: a reading that waits
+   * (the page gets no answer) does not hold it. When the wait ends unsettled
+   * (the readings failed or wait, or the job still says its file is
+   * arriving), the tab says that this is not known yet and keeps reading the
+   * job (see below): the note follows the first reading that settles it.
    */
-  const afterStoppedSending = async (id: string) => {
+  const followStoppedSending = async (id: string, mark: number) => {
     const until = Date.now() + STOPPED_SENDING_MS;
     for (;;) {
-      await readJob(client, store, id);
-      const now = store.get(id)?.job;
-      const verdict = now ? sendingStopped(now) : 'went_on';
-      if (verdict !== 'not_yet' || Date.now() >= until) {
-        setNote(verdict === 'stopped' ? 'upload_stopped' : now ? 'upload_went_on' : null);
-        return;
-      }
+      const err = await readJob(client, store, id);
+      if (closed.current) return;
+      if (err !== null) setStoppedSending((s) => (s !== null && s.mark === mark ? { ...s, failed: true } : s));
+      const held = store.get(id);
+      const reading = store.gone(id) ? 'gone' : held !== null && held.asked > mark ? held.job : err !== null ? 'failed' : null;
+      if (afterStoppedSending(reading, false) !== 'confirming' || Date.now() >= until) break;
       await new Promise((r) => setTimeout(r, 300));
+      if (closed.current) return;
     }
   };
+  // The wait for what a stopped sending came to ends by the clock, set at the
+  // stop: cleared when the tab closes or the stop's state is replaced.
+  const stopMark = stoppedSending?.mark ?? null;
+  useEffect(() => {
+    if (stopMark === null) return;
+    const timer = setTimeout(() => setStoppedSending((s) => (s !== null && s.mark === stopMark ? { ...s, timeUp: true } : s)), STOPPED_SENDING_MS);
+    return () => clearTimeout(timer);
+  }, [stopMark]);
 
   const send = async (id: string, f: File) => {
     if (sendBlocked(f.size, limits?.max_file_bytes) !== null) return;
@@ -593,25 +653,40 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     setUpload({ sent: 0, total: f.size });
     let took: Job | null = null;
     try {
+      const asked = store.ask();
       took = await client.upload<Job>(jobPath(id, '/file'), f, (sent, total) => setUpload({ sent, total }), stop.signal);
       // The chosen file's name stands for the job's file only when the program took this file.
       if (took.id === id && took.file !== null && took.file.size === f.size) setSent({ job: id, name: f.name, size: f.size });
-      store.seen(took);
+      store.seen(took, asked);
+      // The answer says "inspecting" as of the end of the sending; a reading
+      // that came meanwhile may be newer (ready), and nothing in the job's
+      // JSON orders the two. One reading asked now is newer than both.
+      void readJob(client, store, id);
     } catch (err) {
       uploadStop.current = null;
+      // The tab was closed (its sending stopped with it): nothing is read or set.
+      if (closed.current) return;
       setUpload(null);
-      if (isAbort(err)) await afterStoppedSending(id);
-      else {
+      if (isAbort(err)) {
+        // Only readings asked from here on decide what came of the stop.
+        const mark = store.ask();
+        setStoppedSending({ mark, timeUp: false, failed: false });
+        setBusy(null);
+        setFile(null);
+        await followStoppedSending(id, mark);
+      } else {
         fail(err, 'upload');
         // What the job says now: it waits for its file again, or it has it.
         void readJob(client, store, id);
       }
     } finally {
       uploadStop.current = null;
-      setUpload(null);
-      setBusy(null);
-      // A file not taken is chosen again: the waiting section shows nothing chosen, and Send waits for a choice.
-      if (took === null) setFile(null);
+      if (!closed.current) {
+        setUpload(null);
+        setBusy(null);
+        // A file not taken is chosen again: the waiting section shows nothing chosen, and Send waits for a choice.
+        if (took === null) setFile(null);
+      }
     }
   };
 
@@ -619,8 +694,9 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     if (!work || !file || sendBlocked(file.size, limits?.max_file_bytes) !== null || !begin('start')) return;
     let made: Job;
     try {
+      const asked = store.ask();
       made = await work.post<Job>(connectionPath(doc.connId, '/imports'), importBody(doc.path, optionsOf(fields, shownValues)));
-      store.seen(made);
+      store.seen(made, asked);
       onHold(made.id);
     } catch (err) {
       fail(err, 'start');
@@ -650,7 +726,8 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     const body = runToSend(job, opened);
     if (!job || body === null || !begin('run')) return;
     try {
-      store.seen(await client.post<Job>(jobPath(job.id, '/run'), body));
+      const asked = store.ask();
+      store.seen(await client.post<Job>(jobPath(job.id, '/run'), body), asked);
     } catch (err) {
       if (err instanceof ApiError && err.code === NO_ANSWER) setMiss(Date.now());
       if (err instanceof ApiError && nothingRanNote(err.code)) setNote('nothing_ran');
@@ -665,7 +742,8 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   const stop = async (what: 'stop' | 'cancel') => {
     if (!job || !begin(what)) return;
     try {
-      store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}));
+      const asked = store.ask();
+      store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}), asked);
     } catch (err) {
       if (err instanceof ApiError && stopMetArriving(job, err.code)) setNote('stop_arriving');
       else fail(err, 'job');
@@ -701,6 +779,28 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   };
 
   const fresh = miss === null || (held !== null && held.at > miss);
+  /** What this tab's stopped sending came to, from the readings asked since the stop alone; null when it stopped none. */
+  const sinceStop =
+    stoppedSending === null
+      ? null
+      : (stoppedSending.settled ??
+        afterStoppedSending(gone ? 'gone' : held !== null && held.asked > stoppedSending.mark ? held.job : stoppedSending.failed ? 'failed' : null, stoppedSending.timeUp));
+  useEffect(() => {
+    if (stoppedSending === null || stoppedSending.settled !== undefined) return;
+    if (sinceStop === 'stopped' || sinceStop === 'went_on' || sinceStop === 'none') setStoppedSending({ ...stoppedSending, settled: sinceStop });
+  }, [sinceStop, stoppedSending]);
+  // Not known yet: the job is read again, while the tab is shown and the page
+  // is visible, until a reading settles it (the head's "Read the job again"
+  // reads it at once).
+  const unsettled = sinceStop === 'unknown' && active;
+  useEffect(() => {
+    if (!unsettled || doc.job === null) return;
+    const id = doc.job;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void read(id);
+    }, STOPPED_REREAD_MS);
+    return () => clearInterval(timer);
+  }, [unsettled, doc.job, read]);
   const title = doc.what === 'export' ? 'xfer.title.export' : 'xfer.title.import';
   const dbName = doc.path.join(' › ');
   /** This tab sends the job's file now: the sending and its own stop are all that is shown of the job. */
@@ -951,6 +1051,8 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
 
   const inspection = job?.inspection ?? null;
   const plan = job?.plan ?? null;
+  /** Why the open confirmation window confirms nothing now; null while it confirms what it shows. */
+  const windowSays = opened === null ? null : confirmSays(gone ? null : job, opened);
 
   return (
     <section className="xfer-view" aria-label={t(title, { database: dbName })} data-testid="transfer-view" data-what={doc.what} data-state={gone ? 'gone' : (said ?? 'reading')}>
@@ -1008,7 +1110,13 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 </div>
               </section>
             )}
-            {said === 'arriving' && !sending && <Busy testId="xfer-arriving">{t('xfer.state.arriving')}</Busy>}
+            {/* A file arriving that this tab does not send (after its own stop, the stop's note says what is known). */}
+            {said === 'arriving' && !sending && sinceStop !== 'confirming' && sinceStop !== 'unknown' && (
+              <section aria-label={t('xfer.state.arriving')}>
+                <Busy testId="xfer-arriving">{t('xfer.state.arriving')}</Busy>
+                <p className="muted" data-testid="xfer-arriving-elsewhere">{t('xfer.arriving.elsewhere')}</p>
+              </section>
+            )}
             {said === 'inspecting' && <Busy testId="xfer-inspecting">{t('xfer.inspecting')}</Busy>}
             {said === 'running' && (
               <section aria-label={t('xfer.state.running')}>
@@ -1201,8 +1309,22 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
               {busy === 'run' && <Busy>{t('xfer.run.sending')}</Busy>}
             </div>
             {!fresh && <Busy testId="xfer-rereading">{t('xfer.miss.reading')}</Busy>}
-            {note === 'upload_stopped' && <Guidance tone="neutral" title={t('xfer.sending.stopped')} next={t('xfer.sending.stopped_next')} testId="xfer-upload-stopped" />}
-            {note === 'upload_went_on' && <p className="note" data-testid="xfer-upload-went-on">{t('xfer.sending.went_on')}</p>}
+            {sinceStop === 'confirming' && <Busy testId="xfer-upload-confirming">{t('xfer.sending.confirming')}</Busy>}
+            {sinceStop === 'unknown' && (
+              <Guidance
+                tone="unknown"
+                title={t('xfer.sending.unknown')}
+                next={t('xfer.sending.unknown_next')}
+                testId="xfer-upload-unknown"
+                action={
+                  <button type="button" className="btn btn-line" onClick={() => void read(job.id)} data-testid="xfer-upload-reread">
+                    {t('xfer.reread')}
+                  </button>
+                }
+              />
+            )}
+            {sinceStop === 'stopped' && <Guidance tone="neutral" title={t('xfer.sending.stopped')} next={t('xfer.sending.stopped_next')} testId="xfer-upload-stopped" />}
+            {sinceStop === 'went_on' && <p className="note" data-testid="xfer-upload-went-on">{t('xfer.sending.went_on')}</p>}
             {note === 'saved' && <Guidance tone="success" title={t('xfer.saved')} next={t('xfer.saved_next')} testId="xfer-saved" />}
             {note === 'fetch_stopped' && <Guidance tone="neutral" title={t('xfer.fetch.stopped')} next={t('xfer.fetch.stopped_next')} testId="xfer-fetch-stopped" />}
             {note === 'stop_arriving' && <StopMetArriving />}
@@ -1258,12 +1380,12 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
           wide
           confirmDisabled={runToSend(job, opened) === null}
         >
-          {/* The window shows the reading it was opened with, and only that; a later reading that differs is said, and nothing is sent. */}
-          {job && !stillOpened(opened, job) ? (
-            <p className="note danger" data-testid="xfer-confirm-changed">{t('xfer.confirm.changed')}</p>
-          ) : job && !canRun(job) ? (
-            <p className="note danger" data-testid="xfer-confirm-cannot">{t('xfer.confirm.cannot')}</p>
-          ) : null}
+          {/* The window shows the reading it was opened with, and only that; a later reading that differs, or a job no longer there, is said, and nothing is sent. */}
+          {windowSays !== null && (
+            <p className="note danger" data-testid={`xfer-confirm-${windowSays}`}>
+              {t(`xfer.confirm.${windowSays}`)}
+            </p>
+          )}
           <p id="xfer-confirm-what" data-testid="xfer-confirm-what">
             <Say
               k="xfer.confirm.what"

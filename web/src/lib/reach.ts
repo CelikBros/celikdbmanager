@@ -64,7 +64,7 @@ export function reachAfter(after: number | null, kind: 'miss' | 'answer', sent: 
 }
 
 /** Whether an error says that a request got no answer, or was not sent for want of one. */
-export function noAnswer(err: unknown): boolean {
+export function noAnswer(err: unknown): err is ApiError {
   return err instanceof ApiError && err.status === 0 && (err.code === NO_ANSWER || err.code === NOT_SENT);
 }
 
@@ -119,6 +119,11 @@ export function immediate(signal?: AbortSignal): AbortSignal {
   const s = signal ?? new AbortController().signal;
   immediates.add(s);
   return s;
+}
+
+/** Whether a signal was marked by immediate(): its read waits nowhere on the page (here, nor lib/statementWait.ts). */
+export function isImmediate(signal?: AbortSignal): boolean {
+  return signal !== undefined && immediates.has(signal);
 }
 
 export interface ReachView {
@@ -350,7 +355,7 @@ export class Reach {
     const wrapped = Object.create(inner) as Client;
     wrapped.request = async <T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
       if (!this.running) return inner.request<T>(method, path, body, signal);
-      const waits = waitsForAnswer(method, path) && !(signal && immediates.has(signal));
+      const waits = waitsForAnswer(method, path) && !isImmediate(signal);
       if (!waits) {
         if (this.after !== null) throw new ApiError(0, { code: NOT_SENT, message: '' });
         return inner.request<T>(method, path, body, signal);

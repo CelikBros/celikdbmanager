@@ -39,6 +39,7 @@ import { after, afterEach, before, describe, test } from 'node:test';
 import type { Locator, Page, Request, Response, Route } from 'playwright-core';
 
 import { en } from '../src/i18n/en.ts';
+import { tr } from '../src/i18n/tr.ts';
 
 import {
   buildPanelBins,
@@ -70,6 +71,9 @@ import {
   type Fixture,
   type Guarded,
 } from './harness.ts';
+
+/** A text of the page's own, as a pattern matched anywhere. */
+const ownText = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 
 // The lab machine, always named in full: a call without its name would start another machine.
 const LAB = 'CelikDBManager-Lab';
@@ -712,29 +716,56 @@ for (const e of [PG, MDB]) {
       await piecesApart(ask, id, 'the confirmation window');
       await visible(ask.getByTestId('xfer-confirm-note'));
       await shots(`${e.id}-import-confirm`);
-      // The tree reads its lists again by its own clock every 30 seconds: the
-      // run is confirmed just after one of those reads, and the table must be
-      // listed well before the next, so that it was the import's end that
-      // made the tree read the database again.
+      // The tree reads its lists again by its own clock every 30 seconds (the
+      // browser's clock). To tell that clock from the import's end, the
+      // reading of the job that first says done is held back at the door
+      // until the tree's clock has just read; let through then, the tree
+      // must read the database again within 3 s, while its own clock's next
+      // read is about 30 s away.
       const listRead = /^\/api\/v1\/connections\/[^/]+\/list$/;
-      await page.waitForRequest((r) => r.method() === 'POST' && listRead.test(new URL(r.url()).pathname), { timeout: 40_000 });
-      const clockRead = Date.now();
+      const isListRead = (r: Request) => r.method() === 'POST' && listRead.test(new URL(r.url()).pathname);
+      const doneHeld = gate();
+      const letDone = gate();
+      await page.route(new RegExp(`/api/v1/transfers/${id}$`), async (route) => {
+        try {
+          if (route.request().method() !== 'GET') return await route.continue();
+          const res = await route.fetch();
+          const json = (await res.json()) as Json;
+          if (json.state === 'done') {
+            doneHeld.open();
+            await letDone.held;
+          }
+          await route.fulfill({ response: res, json });
+        } catch {
+          // already let through by the unroute
+        }
+      });
       const sent = page.waitForRequest((r) => r.method() === 'POST' && /^\/api\/v1\/transfers\/[0-9a-f]{32}\/run$/.test(new URL(r.url()).pathname));
       await ask.getByTestId('confirm-yes').click();
       const body = (await sent).postDataJSON() as Record<string, unknown>;
       assert.deepEqual(Object.keys(body), ['confirmation'], 'the run sends the confirmation and nothing else');
       assert.ok(typeof body.confirmation === 'string' && body.confirmation !== '');
-      await until(/^done$/, 120_000);
+      await doneHeld.held;
+      assert.equal(await view().getAttribute('data-state'), 'running', 'the page has not yet seen the end');
+      await page.waitForRequest(isListRead, { timeout: 40_000 });
+      // The tree's own clock has just read (all its lists at once: a second
+      // for the rest of them to go); nothing else reads the tree here (the
+      // end is held back). The end is let through now.
+      await page.waitForTimeout(1_000);
+      const reread = page.waitForRequest(isListRead, { timeout: 3_000 });
+      letDone.open();
+      await reread;
+      const readAt = Date.now();
+      await page.unroute(new RegExp(`/api/v1/transfers/${id}$`));
+      await until(/^done$/, 60_000);
       await visible(inDoc('xfer-done'));
       assert.equal(value(e, 'SELECT count(*) FROM public.items;', `SELECT COUNT(*) FROM \`${f().name}\`.items;`), '250');
       assert.equal(
         value(e, `SELECT count(*) FROM "Özel Şema"."Müşteri ""Kayıt"" Tablosu" WHERE "Ad Soyad" = 'Ayşe Yılmaz';`, `SELECT COUNT(*) FROM \`${f().name}\`.\`Müşteri "Kayıt" Tablosu\` WHERE \`Ad Soyad\` = 'Ayşe Yılmaz';`),
         '1',
       );
-      // The tree read the database again by itself: the table is listed without opening the connection again, before the tree's own clock reads again.
-      const left = clockRead + 26_000 - Date.now();
-      assert.ok(left > 1_000, `the import took ${Math.round((Date.now() - clockRead) / 1000)} s: too long to tell the tree's own clock from the import's end`);
-      await visible(relation('items'), left);
+      // The tree read the database again by itself: the table is listed without opening the connection again, from that read.
+      await visible(relation('items'), Math.max(1_000, readAt + 20_000 - Date.now()));
       await textMatches(inDoc('xfer-done'), /^The import is done\.$/);
       await shots(`${e.id}-import-done`);
       await removeJob();
@@ -913,8 +944,12 @@ for (const e of [PG, MDB]) {
       await visible(inDoc('xfer-run'));
 
       // The confirmation window holds the reading it was opened with: a
-      // reading that arrives while it is open with another confirmation, or
-      // one that may no longer run, is said there, and nothing is sent.
+      // reading that arrives while it is open with another confirmation, one
+      // that may no longer run, or one that says the job is no longer there
+      // (404), is said there, and nothing is sent: the confirm is disabled,
+      // and pressed anyway (a forced click, a click event of its own) it
+      // sends no run.
+      const tab = await shownDoc();
       const runs: string[] = [];
       const countRuns = (r: Request) => {
         if (r.method() === 'POST' && new URL(r.url()).pathname.endsWith(`/transfers/${id}/run`)) runs.push(r.url());
@@ -923,6 +958,7 @@ for (const e of [PG, MDB]) {
       for (const [change, said] of [
         [flipped, 'xfer-confirm-changed'],
         [(job: Record<string, unknown>) => ({ ...job, state: 'running' }), 'xfer-confirm-cannot'],
+        [null, 'xfer-confirm-gone'],
       ] as const) {
         let let_go = () => {};
         const holding = new Promise<void>((r) => (let_go = r));
@@ -930,6 +966,7 @@ for (const e of [PG, MDB]) {
           try {
             if (route.request().method() !== 'GET') return await route.continue();
             await holding;
+            if (change === null) return await route.fulfill({ status: 404, json: { error: { code: 'not_found', message: 'no such job' } } });
             const res = await route.fetch();
             await route.fulfill({ response: res, json: change((await res.json()) as Record<string, unknown>) });
           } catch {
@@ -944,13 +981,28 @@ for (const e of [PG, MDB]) {
         let_go();
         await reading;
         await visible(ask.getByTestId(said));
-        assert.equal(await ask.getByTestId('confirm-yes').isDisabled(), true, `${said}: the window's confirm sends nothing`);
+        assert.equal(await ask.getByTestId('confirm-yes').isDisabled(), true, `${said}: the window's confirm is disabled`);
+        await ask.getByTestId('confirm-yes').click({ force: true });
+        await ask.getByTestId('confirm-yes').dispatchEvent('click');
         await page.waitForTimeout(500);
-        assert.deepEqual(runs, [], `${said}: no run was sent`);
+        assert.deepEqual(runs, [], `${said}: pressed anyway, no run was sent`);
+        await visible(ask.getByTestId(said));
         if (said === 'xfer-confirm-changed') await shots(`${e.id}-import-confirm-changed`);
+        if (said === 'xfer-confirm-gone') {
+          // The tab behind it says the job is gone; the window says why it confirms nothing.
+          assert.equal(await view().getAttribute('data-state'), 'gone');
+          await shots(`${e.id}-import-confirm-gone`);
+        }
         await ask.getByTestId('confirm-no').click();
         await ask.waitFor({ state: 'detached' });
         await page.unroute(jobUrl);
+        if (said === 'xfer-confirm-gone') {
+          // The job is there after all (the 404 was the test's): the list reads it, and its tab with it.
+          await byId('open-jobs').click();
+          await byId('jobs-refresh').click();
+          await visible(jobRow(id));
+          await showDoc(tab);
+        }
         await inDoc('xfer-reread').click();
         await visible(inDoc('xfer-run'));
       }
@@ -987,7 +1039,7 @@ for (const e of [PG, MDB]) {
       await until(/^done$/);
       assert.equal(hasTable(e, 'plain_table'), true);
       await removeJob();
-      await clean('no run without a plan', [/status of 409/, /net::ERR_CONNECTION_RESET/]);
+      await clean('no run without a plan', [/status of 409/, /status of 404/, /net::ERR_CONNECTION_RESET/]);
     });
 
     test('a database user whose rights reach beyond the database: the import is refused with those rights named; nothing ran', async () => {
@@ -1040,11 +1092,24 @@ for (const e of [PG, MDB]) {
         await inDoc('xfer-send').click();
         await until(/^ready$/);
         await textMatches(inDoc('xfer-fact-file'), /postgresql-second-choice\.sql · /);
+        // The confirmation window opened on the reading of the file this tab sent names the chosen file.
+        await inDoc('xfer-run').click();
+        let ask = await visible(byId('xfer-run-confirm'));
+        await textMatches(ask.getByTestId('xfer-confirm-what'), /^The file postgresql-second-choice\.sql \(/);
+        await ask.getByTestId('confirm-no').click();
+        await ask.waitFor({ state: 'detached' });
         // The job's reading names a file of another size (taken from another window): named as the job names it.
         const jobUrl = new RegExp(`/api/v1/transfers/${id}$`);
         await page.route(jobUrl, reshapeJobs((j) => ({ ...j, file: { ...(j.file as Json), size: Number((j.file as Json).size) + 1 } })));
         await inDoc('xfer-reread').click();
         await textMatches(inDoc('xfer-fact-file'), /^File\s*import-[0-9a-f]{12} · /);
+        // The window names the file of the reading it shows, never the chosen file again.
+        await inDoc('xfer-run').click();
+        ask = await visible(byId('xfer-run-confirm'));
+        await textMatches(ask.getByTestId('xfer-confirm-what'), new RegExp(`^The file import-${id.slice(0, 12)} \\(`));
+        assert.ok(!(await ask.getByTestId('xfer-confirm-what').innerText()).includes('second-choice'), 'not the chosen file’s name');
+        await ask.getByTestId('confirm-no').click();
+        await ask.waitFor({ state: 'detached' });
         await page.unroute(jobUrl);
         // A tab rebuilt from the list after a reload names what the job's JSON gives.
         await page.reload();
@@ -1093,19 +1158,20 @@ for (const e of [PG, MDB]) {
         await page.waitForTimeout(500);
         assert.equal(await inDoc('xfer-state').getAttribute('data-state'), 'arriving');
         assert.equal(await view().getAttribute('data-state'), 'arriving');
-        for (const none of ['xfer-inspecting', 'xfer-time-limit', 'xfer-stop', 'xfer-cancel', 'xfer-remove', 'xfer-arriving']) {
+        for (const none of ['xfer-inspecting', 'xfer-time-limit', 'xfer-stop', 'xfer-cancel', 'xfer-remove', 'xfer-arriving', 'xfer-arriving-elsewhere']) {
           assert.equal(await inDoc(none).count(), 0, `${none} while this tab sends the file`);
         }
         await visible(inDoc('xfer-upload-stop'));
         await shots(`${e.id}-import-sending`);
 
-        // The list cannot tell a file arriving from another window: said as arriving, no Stop.
+        // The list cannot tell a file arriving from another window: said as arriving, no Stop, and where it is stopped.
         await page.route(JOB_LIST, reshapeJobs(arrivingJob, id));
         await byId('open-jobs').click();
         await byId('jobs-refresh').click();
         await visible(jobRow(id));
         await page.waitForFunction((rid) => document.querySelector(`[data-testid="jobs-row"][data-id="${rid}"]`)?.getAttribute('data-state') === 'arriving', id, { timeout: 20_000 });
         assert.equal(await jobRow(id).getByTestId('jobs-stop').count(), 0, 'no Stop of a file arriving');
+        assert.equal(await jobRow(id).getByTestId('jobs-arriving').innerText(), en['jobs.arriving']);
         await shots(`${e.id}-jobs-arriving`);
         // A job said as being read whose Stop meets the file still arriving (wrong_state): said as that.
         await page.unroute(JOB_LIST);
@@ -1118,17 +1184,97 @@ for (const e of [PG, MDB]) {
         assert.equal(await byId('jobs-view').getByTestId('xfer-problem').count(), 0, 'not the general sentence');
         await shots(`${e.id}-jobs-stop-arriving`);
         await page.unroute(JOB_LIST);
-        await page.unroute(ANY_JOB);
 
-        // Stopped while the file had not gone: the job waits for its file, and nothing is chosen.
+        // Stopped while the program goes on saying the file arrives (the
+        // readings still answered so): the stop is said as being confirmed,
+        // and once the wait is over as not known yet, never as gone on nor as
+        // stopped in time. The tab reads the job again by itself, and the
+        // first reading that settles it is said.
         await showDoc(tab);
         await inDoc('xfer-upload-stop').click();
         sending.open();
-        await visible(inDoc('xfer-upload-stopped'));
+        await visible(inDoc('xfer-upload-confirming'));
+        await textMatches(inDoc('xfer-upload-confirming'), /^Sending was stopped here\. Confirming with the program what came of it…$/);
+        await visible(inDoc('xfer-upload-unknown'), 15_000);
+        for (const none of ['xfer-upload-went-on', 'xfer-upload-stopped', 'xfer-upload-confirming', 'xfer-arriving-elsewhere']) {
+          assert.equal(await inDoc(none).count(), 0, `${none} while what came of the stop is not known`);
+        }
+        await shots(`${e.id}-import-stop-unknown`);
+        await page.unroute(ANY_JOB);
+        await visible(inDoc('xfer-upload-stopped'), 20_000);
+        assert.equal(await inDoc('xfer-upload-unknown').count(), 0, 'settled by the reading');
         await until(/^awaiting_file$/);
         assert.equal(await inDoc('xfer-upload-went-on').count(), 0);
         assert.equal(await inDoc('xfer-file').evaluate((el) => (el as HTMLInputElement).files?.length ?? 0), 0, 'the input shows nothing chosen');
         assert.equal(await inDoc('xfer-send').isDisabled(), true, 'Send waits for a choice');
+        await page.unroute(ANY_FILE);
+
+        // A file arriving that this tab does not send: where it is stopped, and that the page reads it again by itself.
+        await page.route(ANY_JOB, reshapeJobs(arrivingJob));
+        await inDoc('xfer-reread').click();
+        await visible(inDoc('xfer-arriving-elsewhere'));
+        assert.equal(await inDoc('xfer-arriving-elsewhere').innerText(), en['xfer.arriving.elsewhere']);
+        assert.equal(await inDoc('xfer-upload-stopped').count(), 1, 'what the stop came to stays said');
+        await shots(`${e.id}-import-arriving-elsewhere`);
+        await page.unroute(ANY_JOB);
+        await inDoc('xfer-reread').click();
+        await until(/^awaiting_file$/);
+
+        // Stopped while every reading of the job fails: the reading held from
+        // before the stop is never taken as the answer.
+        const failing = gate();
+        await page.route(ANY_FILE, async (route) => {
+          await failing.held;
+          await route.abort().catch(() => {});
+        });
+        const third = fileOf(`${e.id}-sending.sql`, 'CREATE TABLE public.marker (a int);\n');
+        await inDoc('xfer-file').setInputFiles(third);
+        await inDoc('xfer-send').click();
+        await visible(inDoc('xfer-upload-stop'));
+        await page.route(ANY_JOB, (route) =>
+          (route.request().method() === 'GET' ? route.fulfill({ status: 500, json: { error: { code: 'internal_error', message: 'the reading failed' } } }) : route.continue()).catch(() => {}),
+        );
+        await inDoc('xfer-upload-stop').click();
+        failing.open();
+        await visible(inDoc('xfer-upload-confirming'));
+        await visible(inDoc('xfer-upload-unknown'), 15_000);
+        assert.equal(await inDoc('xfer-upload-stopped').count(), 0, 'not said as stopped in time from the reading before the stop');
+        assert.equal(await inDoc('xfer-upload-went-on').count(), 0, 'not said as gone on');
+        await page.unroute(ANY_JOB);
+        await inDoc('xfer-upload-unknown').getByTestId('xfer-upload-reread').click();
+        await visible(inDoc('xfer-upload-stopped'), 20_000);
+        await until(/^awaiting_file$/);
+        await page.unroute(ANY_FILE);
+
+        // Stopped while the readings of the job get no answer at all (each
+        // waits): the wait for what came of the stop ends by the clock, not
+        // by a reading's return, so "not known yet" is said in time.
+        const silent = gate();
+        await page.route(ANY_FILE, async (route) => {
+          await silent.held;
+          await route.abort().catch(() => {});
+        });
+        const fourth = fileOf(`${e.id}-sending.sql`, 'CREATE TABLE public.marker (a int);\n');
+        await inDoc('xfer-file').setInputFiles(fourth);
+        await inDoc('xfer-send').click();
+        await visible(inDoc('xfer-upload-stop'));
+        const answers = gate();
+        await page.route(ANY_JOB, async (route) => {
+          if (route.request().method() !== 'GET') return route.fallback();
+          await answers.held;
+          await route.continue().catch(() => {});
+        });
+        await inDoc('xfer-upload-stop').click();
+        silent.open();
+        await visible(inDoc('xfer-upload-confirming'));
+        // The wait is STOPPED_SENDING_MS (5 s); every reading still waits.
+        await visible(inDoc('xfer-upload-unknown'), 9_000);
+        assert.equal(await inDoc('xfer-upload-stopped').count(), 0, 'not said as stopped in time');
+        assert.equal(await inDoc('xfer-upload-went-on').count(), 0, 'not said as gone on');
+        answers.open();
+        await page.unroute(ANY_JOB);
+        await visible(inDoc('xfer-upload-stopped'), 20_000);
+        await until(/^awaiting_file$/);
         await page.unroute(ANY_FILE);
 
         // Stopped when the whole file had already gone: the job went on, and that is said.
@@ -1162,7 +1308,140 @@ for (const e of [PG, MDB]) {
         await shots(`${e.id}-import-went-on`);
         await removeJob();
         assert.equal(hasTable(e, 'marker'), false, 'nothing ran');
-        await clean('sending', [/status of 409/, /net::ERR_FAILED/, /net::ERR_ABORTED/]);
+        await clean('sending', [/status of 409/, /status of 500/, /net::ERR_FAILED/, /net::ERR_ABORTED/]);
+      });
+
+      test('this tab’s own sending: said as arriving whatever a reading says; the sending’s answer, older than a reading that came meanwhile, is followed by one reading at once', async () => {
+        await openConn(e);
+        await fromTree('import');
+        // The whole file reaches the program; its answer to the page is held back.
+        const path = fileOf(`${e.id}-own-sending.sql`, 'CREATE TABLE public.marker (a int);\n');
+        const reached = gate();
+        const release = gate();
+        const answer: { put: Json | null } = { put: null };
+        await page.route(ANY_FILE, async (route) => {
+          try {
+            const res = await route.fetch({ postData: readFileSync(path) });
+            answer.put = (await res.json()) as Json;
+            reached.open();
+            await release.held;
+            await route.fulfill({ response: res, json: answer.put });
+          } catch {
+            // already let through by the unroute
+          }
+        });
+        const id = await sendFile(path);
+        await reached.held;
+        assert.equal(answer.put?.state, 'inspecting', 'the sending’s answer says inspecting');
+        // The program's own readings meanwhile go on to ready; this tab still sends, and says so.
+        const jobUrl = new RegExp(`/api/v1/transfers/${id}$`);
+        let state = '';
+        const end = Date.now() + 60_000;
+        while (state !== 'ready') {
+          if (Date.now() > end) throw new Error(`the job never read ready (last: ${state})`);
+          const read = page.waitForResponse((r) => jobUrl.test(new URL(r.url()).pathname) && r.request().method() === 'GET');
+          await inDoc('xfer-reread').click();
+          state = String(((await (await read).json()) as Json).state);
+          assert.equal(await inDoc('xfer-state').getAttribute('data-state'), 'arriving', `the chip while this tab sends (a reading said ${state})`);
+          assert.equal(await view().getAttribute('data-state'), 'arriving');
+          await visible(inDoc('xfer-upload-stop'));
+          assert.equal(await inDoc('xfer-run').count(), 0, 'nothing to run while this tab sends');
+          if (state !== 'ready') await page.waitForTimeout(300);
+        }
+        // The sending's answer comes now (inspecting, older than the reading
+        // held): one reading follows it at once, well before the window's own
+        // clock would read the job (at least 1.5 s after a reading).
+        const answered = page.waitForResponse((r) => ANY_FILE.test(new URL(r.url()).pathname) && r.request().method() === 'PUT');
+        release.open();
+        await answered;
+        await page.waitForFunction(() => document.querySelector('[data-testid="doc"]:not([hidden]) [data-testid="transfer-view"]')?.getAttribute('data-state') === 'ready', undefined, { timeout: 1_200 });
+        await page.unroute(ANY_FILE);
+        await visible(inDoc('xfer-run'));
+        await removeJob();
+        assert.equal(hasTable(e, 'marker'), false, 'nothing ran');
+        await clean('own sending');
+      });
+
+      test('a tab closed while it sends a file: the sending stops with it, and the job is not read for the tab that is gone', async () => {
+        await openConn(e);
+        await fromTree('import');
+        const held = gate();
+        await page.route(ANY_FILE, async (route) => {
+          await held.held;
+          await route.abort().catch(() => {});
+        });
+        const id = await sendFile(fileOf(`${e.id}-closed.sql`, 'CREATE TABLE public.marker (a int);\n'));
+        await visible(inDoc('xfer-upload-stop'));
+        const jobUrl = new RegExp(`/api/v1/transfers/${id}$`);
+        let readings = 0;
+        const count = (r: Request) => {
+          if (r.method() === 'GET' && jobUrl.test(new URL(r.url()).pathname)) readings += 1;
+        };
+        const tab = await shownDoc();
+        page.on('request', count);
+        await page.locator(`[data-testid="doc-tab"]:has(.doc-pick[data-doc=${css(tab)}]) [data-testid="doc-close"]`).click();
+        await page.locator(`[data-testid="doc"][id=${css(`pane-${tab}`)}]`).waitFor({ state: 'detached' });
+        // A stopped sending of an open tab is read every 300 ms for up to 5 s: none here.
+        await page.waitForTimeout(2_500);
+        page.off('request', count);
+        held.open();
+        assert.equal(readings, 0, 'no reading of the job for a tab that is gone');
+        await page.unroute(ANY_FILE);
+        // The job waits for its file on the program: the sending never reached it.
+        await byId('open-jobs').click();
+        await byId('jobs-refresh').click();
+        await visible(jobRow(id));
+        await page.waitForFunction((rid) => document.querySelector(`[data-testid="jobs-row"][data-id="${rid}"]`)?.getAttribute('data-state') === 'awaiting_file', id, { timeout: 20_000 });
+        await jobRow(id).getByTestId('jobs-remove').click();
+        await jobRow(id).waitFor({ state: 'detached', timeout: 20_000 });
+        await clean('closed while sending', [/net::ERR_FAILED/, /net::ERR_ABORTED/]);
+      });
+
+      test('a real sending stopped part-way: the program’s own next answer says the job waits for its file again, and the tab says it was stopped in time', { timeout: 180_000 }, async () => {
+        await openConn(e);
+        await fromTree('import');
+        // A file that takes a while to send at a slowed upload (the browser's
+        // own throttling of this page's network): stopped while it goes.
+        const size = 4 * 1024 * 1024;
+        const path = join(work, `${e.id}-large.sql`);
+        writeFileSync(path, `-- ${'x'.repeat(size - 4)}\n`);
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Network.enable');
+        await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 256 * 1024 });
+        try {
+          const id = await sendFile(path);
+          await visible(inDoc('xfer-upload-stop'));
+          // Part of it has gone, not all.
+          await page.waitForFunction(
+            () => {
+              const p = document.querySelector('[data-testid="doc"]:not([hidden]) progress.xfer-progress') as HTMLProgressElement | null;
+              return p !== null && p.value >= 512 * 1024 && p.value < p.max;
+            },
+            undefined,
+            { timeout: 60_000 },
+          );
+          // The program has it arriving: its own reading says so (inspecting, no file yet).
+          const jobUrl = new RegExp(`/api/v1/transfers/${id}$`);
+          const during = page.waitForResponse((r) => jobUrl.test(new URL(r.url()).pathname) && r.request().method() === 'GET');
+          await inDoc('xfer-reread').click();
+          const mid = (await (await during).json()) as Json;
+          assert.deepEqual([mid.state, mid.file], ['inspecting', null], 'the program says the file is arriving');
+          await inDoc('xfer-upload-stop').click();
+          await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+          await visible(inDoc('xfer-upload-stopped'), 60_000);
+          assert.equal(await inDoc('xfer-upload-went-on').count(), 0);
+          // The program's own next answer, as it gives it.
+          const next = page.waitForResponse((r) => jobUrl.test(new URL(r.url()).pathname) && r.request().method() === 'GET');
+          await inDoc('xfer-reread').click();
+          const after = (await (await next).json()) as Json;
+          assert.deepEqual([after.state, after.file], ['awaiting_file', null], 'the program waits for the file again');
+          await until(/^awaiting_file$/);
+          await removeJob();
+        } finally {
+          await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }).catch(() => undefined);
+          await cdp.detach().catch(() => undefined);
+        }
+        await clean('real sending stopped', [/net::ERR_FAILED/, /net::ERR_ABORTED/]);
       });
 
       test('a finished export’s file: fetched with a stop of its own in the tab and in the list, where only the row at work is held and a running import stays stoppable; saved under a name by the page’s rule; its tables named with their schema; the lists read only while shown; a stop not confirmed said as its own end', { timeout: 240_000 }, async () => {
@@ -1233,10 +1512,18 @@ for (const e of [PG, MDB]) {
         await byId('xfer-run-confirm').getByTestId('confirm-yes').click();
         await until(/^running$/);
 
-        // The list reads while it is shown and the page is visible, and only then.
+        // The list reads while it is shown and the page is visible, and only
+        // then. Shown, a job working: its reading on being shown, then two of
+        // its own clock's, each waited for as it comes; each within 12 s,
+        // which the clock without a job working (20 s) could not meet. The
+        // clock is the browser's own, whatever the lab's clock does.
+        const listRead = () => page.waitForRequest((r) => r.method() === 'GET' && new URL(r.url()).pathname === '/api/v1/transfers', { timeout: 12_000 });
+        const onShow = listRead();
         await byId('open-jobs').click();
+        await onShow;
         await visible(jobRow(importId));
-        assert.ok((await listReads(7_500)) >= 2, 'read while shown, a job working');
+        await listRead();
+        await listRead();
         await showDoc(importTab);
         assert.equal(await listReads(7_500), 0, 'not read while another tab is shown');
         const shownAgain = page.waitForResponse((r) => JOB_LIST.test(new URL(r.url()).pathname) && r.request().method() === 'GET');
@@ -1340,6 +1627,46 @@ for (const e of [PG, MDB]) {
         assert.equal(sleeping(e), '0', 'nothing runs on the server');
         assert.equal(hasTable(e, 'limit_table'), false, 'no file was run');
         await clean('limits', [/status of 409/]);
+      });
+
+      test('a client program the system does not let the tool start (client_blocked): the start of an export is refused and said in the page’s own words, with the program’s name and no advice to install it', async () => {
+        // The program answers client_blocked when the client program is
+        // there but the system does not let the tool start it (above all
+        // under the release's own service unit). These suites run the program
+        // directly, where the clients do start, so the real program never
+        // gives it here: the start's answer is reshaped, with the program's
+        // own message, exactly as the route carries it (422, the program's
+        // name in the error, no fix, no found, no least).
+        await openConn(e);
+        await fromTree('export');
+        const START = '**/api/v1/connections/*/exports';
+        const BLOCKED_MESSAGE =
+          'the program pg_dump is on this computer, but the system did not let this tool start it; a service whose sandbox lets nothing but the tool itself be started refuses it so, and the release\'s own service unit is one: under it export and import do not work, and they work when a person starts the tool directly';
+        let starts = 0;
+        await page.route(START, (r) => {
+          if (r.request().method() !== 'POST') return r.fallback();
+          starts++;
+          return r.fulfill({ status: 422, contentType: 'application/json', body: JSON.stringify({ error: { code: 'client_blocked', message: BLOCKED_MESSAGE, program: 'pg_dump' } }) });
+        });
+        await inDoc('xfer-start').click();
+        const problem = await visible(inDoc('xfer-problem'));
+        assert.equal(starts, 1);
+        assert.equal(await inDoc('xfer-problem-code').getAttribute('data-code'), 'client_blocked');
+        await textMatches(problem, ownText(en['xfer.err.client_blocked.title']));
+        await textMatches(problem, ownText(en['xfer.err.client_blocked.next']));
+        await textMatches(inDoc('xfer-client'), /^The program pg_dump is on the computer the tool runs on, but the system did not let the tool start it\.$/);
+        assert.doesNotMatch((await problem.textContent()) ?? '', /install it|install the|was not found/i, 'no advice to install it');
+        assert.equal(await inDoc('xfer-client-fix').count(), 0);
+        assert.equal(await view().getAttribute('data-state'), 'start', 'no job was made');
+        await shots(`${e.id}-export-client-blocked`);
+        await prefs(page, { lang: 'tr' });
+        await page.locator('html[lang="tr"]').waitFor({ state: 'attached' });
+        await textMatches(inDoc('xfer-problem'), ownText(tr['xfer.err.client_blocked.title']));
+        await textMatches(inDoc('xfer-problem'), ownText(tr['xfer.err.client_blocked.next']));
+        await textMatches(inDoc('xfer-client'), /^pg_dump programı aracın çalıştığı bilgisayarda var, ama sistem aracın onu başlatmasına izin vermedi\.$/);
+        await prefs(page, { lang: 'en' });
+        await page.unroute(START);
+        await clean('client_blocked', [/status of 422/]);
       });
     }
   });

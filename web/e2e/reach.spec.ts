@@ -12,6 +12,9 @@ import { after, afterEach, before, test } from 'node:test';
 
 import type { Page } from 'playwright-core';
 
+import { en } from '../src/i18n/en.ts';
+import { tr } from '../src/i18n/tr.ts';
+
 import {
   connAct,
   cspViolations,
@@ -293,6 +296,198 @@ test('the way to the program cut: one notice, reads wait, nothing else is sent, 
   assert.doesNotMatch((await inDoc('[data-testid="grid"]').textContent()) ?? '', /changed while cut/);
   await shot(page, 'reach-back');
   await clean('left alone, then mended', REFUSED);
+});
+
+/** A text of the page's own, as a pattern matched anywhere. */
+const said = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+/** The program's answer to a console's state, read as the page reads it. */
+async function consoleStatus(path: string): Promise<number> {
+  return page.evaluate(async (p) => {
+    const res = await fetch(p, { headers: { 'X-CDM-Key': sessionStorage.getItem('cdm.key') ?? '' }, credentials: 'same-origin' });
+    return res.status;
+  }, path);
+}
+
+test('closing an SQL tab or a connection while the page gets no answer: nothing closes, the page says it was not sent; asked again once answered, closed once', { timeout: 300_000 }, async () => {
+  // Answered again, the page is back from the first test's last cut.
+  await page.locator('[data-testid="not-answering"]').waitFor({ state: 'detached', timeout: 40_000 });
+  const docs = page.locator('[data-testid="doc-tab"]');
+
+  // A new SQL tab with a transaction open in it, on its own console.
+  const made = page.waitForResponse((r) => r.request().method() === 'POST' && /\/consoles$/.test(new URL(r.url()).pathname));
+  await page.getByTestId('new-sql').click();
+  await inDoc('[data-testid="sql-area"]').fill('BEGIN');
+  await inDoc('[data-testid="sql-run"]').click();
+  const consoleId = ((await (await made).json()) as { console: string }).console;
+  const path = new URL((await made).url()).pathname + '/' + consoleId;
+  await visible(inDoc('[data-testid="tx-open"]'), 30_000);
+  const tabs = await docs.count();
+  const deletes = () => g.requests.filter((r) => r.method === 'DELETE' && r.path === path).length;
+  await clean('a transaction open');
+
+  // Cut: the close the person asks for is not sent; the tab stays as it was.
+  await cut();
+  await byId('tree-refresh').first().click();
+  await noticeShown();
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+  const ask = await visible(page.getByTestId('doc-close-confirm'));
+  await ask.getByTestId('confirm-yes').click();
+  const notSent = await visible(inDoc('[data-testid="sql-close-not-sent"]'));
+  assert.equal(await notSent.getAttribute('data-guidance'), 'failed');
+  await textMatches(notSent, said(en['sql.close.not_sent.title']));
+  assert.equal(await docs.count(), tabs, 'the tab stays');
+  assert.equal(await page.locator('[data-testid="doc-tab"].on').getAttribute('data-kind'), 'sql', 'shown, with what happened');
+  await visible(inDoc('[data-testid="tx-open"]'));
+  assert.equal(deletes(), 0, 'nothing was sent');
+  await shot(page, 'reach-close-sql-not-sent');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('tr');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await textMatches(inDoc('[data-testid="sql-close-not-sent"]'), said(tr['sql.close.not_sent.title']));
+  await shot(page, 'reach-close-sql-not-sent-tr');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('en');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+
+  // The connection's close is not sent either: it stays open, with its tabs.
+  // A transaction is open in its SQL tab, so the close is asked about first.
+  await page.getByTestId('ws-close').first().click();
+  await (await visible(byId('confirm'))).getByTestId('confirm-yes').click();
+  const connNote = await visible(byId('conn-close-not-sent'));
+  await textMatches(connNote, said(en['ws.close.not_sent.title']));
+  await textMatches(connNote, said(CONN));
+  assert.equal(await docs.count(), tabs);
+  await visible(byId('server'));
+  assert.equal(g.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/close')).length, 0, 'the connection\'s close was not sent');
+  await shot(page, 'reach-close-conn-not-sent');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('tr');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await textMatches(byId('conn-close-not-sent'), said(tr['ws.close.not_sent.title']));
+  await shot(page, 'reach-close-conn-not-sent-tr');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('en');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await byId('conn-close-dismiss').click();
+  await mended();
+
+  // Answered again: asked again, the close goes through once, and the console is gone on the program.
+  assert.equal(await consoleStatus(path), 200, 'the console was still open');
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+  await (await visible(page.getByTestId('doc-close-confirm'))).getByTestId('confirm-yes').click();
+  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="doc-tab"]').length === n, tabs - 1, { timeout: 20_000 });
+  assert.equal(deletes(), 1, 'closed once');
+  assert.equal(await consoleStatus(path), 404, 'gone on the program');
+  await clean('a close not sent, then sent', [...REFUSED, /status of 404/]);
+
+  // A close sent that gets no answer, though it reached the program: the tab
+  // stays and says it may or may not have; once answered, the page reads the
+  // console, finds it gone, and the tab goes by itself, without a second close.
+  const made2 = page.waitForResponse((r) => r.request().method() === 'POST' && /\/consoles$/.test(new URL(r.url()).pathname));
+  await page.getByTestId('new-sql').click();
+  await inDoc('[data-testid="sql-area"]').fill('BEGIN');
+  await inDoc('[data-testid="sql-run"]').click();
+  const path2 = new URL((await made2).url()).pathname + '/' + ((await (await made2).json()) as { console: string }).console;
+  await visible(inDoc('[data-testid="tx-open"]'), 30_000);
+  const tabs2 = await docs.count();
+  // The close reaches the program, and its answer is cut on the way back.
+  const CLOSE = `**${path2}`;
+  await page.route(CLOSE, async (r) => {
+    if (r.request().method() !== 'DELETE') return r.fallback();
+    await r.fetch();
+    return r.abort('connectionrefused');
+  });
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+  await (await visible(page.getByTestId('doc-close-confirm'))).getByTestId('confirm-yes').click();
+  const unknown = await visible(inDoc('[data-testid="sql-close-no-answer"]'));
+  // Kept unanswered while the screens are shown in both languages.
+  await cut();
+  await page.unroute(CLOSE);
+  assert.equal(await unknown.getAttribute('data-guidance'), 'unknown');
+  await textMatches(unknown, said(en['sql.close.no_answer.title']));
+  assert.equal(await docs.count(), tabs2, 'the tab stays until it is known');
+  await shot(page, 'reach-close-sql-no-answer');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('tr');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await textMatches(inDoc('[data-testid="sql-close-no-answer"]'), said(tr['sql.close.no_answer.title']));
+  await shot(page, 'reach-close-sql-no-answer-tr');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('en');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await mended();
+  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="doc-tab"]').length === n, tabs2 - 1, { timeout: 40_000 });
+  assert.equal(g.requests.filter((r) => r.method === 'DELETE' && r.path === path2).length, 1, 'no second close');
+  assert.equal(await consoleStatus(path2), 404);
+  await clean('a close without an answer', [...REFUSED, /status of 404/]);
+
+  // A close refused by its answer (here a failure of the program, 500):
+  // nothing goes, the console keeps its id, and the page says the close was
+  // refused, with the answer's own words; asked again, it closes.
+  const made3 = page.waitForResponse((r) => r.request().method() === 'POST' && /\/consoles$/.test(new URL(r.url()).pathname));
+  await page.getByTestId('new-sql').click();
+  await inDoc('[data-testid="sql-area"]').fill('BEGIN');
+  await inDoc('[data-testid="sql-run"]').click();
+  const path3 = new URL((await made3).url()).pathname + '/' + ((await (await made3).json()) as { console: string }).console;
+  await visible(inDoc('[data-testid="tx-open"]'), 30_000);
+  const tabs3 = await docs.count();
+  const REFUSAL = { error: { code: 'internal_error', message: 'the close failed here' } };
+  const CLOSE3 = `**${path3}`;
+  await page.route(CLOSE3, (r) => (r.request().method() === 'DELETE' ? r.fulfill({ status: 500, json: REFUSAL }) : r.fallback()));
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+  await (await visible(page.getByTestId('doc-close-confirm'))).getByTestId('confirm-yes').click();
+  const refused = await visible(inDoc('[data-testid="sql-close-refused"]'));
+  assert.equal(await refused.getAttribute('data-guidance'), 'failed');
+  await textMatches(refused, said(en['sql.close.refused.title']));
+  await textMatches(inDoc('[data-testid="sql-close-answer"]'), /the close failed here/);
+  assert.equal(await docs.count(), tabs3, 'the tab stays');
+  await visible(inDoc('[data-testid="tx-open"]'));
+  assert.equal(await consoleStatus(path3), 200, 'the console is still open');
+  await shot(page, 'reach-close-sql-refused');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('tr');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await textMatches(inDoc('[data-testid="sql-close-refused"]'), said(tr['sql.close.refused.title']));
+  await shot(page, 'reach-close-sql-refused-tr');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('en');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+
+  // The connection's close refused the same way: it stays open, with its
+  // tabs, and no console of it is forgotten or closed on its own.
+  const CONN_CLOSE = '**/api/v1/connections/*/close';
+  await page.route(CONN_CLOSE, (r) => (r.request().method() === 'POST' ? r.fulfill({ status: 500, json: REFUSAL }) : r.fallback()));
+  const deletesBefore = g.requests.filter((r) => r.method === 'DELETE').length;
+  await page.getByTestId('ws-close').first().click();
+  await (await visible(byId('confirm'))).getByTestId('confirm-yes').click();
+  const connRefused = await visible(byId('conn-close-refused'));
+  await textMatches(connRefused, said(en['ws.close.refused.title']));
+  await textMatches(byId('conn-close-answer'), /the close failed here/);
+  assert.equal(await docs.count(), tabs3, 'its tabs stay');
+  await visible(byId('server'));
+  assert.equal(g.requests.filter((r) => r.method === 'DELETE').length, deletesBefore, 'no console of it closed on its own');
+  assert.equal(await consoleStatus(path3), 200, 'its console is still open');
+  await shot(page, 'reach-close-conn-refused');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('tr');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await textMatches(byId('conn-close-refused'), said(tr['ws.close.refused.title']));
+  await shot(page, 'reach-close-conn-refused-tr');
+  await page.getByTestId('settings').click();
+  await page.getByTestId('settings-dialog').getByTestId('lang').selectOption('en');
+  await page.getByTestId('settings-dialog').getByTestId('settings-save').click();
+  await byId('conn-close-dismiss').click();
+  await page.unroute(CONN_CLOSE);
+  await page.unroute(CLOSE3);
+
+  // Asked again, the tab's close goes through.
+  assert.equal(await page.locator('[data-testid="doc-tab"].on').getAttribute('data-kind'), 'sql', 'the SQL tab is still the one shown');
+  await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+  await (await visible(page.getByTestId('doc-close-confirm'))).getByTestId('confirm-yes').click();
+  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="doc-tab"]').length === n, tabs3 - 1, { timeout: 20_000 });
+  assert.equal(await consoleStatus(path3), 404, 'closed on the program');
+  await clean('a close refused, then sent', [/status of 500/, /status of 404/]);
 });
 
 test('the program stopped: the notice says so at once; Try again asks; started again, the notice goes by itself', { timeout: 300_000 }, async () => {

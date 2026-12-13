@@ -56,8 +56,9 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
     if (reading.current) return;
     reading.current = true;
     try {
+      const asked = store.ask();
       const out = await client.get<{ jobs: Job[] }>(TRANSFERS);
-      store.seenAll(out.jobs);
+      store.seenAll(out.jobs, asked);
       setReadAt(Date.now());
       setError(null);
     } catch (err) {
@@ -95,8 +96,10 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
     setProblem(null);
     setNote(null);
     try {
-      if (what === 'stop') store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}));
-      else if (what === 'remove') {
+      if (what === 'stop') {
+        const asked = store.ask();
+        store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}), asked);
+      } else if (what === 'remove') {
         await client.del(jobPath(job.id));
         store.forget(job.id);
       } else {
@@ -202,6 +205,12 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
                           <Icon name="trash" size="s" />
                           {t('xfer.remove')}
                         </button>
+                      )}
+                      {/* A file arriving is stopped where it is sent from; the list reads it again by itself (it works: WORKING_MS). */}
+                      {saidOf(j) === 'arriving' && (
+                        <span className="muted" data-testid="jobs-arriving">
+                          {t('jobs.arriving')}
+                        </span>
                       )}
                       {at !== null && <Busy>{t('jobs.working')}</Busy>}
                       {at === 'download' && (

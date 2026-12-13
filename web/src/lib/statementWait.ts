@@ -32,8 +32,15 @@
 // Only reads wait so (deferrable): sending one again changes nothing. A
 // change, a plan, a console's own requests and everything else is never held
 // back or sent again here.
+//
+// A read a window waits on with its buttons disabled is sent with immediate()
+// (lib/reach.ts): it does not wait here either, and is sent once, at once,
+// and answers what the program answers. Such a window may be the way out of
+// the very statement it would wait for (the running statements' stop window,
+// screens/Activity.tsx), so it must never stay busy until that statement ends.
 
 import { ApiError, connectionPath, type Client, type Method } from './api.ts';
+import { isImmediate } from './reach.ts';
 import { CONNECTION_READS as READS } from './routes.ts';
 
 /** The words of a connection_busy that name a console (internal/engine/budget.go). */
@@ -183,7 +190,7 @@ export class StatementWatch {
   client(inner: Client, connId: string): Client {
     const wrapped = Object.create(inner) as Client;
     wrapped.request = async <T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
-      if (!deferrable(method, path, connId)) return inner.request<T>(method, path, body, signal);
+      if (!deferrable(method, path, connId) || isImmediate(signal)) return inner.request<T>(method, path, body, signal);
       let probe = false;
       for (;;) {
         if (!probe && !this.disposed && ((this.held && this.running.length > 0) || this.probing)) {

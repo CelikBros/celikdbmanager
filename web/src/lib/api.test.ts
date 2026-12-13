@@ -23,6 +23,7 @@ import {
 } from './api.ts';
 import type { DoorReading } from './door.ts';
 import { changesStructure, confirmGroups, runScript } from './run.ts';
+import { safeFileName } from './transfer.ts';
 import type { RunAnswer } from './wire.ts';
 
 interface Seen {
@@ -797,6 +798,15 @@ test('the offered name is taken only as the program makes it', () => {
   assert.equal(offeredName('attachment; filename="../x"'), '');
   assert.equal(offeredName('attachment; filename="a b.sql"'), '');
   assert.equal(offeredName(null), '');
+  // The one rule of a saved name (lib/transfer.ts, safeFileName): never ".", "..", hidden or option-like.
+  for (const bad of ['.', '..', '.hidden.sql', '-x.sql', '', 'x'.repeat(129)]) {
+    assert.equal(offeredName(`attachment; filename="${bad}"`), '', JSON.stringify(bad));
+    assert.equal(safeFileName(bad), '', `the saved name's rule says the same of ${JSON.stringify(bad)}`);
+  }
+  for (const good of ['export-0123456789ab.sql', 'import-0123456789ab', 'x'.repeat(128)]) {
+    assert.equal(offeredName(`attachment; filename="${good}"`), good);
+    assert.equal(safeFileName(good), good);
+  }
 });
 
 test('a transfer route\'s client program is kept only when it names one', () => {

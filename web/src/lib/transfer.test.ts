@@ -32,7 +32,8 @@ import {
   safeFileName,
   saidOf,
   sendBlocked,
-  sendingStopped,
+  afterStoppedSending,
+  confirmSays,
   shownFields,
   startValues,
   stillOpened,
@@ -217,10 +218,25 @@ test('an import whose file is arriving is said as that, and its job Stop is not 
   assert.ok(!stopMetArriving(job({ state: 'inspecting' }), 'not_found'));
 });
 
-test('after this tab stopped its sending, the stopped text holds only for a job that still waits for its file', () => {
-  assert.equal(sendingStopped(job({ state: 'awaiting_file', file: null })), 'stopped');
-  assert.equal(sendingStopped(job({ state: 'inspecting', file: null })), 'not_yet', 'the program has not yet found that the sending ended');
-  for (const s of ['inspecting', 'ready', 'refused', 'failed', 'cancelled'] as const) assert.equal(sendingStopped(job({ state: s })), 'went_on', s);
+test('after this tab stopped its sending: a verdict only from a reading asked since the stop that succeeded and no longer says arriving', () => {
+  const awaiting = job({ state: 'awaiting_file', file: null, inspection: null, plan: null, confirmation: '' });
+  const coming = job({ state: 'inspecting', file: null, inspection: null, plan: null, confirmation: '' });
+  for (const timeUp of [false, true]) {
+    // A reading that succeeded: it decides, whether or not the wait is over.
+    assert.equal(afterStoppedSending(awaiting, timeUp), 'stopped', `waits for its file again (time up: ${timeUp})`);
+    for (const s of ['inspecting', 'ready', 'refused', 'running', 'done', 'failed'] as const) {
+      assert.equal(afterStoppedSending(job({ state: s }), timeUp), 'went_on', `${s}: the whole file had arrived (time up: ${timeUp})`);
+    }
+    assert.equal(afterStoppedSending(job({ state: 'cancelled' }), timeUp), 'none', 'cancelled since: its own state says it, nothing of the sending');
+    assert.equal(afterStoppedSending('gone', timeUp), 'none', 'a job that is gone says so itself');
+  }
+  // Still arriving, a failed reading, or none yet: being confirmed while the wait lasts; not known once it is over.
+  for (const open of [coming, 'failed', null] as const) {
+    assert.equal(afterStoppedSending(open, false), 'confirming', `${JSON.stringify(open === null || open === 'failed' ? open : 'arriving')} within the wait`);
+    assert.equal(afterStoppedSending(open, true), 'unknown', `${JSON.stringify(open === null || open === 'failed' ? open : 'arriving')} when the wait is over: never said as went on`);
+  }
+  // An export has no file arriving: any reading of it decides.
+  assert.equal(afterStoppedSending(job({ kind: 'export', state: 'inspecting', file: null }), true), 'went_on');
 });
 
 test('a job\'s file is named from the job\'s own reading; the chosen file\'s name only while it is the file this tab sent and the program took', () => {
@@ -258,6 +274,20 @@ test('the confirmation window holds the reading it was opened with; a run sends 
   assert.equal(runToSend(ready, null), null, 'no window opened: nothing is sent');
 });
 
+test('the confirmation window says why it confirms nothing: the job gone, its reading changed, or it may no longer run', () => {
+  const ready = job();
+  const opened = openedOf(ready);
+  assert.equal(confirmSays(ready, opened), null, 'it confirms what it shows');
+  assert.equal(confirmSays(null, opened), 'gone', 'the job is no longer there: said, not left disabled without a word');
+  assert.equal(confirmSays(job({ confirmation: 'conf-2' }), opened), 'changed');
+  assert.equal(confirmSays(job({ plan: plan(false) }), opened), 'changed');
+  assert.equal(confirmSays(job({ state: 'running' }), opened), 'cannot');
+  // Whenever the window says nothing, a run is sent; whenever it says something, none is.
+  for (const j of [ready, null, job({ confirmation: 'conf-2' }), job({ state: 'running' }), job({ state: 'done' })]) {
+    assert.equal(confirmSays(j, opened) === null, runToSend(j, opened) !== null, JSON.stringify(j?.state ?? null));
+  }
+});
+
 test('a chosen table is named with the containers below its database, as the start form names it', () => {
   assert.deepEqual(tableLabel({ path: ['db', 'public'], name: 'items' }, ['db']), { below: 'public', name: 'items' });
   assert.deepEqual(tableLabel({ path: ['db'], name: 'items' }, ['db']), { below: '', name: 'items' });
@@ -267,7 +297,8 @@ test('a chosen table is named with the containers below its database, as the sta
 
 test('a saved file\'s name is taken by the rule the answer\'s offered name is read with', () => {
   assert.equal(safeFileName('export-0123456789ab.sql.gz'), 'export-0123456789ab.sql.gz');
-  for (const bad of ['', '../x.sql', 'a b.sql', 'a/b', 'a\\b', 'name"x', 'x'.repeat(129), 'ç.sql']) assert.equal(safeFileName(bad), '', JSON.stringify(bad));
+  for (const bad of ['', '../x.sql', 'a b.sql', 'a/b', 'a\\b', 'name"x', 'x'.repeat(129), 'ç.sql', '.', '..', '.hidden', '.sql', '-x.sql', '--help']) assert.equal(safeFileName(bad), '', JSON.stringify(bad));
+  for (const good of ['export-0123456789ab.sql', 'import-0123456789ab', 'a', '9.sql', 'a..b']) assert.equal(safeFileName(good), good, good);
   assert.equal(safeFileName('x'.repeat(128)), 'x'.repeat(128));
 });
 
@@ -313,7 +344,15 @@ test('every state, failure, refusal of a route and content has its text in both 
     ...FAILURE_CODES.flatMap((c) => [`xfer.fail.${c}.title`, `xfer.fail.${c}.next`]),
     ...ROUTE_CODES.flatMap((c) => [`xfer.err.${c}.title`, `xfer.err.${c}.next`]),
     ...CONTENTS.map((c) => `xfer.content.${c}`),
+    'xfer.client.blocked',
   ];
+  // A client program the system does not let the tool start: a refusal of a route and a job's failure alike.
+  for (const c of ['client_missing', 'client_blocked', 'client_old']) {
+    assert.ok(routeCode(c), `route ${c}`);
+    assert.ok(failureCode(c), `failure ${c}`);
+  }
+  // Said without advice to install: the program is there.
+  for (const k of ['xfer.err.client_blocked.next', 'xfer.fail.client_blocked.next']) assert.doesNotMatch((en as Record<string, string>)[k]!, /\binstall\s+(it|them|the|a)\b/i, k);
   for (const k of keys) {
     assert.ok(k in en, `en ${k}`);
     assert.ok(k in tr, `tr ${k}`);

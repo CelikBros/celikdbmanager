@@ -40,6 +40,7 @@
 
 import { isMarked, readDoorAnswer, type DoorReading, type DoorWords } from './door.ts';
 import { unansweredOf, type Unanswered } from './routes.ts';
+import { safeFileName } from './transfer.ts';
 import type { Caution, ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
 import type { Timers } from './watch.ts';
 import { windowHeaders } from './windowKey.ts';
@@ -274,12 +275,15 @@ const xhrUpload: UploadFn = (path, headers, body, progress, signal) =>
     x.send(body);
   });
 
-/** The file name a download's answer offers (Content-Disposition), or ''. The program makes it of letters, digits, "-" and "." only. */
+/**
+ * The file name a download's answer offers (Content-Disposition), or ''.
+ * Taken only by the one rule of a saved name (lib/transfer.ts, safeFileName).
+ */
 export function offeredName(disposition: string | null): string {
   // The quotes are written \x22: a quote before the expression's closing
   // slash would read as a path to the check of the built page's addresses.
-  const m = /filename=\x22([A-Za-z0-9.-]{1,128})\x22/.exec(disposition ?? '');
-  return m ? m[1]! : '';
+  const m = /filename=\x22([^\x22]*)\x22/.exec(disposition ?? '');
+  return m ? safeFileName(m[1]!) : '';
 }
 
 /**

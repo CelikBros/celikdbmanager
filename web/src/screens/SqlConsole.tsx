@@ -123,7 +123,8 @@ export function SqlConsole({ session, place, connection, drivers }: {
 
   const script = view.script;
   const empty = script.trim() === '';
-  const runDisabled = view.running || empty;
+  // While the tab's close is under way nothing is run on its console (lib/consoleSession.ts, run).
+  const runDisabled = view.running || view.closing || empty;
   const marked = hasMarked(script);
   // A text the colouring cannot draw in the editor's own order is left plain.
   const coloured = !marked && !needsRuns(script);
@@ -178,7 +179,7 @@ export function SqlConsole({ session, place, connection, drivers }: {
         )}
         {runDisabled && (
           <span id={reasonId} className="reason">
-            {view.running ? t('sql.reason.running') : t('sql.reason.empty')}
+            {view.running ? t('sql.reason.running') : view.closing ? t('sql.reason.closing') : t('sql.reason.empty')}
           </span>
         )}
         <div className="right">
@@ -208,6 +209,19 @@ export function SqlConsole({ session, place, connection, drivers }: {
           <span>
             <strong>{t('sql.tx.title')}</strong> {t('sql.tx.body')}
           </span>
+        </div>
+      )}
+      {/* A close of this tab that did not close (lib/consoleSession.ts, askClose): said here, where the tab stays. */}
+      {view.closeAsked !== null && (
+        <div className="sql-close-note">
+          <Guidance
+            tone={view.closeAsked === 'no_answer' ? 'unknown' : 'failed'}
+            testId={`sql-close-${view.closeAsked.replace('_', '-')}`}
+            title={t(`sql.close.${view.closeAsked}.title`)}
+            next={t(`sql.close.${view.closeAsked}.next`)}
+          />
+          {/* The refusal itself, as a refused request is said everywhere else. */}
+          {view.closeAsked === 'refused' && view.closeError !== null && <ErrorGuide error={view.closeError} testId="sql-close-answer" />}
         </div>
       )}
       <div className="sql-split">
@@ -307,7 +321,7 @@ export function SqlConsole({ session, place, connection, drivers }: {
           confirmLabel={t('sql.confirm.yes')}
           danger
           wide
-          busy={view.confirmBusy}
+          busy={view.confirmBusy || view.closing}
           onConfirm={() => session.confirmRun()}
           onCancel={() => session.cancelConfirm()}
           returnFocus={areaRef}

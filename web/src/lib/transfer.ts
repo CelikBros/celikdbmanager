@@ -215,15 +215,32 @@ export function stopMetArriving(job: Pick<Job, 'state'>, code: string): boolean 
 }
 
 /**
- * After this tab stopped its own sending: whether the job still waits for its
- * file (the sending was stopped in time). Any other state means the whole
- * file had already gone and the job went on; the page then says what the job
- * says. A reading of an inspecting job without its file is not yet the
- * answer: the program is still finding out that the sending ended.
+ * What the page says after this tab stopped its own sending of a file.
+ *   - stopped: the job waits for its file again (the sending was stopped in time);
+ *   - went_on: the whole file had already arrived, and the job went on;
+ *   - confirming: the stop is being confirmed (no reading has settled it yet);
+ *   - unknown: the sending was stopped here, and what the program made of it
+ *     is not known yet: the job is read again;
+ *   - none: nothing is said of the sending (the job is gone, or was cancelled
+ *     since: its own state says that).
+ *
+ * reading is the job's latest reading ASKED FOR after the stop: the job when
+ * it succeeded, 'failed' when the readings since the stop failed, 'gone' when
+ * the program has no such job, null when none came yet. A reading taken
+ * before the stop never decides (lib/jobStore.ts, Held.asked). A job still
+ * arriving (inspecting, no file) is not yet the answer: the program has not
+ * yet found that the sending ended. timeUp: the page's wait for that is over.
  */
-export function sendingStopped(job: Pick<Job, 'kind' | 'state' | 'file'>): 'stopped' | 'went_on' | 'not_yet' {
-  if (job.state === 'awaiting_file') return 'stopped';
-  return arriving(job) ? 'not_yet' : 'went_on';
+export type AfterStop = 'stopped' | 'went_on' | 'confirming' | 'unknown' | 'none';
+
+export function afterStoppedSending(reading: Pick<Job, 'kind' | 'state' | 'file'> | 'failed' | 'gone' | null, timeUp: boolean): AfterStop {
+  if (reading === 'gone') return 'none';
+  if (reading !== null && reading !== 'failed') {
+    if (reading.state === 'awaiting_file') return 'stopped';
+    if (reading.state === 'cancelled') return 'none';
+    if (!arriving(reading)) return 'went_on';
+  }
+  return timeUp ? 'unknown' : 'confirming';
 }
 
 /** What this tab sent: the file the person chose and the job the program took it for. */
@@ -284,6 +301,18 @@ export function stillOpened(opened: Opened, job: Pick<Job, 'confirmation' | 'pla
 export function runToSend(job: Job | null, opened: Opened | null): { confirmation: string } | null {
   if (job === null || opened === null || !canRun(job) || !stillOpened(opened, job)) return null;
   return { confirmation: opened.confirmation };
+}
+
+/**
+ * Why the open confirmation window confirms nothing now, said in the window:
+ * the job is no longer there (gone, or no reading held), the reading differs
+ * from the one it was opened with, or the job may no longer run; null while
+ * it still confirms what it shows.
+ */
+export function confirmSays(job: Job | null, opened: Opened): 'gone' | 'changed' | 'cannot' | null {
+  if (job === null) return 'gone';
+  if (!stillOpened(opened, job)) return 'changed';
+  return canRun(job) ? null : 'cannot';
 }
 
 /** A table as the page names it for a database: the containers below the database (a schema), then the name. */
@@ -360,12 +389,15 @@ export function treeAfter(before: Pick<Job, 'state'> | null | undefined, now: Jo
 }
 
 /**
- * The name a fetched file is saved under, by the rule the page reads the
- * answer's offered name with (lib/api.ts, offeredName): letters, digits, "-"
- * and "." only, at most 128; anything else is not taken.
+ * The one rule a file name the page saves under is taken by, the answer's
+ * offered name (lib/api.ts, offeredName) and the job's own alike: letters,
+ * digits, "-" and "." only, at most 128, beginning with a letter or a digit
+ * (so never ".", "..", a hidden name or one read as an option). The program
+ * makes its names so (internal/core/transfer: "export-…", "import-…");
+ * anything else is not taken.
  */
 export function safeFileName(name: string): string {
-  return /^[A-Za-z0-9.-]{1,128}$/.test(name) ? name : '';
+  return /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/.test(name) ? name : '';
 }
 
 /** Whether a file is past the program's bound, before it is sent. */
@@ -406,12 +438,19 @@ export function importBody(path: string[], options: Record<string, string>) {
   return { path: [...path], options };
 }
 
-/** The codes of the transfer routes the page says in its own words (transfer.go). */
-export const ROUTE_CODES = ['wrong_state', 'too_many_jobs', 'too_many_working', 'wrong_confirmation', 'plan_changed', 'too_large', 'request_timeout', 'client_missing', 'client_old', 'not_supported', 'not_found'] as const;
+/**
+ * The codes of the transfer routes the page says in its own words (transfer.go).
+ * client_blocked: the client program is there, but the system did not let the
+ * tool start it (above all under the release's own service unit, whose
+ * sandbox lets nothing but the tool itself be started); carried as
+ * client_missing is, with the program's name.
+ */
+export const ROUTE_CODES = ['wrong_state', 'too_many_jobs', 'too_many_working', 'wrong_confirmation', 'plan_changed', 'too_large', 'request_timeout', 'client_missing', 'client_blocked', 'client_old', 'not_supported', 'not_found'] as const;
 
 /** The codes of a job's failure the page says in its own words (transfer.Failure). */
 export const FAILURE_CODES = [
   'client_missing',
+  'client_blocked',
   'client_old',
   'client_failed',
   'too_large',

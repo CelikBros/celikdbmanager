@@ -31,7 +31,7 @@ import type { PanelLive } from '../lib/way.ts';
 import { PanelBack } from '../ui/PanelBack.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Guidance } from '../ui/Guidance.tsx';
+import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ScopeText } from '../screens/SqlConsole.tsx';
@@ -77,7 +77,7 @@ type Ask =
 
 type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
 
-export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, panel = null, panelUser = null, onPanelEnded, notice }: {
+export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, unreached = false, panel = null, panelUser = null, onPanelEnded, notice }: {
   client: Client;
   /**
    * What the page does while it gets no answer (lib/reach.ts): it wraps the
@@ -100,6 +100,12 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
   warnLife?: number | null;
   idleLimit: number | null;
   unreachable: boolean;
+  /**
+   * The page's requests get no answer now (lib/reach.ts, ReachView.unreached).
+   * When answers come again, a close the person asked for that got no answer
+   * is checked (lib/consoleSession.ts, lib/openConn.ts: closeAnswered).
+   */
+  unreached?: boolean;
   /**
    * The panel way's sign-in; null in the stand-alone way. In the panel way
    * the one connection opens by itself, and what leads to a route this way
@@ -154,6 +160,8 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
 
   // --- one controller per connection touched --------------------------------
   const ctls = useRef(new Map<string, OpenConnection>());
+  /** A connection's close that got no answer was found done: its documents go (set below). */
+  const connClosedLater = useRef<(connId: string) => void>(() => undefined);
   const ensureCtl = useCallback(
     (c: Connection) => {
       let ctl = ctls.current.get(c.id);
@@ -161,6 +169,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
         ctl = new OpenConnection(base, c, browserConnTimers(), gate);
         ctl.subscribe(bump);
         ctl.statements.subscribe(bump);
+        ctl.onClosed(() => connClosedLater.current(c.id));
         ctls.current.set(c.id, ctl);
       }
       return ctl;
@@ -179,6 +188,8 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
 
   // --- documents and their consoles -----------------------------------------
   const [docs, setDocs] = useState<Docs>(NO_DOCS);
+  const docsNow = useRef(docs);
+  docsNow.current = docs;
   const sessions = useRef(new Map<string, ConsoleSession>());
   const [versions, setVersions] = useState<Record<string, number>>({});
   const bumpVersion = useCallback((connId: string) => setVersions((v) => ({ ...v, [connId]: (v[connId] ?? 0) + 1 })), []);
@@ -190,7 +201,17 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     return () => clearInterval(timer);
   }, []);
 
-  // Leaving (sign-out, the sign-in ended): no more checks, every console closed.
+  // Answers come again: a close the person asked for that got no answer is
+  // checked (each knows whether it has one).
+  useEffect(() => {
+    if (unreached) return;
+    for (const s of sessions.current.values()) void s.closeAnswered();
+    for (const c of ctls.current.values()) void c.closeAnswered();
+  }, [unreached]);
+
+  // Leaving (sign-out, the sign-in ended): no more checks, every console
+  // closed. Closes the page makes by itself, best-effort: the program ends
+  // these consoles with the sign-in (lib/consoleSession.ts, close).
   useEffect(
     () => () => {
       for (const s of sessions.current.values()) s.close();
@@ -211,6 +232,11 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
           const s = new ConsoleSession(ctl.work, made.connId, {
             onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined),
             onRunning: (running) => ctl.statements.mark(made.id, running),
+            // The person's close that got no answer was found done: the tab goes, nothing more is sent.
+            onClosed: () => {
+              sessions.current.delete(made.id);
+              setDocs((d) => closeDocs(d, [made.id]));
+            },
           });
           sessions.current.set(made.id, s);
         }
@@ -262,22 +288,48 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     setDropped(out.dropped);
   };
 
-  const dropDocs = useCallback((ids: string[]) => {
+  /**
+   * Documents go. Their consoles: closed best-effort when it went elsewhere
+   * (closed, changed or deleted there) or nothing was sent for them; forgotten
+   * when their connection's close went through (forget: they went with it).
+   */
+  const dropDocs = useCallback((ids: string[], forget = false) => {
     for (const id of ids) {
-      sessions.current.get(id)?.close();
+      const s = sessions.current.get(id);
+      if (forget) s?.forget();
+      else s?.close();
       sessions.current.delete(id);
     }
     setDocs((d) => closeDocs(d, ids));
   }, []);
 
+  /**
+   * The person closes an SQL tab (lib/consoleSession.ts, askClose): the tab
+   * goes once its console's close is done; a close not sent or not answered
+   * keeps it, shown, with what happened.
+   */
+  const askCloseDoc = useCallback(async (id: string, fromKeys = false) => {
+    const s = sessions.current.get(id);
+    if (s && !(await s.askClose())) {
+      setDocs((d) => (d.list.some((x) => x.id === id) ? showDoc(d, id) : d));
+      return;
+    }
+    if (fromKeys) focusStrip.current = true;
+    sessions.current.delete(id);
+    setDocs((d) => closeDocs(d, [id]));
+  }, []);
+
   /** Closes a document, or asks first when its console has work under way; true when it closed. */
-  const closeDoc = (doc: Doc): boolean => {
+  const closeDoc = (doc: Doc, fromKeys = false): boolean => {
     if (doc.kind === 'sql') {
       const v = sessions.current.get(doc.id)?.state;
       if (v && (v.running || v.inTransaction) && !elsewhere(ctls.current.get(doc.connId)?.state.phase ?? { kind: 'idle' })) {
         setAsk({ kind: 'close-doc', doc, running: v.running });
         return false;
       }
+      // Its console closes first (said in the tab when it cannot); the strip's focus follows when it went.
+      void askCloseDoc(doc.id, fromKeys);
+      return false;
     }
     dropDocs([doc.id]);
     return true;
@@ -411,12 +463,23 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
   );
   const openJob = (job: Job) => open({ kind: 'transfer', what: job.kind, connId: job.connection, path: job.path, job: job.id });
 
+  /**
+   * The person closes a connection (lib/openConn.ts, askClose): it goes, with
+   * its documents, once its close is done; a close not sent, not answered or
+   * refused keeps it and its documents as they were, and the page says so.
+   */
   const reallyClose = async (connId: string) => {
     const ctl = ctls.current.get(connId);
-    dropDocs(docsOf(docs, connId).map((d) => d.id));
+    const result = ctl ? await ctl.askClose() : 'let_go';
+    if (result === 'kept') return;
+    // Its consoles went with a close known done; otherwise each is closed as before.
+    dropDocs(docsOf(docsNow.current, connId).map((d) => d.id), result === 'done');
     // A place picked on it does not outlive it: opened again, it starts at its top.
     setPicked((p) => (p && p.connId === connId ? null : p));
-    if (ctl) await ctl.close();
+  };
+  connClosedLater.current = (connId: string) => {
+    dropDocs(docsOf(docsNow.current, connId).map((d) => d.id), true);
+    setPicked((p) => (p && p.connId === connId ? null : p));
   };
 
   const closeConnection = (connId: string) => {
@@ -506,7 +569,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
   const onStripKey = (e: KeyboardEvent<HTMLButtonElement>, doc: Doc) => {
     if (e.key === 'Delete') {
       e.preventDefault();
-      if (closeDoc(doc)) focusStrip.current = true;
+      if (closeDoc(doc, true)) focusStrip.current = true;
       return;
     }
     const to = docKey(docs, doc.id, e.key);
@@ -549,6 +612,35 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
             <Shown text={ctl.state.identity.name} oneLine className="name" />
           </p>
         </Guidance>
+      </div>
+    );
+  });
+
+  // A close of a connection the person asked for that did not close: said
+  // above the documents, with the connection's name, until dismissed, closed
+  // or opened again (lib/openConn.ts, askClose).
+  const closeNotices = [...ctls.current.values()].map((ctl) => {
+    const why = ctl.state.closeAsked;
+    if (why === null) return null;
+    return (
+      <div key={`close-${ctl.id}`} className="conn-close-note">
+        <Guidance
+          tone={why === 'no_answer' ? 'unknown' : 'failed'}
+          testId={`conn-close-${why.replace('_', '-')}`}
+          title={t(`ws.close.${why}.title`)}
+          next={t(`ws.close.${why}.next`)}
+          action={
+            <button type="button" className="btn" onClick={() => ctl.dismissCloseNote()} data-testid="conn-close-dismiss">
+              {t('note.dismiss')}
+            </button>
+          }
+        >
+          <p className="muted" data-testid="conn-close-conn">
+            <Shown text={ctl.state.identity.name} oneLine className="name" />
+          </p>
+        </Guidance>
+        {/* The refusal itself, as a refused request is said everywhere else. */}
+        {why === 'refused' && ctl.state.closeError !== null && <ErrorGuide error={ctl.state.closeError} testId="conn-close-answer" />}
       </div>
     );
   });
@@ -697,6 +789,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
           )}
         </div>
         {notice}
+        {closeNotices}
         {heldNotices}
         {unreachable && (
           <div className="cover" data-testid="not-answering">
@@ -883,7 +976,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
           confirmLabel={t('doc.close_confirm.yes')}
           danger
           onConfirm={() => {
-            dropDocs([ask.doc.id]);
+            void askCloseDoc(ask.doc.id);
             setAsk(null);
           }}
           onCancel={() => setAsk(null)}

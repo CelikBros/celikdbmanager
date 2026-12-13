@@ -76,6 +76,24 @@ test('the jobs that work are read again once their last reading is old enough', 
   assert.deepEqual(s.due(1500), ['i']);
 });
 
+test('each reading keeps the mark it was asked with: a mark tells the readings asked after it from those asked before', () => {
+  const s = new JobStore(() => {});
+  const early = s.ask();
+  const stop = s.ask();
+  const late = s.ask();
+  assert.ok(early < stop && stop < late, 'marks grow in the order they are taken');
+  s.seen(job('a', 'awaiting_file'), early);
+  assert.equal(s.get('a')!.asked, early);
+  assert.ok(!(s.get('a')!.asked > stop), 'asked before the stop: answered after it or not, it was asked before');
+  s.seen(job('a', 'awaiting_file'), late);
+  assert.ok(s.get('a')!.asked > stop, 'asked after the stop');
+  s.seen(job('a', 'ready'));
+  assert.equal(s.get('a')!.asked, 0, 'a reading whose asking is not said counts as asked before any mark');
+  s.seenAll([job('a', 'ready'), job('b', 'ready')], late);
+  assert.equal(s.get('a')!.asked, late);
+  assert.equal(s.get('b')!.asked, late, 'the list gives every job it names its own mark');
+});
+
 test('every change is told and stamped', () => {
   const s = new JobStore(() => {});
   let told = 0;

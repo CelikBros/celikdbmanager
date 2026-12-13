@@ -579,6 +579,7 @@ export function App() {
               warnLife={panelWay && door.warnKind === 'life' ? door.warnMinutes : null}
               idleLimit={panelWay ? door.minutes : standalone.limit}
               unreachable={!panelWay && unreachable}
+              unreached={reachView.unreached}
               panel={panelWay ? panel : null}
               panelUser={panelWay ? panelUser : null}
               onPanelEnded={() => void panelProblem('connection')}

@@ -23,25 +23,31 @@ export interface SaveUrls {
   revokeObjectURL: (url: string) => void;
 }
 
-/** The name a finished export is saved under when the answer offers none. */
+/** The names a finished export is saved under when neither the answer nor the job offers one the rule takes: a plain file, a compressed one. */
 export const FALLBACK_NAME = 'export.sql';
+export const FALLBACK_GZIP_NAME = 'export.sql.gz';
+
+/** The page's own name for an export's file, true to its bytes: compressed when the job says its file is (or, without a file, that it was asked so). */
+export function fallbackName(job: Pick<Job, 'file' | 'compress'>): string {
+  return (job.file?.compressed ?? job.compress) ? FALLBACK_GZIP_NAME : FALLBACK_NAME;
+}
 
 /**
  * Fetches a finished export's file (get: the client's download of the file
  * route, stoppable by signal) and saves it through link. The name is the one
  * the answer offers; without one, the job's own file name through the same
- * rule; without either, FALLBACK_NAME.
+ * rule; without either, the page's own (fallbackName).
  */
 export async function saveExport(
   get: (path: string, signal: AbortSignal) => Promise<{ blob: Blob; name: string }>,
   link: HTMLAnchorElement,
-  job: Pick<Job, 'id' | 'file'>,
+  job: Pick<Job, 'id' | 'file' | 'compress'>,
   signal: AbortSignal,
   urls: SaveUrls = URL,
   timers: SaveTimers = globalThis,
 ): Promise<string> {
   const got = await get(jobPath(job.id, '/file'), signal);
-  const name = safeFileName(got.name) || safeFileName(job.file?.name ?? '') || FALLBACK_NAME;
+  const name = safeFileName(got.name) || safeFileName(job.file?.name ?? '') || fallbackName(job);
   saveBlob(link, got.blob, name, urls, timers);
   return name;
 }

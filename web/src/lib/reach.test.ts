@@ -93,6 +93,15 @@ function setUp() {
 const READ = '/api/v1/connections/c1/read';
 const RUN = '/api/v1/connections/c1/changes/run';
 
+/** Settles within ms, or fails: a read that must go at once never hangs the test. */
+function within<T>(p: Promise<T>, ms = 1_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
 test('the pauses grow 2, 4, 8, 16, 32 seconds, then stay at one minute, never shorter than 2 seconds', () => {
   assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 50].map(pauseAfter), [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]);
   assert.equal(pauseAfter(-3), 2_000);
@@ -377,14 +386,14 @@ test('a read a window waits on is sent with immediate(): while unreached it fail
   p.down = true;
   await screens.post(RUN, {}).catch(() => undefined);
   p.down = false;
-  const err = await screens.post(READ, {}, immediate()).catch((e: unknown) => e);
+  const err = await within(screens.post(READ, {}, immediate())).catch((e: unknown) => e);
   assert.ok(err instanceof ApiError && err.code === NOT_SENT);
   assert.equal(reach.state.waiting, 0);
   assert.equal(p.count(`POST ${READ}`), 0);
   reach.stop();
   // Reached, it goes as any request.
   const r2 = setUp();
-  const ok = await r2.screens.post<{ path: string }>(READ, {}, immediate());
+  const ok = await within(r2.screens.post<{ path: string }>(READ, {}, immediate()));
   assert.equal(ok.path, READ);
   r2.reach.stop();
 });

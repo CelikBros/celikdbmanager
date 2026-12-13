@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import { ApiError, Client, type Method } from './api.ts';
 import { ConsoleSession, type ConsoleClient } from './consoleSession.ts';
+import { immediate } from './reach.ts';
 import { deferrable, heldByConsole, StatementWatch } from './statementWait.ts';
 import type { RunAnswer } from './wire.ts';
 
@@ -12,6 +13,15 @@ const settle = async () => {
 
 const busy = (...details: string[]) => new ApiError(409, { code: 'connection_busy', message: '', details });
 const BASE = '/api/v1/connections/c1';
+
+/** Settles within ms, or fails: a read that must go at once never hangs the test. */
+function within<T>(p: Promise<T>, ms = 1_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
 
 /** A program whose every answer is decided by answer(path, n): n counts the requests of that path, from 1. */
 function fakeInner(answer: (path: string, n: number) => unknown) {
@@ -98,6 +108,35 @@ test('a read refused while a statement of this page runs waits, said once; later
   assert.deepEqual(w.state, { running: [], held: false, waiting: 0 });
   assert.deepEqual(sent, [`POST ${BASE}/list`, `POST ${BASE}/changes/run`, `POST ${BASE}/list`, `POST ${BASE}/describe`, `POST ${BASE}/count`]);
   assert.ok(told > 0);
+});
+
+test('a read sent with immediate() (the stop window\'s) never waits for this page\'s statement: it is sent at once and answers what the program answers', async () => {
+  let answer: unknown = busy('console');
+  const { inner, sent } = fakeInner(() => answer);
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+
+  // Not held yet: the refusal naming the console is the read's own answer; nothing is marked held, nothing waits.
+  await assert.rejects(within(work.get(`${BASE}/activity`, immediate())), (e: unknown) => heldByConsole(e));
+  assert.deepEqual(w.state, { running: ['sql-1'], held: false, waiting: 0 });
+
+  // A read of the screens is refused so: it waits, and the connection is held.
+  const waiting = work.get(`${BASE}/activity`);
+  await settle();
+  assert.deepEqual(w.state, { running: ['sql-1'], held: true, waiting: 1 });
+  assert.equal(sent.length, 2);
+
+  // Held: the stop window's read is still sent at once, and its answer is given as it is.
+  await assert.rejects(within(work.get(`${BASE}/activity`, immediate())), (e: unknown) => heldByConsole(e));
+  assert.equal(sent.length, 3);
+  answer = { statements: [] };
+  assert.deepEqual(await within(work.get(`${BASE}/activity`, immediate())), { statements: [] });
+  assert.equal(sent.length, 4);
+  assert.deepEqual(w.state, { running: ['sql-1'], held: true, waiting: 1 }, 'the read that waits still waits');
+
+  w.mark('sql-1', false);
+  assert.deepEqual(await waiting, { statements: [] });
 });
 
 test('two statements of this page run on the connection: when one ends nothing is sent; when the last ends the first read goes alone, then the others', async () => {

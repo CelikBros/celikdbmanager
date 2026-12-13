@@ -17,6 +17,11 @@ export interface Held {
   job: Job;
   /** When the reading was taken (the clock's milliseconds). */
   at: number;
+  /**
+   * When it was asked for, in the store's own count (ask()): a reading asked
+   * after a mark was taken was answered after it. 0 when not said.
+   */
+  asked: number;
 }
 
 export class JobStore {
@@ -25,6 +30,7 @@ export class JobStore {
   private readonly lost = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private version = 0;
+  private asks = 0;
 
   private readonly onTree: (job: Job) => void;
   private readonly now: () => number;
@@ -49,10 +55,23 @@ export class JobStore {
     return this.version;
   }
 
-  /** One reading of a job. */
-  seen(job: Job): void {
+  /**
+   * A mark in the order requests are asked in: taken just before a reading
+   * (or an action whose answer is a reading) is sent, and given to seen() with
+   * its answer. A mark taken at a moment (a stop) tells the readings asked
+   * after it from those asked before. The JSON of a job carries nothing that
+   * orders two readings (its times are whole seconds), so the store never
+   * orders readings by their answers: the last answer seen is held.
+   */
+  ask(): number {
+    this.asks += 1;
+    return this.asks;
+  }
+
+  /** One reading of a job; asked: its mark (ask()), 0 when not said. */
+  seen(job: Job, asked = 0): void {
     const before = this.held.get(job.id)?.job;
-    this.held.set(job.id, { job, at: this.now() });
+    this.held.set(job.id, { job, at: this.now(), asked });
     this.lost.delete(job.id);
     if (treeAfter(before, job)) this.onTree(job);
     this.changed();
@@ -62,11 +81,11 @@ export class JobStore {
    * The list of every job of the sign-in: each one seen, and those held here
    * that the list no longer names are gone (removed, or their time passed).
    */
-  seenAll(jobs: Job[]): void {
+  seenAll(jobs: Job[], asked = 0): void {
     const named = new Set(jobs.map((j) => j.id));
     for (const j of jobs) {
       const before = this.held.get(j.id)?.job;
-      this.held.set(j.id, { job: j, at: this.now() });
+      this.held.set(j.id, { job: j, at: this.now(), asked });
       this.lost.delete(j.id);
       if (treeAfter(before, j)) this.onTree(j);
     }
