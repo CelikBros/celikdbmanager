@@ -98,7 +98,7 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
   const door = doorSentence(e.doorWords, lang);
   return (
     <Guidance
-      tone="failed"
+      tone={e.tone}
       title={door !== '' ? <Shown text={door} /> : t(e.title)}
       who={whoText(e.who)}
       next={door !== '' ? undefined : t(e.next)}

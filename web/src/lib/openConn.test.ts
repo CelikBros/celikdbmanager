@@ -337,3 +337,41 @@ test('the listed record is what an open expects, only while nothing is open', as
   assert.equal(c.state.identity.name, 'renamed', 'an open connection keeps the record it opened with');
   assert.ok(seen.length > 0);
 });
+
+test('with the page\'s gate while it gets no answer: no check goes by itself, a change is not sent and no check goes before it, a read waits', async () => {
+  const { Reach } = await import('./reach.ts');
+  const { NOT_SENT } = await import('./api.ts');
+  let down = false;
+  const { client, seen } = fake((m, url) => {
+    if (down) throw new TypeError('Failed to fetch');
+    return m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : json(200, { ok: true });
+  });
+  const t = fakeTimers();
+  const reach = new Reach(client, { timers: { now: () => 0, setTimeout: () => 0, clearTimeout: () => undefined }, ask: async () => false });
+  reach.start();
+  const c = new OpenConnection(client, conn(3), t.timers, (x) => reach.client(x));
+  await c.open();
+  assert.equal(c.state.phase.kind, 'open');
+  down = true;
+  t.fire();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(reach.state.unreached, true, 'the check got no answer');
+  const before = seen.length;
+  t.fire();
+  t.fire();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(seen.length, before, 'no check is sent while the page gets no answer');
+  const run = await c.work.post(connectionPath('c1', '/changes/run'), { plan: 'p' }).catch((e: unknown) => e);
+  assert.ok(run instanceof ApiError && run.code === NOT_SENT);
+  assert.equal(seen.length, before, 'neither the change nor a check before it was sent');
+  let read = false;
+  const waiting = c.work.post(connectionPath('c1', '/read'), {}).then(() => (read = true));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(read, false);
+  assert.equal(reach.state.waiting, 1, 'the read waits on the page');
+  assert.equal(seen.length, before);
+  reach.stop();
+  const stopped = await waiting.catch((e: unknown) => e);
+  assert.ok(stopped instanceof DOMException && stopped.name === 'AbortError', 'stopped with the page\'s signed-in screens');
+  c.dispose();
+});

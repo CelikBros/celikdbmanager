@@ -107,7 +107,11 @@
 // n), POST /end-program?n= (the program ends window n's sign-in, the door does
 // not), POST /hold?code=&status= (every window's request is answered with
 // that code, as the door answers it; no code stops it),
-// POST /prepare?database=&idle=&language=&connections= (for the next window).
+// POST /prepare?database=&idle=&language=&connections= (for the next window),
+// POST /port?open=0|1 (the door's own port closes, every connection to it with
+// it, so that a browser's request is refused at the network level, as when
+// the panel's door stops answering; open=1 listens on the same address again;
+// the windows, their clocks and the program are left as they are).
 //
 // The environment:
 //
@@ -460,6 +464,7 @@ type counts struct {
 
 // door is the running door.
 type door struct {
+	port    *port // the door's own listener, which a hook closes and opens again
 	cfg     *config
 	origin  string // the door's own, as a browser writes it
 	host    string // its host and port, as the Host header carries them
@@ -1562,7 +1567,99 @@ func (d *door) hookRoutes() *http.ServeMux {
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
+	m.HandleFunc("POST /port", func(w http.ResponseWriter, r *http.Request) {
+		if d.port == nil {
+			http.Error(w, "the door's port is not served", http.StatusConflict)
+			return
+		}
+		switch r.URL.Query().Get("open") {
+		case "0":
+			d.port.close()
+		case "1":
+			if err := d.port.open(); err != nil {
+				http.Error(w, "the door's port did not open again", http.StatusInternalServerError)
+				return
+			}
+		default:
+			http.Error(w, "open is 0 or 1", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	return m
+}
+
+// port is the door's own listener and its server. A hook closes it (Close:
+// the listener and every connection, idle or under way) and opens it again on
+// the same address with a new server; the door's run ends only for an error
+// of a server it did not close itself.
+type port struct {
+	mu      sync.Mutex
+	addr    string
+	handler http.Handler
+	srv     *http.Server
+	served  chan<- error
+}
+
+func newPort(addr string, handler http.Handler, served chan<- error) *port {
+	return &port{addr: addr, handler: handler, served: served}
+}
+
+// serve starts a server on l. Its end is said to the run only when the hook
+// did not close it.
+func (p *port) serve(l net.Listener) {
+	srv := &http.Server{Handler: p.handler, ReadHeaderTimeout: 30 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	p.mu.Lock()
+	p.srv = srv
+	p.mu.Unlock()
+	go func() {
+		err := srv.Serve(l)
+		p.mu.Lock()
+		mine := p.srv == srv
+		p.mu.Unlock()
+		if mine {
+			p.served <- err
+		}
+	}()
+}
+
+// close closes the listener and every connection to it; nothing answers on
+// the address until open. Closing a closed port does nothing.
+func (p *port) close() {
+	p.mu.Lock()
+	srv := p.srv
+	p.srv = nil
+	p.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
+
+// open listens on the same address again; opening an open port does nothing.
+func (p *port) open() error {
+	p.mu.Lock()
+	up := p.srv != nil
+	p.mu.Unlock()
+	if up {
+		return nil
+	}
+	l, err := net.Listen("tcp", p.addr)
+	if err != nil {
+		return err
+	}
+	p.serve(l)
+	return nil
+}
+
+// shutdown ends the server that serves, if one does.
+func (p *port) shutdown(ctx context.Context) {
+	p.mu.Lock()
+	srv := p.srv
+	p.srv = nil
+	p.mu.Unlock()
+	if srv != nil {
+		_ = srv.Shutdown(ctx)
+	}
 }
 
 func run(getenv func(string) string, stop <-chan os.Signal, out, logw io.Writer) error {
@@ -1589,13 +1686,14 @@ func run(getenv func(string) string, stop <-chan os.Signal, out, logw io.Writer)
 	d := newDoor(cfg, origins[0], origins[2], logw)
 	quiet := log.New(io.Discard, "", 0)
 	servers := []*http.Server{
-		{Handler: d, ReadHeaderTimeout: 30 * time.Second, ErrorLog: quiet},
 		{Handler: d.hooks(), ReadHeaderTimeout: 30 * time.Second, ErrorLog: quiet},
 		{Handler: panelPage(), ReadHeaderTimeout: 30 * time.Second, ErrorLog: quiet},
 	}
-	served := make(chan error, len(servers))
+	served := make(chan error, len(servers)+1)
+	d.port = newPort(listeners[0].Addr().String(), d, served)
+	d.port.serve(listeners[0])
 	for i, srv := range servers {
-		go func() { served <- srv.Serve(listeners[i]) }()
+		go func() { served <- srv.Serve(listeners[i+1]) }()
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1613,6 +1711,7 @@ loop:
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	d.port.shutdown(ctx)
 	for _, srv := range servers {
 		_ = srv.Shutdown(ctx)
 	}

@@ -175,6 +175,7 @@ for (const e of ENGINES) {
     let passwordChanged = false;
     let reached = false;
     let limited = false;
+    let portClosed = false;
     const byId = (id: string, p: Page = page): Locator => p.locator(`[data-testid=${JSON.stringify(id)}]:not([hidden] *)`);
     const f = () => {
       assert.ok(fixture);
@@ -341,6 +342,10 @@ for (const e of ENGINES) {
       if (t.passed) return;
       await shot(page, `failed-panel-${e.id}-${t.name.slice(0, 40).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
       await run.hold(null).catch(() => undefined);
+      if (portClosed) {
+        await run.openPort().catch(() => undefined);
+        portClosed = false;
+      }
       await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
       if (passwordChanged) {
         setFixturePassword(e.id, f(), f().password);
@@ -1139,6 +1144,79 @@ for (const e of ENGINES) {
         assert.deepEqual({ ended: now.ended, by: now.by, program_end: now.program_end }, { ended: code, by: 'door', program_end: 1 }, code);
       }
       await clean('over');
+    });
+
+    /** What the browser says of a request to a closed port, and nothing else. */
+    const CLOSED = [/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE|ERR_FAILED|Failed to load resource/];
+
+    test('the door’s port closed: one notice in the panel way’s words, reads wait, nothing else is sent, nothing restarts a clock; opened again, the notice goes by itself and what waited is read', { timeout: 240_000 }, async () => {
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await clean('ready');
+
+      await run.closePort();
+      portClosed = true;
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      const n = await visible(byId('reach'), 20_000);
+      assert.equal(await n.getAttribute('data-guidance'), 'waiting');
+      await textMatches(n, /Bu sayfa yanıt alamıyor\./);
+      await textMatches(n, /araç durdurulmuş ya da aradaki panel veya ağ çalışmıyor olabilir/);
+      await textMatches(n, /panele dönüp veritabanını yeniden açın/);
+      assert.equal(((await n.textContent()) ?? '').includes('hâlâ çalıştığına'), false, 'no fix of the stand-alone way');
+      assert.equal(await page.locator('[data-testid="reach"]').count(), 1, 'one notice for the page');
+      assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0, 'the read waits; nothing failed in place');
+      await shot(page, `panel-${e.id}-port-closed`);
+
+      // A statement is not sent, and says so.
+      await toConsole(page);
+      await current(page).locator('[data-testid="sql-area"]').fill('SELECT 1');
+      await current(page).locator('[data-testid="sql-run"]').click();
+      const notSent = await visible(current(page).locator('[data-testid="sql-failed"]'));
+      assert.equal(await notSent.getAttribute('data-guidance'), 'blocked');
+      await textMatches(notSent, /Gönderilmedi: bu sayfa şu anda yanıt alamıyor\. Hiçbir şey yapılmadı\./);
+      await page.locator('[data-testid="doc-tab"][data-kind="object"]').first().getByRole('tab').click();
+
+      // Left alone: the page asks the door's state ("never use") after growing
+      // pauses, and calls nothing that restarts a clock.
+      const since = Date.now();
+      await page.waitForTimeout(20_000);
+      const seen = requestsOf(page, since);
+      assert.deepEqual(seen.filter((r) => r.path === '/.celikpanel/activity' || r.path === '/api/v1/presence').map((r) => r.path), [], 'nothing restarts a clock');
+      const asked = seen.filter((r) => r.method === 'GET' && r.path === '/.celikpanel/state').length;
+      assert.ok(asked >= 1 && asked <= 5, `the door's state was asked ${asked} times in 20 s`);
+      assert.deepEqual(
+        seen.filter((r) => !(r.method === 'GET' && r.path === '/.celikpanel/state')).map((r) => `${r.method} ${r.path}`),
+        [],
+        'the lists that refresh by themselves wait unsent',
+      );
+      assert.equal(new URL(page.url()).pathname, '/', 'the page stays');
+      assert.equal(await byId('reach').count(), 1, 'still said');
+
+      // Opened again: the notice goes by itself, and the rows that waited are read.
+      await run.openPort();
+      portClosed = false;
+      await byId('reach').waitFor({ state: 'detached', timeout: 60_000 });
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0);
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await clean('the door’s port closed and opened again', CLOSED);
+    });
+
+    test('the door’s port closed while the door ends the window: opened again, the page finds the window over by itself and leaves for the door’s page', { timeout: 180_000 }, async () => {
+      await fresh();
+      const w = await run.last();
+      await run.closePort();
+      portClosed = true;
+      await byId('tree-refresh').first().click();
+      await visible(byId('reach'), 20_000);
+      await run.end(w.n);
+      await run.openPort();
+      portClosed = false;
+      await atDoorsEnd(page, 'DBM_ENDED_REFUSED', 90_000);
+      await clean('the door’s port closed while the window ended', [...CLOSED, /status of 4\d\d/]);
     });
 
     test('a statement larger than 1 MiB is not sent: the problem and its fix in place, and the window lives', async () => {

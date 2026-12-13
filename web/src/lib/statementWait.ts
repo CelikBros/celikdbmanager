@@ -34,12 +34,10 @@
 // back or sent again here.
 
 import { ApiError, connectionPath, type Client, type Method } from './api.ts';
+import { CONNECTION_READS as READS } from './routes.ts';
 
 /** The words of a connection_busy that name a console (internal/engine/budget.go). */
 const CONSOLE_DETAILS = ['console', 'console_transaction'];
-
-/** The reads of a connection: POST routes under /api/v1/connections/{id}/ that change nothing (internal/core/httpapi/routes.go). */
-const READS = new Set(['list', 'describe', 'kinds', 'outline', 'facts', 'section', 'read', 'count', 'tables/form', 'tables/describe', 'definitions/kinds', 'definitions/read']);
 
 /** Whether a request is a read of the connection that may wait for its statement and be sent again. */
 export function deferrable(method: Method, path: string, connId: string): boolean {

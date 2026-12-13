@@ -3,8 +3,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { useI18n } from '../i18n/context.tsx';
 import { numberText, type TextKey } from '../i18n/i18n.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
-import { planExpired } from '../lib/change.ts';
+import { planExpired, UNANSWERED } from '../lib/change.ts';
 import { destroyedBy, renameBody, wholeTableBody, type Destroyed, type TreeAct } from '../lib/design.ts';
+import { immediate } from '../lib/reach.ts';
 import { TABLE_PROBLEM_CODES, TableFlow, type TableFlowState, type TableProblem } from '../lib/tableFlow.ts';
 import { TABLE_DESCRIBE_PATH, type TableDef, type TablePlan, type TablePlanBody, type TableResult } from '../lib/tableWire.ts';
 import type { Caution, Ref } from '../lib/wire.ts';
@@ -187,7 +188,7 @@ export function TableProblemView({ problem, plan }: { problem: TableProblem; pla
   const next: TextKey = problem.fix === 'stopped' ? (plan?.all_or_nothing === false ? 'design.problem.stopped.partial' : 'design.problem.stopped.nothing') : (`design.problem.${code}.next` as TextKey);
   return (
     <div data-testid="plan-problem" data-code={problem.code} data-fix={problem.fix}>
-      <Guidance tone="failed" title={t(`design.problem.${code}.title` as TextKey)} who={t('who.you')} next={t(next)}>
+      <Guidance tone={code === UNANSWERED ? 'unknown' : 'failed'} title={t(`design.problem.${code}.title` as TextKey)} who={code === UNANSWERED ? undefined : t('who.you')} next={t(next)}>
         {problem.words !== '' && (
           <p className="guide-words">
             <span className="muted">{t(problem.fix === 'correct' && problem.code === 'invalid_request' ? 'guide.words' : 'guide.words_db')} </span>
@@ -263,6 +264,7 @@ export function TablePlanWindow({ flow, title, runLabel, onRun, onAgain, onAccep
         act = onAccept;
         break;
       case 'stopped':
+      case 'unanswered':
         label = t('action.close');
         act = onClose;
         break;
@@ -339,7 +341,9 @@ export function TableActHost({ act, client, onDone, onClose }: {
     setStage('reading');
     f.close();
     try {
-      const def = await client.post<TableDef>(connectionPath(act.connId, TABLE_DESCRIBE_PATH), { path: act.ref.path, kind: 'table', name: act.ref.name });
+      // The window waits on this read with its buttons disabled: it is not
+      // left waiting while the page gets no answer (lib/reach.ts, immediate).
+      const def = await client.post<TableDef>(connectionPath(act.connId, TABLE_DESCRIBE_PATH), { path: act.ref.path, kind: 'table', name: act.ref.name }, immediate());
       setStage('flow');
       void f.plan(wholeTableBody(act.ref, act.kind === 'drop' ? 'drop_table' : 'truncate_table', def, ''));
     } catch (error) {

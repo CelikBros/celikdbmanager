@@ -10,6 +10,9 @@
 //     version it showed. A different version or a missing connection stops the
 //     request before it is sent: the program would sign in with the new
 //     settings, to what may be another server or database.
+//     A check that gets no answer stops the request too: it was not sent, and
+//     fails as not sent (NOT_SENT), so that a change is never said as one that
+//     may have run when it never left the page.
 //   - Any answer not_open for the connection says that its session was closed.
 //     An edit or a deletion elsewhere closes it too, so the page reads the
 //     connection again first: changed or deleted, it says that; otherwise that
@@ -22,7 +25,7 @@
 // among the eight large answers the program makes at once, so the check is
 // not refused while the program is busy with them. Reading extends nothing.
 
-import { ApiError, connectionPath, type Client, type Method } from './api.ts';
+import { ApiError, connectionPath, NO_ANSWER, NOT_SENT, type Client, type Method } from './api.ts';
 import type { Connection } from './wire.ts';
 
 /** The page's own code: the connection was changed or deleted since the page read it. */
@@ -83,7 +86,14 @@ export function guardedClient(client: Client, connId: string, hooks: GuardHooks)
     return inFlight;
   };
   guarded.request = async <T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
-    if (needsCheck(method, path, connId)) await check();
+    if (needsCheck(method, path, connId)) {
+      try {
+        await check();
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 0 && err.code === NO_ANSWER) throw new ApiError(0, { code: NOT_SENT, message: '' });
+        throw err;
+      }
+    }
     try {
       return await client.request<T>(method, path, body, signal);
     } catch (err) {

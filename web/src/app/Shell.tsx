@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText } from '../i18n/i18n.ts';
@@ -71,8 +71,13 @@ type Ask =
 
 type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
 
-export function Shell({ client, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, panel = null, panelUser = null, onPanelEnded, notice }: {
+export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, panel = null, panelUser = null, onPanelEnded, notice }: {
   client: Client;
+  /**
+   * What the page does while it gets no answer (lib/reach.ts): it wraps the
+   * screens' client, and each connection's work client outermost; none when absent.
+   */
+  gate?: (c: Client) => Client;
   drivers: Driver[];
   product: string;
   version: string;
@@ -107,12 +112,14 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
    * with its fix (app/App.tsx, panelProblem).
    */
   onPanelEnded?: () => void;
-  /** A notice above the documents (the panel way's "cannot pass this on right now"). */
+  /** Notices above the documents: the page gets no answer (lib/reach.ts), the panel way's "cannot pass this on right now". */
   notice?: ReactNode;
 }) {
   const { t, lang } = useI18n();
   const sentence = warningText(warnLife);
   const [, bump] = useReducer((n: number) => n + 1, 0);
+  /** The screens' own client; a connection's work wraps base itself (OpenConnection). */
+  const client = useMemo(() => (gate ? gate(base) : base), [base, gate]);
 
   // --- the saved connections ------------------------------------------------
   const [conns, setConns] = useState<ConnList>({ list: null, error: null, readAt: null, refusals: 0 });
@@ -145,14 +152,14 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     (c: Connection) => {
       let ctl = ctls.current.get(c.id);
       if (!ctl) {
-        ctl = new OpenConnection(client, c, browserConnTimers());
+        ctl = new OpenConnection(base, c, browserConnTimers(), gate);
         ctl.subscribe(bump);
         ctl.statements.subscribe(bump);
         ctls.current.set(c.id, ctl);
       }
       return ctl;
     },
-    [client],
+    [base, gate],
   );
   useEffect(() => {
     for (const c of conns.list ?? []) ensureCtl(c).listed(c);

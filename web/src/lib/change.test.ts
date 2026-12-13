@@ -265,6 +265,11 @@ test('each refusal of a change has its fix', () => {
     [new ApiError(400, { code: 'invalid_request', message: 'rows: a delete names 1 to 100 rows', field: 'rows' }), 'plan', 'invalid_request', 'report'],
     [new ApiError(429, { code: 'too_many_answers', message: '' }), 'plan', 'too_many_answers', 'general'],
     [new ApiError(0, { code: 'no_answer', message: '' }), 'run', 'no_answer', 'general'],
+    // Sent and not answered: it may or may not have run; the rows are read again before anything else.
+    [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' }), 'run', 'unanswered', 'reread'],
+    [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'nothing' }), 'plan', 'no_answer', 'general'],
+    [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' }), 'plan', 'no_answer', 'general'],
+    [new ApiError(0, { code: 'not_sent', message: '' }), 'run', 'not_sent', 'general'],
   ];
   for (const [err, phase, code, fix] of cases) {
     const p = changeProblem(err, phase);

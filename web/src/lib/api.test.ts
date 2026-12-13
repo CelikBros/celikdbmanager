@@ -133,6 +133,60 @@ test('a program that does not answer is its own code, without the request in the
   assert.ok(!JSON.stringify(err).includes('secret'));
 });
 
+test('a request with no answer says what it may have done: a read nothing, a run that it may have run, anything else that it may have been done', async () => {
+  const { env } = fakeEnv(() => {
+    throw new TypeError('Failed to fetch');
+  });
+  const c = new Client(env);
+  const of = async (p: Promise<unknown>) => ((await p.catch((e: unknown) => e)) as ApiError).unanswered;
+  assert.equal(await of(c.get('/api/v1/connections')), 'nothing');
+  assert.equal(await of(c.post('/api/v1/connections/a/read', {})), 'nothing');
+  assert.equal(await of(c.post('/api/v1/connections/a/changes/plan', {})), 'nothing');
+  assert.equal(await of(c.post('/api/v1/connections/a/changes/run', {})), 'run');
+  assert.equal(await of(c.post('/api/v1/connections/a/consoles/k/run', {})), 'run');
+  assert.equal(await of(c.post('/api/v1/connections', {})), 'done');
+  // An answer, even a refusal, carries none.
+  const answering = new Client(fakeEnv(() => json(500, { error: { code: 'internal' } })).env);
+  assert.equal(await of(answering.post('/api/v1/connections/a/changes/run', {})), null);
+});
+
+test('a request of the screens with no answer is heard with its number and how many were sent by then; an answer, a stop, a raw read and a closed client are not', async () => {
+  let down = true;
+  const { env } = fakeEnv(async (_url, init) => {
+    if (init.signal?.aborted) throw new DOMException('stopped', 'AbortError');
+    if (down) throw new TypeError('Failed to fetch');
+    return json(200, {});
+  });
+  const c = new Client(env);
+  const heard: Array<[number, number]> = [];
+  const off = c.onMiss((sent, soFar) => heard.push([sent, soFar]));
+  await c.get('/api/v1/a').catch(() => undefined);
+  await c.post('/api/v1/b', {}).catch(() => undefined);
+  assert.deepEqual(heard, [
+    [1, 1],
+    [2, 2],
+  ]);
+  const stop = new AbortController();
+  stop.abort();
+  await c.get('/api/v1/c', stop.signal).catch(() => undefined);
+  assert.equal((await c.raw('GET', '/.celikpanel/state')).status, 0);
+  assert.equal(heard.length, 2, 'a stop and a raw read are not heard');
+  down = false;
+  await c.get('/api/v1/d');
+  assert.equal(heard.length, 2, 'an answer is not a miss');
+  down = true;
+  off();
+  await c.get('/api/v1/e').catch(() => undefined);
+  assert.equal(heard.length, 2, 'not heard once unsubscribed');
+  const closed = new Client(env);
+  const after: number[] = [];
+  closed.onMiss((sent) => after.push(sent));
+  const going = closed.get('/api/v1/f').catch(() => undefined);
+  closed.close();
+  await going;
+  assert.deepEqual(after, [], 'nothing heard once closed');
+});
+
 test('identifiers in a route are escaped', () => {
   assert.equal(connectionPath('a/b', '/open'), '/api/v1/connections/a%2Fb/open');
   assert.equal(consolePath('c', 'k?x', '/run'), '/api/v1/connections/c/consoles/k%3Fx/run');

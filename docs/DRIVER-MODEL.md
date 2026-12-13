@@ -1344,6 +1344,24 @@ for each connection.
 - The notice that the panel cannot pass requests on (`lib/door.ts`, `heldAfter`): the
   workspace's notice goes with the first answer the door passes on for a request sent after
   the hold; each place's own notice goes with that place's next success.
+- A page whose requests get no answer at all (`lib/reach.ts`, both ways): when a request is
+  refused or dropped at the network level, the page cannot tell whether the program ended,
+  the network broke or the door closed its port, and says only that. It shows one notice
+  for the page, not an error in every place. Reads the screens show by themselves wait on
+  the page and are sent once, each the same read once, when an answer comes again; nothing
+  else is sent meanwhile and nothing is held to be sent later: a change, a plan, a console's
+  run, an open or a close asked then fails in place as not sent, with "nothing was done".
+  A request that was sent and got no answer is never said as failed or as done: a run "may
+  or may not have run", and its window never offers to run the same plan again. The page
+  asks by itself whether anything answers, one question at a time, after 2,
+  4, 8, 16 and 32 seconds and then once a minute, with a request that extends no sign-in:
+  the program's state in the stand-alone way, the door's state (the "never use" route) in
+  the panel way, never the door's activity call; a marked refusal of that answer is
+  followed. The notice goes with the first answer to a request sent after the miss. The
+  sign-in still ends by its own clocks, and the stand-alone cover after two missed state
+  readings stays as it was. Known and left: the status line keeps its last sentence while
+  reads wait; a list that refreshes by itself adds a waiting caller for each refresh during
+  a long outage (one request is sent for all of them).
 - The lab's stand-in door (`lab/door`) lets the browser tests run the screens against the
   real program; it is never part of the product's build. Its head comment says what it does
   not prove: it speaks plain HTTP/1.1 on loopback, where a browser keeps at most six

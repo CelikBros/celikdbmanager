@@ -39,6 +39,7 @@
 // place with its fix.
 
 import { isMarked, readDoorAnswer, type DoorReading, type DoorWords } from './door.ts';
+import { unansweredOf, type Unanswered } from './routes.ts';
 import type { Caution, ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
 import type { Timers } from './watch.ts';
 import { windowHeaders } from './windowKey.ts';
@@ -89,11 +90,16 @@ export class ApiError extends Error {
   readonly index: number | null;
   /** With DOOR_HOLD: the door's own sentence, shown as text in the person's language; null when it gave none. */
   readonly doorWords: DoorWords | null;
+  /**
+   * With NO_ANSWER for a request that was sent: what it may have done
+   * (lib/routes.ts, unansweredOf); null when no request of the screens says.
+   */
+  readonly unanswered: Unanswered | null;
 
   constructor(
     status: number,
     body: Partial<ErrorBody>,
-    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire; doorWords?: DoorWords | null } = {},
+    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire; doorWords?: DoorWords | null; unanswered?: Unanswered } = {},
   ) {
     super(body.code ?? 'unknown');
     this.name = 'ApiError';
@@ -114,6 +120,7 @@ export class ApiError extends Error {
     this.details = Array.isArray(body.details) ? body.details.filter((d): d is string => typeof d === 'string' && /^[a-z_]{1,64}$/.test(d)).slice(0, 32) : [];
     this.index = typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0 ? body.index : null;
     this.doorWords = extra.doorWords ?? null;
+    this.unanswered = extra.unanswered ?? null;
   }
 }
 
@@ -151,6 +158,13 @@ export function confirmTarget(wire: ConfirmTargetWire | undefined): ConfirmTarge
 
 /** The code used when the program does not answer at all. */
 export const NO_ANSWER = 'no_answer';
+
+/**
+ * The page's own code: a request that was not sent, because a request before
+ * it got no answer and none has been answered since (lib/reach.ts). Nothing of
+ * it reached the program.
+ */
+export const NOT_SENT = 'not_sent';
 
 /**
  * The page's own codes for an answer of the door (the panel way, lib/door.ts):
@@ -237,6 +251,7 @@ export class Client {
   private readonly endedListeners = new Set<() => void>();
   private readonly doorListeners = new Set<(reading: DoorReading) => void>();
   private readonly answerListeners = new Set<(reading: DoorReading, sent: number, sentSoFar: number) => void>();
+  private readonly missListeners = new Set<(sent: number, sentSoFar: number) => void>();
   /** Requests of the screens sent so far (each numbered as it goes). */
   private sentCount = 0;
   /** Requests of the screens asked and not yet answered: under way, or waiting their turn. */
@@ -294,6 +309,17 @@ export class Client {
   onAnswer(listener: (reading: DoorReading, sent: number, sentSoFar: number) => void): () => void {
     this.answerListeners.add(listener);
     return () => this.answerListeners.delete(listener);
+  }
+
+  /**
+   * Called for every request of the screens that got no answer at all (the
+   * network refused or dropped it; a request the page stopped itself is not
+   * one): sent is its number, sentSoFar how many had been sent when it failed
+   * (lib/reach.ts).
+   */
+  onMiss(listener: (sent: number, sentSoFar: number) => void): () => void {
+    this.missListeners.add(listener);
+    return () => this.missListeners.delete(listener);
   }
 
   /** How many requests of the screens were sent so far. */
@@ -464,7 +490,8 @@ export class Client {
       res = await this.env.fetch(path, init);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      throw new ApiError(0, { code: NO_ANSWER, message: '' });
+      if (!this.closed) for (const listener of this.missListeners) listener(number, this.sentCount);
+      throw new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: unansweredOf(method, path) });
     }
 
     // An answer that comes after the page's sign-in is over changes nothing.

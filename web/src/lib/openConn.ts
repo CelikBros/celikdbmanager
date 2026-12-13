@@ -74,7 +74,8 @@ export class OpenConnection {
   /**
    * The client for this connection's work: checked before anything that may
    * sign in (lib/guard.ts); a read refused because a statement of this page's
-   * console holds the connection waits for it (lib/statementWait.ts).
+   * console holds the connection waits for it (lib/statementWait.ts); and,
+   * outermost, what the page does while it gets no answer (outer).
    */
   readonly work: Client;
   /** The statements of this page's consoles running on the connection, and the reads that wait for them. */
@@ -88,18 +89,26 @@ export class OpenConnection {
   /** Counts opens: the answer of an open that a later one replaced is dropped. */
   private round = 0;
 
-  constructor(client: Client, connection: Connection, timers: ConnTimers | null = null) {
-    this.client = client;
+  /**
+   * outer: the page's gate while it gets no answer (lib/reach.ts). It wraps
+   * this connection's own requests (the open, the close, the check), and the
+   * work client outermost, so that it sees each request as the screens ask
+   * it, before the check that may come first.
+   */
+  constructor(client: Client, connection: Connection, timers: ConnTimers | null = null, outer: (c: Client) => Client = (c) => c) {
+    this.client = outer(client);
     this.id = connection.id;
     this.expected = connection;
     this.timers = timers;
     this.view = { phase: { kind: 'idle' }, identity: connection };
-    this.work = this.statements.client(
-      guardedClient(client, connection.id, {
-        check: () => this.check(),
-        onNotOpen: () => this.notOpen(),
-      }),
-      connection.id,
+    this.work = outer(
+      this.statements.client(
+        guardedClient(client, connection.id, {
+          check: () => this.check(),
+          onNotOpen: () => this.notOpen(),
+        }),
+        connection.id,
+      ),
     );
   }
 

@@ -80,6 +80,10 @@ test('each refusal has its fix: changed elsewhere, locked, gone, stopped, refuse
     [new ApiError(422, { code: 'constraint_violated', message: 'dup' }), 'run', 'constraint_violated', 'correct'],
     [new ApiError(422, { code: 'engine_error', message: 'no' }), 'run', 'engine_error', 'correct'],
     [new ApiError(0, { code: 'no_answer', message: '' }), 'run', 'no_answer', 'general'],
+    // Sent and not answered: it may or may not have run; the window offers only Close.
+    [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' }), 'run', 'unanswered', 'unanswered'],
+    [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'nothing' }), 'plan', 'no_answer', 'general'],
+    [new ApiError(0, { code: 'not_sent', message: '' }), 'run', 'not_sent', 'general'],
   ];
   for (const [error, phase, code, fix] of cases) {
     const p = tableProblem(error, phase);

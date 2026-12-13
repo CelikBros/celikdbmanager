@@ -131,3 +131,15 @@ test('the window says the connection differs when its version, kind, name or any
   assert.equal(differs(a, { ...a, values: { host: 'db' } }), true);
   assert.equal(differs(a, { ...a, id: 'c2' }), true);
 });
+
+test('a check that gets no answer stops the request: it was not sent, and says so', async () => {
+  const { NOT_SENT } = await import('./api.ts');
+  const { client, seen } = fakeClient(() => {
+    throw new TypeError('Failed to fetch');
+  });
+  const g = guardedClient(client, 'c1', { check: () => readFresh(client, 'c1', 3).then(() => undefined), onNotOpen: () => undefined });
+  const err = await g.post(connectionPath('c1', '/changes/run'), { plan: 'p' }).catch((e: unknown) => e);
+  assert.ok(err instanceof ApiError && err.code === NOT_SENT && err.status === 0);
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1'], 'only the check went');
+  assert.equal(explain(err).title, 'err.tool.not_sent.title');
+});

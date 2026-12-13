@@ -15,7 +15,7 @@
 // three different inputs. None is ever turned into another: a text field that
 // was emptied is a problem to fix, not an empty text and not NULL.
 
-import { ApiError } from './api.ts';
+import { ApiError, NO_ANSWER } from './api.ts';
 import type { Caution, Cell, ChangeBody, ChangeInput, ChangeKind, Column, Editing, Ref, RowValue } from './wire.ts';
 
 /** The most rows one delete may name (internal/engine/change.go, MaxChangeRows). */
@@ -320,7 +320,8 @@ export function shownValue(text: string, max = SHOWN_VALUE_CHARS): { text: strin
 
 /**
  * What the screen does about a refusal:
- *   reread       the row is no longer what was read (row_changed): read the rows again;
+ *   reread       the row is no longer what was read (row_changed), or the run was sent and
+ *                no answer came (unanswered: it may or may not have run): read the rows again;
  *   replan       another session holds the row (locked), or the plan expired or ran (404 at a run): plan again;
  *   acknowledge  a caution holds the change: show it, and plan again with its token once accepted;
  *   correct      the engine refused the values: its words, and the input kept to correct;
@@ -345,6 +346,9 @@ export function changeProblem(error: unknown, phase: 'plan' | 'run'): ChangeProb
   if (!(error instanceof ApiError)) return { code: 'unknown', fix: 'general', words: '', caution: null, error };
   const base = { code: error.code, words: error.detail, caution: null, error };
   if (error.status === 409 && error.code === 'row_changed') return { ...base, fix: 'reread' };
+  // Sent and no answer came: it may or may not have run. The rows say which;
+  // the same plan is never offered again here.
+  if (phase === 'run' && error.code === NO_ANSWER && error.unanswered === 'run') return { ...base, code: UNANSWERED, fix: 'reread' };
   if (error.status === 409 && error.code === 'locked') return { ...base, fix: 'replan' };
   if (error.status === 409 && error.code === 'caution' && error.caution) return { ...base, fix: 'acknowledge', caution: error.caution };
   if (error.status === 404 && error.code === 'not_found' && phase === 'run') return { ...base, code: 'plan_gone', fix: 'replan' };
@@ -353,8 +357,11 @@ export function changeProblem(error: unknown, phase: 'plan' | 'run'): ChangeProb
   return { ...base, fix: 'general' };
 }
 
+/** The page's own code of a run that was sent and got no answer. */
+export const UNANSWERED = 'unanswered';
+
 /** The refusals the plan's window explains in words of its own (edit.problem.<code>); any other is explained as every failure is. */
-export const PROBLEM_CODES = ['row_changed', 'locked', 'plan_gone', 'caution', 'warning', 'statement_rejected', 'constraint_violated', 'time_limit', 'engine_error', 'invalid_request'] as const;
+export const PROBLEM_CODES = [UNANSWERED, 'row_changed', 'locked', 'plan_gone', 'caution', 'warning', 'statement_rejected', 'constraint_violated', 'time_limit', 'engine_error', 'invalid_request'] as const;
 
 /** The roles of a plan's parameters the window has words for (edit.role.<role>). */
 export const PARAM_ROLES = ['value', 'key', 'read', 'read_start', 'read_length'] as const;

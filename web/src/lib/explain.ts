@@ -13,7 +13,7 @@
 // Why, Who acts and Next step; an unknown code gets a neutral sentence and the
 // code under the technical details.
 
-import { ApiError, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER } from './api.ts';
+import { ApiError, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, NOT_SENT } from './api.ts';
 import type { TextKey } from '../i18n/i18n.ts';
 import type { DoorWords } from './door.ts';
 import type { ErrorBody } from './wire.ts';
@@ -39,6 +39,12 @@ export interface Explained {
    * doorSentence); null otherwise.
    */
   doorWords: DoorWords | null;
+  /**
+   * What the person knows of the outcome: failed (nothing was done, or the
+   * refusal says what was); unknown (a request was sent and no answer came:
+   * it may or may not have been done); blocked (it was not sent).
+   */
+  tone: 'failed' | 'unknown' | 'blocked';
 }
 
 const TOOL: Record<string, Who> = {
@@ -97,6 +103,8 @@ const TOOL: Record<string, Who> = {
   request_timeout: 'you',
   internal_error: 'you',
   [NO_ANSWER]: 'you',
+  // The page's own: not sent, for a request before it got no answer (lib/reach.ts).
+  [NOT_SENT]: 'nobody',
   // The panel way: the sign-in's connections to the database are all in use
   // (409); details say what holds them, and choose the fix (busyNext).
   connection_busy: 'you',
@@ -170,6 +178,7 @@ const QUIET = new Set([
   'record_damaged',
   'edited_elsewhere',
   NO_ANSWER,
+  NOT_SENT,
   DOOR_HOLD,
   DOOR_LEFT,
   BODY_TOO_LARGE,
@@ -215,7 +224,7 @@ export const READ_WROTE = 'read_wrote';
 
 export function explain(err: unknown, context: ExplainContext = {}): Explained {
   if (!(err instanceof ApiError)) {
-    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '', rights: [], doorWords: null };
+    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '', rights: [], doorWords: null, tone: 'failed' };
   }
   const engine = isEngineError(err);
   const table = engine ? ENGINE : TOOL;
@@ -233,6 +242,23 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       state: err.state,
       rights: [],
       doorWords: null,
+      tone: 'failed',
+    };
+  }
+  if (!engine && err.code === NO_ANSWER && (err.unanswered === 'run' || err.unanswered === 'done')) {
+    // Sent, and no answer came: the page cannot know whether it was done,
+    // and says exactly that, never that it failed or was done.
+    return {
+      title: `err.tool.no_answer.${err.unanswered}.title`,
+      next: `err.tool.no_answer.${err.unanswered}.next`,
+      who: 'nobody',
+      words: '',
+      wordsFrom: 'program',
+      code: err.code,
+      state: '',
+      rights: [],
+      doorWords: null,
+      tone: 'unknown',
     };
   }
   if (engine && err.code === STATEMENT_REJECTED && err.details.includes(READ_WROTE)) {
@@ -247,6 +273,7 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       state: err.state,
       rights: [],
       doorWords: null,
+      tone: 'failed',
     };
   }
   return {
@@ -266,6 +293,7 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
     state: err.state,
     rights: engine && err.code === PRIVILEGED_USER ? err.details : [],
     doorWords: !engine && err.code === DOOR_HOLD ? err.doorWords : null,
+    tone: !engine && err.code === NOT_SENT ? 'blocked' : 'failed',
   };
 }
 
@@ -294,5 +322,6 @@ export function allExplainKeys(): string[] {
   for (const d of BUSY_DETAILS) keys.push(`err.tool.connection_busy.next_${d}`);
   keys.push('err.engine.privileged_user.rights');
   keys.push('err.engine.statement_rejected.read_wrote.title', 'err.engine.statement_rejected.read_wrote.next');
+  for (const u of ['run', 'done']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`);
   return keys;
 }
