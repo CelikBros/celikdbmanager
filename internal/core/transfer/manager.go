@@ -147,6 +147,9 @@ type Failure struct {
 // The codes of a Failure besides the engines' own.
 const (
 	CodeClientMissing = "client_missing"
+	// CodeClientBlocked: the client program is there, but the system did not
+	// let the tool start it (*BlockedError); no fix of the driver goes with it.
+	CodeClientBlocked = "client_blocked"
 	CodeClientOld     = "client_old"
 	CodeClientFailed  = "client_failed"
 	CodeTooLarge      = "too_large"
@@ -158,13 +161,24 @@ const (
 	CodeInternal      = "internal_error"
 )
 
+// blockedMessage follows a BlockedError's words in its Failure: one case in
+// which the system refuses the start (a service's sandbox, the release's own
+// unit among them) and where the work runs in that case. It says nothing of
+// the other causes (a file's permissions, a mount without the right to
+// execute).
+const blockedMessage = "; a service whose sandbox lets nothing but the tool itself be started refuses it so, " +
+	"and the release's own service unit is one: under it export and import do not work, " +
+	"and they work when a person starts the tool directly"
+
 // FailureOf turns an error into a Failure. fix is the driver's text for a
-// missing or older program. No message here ever holds a value of a request:
-// the tool's own words, or the engine's, which the drivers keep free of
-// secrets.
+// missing or older program; a program the system did not let the tool start
+// gets none (installing it again changes nothing). No message here ever holds
+// a value of a request: the tool's own words, or the engine's, which the
+// drivers keep free of secrets.
 func FailureOf(err error, fix engine.Text) *Failure {
 	var (
 		missing *MissingError
+		blocked *BlockedError
 		old     *OldError
 		exit    *ExitError
 		unread  *UnreadError
@@ -174,6 +188,8 @@ func FailureOf(err error, fix engine.Text) *Failure {
 	case errors.As(err, &missing):
 		return &Failure{Code: CodeClientMissing, Program: missing.Program, Fix: fix,
 			Message: "the program " + missing.Program + " is not installed on this computer, or not on its search path"}
+	case errors.As(err, &blocked):
+		return &Failure{Code: CodeClientBlocked, Program: blocked.Program, Message: blocked.Error() + blockedMessage}
 	case errors.As(err, &old):
 		return &Failure{Code: CodeClientOld, Program: old.Program, Found: old.Found, Least: old.Least, Fix: fix, Message: old.Error()}
 	case errors.As(err, &exit):

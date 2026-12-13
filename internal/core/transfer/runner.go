@@ -42,7 +42,8 @@ type Runner interface {
 	// hold a secret (a password file, an option file). It returns the first line
 	// the program writes on its standard output, or on its standard error
 	// when it writes nothing on its standard output, at most ProbeLine bytes. It answers a *MissingError when the program is
-	// not found.
+	// not found, and a *BlockedError when it is found but the system does
+	// not let the tool start it.
 	Probe(ctx context.Context, c engine.Command) (string, error)
 
 	// Run runs c until the program ends or ctx ends (the program is then
@@ -63,7 +64,9 @@ type Runner interface {
 	// one that a killed tool left behind is removed when the program next
 	// starts (the app's data directory removes every OwnFile then). A
 	// program that ends with a status other than 0 is answered with an
-	// *ExitError; one that is not found with a *MissingError. A program that
+	// *ExitError; one that is not found with a *MissingError; one that is
+	// found but that the system does not let the tool start with a
+	// *BlockedError (LocalRunner tells it on Linux only). A program that
 	// ends with status 0 without having taken all of in from its pipe (bytes
 	// left in the pipe, or in not written to its end) is answered with an
 	// *UnreadError, also where the system cannot tell (Unknown); LocalRunner
@@ -89,6 +92,19 @@ type MissingError struct{ Program string }
 
 func (e *MissingError) Error() string {
 	return "the program " + e.Program + " was not found on this computer"
+}
+
+// BlockedError says that a client program is on the tool's machine, found
+// where the runner looks for it, but that the system refused the tool the
+// right to start it: nothing of the program ran. A service whose sandbox lets
+// nothing but the tool itself be executed refuses it so (the release's own
+// service unit, release/systemd/celikdbmanager.service), and so does a mount
+// without the right to execute, or a file the tool's account may not run.
+// Installing the program again changes nothing.
+type BlockedError struct{ Program string }
+
+func (e *BlockedError) Error() string {
+	return "the program " + e.Program + " is on this computer, but the system did not let this tool start it"
 }
 
 // ExitError says that a client program ended with a status other than 0.
@@ -140,7 +156,8 @@ const probeTime = 10 * time.Second
 
 // CheckClient learns the version of the program a command names and refuses
 // one that is missing (*MissingError, carrying the check's fix through
-// MissingFix) or older than c.Version.Least (*OldError).
+// MissingFix), one the system does not let the tool start (*BlockedError) or
+// one older than c.Version.Least (*OldError).
 func CheckClient(ctx context.Context, r Runner, c engine.Command) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTime)
 	defer cancel()
@@ -349,6 +366,12 @@ func (r LocalRunner) Probe(ctx context.Context, c engine.Command) (string, error
 	cmd.Stderr = &errOut
 	cmd.WaitDelay = time.Second
 	runErr := startTied(cmd, handed)
+	if startRefused(runErr, cmd.Dir) {
+		// Found, but the system did not let it start: not missing. (A probe
+		// that started ends with an *exec.ExitError or a stop, never with
+		// such an error: its streams are buffers that take every write.)
+		return "", &BlockedError{Program: c.Program}
+	}
 	line := firstLine(out.Bytes())
 	if line == "" {
 		line = firstLine(errOut.Bytes())
@@ -491,6 +514,11 @@ func (r LocalRunner) Run(ctx context.Context, c engine.Command, in io.Reader, ou
 		return &ExitError{Program: c.Program, Status: exit.ExitCode()}
 	}
 	switch {
+	case cmd.Process == nil && startRefused(runErr, cmd.Dir):
+		// Found, but the system did not let it start: nothing of it ran.
+		// (A program that started may still end with such an error, from
+		// the writer its output goes to: that is not a refused start.)
+		return &BlockedError{Program: c.Program}
 	case runErr != nil:
 		return runErr
 	case feedErr != nil:

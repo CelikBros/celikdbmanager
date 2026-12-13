@@ -15,6 +15,11 @@ type StandIn struct {
 	// Versions holds the first line each program answers a probe with; a
 	// program not in it is missing.
 	Versions map[string]string
+	// Blocked names the programs that are there but that the system does
+	// not let the tool start: a probe and a run of one answer a
+	// *BlockedError, as LocalRunner does under a sandbox that executes
+	// nothing but the tool.
+	Blocked map[string]bool
 	// Do does the work of a run: it writes the export to out, reads the
 	// import from in, writes messages to log. Files holds each command file's
 	// content by its name, as the program would read it. Nil reads the
@@ -33,8 +38,11 @@ func (s *StandIn) Probe(ctx context.Context, c engine.Command) (string, error) {
 		return "", err
 	}
 	line, ok := s.Versions[program]
-	if !ok {
+	switch {
+	case !ok:
 		return "", &MissingError{Program: program}
+	case s.Blocked[program]:
+		return "", &BlockedError{Program: program}
 	}
 	return line, nil
 }
@@ -46,6 +54,9 @@ func (s *StandIn) Run(ctx context.Context, c engine.Command, in io.Reader, out i
 	}
 	if _, ok := s.Versions[c.Program]; !ok {
 		return &MissingError{Program: c.Program}
+	}
+	if s.Blocked[c.Program] {
+		return &BlockedError{Program: c.Program}
 	}
 	s.mu.Lock()
 	s.runs = append(s.runs, c)

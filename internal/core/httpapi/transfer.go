@@ -196,7 +196,9 @@ func (s *Server) handleStream(pattern string, h func(*call)) {
 //     an empty file; 408 request_timeout: a file that did not arrive in time;
 //   - 422 client_missing or client_old, with program, found, least and fix:
 //     the engine's client program is not there or is older than the work
-//     needs;
+//     needs; 422 client_blocked, with program and no fix: the program is
+//     there, but the system did not let the tool start it (under the
+//     release's own service unit nothing but the tool may be started);
 //   - an engine's refusal of an export, which the driver is asked for before
 //     the job is made, as every route answers one (engineFail; a database
 //     outside the sign-in's list is 403 database_not_listed). An import asks
@@ -363,7 +365,8 @@ func (s *Server) job(c *call) (*transfer.Manager, string, bool) {
 // transferErrorJSON is an error answer of a transfer route: the common error,
 // and for a client program that is missing or older than the work needs,
 // which program, the version it said and the least the work needs, and a text
-// key of the connection's driver that says how to get a fitting one.
+// key of the connection's driver that says how to get a fitting one; for one
+// the system did not let the tool start (client_blocked), the program alone.
 type transferErrorJSON struct {
 	apiError
 	Fix     string `json:"fix,omitempty"`
@@ -377,7 +380,7 @@ type transferErrorBody struct {
 }
 
 // failureJSON is why a job failed or was refused (see transfer.Failure). Code
-// is the tool's (client_missing, client_old, client_failed, too_large,
+// is the tool's (client_missing, client_blocked, client_old, client_failed, too_large,
 // time_limit, file_changed, not_open, sign_in_required, refused,
 // internal_error, not_supported) or an engine's code (privileged_user,
 // database_not_listed, and the others every route may answer); Message says it

@@ -1,10 +1,12 @@
 // Command servicecheck drives the program installed as a service, through
 // its HTTP API as the screens do, against the engines of the lab machine:
 // the first setup with the one-time code, a connection to each engine over
-// the network and over its local socket, a sign-out and a sign-in, and the
-// idle end. release/lab/service-check.sh runs it inside the lab machine.
+// the network and over its local socket, a sign-out and a sign-in, with -data
+// an export and an import on each engine, which the service's sandbox must
+// refuse as client_blocked (transfers.go), and the idle end.
+// release/lab/service-check.sh runs it inside the lab machine.
 //
-//	servicecheck -base http://127.0.0.1:8480 -code-file F -env F -version 0.1.0 [-idle]
+//	servicecheck -base http://127.0.0.1:8480 -code-file F -env F -version 0.1.0 [-data DIR -pid PID] [-idle]
 //
 // It prints what it does and what the program answered, never a password, a
 // setup code, a cookie or a page key. The administrator password is made
@@ -40,12 +42,18 @@ func (c *client) call(method, path string, body any) (int, []byte) {
 		data, _ := json.Marshal(body)
 		r = bytes.NewReader(data)
 	}
+	return c.send(method, path, "application/json", r)
+}
+
+// send makes a request whose body (of the given type) is r, as the screens
+// make it.
+func (c *client) send(method, path, contentType string, r io.Reader) (int, []byte) {
 	req, err := http.NewRequest(method, c.base+path, r)
 	if err != nil {
 		fail("%s %s: %v", method, path, err)
 	}
 	if method != http.MethodGet {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("X-CDM-Request", "1")
 		req.Header.Set("Origin", c.base)
 	}
@@ -121,6 +129,8 @@ func main() {
 	envFile := flag.String("env", "/root/celikdbmanager-lab.env", "the lab's settings")
 	version := flag.String("version", "", "the version the program must report")
 	idle := flag.Bool("idle", false, "wait for the idle end (about 15 minutes)")
+	dataDir := flag.String("data", "", "the service's data folder: with it, export and import are tried and must be refused (transfers.go)")
+	pid := flag.Int("pid", 0, "the service's process, whose open files are looked at after the refused transfers")
 	flag.Parse()
 
 	env := readEnv(*envFile)
@@ -204,6 +214,11 @@ func main() {
 	say("signed in again: %d saved connections, read back from the encrypted store", len(conns))
 	if len(conns) != len(targets) {
 		fail("%d saved connections, want %d", len(conns), len(targets))
+	}
+
+	if *dataDir != "" {
+		c.transfersRefused(env, *dataDir, *pid)
+		signedInAt = time.Now()
 	}
 
 	if !*idle {

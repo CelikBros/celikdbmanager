@@ -839,8 +839,8 @@ func TestALargeFileIsReadInBoundedMemoryAndCanBeStopped(t *testing.T) {
 	}
 }
 
-// TestAMissingOrOldClientIsSaid starts an export and an import with a client
-// that is not there and with one that is too old.
+// TestAMissingOrOldClientIsSaid starts an export with a client that is not
+// there, with one that is too old, and with one the system does not let start.
 func TestAMissingOrOldClientIsSaid(t *testing.T) {
 	transferLab(t)
 	bin := t.TempDir()
@@ -862,6 +862,22 @@ func TestAMissingOrOldClientIsSaid(t *testing.T) {
 	missing := func(dir string) transfer.Runner {
 		return transfer.LocalRunner{Dir: dir, Look: func(string) (string, error) { return "", exec.ErrNotFound }}
 	}
+	// A client that is there but whose start the system refuses: a script
+	// (mode 0755, as the runner's search takes it) whose interpreter has no
+	// execute bit, so that execve(2) answers EACCES, as it answers for a
+	// program under a service that lets nothing but the tool be executed.
+	refused := t.TempDir()
+	if err := os.WriteFile(filepath.Join(refused, "interpreter"), []byte("not a program\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"mariadb-dump", "pg_dump"} {
+		if err := os.WriteFile(filepath.Join(refused, p), []byte("#!"+filepath.Join(refused, "interpreter")+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked := func(dir string) transfer.Runner {
+		return transfer.LocalRunner{Dir: dir, Look: func(p string) (string, error) { return filepath.Join(refused, p), nil }}
+	}
 	for _, c := range []struct {
 		runner  func(string) transfer.Runner
 		conn    string
@@ -873,6 +889,8 @@ func TestAMissingOrOldClientIsSaid(t *testing.T) {
 		{old, "pg", transfer.CodeClientOld, "15.4", "pg_dump"},
 		{missing, "maria", transfer.CodeClientMissing, "", "mariadb-dump"},
 		{missing, "pg", transfer.CodeClientMissing, "", "pg_dump"},
+		{blocked, "maria", transfer.CodeClientBlocked, "", "mariadb-dump"},
+		{blocked, "pg", transfer.CodeClientBlocked, "", "pg_dump"},
 	} {
 		r := newTransferRig(t, c.runner, nil)
 		db := engine.Path{"cdmtest_none"}
@@ -889,7 +907,9 @@ func TestAMissingOrOldClientIsSaid(t *testing.T) {
 			_, err = r.m.Export(context.Background(), c.conn, r.open(c.conn), engine.ExportRequest{Database: db, Content: engine.ContentBoth}, false)
 			f, ok = transfer.ClientFailure(err)
 		}
-		if !ok || f.Code != c.code || f.Found != c.found || f.Program != c.program || f.Fix == "" {
+		// The driver's fix goes with a program that is missing or older,
+		// never with one the system did not let start.
+		if !ok || f.Code != c.code || f.Found != c.found || f.Program != c.program || (f.Fix == "") != (c.code == transfer.CodeClientBlocked) {
 			t.Errorf("%s: %v: %+v", c.conn, err, f)
 		}
 		if ok && c.code == transfer.CodeClientOld && f.Least == "" {

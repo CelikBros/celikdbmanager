@@ -59,6 +59,10 @@ RemoveIPC=yes
 
 # No writable-and-executable memory, and no other program: nothing may be
 # executed but the program itself, so no shell and no client program starts.
+# So under this unit the program cannot start the engines' client programs,
+# and an export or an import is answered client_blocked: the client program
+# is there, but the system did not let the program start it. Export and
+# import work when a person starts the program directly.
 MemoryDenyWriteExecute=yes
 NoExecPaths=/
 ExecPaths=/usr/local/lib/celikdbmanager/celikdbmanager
