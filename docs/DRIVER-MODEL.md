@@ -805,7 +805,11 @@ change (a CI job with real engines) is *planned*.
   and a warning 1205; the driver reads the warnings after each structure read and answers
   `locked`. Its `COLUMNS` and `STATISTICS` tables wait twice the limit, so the limit there
   is one second. Counting the groups does not read the warning: a locked table is still
-  counted. A read and a count of rows have the lock limit too: PostgreSQL's wait two
+  counted. When the other session's lock ends within the count's second wait, the server
+  fails the count with the error 1205 of its first wait although the lock is free by then
+  (run on the lab's 10.11.14 and 11.8.9, the end chosen by the test); the count is then
+  asked once more, so that a tree does not lose its counts for a lock that has just ended.
+  A read and a count of rows have the lock limit too: PostgreSQL's wait two
   seconds behind another session's ACCESS EXCLUSIVE lock, MariaDB's listings, reads and
   counts one second, and each answers `locked`; before, they waited until their own time
   limit. MariaDB's estimate of a table's rows (`TABLES.TABLE_ROWS`, `estimate` in its

@@ -868,8 +868,13 @@ func throwaway(t *testing.T, name string) engine.Session {
 // outcomeOf runs one Statement as given and reads all it produces: the last
 // column of every row and the rows changed.
 func outcomeOf(c engine.Console, stmt engine.Statement) (cells []string, affected int64, err error) {
+	return outcomeWith(c, stmt, conformance.Limits)
+}
+
+// outcomeWith is outcomeOf under the given limits.
+func outcomeWith(c engine.Console, stmt engine.Statement, limits engine.Limits) (cells []string, affected int64, err error) {
 	ctx := context.Background()
-	out, err := c.Run(ctx, stmt, conformance.Limits)
+	out, err := c.Run(ctx, stmt, limits)
 	if err != nil {
 		return nil, -1, err
 	}

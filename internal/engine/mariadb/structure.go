@@ -244,22 +244,44 @@ func (s *session) Kinds(ctx context.Context, parent engine.Path) ([]engine.KindC
 		if !exists {
 			return notFound("there is no database %s", parent[0])
 		}
-		counts := make(map[engine.Kind]int64)
+		var counts map[engine.Kind]int64
 		// A table another session holds an exclusive lock on is still
 		// counted, by its type, after the wait for its lock: the server
 		// answers its row with the error as its comment (run on the lab,
 		// eachRead). So here the warning is not a refusal, and the
 		// statement is read without eachRead's look at the warnings.
-		err = p.s.readWrap(p.each(ctx, p.s.structured(`SELECT TABLE_TYPE, COUNT(*) FROM information_schema.TABLES
+		count := func() error {
+			counts = make(map[engine.Kind]int64)
+			return p.s.readWrap(p.each(ctx, p.s.structured(`SELECT TABLE_TYPE, COUNT(*) FROM information_schema.TABLES
 			WHERE `+sameName("TABLE_SCHEMA")+` GROUP BY TABLE_TYPE`), []any{parent[0], parent[0]},
-			func(rows *sql.Rows) error {
-				var t string
-				if err := rows.Scan(&t, &n); err != nil {
-					return err
-				}
-				counts[kindOf(t)] += n
-				return nil
-			}))
+				func(rows *sql.Rows) error {
+					var t string
+					if err := rows.Scan(&t, &n); err != nil {
+						return err
+					}
+					counts[kindOf(t)] += n
+					return nil
+				}))
+		}
+		err = count()
+		if engine.CodeOf(err) == engine.CodeLocked {
+			// The count fails with the error 1205 itself only as the other
+			// session's lock ends: a wait for a metadata lock past
+			// lock_wait_timeout is that error ("Metadata Locking"), and this
+			// read waits for a locked table twice, each up to the limit
+			// (lockWait). When both waits end in the limit the error is
+			// turned into the warning above; when the first does and the
+			// second is granted, because the other statement ended within
+			// it, the statement fails with the first wait's error though it
+			// holds the lock (run on the lab's 11.8.9 against CREATE TABLE
+			// ... SELECT, the end chosen by the test: the release within the
+			// first wait answers the count, within the second the error,
+			// after both the warning; TestTheGroupsAnswerAsALockEnds). The
+			// lock it waited for is then free, so the count is asked once
+			// more: it answers at once, or, under a new lock, with the
+			// warning; a second error is answered as it is.
+			err = count()
+		}
 		if err != nil {
 			return err
 		}
