@@ -314,9 +314,11 @@ written down.
    source made otherwise), `release/lab/service-check.sh` verifies the release as a carrier
    would, installs the program and the archive's unit as the unit's header says, starts
    it, shows what its sandbox holds, drives the program (first setup with the code, a
-   connection to each engine over the network and over its socket, sign-out, sign-in, the
-   idle end), shows that a unit with the same sandbox cannot start a shell, and removes
-   everything it made. Its folder holds the four files of the target, the public key as
+   connection to each engine over the network and over its socket, sign-out, sign-in, an
+   export and an import on each engine, which must be answered `client_blocked` with no
+   client run and nothing left, the idle end), shows that a unit with the same sandbox
+   cannot start a shell, and removes everything it made (with the import account and its
+   database it makes on each engine). Its folder holds the four files of the target, the public key as
    `release.pub.pem`, and `release-verify` and `servicecheck` built for the lab:
 
        GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o DIR/release-verify ./release/cmd/release-verify
@@ -412,6 +414,14 @@ at `/etc/systemd/system/`, then `systemctl daemon-reload` and
 - **No writable-and-executable memory** (`MemoryDenyWriteExecute=yes`), and **nothing is
   executed but the program itself** (`NoExecPaths=/` with `ExecPaths=` naming only the
   program), so no shell and no other program can start.
+- **No export and no import.** Under this unit the program cannot start the engines'
+  client programs (`pg_dump`, `psql`, `mariadb-dump`, `mariadb`), which export and import
+  run. An export is refused at its start with 422 `client_blocked`, naming the client
+  program; an import's job fails with the same code once its file is inspected. Nothing
+  of the client runs and nothing is left behind. The code says the program is installed
+  and the system did not let the tool start it, so installing it again changes nothing.
+  Export and import work when a person starts the program directly. The release's lab
+  check requires this answer on each engine.
 - **Network.** IPv4, IPv6 and local sockets only; loopback addresses only, in and out
   (`IPAddressDeny=any`, `IPAddressAllow=localhost`). The program itself listens on the
   loopback addresses only. To reach a database server on another machine, add its address

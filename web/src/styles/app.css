@@ -3112,7 +3112,10 @@ a.panel-back .ic {
 /* The panel cannot pass requests on right now: one band above the documents,
    the page under it stays as it is. */
 .door-hold,
-.sign-in-notice {
+.sign-in-notice,
+.statement-held,
+.conn-close-note,
+.sql-close-note {
   flex: none;
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
@@ -3120,7 +3123,10 @@ a.panel-back .ic {
 }
 
 .door-hold .guide,
-.sign-in-notice .guide {
+.sign-in-notice .guide,
+.statement-held .guide,
+.conn-close-note .guide,
+.sql-close-note .guide {
   margin: 0;
 }
 

@@ -248,3 +248,37 @@ test('a statement that could not be stopped (not_stopped): its own title and fix
   assert.equal(changeProblem(err, 'run').fix, 'general');
   assert.equal(tableProblem(err, 'run').fix, 'general', 'not the time limit’s “what the plan said”');
 });
+
+test('a request sent with no answer is said as unknown: it may or may not have run, or have been done; never failed, never done', async () => {
+  const { translate } = await import('../i18n/i18n.ts');
+  const { NO_ANSWER } = await import('./api.ts');
+  for (const u of ['run', 'done'] as const) {
+    const e = explain(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: u }));
+    assert.equal(e.title, `err.tool.no_answer.${u}.title`);
+    assert.equal(e.next, `err.tool.no_answer.${u}.next`);
+    assert.equal(e.tone, 'unknown');
+    assert.equal(e.who, 'nobody');
+    for (const lang of ['en', 'tr'] as const) {
+      const title = translate(lang, e.title);
+      assert.match(title, lang === 'en' ? /may or may not have/ : /da olabilir, .* da\./, `${lang} ${u}`);
+      assert.doesNotMatch(title, lang === 'en' ? /fail|was done|ran\b/ : /başarısız|yapıldı\b|çalıştı\b/, `${lang} ${u}: never failed, never done`);
+    }
+  }
+  for (const e of [explain(new ApiError(0, { code: NO_ANSWER, message: '' })), explain(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'nothing' }))]) {
+    assert.equal(e.title, 'err.tool.no_answer.title', 'a read: as before');
+    assert.equal(e.tone, 'failed');
+  }
+  assert.equal(explain(new ApiError(422, { code: 'engine_error', message: 'x' })).tone, 'failed');
+});
+
+test('a request the page did not send while it gets no answer says so, and that nothing was done', async () => {
+  const { translate } = await import('../i18n/i18n.ts');
+  const { NOT_SENT } = await import('./api.ts');
+  const e = explain(new ApiError(0, { code: NOT_SENT, message: '' }));
+  assert.equal(e.title, 'err.tool.not_sent.title');
+  assert.equal(e.next, 'err.tool.not_sent.next');
+  assert.equal(e.tone, 'blocked');
+  assert.equal(e.words, '');
+  assert.match(translate('en', 'err.tool.not_sent.title'), /Nothing was done/);
+  assert.match(translate('tr', 'err.tool.not_sent.title'), /Hiçbir şey yapılmadı/);
+});

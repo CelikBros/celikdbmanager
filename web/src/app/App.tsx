@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
 
 import { I18nProvider } from '../i18n/context.tsx';
 import { translate } from '../i18n/i18n.ts';
 import { ApiError, Client, NO_ANSWER, PANEL_IN_FLIGHT } from '../lib/api.ts';
-import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, readDoor, type DoorReading, type DoorWords } from '../lib/door.ts';
+import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, heldAfter, readDoor, type DoorReading, type Held } from '../lib/door.ts';
 import { endReason, readClock, readPanelUser, type DoorClockAnswer, type PanelEndReason } from '../lib/doorClock.ts';
 import type { EndReason } from '../lib/idle.ts';
+import { doorQuestion, programQuestion, Reach } from '../lib/reach.ts';
 import {
   applyLook,
   chooseDensity,
@@ -28,7 +30,7 @@ import type { Driver, State } from '../lib/wire.ts';
 import { PanelEnd, PanelProblem, type PanelProblemKind } from '../screens/PanelOut.tsx';
 import { SignIn, WrongPasswordsNote, type EndNote } from '../screens/SignIn.tsx';
 import type { WrongPasswords } from '../lib/wrongPasswords.ts';
-import { forgetPresence, sessionStore } from '../lib/watch.ts';
+import { browserTimers, forgetPresence, sessionStore } from '../lib/watch.ts';
 import { CoveredContext } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { PanelInfo } from '../ui/panelInfo.ts';
@@ -37,6 +39,7 @@ import { installCopy } from '../ui/copy.ts';
 import { clockRead, useDoorClock } from './doorWatch.ts';
 import { useSessionWatch } from './session.ts';
 import { Settings, type Prefs } from './Settings.tsx';
+import { ReachNotice } from './ReachNotice.tsx';
 import { Shell } from './Shell.tsx';
 import { TopBar } from './TopBar.tsx';
 
@@ -79,6 +82,16 @@ type Phase = 'loading' | 'no_answer' | 'setup' | 'signin' | 'app' | 'panel_end' 
 
 export function App() {
   const client = useMemo(() => new Client(), []);
+  /**
+   * The page while its requests get no answer (lib/reach.ts): one notice,
+   * reads wait, nothing else is sent. Its question is asked by askRef, which
+   * the way decides; the screens use the gated client.
+   */
+  const askRef = useRef<() => Promise<boolean>>(async () => false);
+  const reach = useMemo(() => new Reach(client, { timers: browserTimers(), ask: () => askRef.current() }), [client]);
+  const screens = useMemo(() => reach.client(client), [reach, client]);
+  const gate = useCallback((c: Client) => reach.client(c), [reach]);
+  const reachView = useSyncExternalStore(reach.subscribe, () => reach.state);
   const [lang, setLang] = useState<Lang>(storedLang);
   const [look, setLook] = useState<LookChoice>(storedLookChoice);
   const [density, setDensity] = useState<Density>(storedDensity);
@@ -111,8 +124,13 @@ export function App() {
   const [panelEnd, setPanelEnd] = useState<{ reason: PanelEndReason; minutes: number | null }>({ reason: 'ended', minutes: null });
   /** What the program's unmarked answer said it no longer holds, in the panel way. */
   const [problem, setProblem] = useState<PanelProblemKind>('connection');
-  /** The panel cannot pass requests on right now (a marked 429, or 503 with Retry-After): said in place, with the door's sentence. */
-  const [held, setHeld] = useState<{ words: DoorWords | null } | null>(null);
+  /**
+   * The panel cannot pass requests on right now (a marked 429, or 503 with
+   * Retry-After): said in place, with the door's sentence, until Try again
+   * finds the door passing, or a request sent after it passes the door
+   * (lib/door.ts, heldAfter).
+   */
+  const [held, setHeld] = useState<Held | null>(null);
   /** The panel user the door names for this window (its state object's panel_user). */
   const [panelUser, setPanelUser] = useState<string | null>(null);
   const leaving = useRef(false);
@@ -177,11 +195,13 @@ export function App() {
   const onDoor = useCallback(
     (r: DoorReading) => {
       if (r.kind === 'leave') leave(r.to);
-      else if (r.kind === 'hold') setHeld({ words: r.words });
     },
     [leave],
   );
   useEffect(() => client.onDoor(onDoor), [client, onDoor]);
+  // Every answer to a request of the screens: a hold says it, and a request
+  // the door passes on after it takes it away again.
+  useEffect(() => client.onAnswer((r, sent, sentSoFar) => setHeld((h) => heldAfter(h, r, sent, sentSoFar))), [client]);
 
   /** The panel way's sign-in is over for this page: its own end page; everything held of it goes. */
   const endPanel = useCallback(
@@ -266,14 +286,20 @@ export function App() {
         await panelProblem('signin');
         return;
       }
-      setState(s);
       signinLangRef.current = live.language;
-      setLang(signinLang(live.language));
-      setPanel(live);
-      setDoorFirst(clock);
       focusPending.current = true;
-      setRound((n) => n + 1);
-      setPhase('app');
+      // The sign-in's language is known from this answer on: the html
+      // element's language and the screen change together, in this same task,
+      // so that no frame shows the browser's language once the page knows
+      // the sign-in's (flushSync: the render is not left for a later task).
+      flushSync(() => {
+        setState(s);
+        setLang(signinLang(live.language));
+        setPanel(live);
+        setDoorFirst(clock);
+        setRound((n) => n + 1);
+        setPhase('app');
+      });
     },
     [client, panelProblem, setPhase],
   );
@@ -335,7 +361,7 @@ export function App() {
     // of the door's spends it.
     startAnswered(r.kind === 'hold');
     if (r.kind === 'hold') {
-      setHeld({ words: r.words });
+      setHeld({ words: r.words, after: client.sent() });
       setPhase('door_hold');
       return;
     }
@@ -361,12 +387,31 @@ export function App() {
     void begin();
   }, [begin]);
 
-  // The drivers and their texts in the chosen language, once signed in.
+  // The page's question whether anything answers, in its way; neither
+  // extends a sign-in (lib/reach.ts).
+  askRef.current =
+    way === 'panel'
+      ? doorQuestion(client, { leave, hold: (words) => setHeld({ words, after: client.sent() }) })
+      : programQuestion(client, browserTimers());
+
+  // Heard only while the signed-in screens show: it asks nothing before or after.
+  useEffect(() => {
+    if (phase !== 'app') return;
+    reach.start();
+    return () => reach.stop();
+  }, [phase, reach]);
+
+  // The drivers and their texts in the chosen language, once signed in. Read
+  // again (another language) while the workspace shows, they go through the
+  // gate: they wait while the page gets no answer, and the workspace stays.
+  const driversRef = useRef<Driver[] | null>(null);
+  driversRef.current = drivers;
   useEffect(() => {
     if (phase !== 'app') return;
     let gone = false;
     setSetupError(null);
-    Promise.all([client.get<Driver[]>('/api/v1/drivers'), client.get<Record<string, string>>(`/api/v1/texts/${lang}`)])
+    const via = driversRef.current !== null ? screens : client;
+    Promise.all([via.get<Driver[]>('/api/v1/drivers'), via.get<Record<string, string>>(`/api/v1/texts/${lang}`)])
       .then(([d, texts]) => {
         if (gone) return;
         setDrivers(d);
@@ -375,12 +420,13 @@ export function App() {
       .catch((err: unknown) => {
         // Stand-alone, the sign-in watch ends the screens on a 401; in the
         // panel way the program's own 401 is said here, in place.
-        if (!gone && (wayRef.current === 'panel' || !(err instanceof ApiError && err.code === 'sign_in_required'))) setSetupError(err);
+        if (gone || (err instanceof DOMException && err.name === 'AbortError')) return;
+        if (wayRef.current === 'panel' || !(err instanceof ApiError && err.code === 'sign_in_required')) setSetupError(err);
       });
     return () => {
       gone = true;
     };
-  }, [phase, lang, client, driversAsked]);
+  }, [phase, lang, client, screens, driversAsked]);
 
   // The stand-alone way's watch over its sign-in (app/session.ts).
   const onEnded = useCallback(
@@ -426,7 +472,7 @@ export function App() {
     const r = readDoor(a.status, a.marked, a.retryAfter, a.data);
     if (r.kind === 'leave') leave(r.to);
     else if (r.kind === 'door') setHeld(null);
-    else if (r.kind === 'hold') setHeld({ words: r.words });
+    else if (r.kind === 'hold') setHeld({ words: r.words, after: client.sent() });
   };
 
   // The focus never stays on the page's body after setup or sign-in: it goes
@@ -522,6 +568,7 @@ export function App() {
             <Shell
               key={round}
               client={client}
+              gate={gate}
               drivers={drivers}
               product={product}
               version={version}
@@ -532,17 +579,21 @@ export function App() {
               warnLife={panelWay && door.warnKind === 'life' ? door.warnMinutes : null}
               idleLimit={panelWay ? door.minutes : standalone.limit}
               unreachable={!panelWay && unreachable}
+              unreached={reachView.unreached}
               panel={panelWay ? panel : null}
               panelUser={panelWay ? panelUser : null}
               onPanelEnded={() => void panelProblem('connection')}
               notice={
-                panelWay ? (
-                  held ? <div className="door-hold">{heldNotice}</div> : undefined
-                ) : wrongNote ? (
-                  <div className="sign-in-notice">
-                    <WrongPasswordsNote wrong={wrongNote} onClose={() => setWrongNote(null)} />
-                  </div>
-                ) : undefined
+                <>
+                  {reachView.unreached && !(unreachable && !panelWay) && <ReachNotice view={reachView} onTryAgain={() => void reach.askNow()} />}
+                  {panelWay ? (
+                    held ? <div className="door-hold">{heldNotice}</div> : undefined
+                  ) : wrongNote ? (
+                    <div className="sign-in-notice">
+                      <WrongPasswordsNote wrong={wrongNote} onClose={() => setWrongNote(null)} />
+                    </div>
+                  ) : undefined}
+                </>
               }
             />
           ) : (

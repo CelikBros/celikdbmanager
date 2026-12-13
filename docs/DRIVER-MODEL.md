@@ -6,7 +6,8 @@ core and the engine drivers, written down so that it can be agreed before any dr
 **State.** The contract is written as Go in `internal/engine`, and its own rules are tested
 there: the reading stage (connect, browse, read a table, run SQL, stop it, list activity,
 read an object's structure); changes of rows, of a table's structure and of the objects
-defined by a text, each planned, shown as SQL and run by its plan; and what a sign-in of the
+defined by a text, each planned, shown as SQL and run by its plan; export and import of an
+SQL file by the engine's own client programs; and what a sign-in of the
 panel way asks of a session (a budget of connections, the refusal of a privileged database
 user, a list of databases). The conformance suite (`internal/engine/conformance`) covers
 each. The PostgreSQL driver (`internal/engine/postgres`) passes it on real PostgreSQL 16, 17
@@ -25,9 +26,10 @@ work (`internal/core/work`) and the JSON API (`internal/core/httpapi`) serve bot
 written (`web`) and built into the program: a tree on the left, a tabbed editor per open
 object on the right, a dense grid and the console, one page for both ways. The tools that
 build, sign and verify a release are in `release` (`release/RELEASE.md`); the first release
-is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`). The statement check, the drivers, the core and the screens have each been
-reviewed independently more than once; what the reviews found, what was closed and what is
-still open is written in the sections on known limits below. Every
+is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`), the second `v0.1.0-beta.2`
+(`docs/RELEASE-NOTES-v0.1.0-beta.2.md`). The statement check, the drivers, the core and the
+screens have each been reviewed independently more than once; what the reviews found, what
+was closed and what is still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
 fact in the table of differences counts as proven only for an engine whose driver passes the
 suite; for the others it is stated from general knowledge of the engine and waits for its
@@ -226,8 +228,9 @@ the transaction is marked failed, as after any failed statement. Not run: MySQL.
 Each is written with its stage, in the same package, with its features added to the shared
 list and its section added to the conformance suite. Of these, changes through plan, show,
 run are written for rows (`internal/engine/change.go`), for a table's structure
-(`tables.go`) and for the objects defined by a text (`definitions.go`); the rest of this
-section is planned.
+(`tables.go`) and for the objects defined by a text (`definitions.go`), and so are export
+and import of an SQL file (`transfer.go`); backup and restore, and the rest of this section,
+are planned.
 
 ### Changes: plan, show, run
 
@@ -295,22 +298,352 @@ column writes the new type as the form gives it, which holds no `COMPRESSED`; no
 
 ### Export, import, backup, restore
 
-- The engine's own tool does the work. The driver turns a request into a description of a
-  command: program, arguments, the environment it needs, what goes in and what comes out. A
-  password is never an argument.
-- Who runs that command sits behind one small interface, the runner. On its own, the tool
-  runs the client programs found on its machine and says clearly when one is missing or older
-  than the server. Inside CelikPanel, the panel's agent runs them.
-- Around it, one job model owned by the core: start, progress, cancel, result, log, the file
-  with its size and checksum. Streamed, never held in memory.
-- Common choices (whole database or chosen tables; structure, data or both; compressed)
-  belong to the core. Engine-only choices come from the driver as fields.
-- Restore is into the same engine, into a new database first. Before a restore the driver
-  inspects the dump and refuses or filters statements that create users, change rights
-  outside the database or reach the shell. The rules are per engine and their tests use real
-  dumps. CelikPanel met this in its release alpha.141; its notes are read before this stage.
-- For a small database, a plain SQL export through the connection is the fallback that needs
-  no client program.
+Written: an export of a database, or of chosen tables of it, to an SQL file, and an import of
+an SQL file into a database of the same engine, each done by the engine's own client program
+(`internal/engine/transfer.go`, `internal/core/transfer`, `internal/core/httpapi/transfer.go`
+and each driver's `transfer.go`). Nothing here has a dump format of its own. An import is
+never called a restore; backup and restore as such are planned (the end of this section).
+
+- **The contract** (`internal/engine/transfer.go`). Two shared features of the class "the
+  same idea, done differently", `transfer.export` and `transfer.import`, added to the shared
+  list after the reading stage's. A session that offers either implements `Transfers`:
+  `Export`, `Inspect`, `Import` and `StopImport`. The common choices are the core's: the
+  whole database or chosen tables, structure, data or both (`ExportRequest`), and whether the
+  core compresses the export's file. The engine's own come from the driver as fields
+  (`TransferForms`, an export form and an import form): only choices and toggles, so that no
+  value a person types reaches a command line, with labels the driver ships; `Register`
+  refuses a driver whose forms break that. Under a sign-in's options every method asks first
+  (`CheckTransferOptions`): a database or a table outside the list is `database_not_listed`
+  before anything is sent or described; under a budget of connections neither feature is
+  offered (`WithoutTransfers`) and every method answers `not_supported`: the client program
+  signs in on its own, a connection the budget cannot count or bound.
+- **The command** (`Command`). The driver describes it, the core's runner runs it: the
+  program by its plain name as the engine ships it, its arguments, its whole environment
+  (nothing of the tool's own is passed on), the files the arguments and the environment
+  name, what goes in and what comes out, an end that commits (`InputEnd`, at most 256 bytes,
+  written only after the whole file as it was inspected), and how the program's version is
+  learnt (`VersionCheck`: the arguments, a pattern, the least version, the least of each
+  older release series that has what the work needs, and a driver text that says how to get
+  a fitting program). A password is never an argument or a variable's value: it goes in a
+  file (`CommandFile`) that exists for the run only, readable by the tool's own account only.
+  The core checks every command before it runs (`CheckCommand`): a plain program name; files
+  named in lower-case letters and digits, each described once; every file an argument or a
+  variable names described; each variable given once; no NUL byte; an end that commits within
+  its bound and only after a file as input; a complete version check whose series are older
+  than its least.
+- **The inspection and the plan.** An import's file is read by the driver before anything of
+  it runs (`Inspect`, `Inspection`): statements counted by kind, rows, destructive
+  statements, code (functions, procedures, triggers, rules, events, blocks), unknown
+  statements, the line from which nothing is claimed (`UnsureFrom`), the refusals with their
+  line, rule and excerpt (at most 100), and the lines the core feeds as empty lines
+  (`Blank`, at most 16: lines the driver's own guard of the client replaces). The refusal
+  rules are `client_command`, `shell_or_files`, `users`, `rights`, `switch`, `outside`,
+  `transaction`, `encoding`, `definer` and `unknown`; a file with a refusal does not run. The
+  driver does not filter a file: it refuses it, or counts what it does not class. The plan
+  (`ImportPlan`) names the command, the user the file runs as, a driver text on what a
+  failure or a stop keeps, a driver text on code, and whether the whole file is one
+  transaction (`Atomic`, shown only for a plain file).
+- **What an import claims, and nothing more** (the seven claims of `Transfers`): (1) the
+  client reaches no shell and no file of the tool's machine, by the client's own guard alone,
+  not by the inspection; (2) a file is plain only when every statement is one of the shapes
+  the engine's own dump program writes, held by a closed grammar the driver names, never by
+  the absence of a listed danger; (3) code and unknown statements are counted, the run is
+  confirmed as a change the tool cannot class, and nothing is claimed after the first of them
+  but the count; (4) one text the client sends is one statement; (5) code the file defines is
+  not judged, and a user whose rights the driver's check counts as reaching beyond the
+  database is refused (`privileged_user`); (6) a stop or the time limit ends the import's
+  statement on the server, or the job says that it could not be confirmed (`not_stopped`);
+  (7) the end that commits follows only the whole file as it was inspected; a command without
+  one has no such guard: what was fed has run, and the job then never says done.
+- **The runner** (`internal/core/transfer/runner.go` and its files by system). The program
+  is looked up in `/usr/local/bin`, `/usr/bin` and `/bin`, in that order, whatever the tool's
+  own `PATH` holds, and given that search path, the C locale and a home directory that does
+  not exist, beside the command's own variables (on Windows: the program's own directory as
+  its path, and a home under the program's lock file). On Linux each file of a command is a
+  file in memory, mode 0600, sealed against any change, handed as `/dev/fd/N` and closed in
+  the tool once the program has started (`handed_linux.go`); on other systems it is a private
+  file in the data directory under a name of the runner's own making, removed when the
+  program ends, and one a killed tool left behind is removed at the program's next start
+  (`internal/app/datadir.go`). On Linux the client runs in a process group of its own that a
+  stop kills whole, and dies with the tool (`proc_linux.go`). The version question runs the
+  program with the check's arguments under the command's environment, without its files and
+  without the variables that name them; it reads the standard output first and the standard
+  error when that holds nothing (a system's wrapper writes on the standard error first, seen
+  on the second lab machine), within 10 seconds. A program not found is `client_missing`, an
+  older one `client_old`, each with the driver's fix. A program that is found but whose start
+  the system refuses is `client_blocked`, with the program and no fix, from the version
+  question and from the run alike: on Linux the start fails with `EACCES` or `EPERM` while
+  the tool may enter the working directory (`start_linux.go`; `execve(2)`, "ERRORS";
+  `systemd.exec(5)`, `NoExecPaths=`), as under a service whose sandbox executes nothing but
+  the tool, on a mount without the right to execute, or for a file the account may not run.
+  Installing the program again changes nothing there, so no fix is given. A program that
+  started and failed stays `client_failed`; on other systems a start that fails is answered
+  as before. The input is fed through a pipe of the
+  runner's own (`feed.go`): once the program has ended, the runner asks the system how many
+  bytes it left in the pipe (Linux: `FIONREAD`, seen in this package's tests in the lab;
+  Windows: `PeekNamedPipe`, seen in this package's tests on Windows 11). That proves that the
+  program took every byte from its pipe, not that it ran them; a program that ended with
+  status 0 and left bytes, or on a system that cannot tell, is never done. A job's log keeps
+  the first 20 and the last 80 lines a program wrote, each at most 512 bytes, and counts the
+  lines between.
+- **The jobs** (`internal/core/transfer/manager.go`). A sign-in's jobs are reached only
+  through its own manager, each by 32 random hex digits. States: `awaiting_file`,
+  `inspecting`, `ready`, `refused`, `running`, `done`, `failed`, `cancelled`. The program's
+  limits, which a request cannot raise: a file of at most 1 GiB, and a compressed import file
+  (told by its first bytes) expanding to at most 8 GiB; an export and an import's run at most
+  an hour each, an inspection 15 minutes; a job kept an hour after it ended or while it waits;
+  8 jobs kept and 2 working at once in a sign-in; the files of every sign-in together at most
+  4 GiB of disk (`disk.go`). A file is counted and hashed as it passes. An import runs only
+  from `ready` with its confirmation, compared in constant time and spent by the run; the plan
+  is described again at the run, which checks the user's rights again, and a plan that
+  changed runs nothing (`plan_changed`, with the new plan to confirm). The file is checked to
+  be the one inspected while it is fed, and the end that commits goes only after the whole
+  of it. An import is "done" only when the client ended with status 0, the runner saw its
+  whole input taken, the file was fed to its end and was the file inspected, and, where the
+  command has one, the end that commits was fed. A stop or the time limit while the client
+  runs asks the driver's `StopImport` first and kills the program after it; when the sign-in
+  or the connection has ended, the stop goes through the import's own session
+  (`stopThrough`), within 10 seconds. A stop the driver could not confirm makes the job
+  `failed` with the code `not_stopped`, never `cancelled`. Files go to and from the disk in
+  pieces, never whole in the program's memory. Only an export that ended well keeps its file;
+  an import's file is removed once it ran, and the file of any job that did not end well with
+  it. A job and its file are removed by Delete, when its time passes, and when the sign-in
+  ends; a download that is open keeps its file until it is closed.
+- **The routes** (`internal/core/httpapi/transfer.go`): `GET /transfers/forms`;
+  `POST /connections/{id}/exports` (202) and `POST /connections/{id}/imports` (201);
+  `GET /transfers`; `GET /transfers/{jid}`; `PUT /transfers/{jid}/file` (202, the import's
+  file); `GET /transfers/{jid}/file` (the export's file, written from the disk in pieces, with
+  its length and its SHA-256 digest); `POST /transfers/{jid}/run` (202);
+  `POST /transfers/{jid}/cancel`; `DELETE /transfers/{jid}` (204). Their errors: 422
+  `not_supported` (the program offers no transfers, or the connection does not; nothing of
+  the request read); 404 `not_found`; 409 `wrong_state`, `too_many_jobs`,
+  `too_many_working`, `wrong_confirmation`, `plan_changed`; 413 `too_large` with the limit,
+  and 507 `too_large` when the disk the files live on is full; 400 `invalid_request`; 408
+  `request_timeout` for a file that did not arrive in time; 422 `client_missing` or
+  `client_old` with the program, the version found, the least and the fix; 422
+  `client_blocked` with the program alone. An import's
+  refusal (the file, the database, `privileged_user`) is the job's error, with the state
+  `refused` or `failed`. A program given no runner answers `not_supported` on every transfer
+  route before anything of a request is read.
+- **PostgreSQL** (`internal/engine/postgres/transfer.go`). The export is `pg_dump`'s plain
+  format in UTF-8, without owners, rights or subscriptions, with `--strict-names` for chosen
+  tables and `--lock-wait-timeout`; the driver's one choice is to drop each object first
+  (`--clean --if-exists`). The password goes in a password file of one line naming exactly
+  this host, port, database and user (`/dev/fd/N`, which the lab's `psql` and `pg_dump` read
+  as their password file); the environment names the connection and holds the programs to
+  the driver's own rule: `PGREQUIREAUTH` (the password in clear only over a protected
+  connection), no GSSAPI encryption, TLS as the person chose it (`require`, or `verify-full`
+  with the system's authorities), no client certificate. The import is `psql` without a start
+  file, stopping at the first error (`ON_ERROR_STOP`); it first enters restricted mode
+  (`\restrict`) with the core's nonce, opens the transaction itself (`--command=BEGIN`) and is
+  given `COMMIT` on a line of its own only after the whole file: an input that ends early
+  commits nothing (seen on the lab's 17.12 by killing the tool mid-file and by ending the
+  input early). The session's settings come from outside the file (`PGOPTIONS`):
+  `standard_conforming_strings`, the statement and idle time limits, from 17 the transaction
+  time limit, and from 14 the check that ends a statement whose client is gone; the file's own
+  setting of any of them is refused. `pg_dump`'s `\restrict` and `\unrestrict` lines, and its
+  lines that lift the time limits, are fed blank. The plan is atomic. `StopImport` ends the
+  client's session, found by an application name made from the import's key among the
+  sessions of the same user, with `pg_terminate_backend`, waiting up to 5 seconds from 14 on;
+  no session found, or one not ended in time, is `not_stopped`. The inspection asks the server
+  nothing and follows `psql`'s own reading of a file (`inspect.go`); the closed grammar of
+  `pg_dump`'s shapes is `inspectclass.go`. The import's check of rights (`rights.go`) counts
+  the ways the sign-in's refusal of a privileged user counts and six of its own: an admin
+  option on a role, a function kept from `PUBLIC` that the role may run, other servers,
+  rights on settings, a role a stored setting makes current, rights in other databases.
+  Client versions: `pg_dump` at least the server's major version and never older than 16;
+  an export of a server whose version cannot be read is refused. `psql` at least 17.6, or the
+  server's major version where newer, and for a server of 16 or older 16.10 of the 16 series
+  as well: `\restrict` came in 17.6, 16.10, 15.14, 14.19 and 13.22 (read in the release
+  notes), and of the older series only 16 knows `require_auth` and `sslrootcert=system`, with
+  which the driver's rule is held (both came with 16).
+- **MariaDB** (`internal/engine/mariadb/transfer.go`, `clientpin.go`). A MySQL server is
+  offered neither feature ("MariaDB only"). The password goes in an option file named by
+  `--defaults-file`, the only option file read. The connection is the session's own: over
+  the socket and over TCP without TLS `--skip-ssl`; TLS not verified `--ssl
+  --skip-ssl-verify-server-cert`; TLS verified `--ssl --ssl-verify-server-cert --ssl-fp`, the
+  fingerprint of the certificate the session's own verification accepted. On every TCP
+  connection `--plugin-dir` names the option file, so that only `mysql_native_password` signs
+  in over TCP. The export is `mariadb-dump --single-transaction --hex-blob` in utf8mb4,
+  without tablespaces and without the date; the driver's choices: drop each table first
+  (off), routines (on), events (off; refused for a database whose name `mariadb-dump` escapes,
+  seen in the lab with 11.8.9). The dump has no option against a server's request for a local
+  file and rests on its client library, which sent no byte of the file (seen in the lab with
+  `mariadb-dump` 11.8.9, `TestTheDumpSendsNoLocalFile`). The import is `mariadb --batch
+  --sandbox --binary-mode --local-infile=0 --skip-reconnect`, utf8mb4, the database, and a
+  statement at the connection's start that sets `max_statement_time` and takes a named lock
+  made from the import's key; the dump's own sandbox line is fed blank. There is no end that
+  commits and the plan is not atomic: the note says that what ran before a failure or a stop
+  stays. An import is refused where the server would read the file otherwise than the
+  inspection (`ANSI_QUOTES` or `NO_BACKSLASH_ESCAPES` in `sql_mode`, a non-empty
+  `init_connect`), and for a user that holds a way the sign-in's refusal of a privileged user
+  counts or a right beyond the one database. `StopImport` ends, with `KILL CONNECTION`, the
+  connection that holds the import's lock, among the user's own, waiting up to 5 seconds;
+  none found, or one not ended in time, is `not_stopped`. The inspection asks the server its
+  version (for executed comments), the account the session is signed in as, and the
+  databases it lists. Client versions: 11.4.2 or newer; of the older series 10.5.25, 10.6.18,
+  10.11.8, 11.0.6, 11.1.5 and 11.2.4, the first with `--sandbox` (read in the release
+  announcement), are taken over the local socket only: their library answers a server's
+  switch to `mysql_old_password` (read in the library's source at each release tag; seen in
+  the lab: 10.11.14 answers it, 11.8.9 does not), and their programs have no `--ssl-fp`.
+  10.4 and older, 10.7 to 10.10 and 11.3 are refused.
+- **What the tests prove.** The conformance suite holds every driver that declares a
+  transfer feature to the options of a sign-in: none under a budget, only the listed
+  databases under a list ("exports and imports: none under a budget, and only the listed
+  databases under a list", `transferUnderOptions`). The core's tests run the jobs with a
+  stand-in runner and the local runner (`internal/core/transfer`): among them
+  `TestAPlanThatChangedRunsNothing`, `TestAFileChangedAfterItsInspectionIsNotFed`,
+  `TestTheInputsEndFollowsOnlyTheWholeFile`,
+  `TestAStopAnsweredNotStoppedStandsHoweverTheProgramEndsAfterIt`,
+  `TestAProgramThatLeavesItsInputUnreadIsNotDone`,
+  `TestTheProgramIsHandedItsFilesAndNoEnvironmentOfTheTools`,
+  `TestAFileInMemoryIsSealedPrivateAndClosedOnExec`, `TestAStopKillsTheClientsWholeGroup`
+  and `TestTheDiskIsBoundedAcrossSignIns`; the routes' tests are in
+  `internal/core/httpapi/transfer_test.go`. Each driver's unit tests hold its inspection
+  (MariaDB's against `testdata/dump-11.8.9.sql`, what the lab's `mariadb-dump` 11.8.9 wrote;
+  PostgreSQL's against a sample in the form `pg_dump` 17.12 writes) and its version checks.
+  The lab tests run the real client programs: a differential test per engine that the client
+  sends what the inspection read (`TestPsqlSendsWhatTheInspectionRead`,
+  `TestTheClientSendsWhatTheInspectionRead`), and in `internal/drivers`, run inside the lab
+  machine by `lab/conformance.sh`, a round trip into a fresh database, a 64 MiB file read in
+  bounded memory and stopped, a missing, an older and a blocked client, a privileged user
+  refused, hostile files refused with their line, a stopped import that leaves nothing
+  running on the server, a PostgreSQL import that commits nothing when its input ends early
+  or the tool dies, and each guard of the clients proven, and again with the guard taken out
+  (`transfer_guard_lab_test.go`). A refused start is proven in the lab by
+  `TestAProgramTheSystemDoesNotLetStartIsBlocked`, `TestMissingAndFailedProgramsAreNotBlocked`,
+  `TestAStartedProgramIsNeverBlocked` and `TestTheStartsErrorsThatAreARefusal`, and under the
+  release's own service unit by the release's lab check, which requires `client_blocked` for
+  an export and for an import on each engine, with no client run, no job left working and
+  nothing left in the data folder or in memory (`release/lab/servicecheck/transfers.go`).
+- **Reviews.** The stage was reviewed independently four times (December 2026), each
+  reviewer given the code and never the author's conclusion, each review followed by its fix
+  round. The fourth found no critical, high or medium defect and six low ones. Four were
+  closed: two comments that said more than the runner knows, the log line of a stop through
+  the import's own session, and a closed session that could still be asked for the server's
+  certificate (`TestAClosedSessionMakesNoConnectionForTheFingerprint`). Two are known
+  limits: a MariaDB server that presents another certificate, and PostgreSQL older than 14
+  (see "What the stand-alone core does"). The fourth reviewer's own run in the lab did not
+  take place: its conclusions rest on reading the source, on the unit tests and on probes of
+  its own. What was changed after it has not been reviewed again.
+
+Planned, not written:
+
+- Backup and restore as such. Restore is into the same engine, into a new database first.
+- Running the client programs through CelikPanel's agent: the panel way offers no export and
+  no import (see "What the panel way does").
+- For a small database, a plain SQL export through the connection, which needs no client
+  program.
+
+### The screens of export and import
+
+These rules are held by the page's code and by its unit or browser tests (`web/src`,
+`web/e2e`).
+
+- Export and Import are entries of the menu of a database's row in the tree, each only where
+  the connection's features offer it (`lib/transfer.ts`, `transferActs`; "Export and Import
+  are offered on a database alone, each only with its feature"). Each opens a tab of its own
+  (`screens/Transfer.tsx`).
+- An import runs only from a ready job with its plan, with the confirmation the job carries,
+  after the tool's own confirmation window, which names the database, the file and the plan;
+  a file with code shows the caution before the run and in that window ("a run only from
+  ready with its plan, its confirmation and no refusal"; the browser tests "an import into the
+  emptied database" and "a file with code").
+- A refused file shows every reason with its line, says that nothing ran, and offers no run
+  (the browser test "a refused file").
+- A job that failed with `not_stopped` is said as its own end, never as cancelled or done ("a
+  stop whose end could not be confirmed is said as its own end, never as cancelled or done").
+- A start of an export, a run, a stop or a removal that got no answer is not sent again by
+  the page: a start or a run "may have run", the others may have been done, and the tab reads
+  the job and says what it says; a run is offered again only after a reading taken since
+  (`lib/routes.ts`; "an export started or an import run without an answer may have run";
+  the browser test "no run without a ready plan").
+- The sign-in's jobs are found again in one list (`screens/Jobs.tsx`), and a job's tab is
+  rebuilt from the job's JSON alone, after its tab was closed or the page loaded again (the
+  browser test "an export").
+- An export's file is fetched whole by the page, with its key in a header, and then handed to
+  the browser's own saving (`lib/save.ts`; "a file is fetched whole with the page key and the
+  name the answer offers"). Known and left: the save starts only once the whole file has
+  arrived in the page.
+- Watching a job extends no sign-in: the list and the tabs read jobs on their own clock, and
+  only the stand-alone presence report extends one (`lib/jobStore.ts`; "only the client
+  fetches, no worker, and presence only in the stand-alone way").
+- The confirmation window holds the reading it was opened with. When the job is read again
+  meanwhile and its plan or its confirmation differs, or it may no longer run, the window
+  says so, its confirm is not offered and nothing is sent; what a run sends is the
+  confirmation of the plan that was shown ("the confirmation window holds the reading it was
+  opened with; a run sends that confirmation, and none once the reading differs").
+- A file still arriving is said as arriving, not as being read, and is stopped only where it
+  is sent from. The program takes the state `inspecting` when a file starts to arrive and
+  names the job's file once all of it is in, so the page reads an inspecting import without
+  a file as arriving and offers no job Stop for it ("an import whose file is arriving is said
+  as that, and its job Stop is not offered"). Known and left: the program has no state of
+  its own for it; a Stop sent in that moment is answered `wrong_state`, and the page says
+  that the file may still be arriving.
+- A job's file is named from the job's own reading; the name of the file chosen in the tab
+  is shown only while it is the file this tab sent and the program took ("a job's file is
+  named from the job's own reading; the chosen file's name only while it is the file this
+  tab sent and the program took"). Known and left: the program keeps no name for an import's
+  file, so a tab rebuilt from the list names it by the job.
+- A sending of a file that the tab itself stopped is said as stopped in time, or as gone on,
+  only from a reading of the job asked for after the stop (`lib/jobStore.ts`, `ask`;
+  `lib/transfer.ts`, `afterStoppedSending`). Until one comes the tab says that the stop is
+  being confirmed, and after five seconds by the clock, also while the page gets no answer,
+  that what the program made of it is not known yet; it then reads the job again every three
+  seconds while the tab is shown. A reading that failed, or one taken before the stop, never
+  decides ("after this tab stopped its sending: a verdict only from a reading asked since the
+  stop"). A tab closed while it sends stops the sending and reads nothing more. Known and left:
+  when another window sends a file to the same job in that moment, the verdict may be said from
+  that file.
+- The answer of a sent file is followed by one more reading of the job: the job's JSON carries
+  nothing that puts two readings in order (its times are whole seconds), so the page never
+  orders readings by what they say.
+- The confirmation window also says when the job is no longer there (removed, or its time
+  passed), and then sends nothing (`confirmSays`; "the confirmation window says why it confirms
+  nothing").
+- A file is saved only under a name of letters, digits, "-" and ".", at most 128, that begins
+  with a letter or a digit; the answer's offered name and the job's own name go through that
+  one rule (`safeFileName`), and the page's own name says `.sql.gz` when the bytes are
+  compressed ("the offered name is taken only as the program makes it"; "the page's own name
+  for an export's file is true to its bytes"). Known and left: the rule does not know the names
+  a system keeps for its devices; the browser's own saving decides those.
+- A file arriving that another window sends is said as that, in the tab and in the list of
+  jobs: it can be stopped only where it is sent from.
+- `client_blocked` is said in the page's own words, in both languages, as a refusal of the
+  start and as a job's failure: the client program is on the tool's computer and the system did
+  not let the tool start it; the text names the case of the service the release ships, and
+  otherwise the file's permissions or the settings of its disk; the program is named, and no
+  advice to install it is given ("every state, failure, refusal of a route and content has its
+  text in both languages"; the browser test "a client program the system does not let the tool
+  start").
+- Reviews. The screens were reviewed independently (13 December 2026), each reviewer given the
+  code and never the author's conclusion. The first review found no critical or high defect,
+  one medium (the tab of a file being sent said that the program read it, and offered a stop
+  the program refuses) and nine low ones, with six behaviours that no test held; its fix round
+  closed them. The second review, of that round, found no critical or high defect, one medium
+  (after a stopped sending the tab could say "went on" from a reading that had failed or was
+  still arriving) and low ones (a silent confirmation window when the job was gone; a plain
+  name for a compressed file and names such as "."; readings that went on after a closed tab;
+  no words for a file arriving from another window; an older reading that could replace a newer
+  one; tests that proved less than they said); the second fix round closed them as the points
+  above say. A third review, of that second fix round, of the closes below ("A page whose
+  requests get no answer at all") and of `client_blocked` in the program and in the release's
+  check, found no critical or high defect, one medium (a connection's close that was answered
+  with an error let the connection go and let its consoles go without closing them, so an open
+  transaction kept its locks until its idle end) and low ones (an SQL tab's close that was
+  refused let the tab go; "still open" said from an answer that decided nothing; the wait after
+  a stopped sending held by a reading that waited; the program's `client_blocked` message said
+  the service's case as the fact; a run sent on a console whose close was under way); the third
+  fix round closed them as written here and there. A fourth review, of that round, found no
+  critical, high or medium defect and four low ones, known and left: a reading sent for an
+  earlier unanswered close may answer for a second close asked meanwhile, and then says "still
+  open" for it; a note of a refused close stays beside the note that the session was closed
+  elsewhere; after a stopped sending, while the program takes the job's readings and answers
+  none, one more reading is sent every three seconds; and "nothing was closed" is said for any
+  failure answered to a close, also one a proxy answers after the program closed the console.
+  It also named behaviours that only the browser tests or no test hold: which closes let
+  consoles go without a close of their own, and that Run is not offered while a tab's close is
+  under way.
 
 ### Users and rights
 
@@ -805,7 +1138,11 @@ change (a CI job with real engines) is *planned*.
   and a warning 1205; the driver reads the warnings after each structure read and answers
   `locked`. Its `COLUMNS` and `STATISTICS` tables wait twice the limit, so the limit there
   is one second. Counting the groups does not read the warning: a locked table is still
-  counted. A read and a count of rows have the lock limit too: PostgreSQL's wait two
+  counted. When the other session's lock ends within the count's second wait, the server
+  fails the count with the error 1205 of its first wait although the lock is free by then
+  (run on the lab's 10.11.14 and 11.8.9, the end chosen by the test); the count is then
+  asked once more, so that a tree does not lose its counts for a lock that has just ended.
+  A read and a count of rows have the lock limit too: PostgreSQL's wait two
   seconds behind another session's ACCESS EXCLUSIVE lock, MariaDB's listings, reads and
   counts one second, and each answers `locked`; before, they waited until their own time
   limit. MariaDB's estimate of a table's rows (`TABLES.TABLE_ROWS`, `estimate` in its
@@ -937,11 +1274,19 @@ The contract is the same in both. What differs is where the secrets come from an
 client programs:
 
 - **On its own:** the person signs in to the tool; stored connection passwords are encrypted
-  with a key the person holds, decrypted into a `Secret` in memory for the sign-in.
+  with a key the person holds, decrypted into a `Secret` in memory for the sign-in. For an
+  export or an import the program runs the engine's client programs of its own computer.
+  Installed as the service the release ships, it cannot: that unit lets nothing but the
+  program itself be executed (`release/systemd/celikdbmanager.service`, `NoExecPaths=/`), so
+  an export is refused and an import fails there with `client_blocked`, and the screen says
+  so; export and import work when a person starts the program directly. Opening the unit
+  for the engines' client programs is *planned*: it is a change of the sandbox, which needs
+  its own review and proof in the lab.
 - **Inside CelikPanel (the panel way):** the panel registers each person's sign-in with the
   program, the connection's password included, which the program holds in memory for the
   sign-in's life and stores nowhere; the panel's door stands in front of the person's page.
-  The runner there is *planned* as the panel's agent.
+  The runner there is *planned* as the panel's agent; until it is written, the panel way
+  offers no export and no import.
 
 A driver is not told which way it runs in. The panel way opens every session with options
 (`engine.OpenOptions`: a budget of connections, the refusal of a privileged database user, a
@@ -1172,11 +1517,44 @@ review of that round is owed.
   the contract does not say so yet. The race detector has never been run (it needs a C
   compiler, which the development machine lacks).
 - macOS and the BSDs: the program is built for them and has never been run there.
+- Exports and imports: the program runs the client programs of its own computer
+  (`transfer.LocalRunner`, given in `internal/app/app.go`), and the jobs' files live in the
+  data directory, whose transfer files left by a stopped program are removed at its next
+  start (`internal/app/datadir.go`, `removeTransferFiles`). See "Export, import, backup,
+  restore". Known and left, as the code's comments name them:
+  - The runner tells that a program took every byte of its input from its pipe, not that it
+    ran them; that a client that ends with status 0 ran what it took, and hands its input to
+    no child that outlives it, is what the answer rests on (`internal/core/transfer/runner.go`,
+    `Runner.Run`).
+  - MariaDB under TLS verified: the client is held to the one certificate the session's own
+    verification accepted, so a server that presents another one when the client connects (a
+    renewed one, another server behind the same name) cannot be exported or imported, and the
+    failure is said only in the client's words in the job's log; nothing falls back to another
+    check (`internal/engine/mariadb/clientpin.go`).
+  - PostgreSQL older than 14: `pg_terminate_backend` has no wait there, so a stop is
+    confirmed once the server took the signal, not once the session ended
+    (`internal/engine/postgres/transfer.go`, `StopImport`).
+  - MariaDB runs a file statement by statement, with no transaction around it: what ran
+    before a failure or a stop stays; a file changed or cut while it is fed is not held back,
+    and an input that ends early runs its last statement cut short; the job then never says
+    done (`internal/engine/mariadb/transfer.go`, `Import`).
+  - MariaDB accounts by sign-in method: over TCP the client programs sign in only with
+    `mysql_native_password`; `ed25519`, `parsec`, `caching_sha2_password`, `sha256_password`
+    and the methods of PAM and GSSAPI work over the socket only, and over TCP the export or
+    import fails with the client's words in the job's log, until each method is proven with
+    the client programs (`internal/engine/mariadb/transfer.go`).
+  - Other systems: on Windows the files of a command are private files in the data directory,
+    not files in memory, and the unread input is told by `PeekNamedPipe` (seen in the
+    package's tests on Windows 11); on every system but Linux a stop or the time limit kills
+    the program itself, not a group of its own (`proc_other.go`); on a system other than Linux
+    and Windows the runner cannot tell whether the input was taken whole, so an import there
+    is never done (`feed_other.go`).
 - A release is built from one tagged commit, exported and checked byte for byte, then signed
   and verified with the tools in `release` (`build.sh`, `export.sh`, `cmd/release-tool`,
   `cmd/release-verify`); the service units of both ways are in `release/systemd`.
   `release/RELEASE.md` is the authority for the procedure, the files of a release and the
-  units. The first release is `v0.1.0-beta.1`.
+  units. The first release is `v0.1.0-beta.1`; the second is `v0.1.0-beta.2`
+  (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`).
 
 ### What the panel way does, and its known limits
 
@@ -1313,6 +1691,79 @@ for each connection.
   waiting their turn in order; the page's own reads (the first request, the door's clock, the
   end before the way back) are stopped after 15 seconds and count as no answer; no redirect
   is followed; nothing goes to session storage.
+- Where a console opens (`lib/consolePlace.ts`): the drivers answer marks the form field whose
+  value names the database a connection signs in to (`"database": true`, from
+  `engine.Field.Database`; absent on every other field). A form without such a field, or with
+  the field and neither a value nor a default, signs in to no database. A console opened with
+  no place, on a connection that signs in to none, in a sign-in held to a list of databases,
+  opens in the list's first database (the panel puts the opened one first); otherwise it opens
+  with no place, and its "Opened in" line names the connection's database or says that there
+  is none. The confirmation window claims a move only where the page can see one: a console
+  opened with no place on a connection that signs in to a database is named as such, never as
+  moved. The page never asks which engine it is.
+- The language at the start (`app/App.tsx`): the sign-in's language is known from the
+  program's state answer; the door's start answer carries none. Until then the page speaks
+  the browser's language (or a choice stored on that origin). From the task that reads the
+  answer, the page's language attribute and the screen change together.
+- A connection busy with the page's own statement (`lib/statementWait.ts`): a read refused
+  with `connection_busy` naming a console, while a statement of this page's console runs on
+  that connection, is not shown where it was asked. It waits on the page, later reads of that
+  connection wait without being sent, and the workspace says once that the connection is busy
+  with the statement in that console, with the way to it. When no statement of the page runs
+  any more, the waiting reads go, the first alone; refused again, they all show that refusal
+  as what it is. Only reads wait; nothing is sent by a timer. Known and left: with one
+  connection, an open console holds it until it is closed, so what waited is answered only
+  once the console is closed within the program's wait; otherwise each place says that an
+  open console holds the connection, which is true.
+- The notice that the panel cannot pass requests on (`lib/door.ts`, `heldAfter`): the
+  workspace's notice goes with the first answer the door passes on for a request sent after
+  the hold; each place's own notice goes with that place's next success.
+- A page whose requests get no answer at all (`lib/reach.ts`, both ways): when a request is
+  refused or dropped at the network level, the page cannot tell whether the program ended,
+  the network broke or the door closed its port, and says only that. It shows one notice
+  for the page, not an error in every place. Reads the screens show by themselves wait on
+  the page and are sent once, each the same read once, when an answer comes again; nothing
+  else is sent meanwhile and nothing is held to be sent later: a change, a plan, a console's
+  run, an open or a close asked then fails in place as not sent, with "nothing was done".
+  A close of an SQL tab or of a connection that the person asks for is sent first, and the tab
+  or the connection goes only when the close is known done or the thing is known gone: the
+  close answered with success; a console answered 404; a connection answered 409 `not_open` or
+  404; or 401, which ends the page (`lib/consoleSession.ts` and `lib/openConn.ts`, `askClose`).
+  Not sent, it stays as it was and the page says that nothing was closed. Sent without an
+  answer, it stays, the page says that the close may or may not have reached the program, and
+  the program is asked when answers come again and at the regular reading (a console's state
+  every 20 seconds; for a connection, every 10 seconds while the page is shown, a read that
+  answers only on an open connection and never signs in): gone, the tab or the connection goes
+  without a second close; read with success, the page says that the program has it open; any
+  other answer decides nothing and it is asked again. Any other answer of the close itself (the
+  panel's door holding it, too many requests, a failure of the program) closed nothing: nothing
+  goes, and the page says that the close was refused, with the answer. A connection's consoles
+  are let go without a close of their own only when the connection's close is known done. While
+  a console's close is under way no run is sent on it. The closes the page makes by itself when
+  the sign-in ends or the window leaves stay best-effort and are never said. A read a window
+  waits on with its buttons disabled (the stop window of the running statements, the
+  description before a table is dropped or emptied) is sent at once: it waits neither for the
+  page's next answer nor behind the page's own running statement (`lib/statementWait.ts`), and
+  behind a console that holds the connection it is answered `connection_busy`, as the program
+  answers it.
+  A request that was sent and got no answer is never said as failed or as done: a run "may
+  or may not have run", and its window never offers to run the same plan again. The page
+  asks by itself whether anything answers, one question at a time, after 2,
+  4, 8, 16 and 32 seconds and then once a minute, with a request that extends no sign-in:
+  the program's state in the stand-alone way, the door's state (the "never use" route) in
+  the panel way, never the door's activity call; a marked refusal of that answer is
+  followed. The notice goes with the first answer to a request sent after the miss. The
+  sign-in still ends by its own clocks, and the stand-alone cover after two missed state
+  readings stays as it was. Known and left: the status line keeps its last sentence while
+  reads wait; a list that refreshes by itself adds a waiting caller for each refresh during
+  a long outage (one request is sent for all of them); reads that wait have no upper bound
+  of their own and go when an answer comes, when their place closes or when the sign-in
+  ends; the notice of a held connection names only the first console that holds it.
+- No export and no import: the panel way runs its transfers with no options whatever it is
+  given (`transferOptions` in `internal/core/httpapi/transfer.go`), so no connection offers
+  them, every transfer route answers `not_supported` before anything of a request is read,
+  and no client program is started; a client program would sign in beside the budget. Proven
+  by `TestThePanelWayOffersNoTransferWhateverItIsGiven` (`transfer_panel_test.go`).
 - The lab's stand-in door (`lab/door`) lets the browser tests run the screens against the
   real program; it is never part of the product's build. Its head comment says what it does
   not prove: it speaks plain HTTP/1.1 on loopback, where a browser keeps at most six
@@ -1428,7 +1879,12 @@ project takes from them. Each item is *decided, not built* unless it says otherw
   engine's command-line client at all, statement by statement over the protocol in one
   transaction, refusing its meta-commands and the statements that steer the transaction;
   a role that is the engine's superuser is refused, read from what the server reports at
-  sign-in. Its tests for this are the acceptance cases when the stage is built.
+  sign-in. Its tests for this are the acceptance cases when the stage is built. *Built for
+  the stand-alone way, as "Export, import, backup, restore" says, and for PostgreSQL
+  otherwise than here: through `psql` in its restricted mode, in one transaction the tool
+  opens and commits, after the driver's own inspection of the file. For MariaDB the one
+  option file the client reads is the tool's own. Nothing of CelikPanel's tests was taken
+  into this repository; the stage's tests are its own.*
 - **The ticket for the CelikPanel mode.** *Built*, as "What the panel way does" says: the
   panel registers the sign-in, the password with it, over the control socket in a request
   body; the browser's window starts with a one-time start code in the address's fragment,
@@ -1440,7 +1896,8 @@ project takes from them. Each item is *decided, not built* unless it says otherw
 1. This contract, agreed. *(this document)*
 2. The core with the PostgreSQL and MariaDB / MySQL drivers, reading only: tree, grid, SQL.
 3. Editing and structure.
-4. Export, import, restore.
+4. Export, import, restore. *(export and import of an SQL file written, in the stand-alone
+   way; backup and restore planned)*
 5. Rights.
 6. SQLite.
 7. Packaging and update.
@@ -1458,6 +1915,15 @@ The CelikPanel side is separate work in CelikPanel's repository.
   passed on.
 - MySQL. Neither lab machine carries it, so the driver's MySQL branches are untested.
   Proving them needs a lab machine that carries MySQL.
+- MySQL's own client programs have never been run, and a MySQL server is offered neither
+  export nor import ("export and import are offered for MariaDB only").
+- The client programs of export and import. The suite and the lab tests of the stage passed
+  on 13 December 2026 with `psql` and `pg_dump` 17.12 on the first lab machine, with 16.16 and
+  with 18.7 against the second machine's PostgreSQL 16, with 18.7 against its PostgreSQL 18,
+  and with MariaDB's programs of 11.8.9 and 10.11.14. What a comment in the code names as
+  seen in the lab was seen with 17.12, 11.8.9 or 10.11.14 unless it says otherwise. No other
+  version of a client program, no client program on Windows and no way of running one inside
+  CelikPanel has been run.
 - Whether MariaDB and MySQL stay one driver or become two. They start as one that reports
   which product it found; if the conformance suite shows the differences are large, they
   split, which the model allows without a change to the core.

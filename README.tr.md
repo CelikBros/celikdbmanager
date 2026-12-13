@@ -4,10 +4,10 @@ Bir veritabanı yönetim aracı: Go ile yazılmış, web ekranları içinde gele
 Bugün PostgreSQL ve MariaDB veritabanlarını yönetir; her motorun kendi sürücüsü vardır ve
 ekranlar her motor için o motorda olanı gösterir.
 
-**Durum: ilk beta, `v0.1.0-beta.1`.** Bu bir beta sürümüdür: kopyası elinizde olan
+**Durum: ikinci beta, `v0.1.0-beta.2`.** Bu bir beta sürümüdür: kopyası elinizde olan
 verilerde kullanın. Nelerin denendiği, nelerin denenmediği ve bilinip bırakılan kusurlar
 sürümle birlikte yayımlanan sürüm notlarında yazılıdır:
-`docs/RELEASE-NOTES-v0.1.0-beta.1.md` (İngilizce).
+`docs/RELEASE-NOTES-v0.1.0-beta.2.md` (İngilizce).
 
 ## Ne yapar
 
@@ -20,6 +20,14 @@ sürümle birlikte yayımlanan sürüm notlarında yazılıdır:
   durdurma.
 - Her değişiklik çalışmadan önce SQL olarak gösterilir; gösterilen SQL, çalışan SQL'dir.
   Veri silen bir işlem önce aracın kendi penceresinde sorar.
+- Bir veritabanını ya da seçilen tablolarını bir SQL dosyasına dışa aktarma, bir SQL
+  dosyasını aynı motordaki bir veritabanına içe aktarma; ikisini de programın çalıştığı
+  bilgisayardaki, motorun kendi istemci programı yapar. İçe aktarılacak dosya önce
+  incelenir; içinde ne olduğu ve neyin çalışacağı gösterilir, çalıştırmadan önce de aracın
+  kendi onay penceresinde onay istenir. İki sınırı vardır. Sürümle gelen servis olarak
+  kurulduğunda araç başka hiçbir programı başlatamaz: orada dışa ve içe aktarma reddedilir
+  ve ekran bunu söyler; bu ikisini kullanmak için programı doğrudan başlatın. CelikPanel
+  içinde araç ikisini de sunmaz.
 
 Her motorun sürücüsünün her özellik için verdiği yanıt, sürücülerden üretilen
 [docs/FEATURES.md](docs/FEATURES.md) dosyasındadır (İngilizce). Sürücüler PostgreSQL 16, 17

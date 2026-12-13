@@ -62,4 +62,8 @@ type Options struct {
 	// for one of those places before it is refused with too_many_answers;
 	// zero refuses it at once.
 	AnswerWait time.Duration
+	// Transfer configures exports and imports (see TransferOptions); with no
+	// runner, the program offers neither. The panel's way offers neither
+	// whatever it holds (transferOptions).
+	Transfer TransferOptions
 }

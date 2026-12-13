@@ -332,6 +332,7 @@ func TestThePanelWayOnTheRealSystem(t *testing.T) {
 
 	flow := startLabChild(t, fx.exe, []string{"CDM_PANEL_CHILD=flow", "CDM_PANEL_HTTP=" + httpSock, "CDM_PANEL_CONTROL=" + ctlSock}, pnl.cred())
 	flow.wait(5*time.Minute, "HOLDING")
+	checkThePanelWayWroteNothing(t, tool, srv.cmd.Process.Pid, fx.sock, httpSock, ctlSock)
 	pg1, maria1 := engineSessions(t, env)
 	if pg1 <= pg0 || maria1 <= maria0 {
 		t.Fatalf("the held sign-ins have no engine sessions: PostgreSQL %d then %d, MariaDB %d then %d", pg0, pg1, maria0, maria1)
@@ -841,6 +842,7 @@ func childFlow(t *testing.T, env map[string]string) {
 		if opened.Server.User != e.values["user"] {
 			t.Fatalf("%s: open: %+v", e.name, opened)
 		}
+		checkThePanelWayRefusesTransfers(t, b, id, e.scope)
 		run(b, id, e.scope, e.table+";\nINSERT INTO items VALUES (1, 'alpha', NULL), (2, 'beta', 'b')")
 		var objects struct {
 			Objects []struct{ Name, Kind string }

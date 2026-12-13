@@ -51,6 +51,9 @@ export const PANEL_TEXTS: Partial<Record<TextKey, TextKey>> = {
   'gone.title': 'panel.unreachable.title',
   'gone.why': 'panel.unreachable.why',
   'gone.next': 'panel.unreachable.next',
+  // The page's notice while its requests get no answer (lib/reach.ts).
+  'reach.why': 'panel.reach.why',
+  'reach.next': 'panel.reach.next',
   // The database refused a new connection inside an open window.
   'err.engine.sign_in_refused.title': 'panel.db_refused.title',
   'err.engine.sign_in_refused.next': 'panel.db_refused.next',

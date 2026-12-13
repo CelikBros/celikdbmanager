@@ -6,6 +6,7 @@ import { stillRuns, stopStatement, type StopOutcome } from '../lib/activity.ts';
 import { connectionPath, type Client } from '../lib/api.ts';
 import { nextRefusals, saysBusy, tooManyAnswers } from '../lib/busy.ts';
 import type { ActivityEntry } from '../lib/wire.ts';
+import { immediate } from '../lib/reach.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
@@ -55,10 +56,12 @@ export function Activity({ client, connId, active = true }: { client: Client; co
   /**
    * Reads the list; returns it, or why it could not be read. own: the list's
    * own refresh, which keeps what is shown when refused for being busy.
+   * signal: immediate() for the read the stop window waits on, which must not
+   * wait while the page gets no answer (lib/reach.ts).
    */
-  const load = useCallback(async (own = false): Promise<{ list: ActivityEntry[] } | { error: unknown }> => {
+  const load = useCallback(async (own = false, signal?: AbortSignal): Promise<{ list: ActivityEntry[] } | { error: unknown }> => {
     try {
-      const out = await client.get<ActivityList>(connectionPath(connId, '/activity'));
+      const out = await client.get<ActivityList>(connectionPath(connId, '/activity'), signal);
       shown.current = true;
       setList(out.activity);
       setMore(out.more === true);
@@ -108,7 +111,7 @@ export function Activity({ client, connId, active = true }: { client: Client; co
     busyRef.current = true;
     try {
       // The request goes only for a statement seen in a refresh made now.
-      setStopResult(await stopStatement(target, { read: () => load(), send: (body) => client.post(connectionPath(connId, '/activity/stop'), body) }));
+      setStopResult(await stopStatement(target, { read: () => load(false, immediate()), send: (body) => client.post(connectionPath(connId, '/activity/stop'), body) }));
     } finally {
       busyRef.current = false;
       returnTo.current = headRef.current;

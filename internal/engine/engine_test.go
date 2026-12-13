@@ -282,6 +282,8 @@ func TestTableIsBuiltFromTheDriversAnswers(t *testing.T) {
 		`| Make an index of only the beginning of a column's values | yes | yes |`,
 		`| Rename an index | yes | yes |`,
 		`| Make, replace, rename and drop views, functions, procedures, triggers and the other objects defined by a text, each shown as SQL before it runs | yes | yes |`,
+		`| Export to an SQL file with the engine's own client program | yes | yes |`,
+		`| Import an SQL file, after an inspection, with the engine's own client program | yes | yes |`,
 		`| Integrity check | yes | no |`,
 		`| Extensions | no | yes: Listed and switched on. |`,
 		``,

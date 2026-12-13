@@ -110,6 +110,11 @@ type grants struct {
 	// shown are the databases the server lists to the account (level
 	// "shown"), information_schema not among them.
 	shown []grant
+	// option: a line of SHOW GRANTS gives a right WITH GRANT OPTION, at any
+	// level (readLine.option). Neither privileged nor outsideTheList counts
+	// it (a global grant option is global already); an import does
+	// (importReach, transfer.go).
+	option bool
 }
 
 // grantsOf reads the account's grants on a new connection: grantsQuery, then
@@ -165,26 +170,32 @@ func grantsOf(ctx context.Context, q driver.QueryerContext) (grants, error) {
 		if !ok {
 			return errGrantsUnread
 		}
-		l, ok := grantLine(line)
-		switch {
-		case !ok:
-			if g.unread == "" {
-				g.unread = line
-			}
-		case l.level == "proxy":
-			g.proxy = true
-		case l.level == "role":
-			g.role = true
-		case l.level == "global":
-			g.global = true
-		case l.level == "schema":
-			g.named = append(g.named, grant{level: l.level, schema: l.schema, system: systemPattern(l.schema)})
-		case l.level != "" && l.level != "usage":
-			g.named = append(g.named, grant{level: l.level, schema: l.schema, system: systemSchema(l.schema)})
-		}
+		g.add(line)
 		return nil
 	})
 	return g, err
+}
+
+// add counts one line of SHOW GRANTS (grantLine) into g.
+func (g *grants) add(line string) {
+	l, ok := grantLine(line)
+	g.option = g.option || ok && l.option
+	switch {
+	case !ok:
+		if g.unread == "" {
+			g.unread = line
+		}
+	case l.level == "proxy":
+		g.proxy = true
+	case l.level == "role":
+		g.role = true
+	case l.level == "global":
+		g.global = true
+	case l.level == "schema":
+		g.named = append(g.named, grant{level: l.level, schema: l.schema, system: systemPattern(l.schema)})
+	case l.level != "" && l.level != "usage":
+		g.named = append(g.named, grant{level: l.level, schema: l.schema, system: systemSchema(l.schema)})
+	}
 }
 
 var (
@@ -256,6 +267,12 @@ type readLine struct {
 	// schema is the database the grant names, unquoted: for "schema" a
 	// pattern as the server stores it (grantPattern).
 	schema string
+	// option: the line gives its rights WITH GRANT OPTION, at whatever level:
+	// GRANT OPTION after the grantee, outside its quoted names and strings
+	// (the server writes "WITH GRANT OPTION" there, before any limit of the
+	// account's resources: "SHOW GRANTS"; a password's text in quotes is not
+	// read).
+	option bool
 }
 
 // grantLine reads a line of SHOW GRANTS ("SHOW GRANTS", both manuals: each line
@@ -334,6 +351,7 @@ func grantLine(line string) (readLine, bool) {
 	if l.level == "usage" && strings.Contains(grantee, " WITH GRANT OPTION") {
 		l.level = "global"
 	}
+	_, l.option = outsideNames(grantee, " GRANT OPTION")
 	return l, true
 }
 

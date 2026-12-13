@@ -20,7 +20,8 @@ import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnProblem } from './ConnProblem.tsx';
 import { treeActs, type TreeAct } from '../lib/design.ts';
-import { TreeMenu, TreeMenuButton } from './TreeMenu.tsx';
+import { transferActs, type TransferKind } from '../lib/transfer.ts';
+import { TreeMenu, TreeMenuButton, type RowAct } from './TreeMenu.tsx';
 
 // The explorer: every saved connection, and below an open one what its
 // driver lists (lib/explorer.ts), loaded when a node is opened (POST
@@ -76,7 +77,7 @@ export function kindIcon(kind: string): IconName {
 
 const DEFAULT_OPEN = new Set(['group', 'part']);
 
-export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen, onClose, onEdit, onAdd, onReloadList, onOpenObject, onPicked, shownRef, note, onTableAct, redescribe }: {
+export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen, onClose, onEdit, onAdd, onReloadList, onOpenObject, onPicked, shownRef, note, onTableAct, onTransfer, redescribe }: {
   client: Client;
   drivers: Driver[];
   conns: ConnList;
@@ -101,6 +102,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   note?: ReactNode;
   /** An action on a group of tables (its container's path) or a table, where the connection changes tables (lib/design.ts). */
   onTableAct?: (act: TreeAct, connId: string, path: string[], ref: Ref | null) => void;
+  /** An export or an import of a database, where the connection offers it (lib/transfer.ts); absent in the panel way. */
+  onTransfer?: (what: TransferKind, connId: string, path: string[]) => void;
   /** Tables whose parts the tree describes again (after a change of their structure), where it shows them. */
   redescribe?: { connId: string; refs: Ref[]; n: number } | null;
 }) {
@@ -478,19 +481,26 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   };
 
   /** What the tree offers on a row (nothing where the connection does not change tables). */
-  const actsOf = (row: Row<Item> | undefined): TreeAct[] => {
-    if (!row || !onTableAct) return [];
+  const actsOf = (row: Row<Item> | undefined): RowAct[] => {
+    if (!row) return [];
     const d = row.node.data;
     const phase = ctlOf(d.connId)?.state.phase;
     if (phase?.kind !== 'open') return [];
+    // A database: its export and import, each where the connection offers it (lib/transfer.ts).
+    if (d.t === 'container') return onTransfer ? transferActs(phase.opened.features, d.path) : [];
+    if (!onTableAct) return [];
     if (d.t === 'group') return treeActs(phase.opened.features, { t: 'group', kind: d.kind });
     if (d.t === 'object') return treeActs(phase.opened.features, { t: 'object', kind: d.ref.kind });
     return [];
   };
-  const doAct = (row: Row<Item>, act: TreeAct) => {
+  const doAct = (row: Row<Item>, act: RowAct) => {
     const d = row.node.data;
     setMenuFor(null);
     rowRefs.current.get(row.node.key)?.focus();
+    if (act === 'export' || act === 'import') {
+      if (d.t === 'container') onTransfer?.(act, d.connId, d.path);
+      return;
+    }
     if (d.t === 'group') onTableAct?.(act, d.connId, d.path, null);
     else if (d.t === 'object') onTableAct?.(act, d.connId, d.ref.path, d.ref);
   };
@@ -619,12 +629,13 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
               listOf={(connId, path, kind) => (kind ? groupLists[groupKey(connId, path, kind)] : lists[listKey(connId, path)])}
               onMore={(connId, path, kind) => void (kind ? loadGroup(connId, path, kind, 'more') : loadMore(connId, path))}
               onOpenByName={(connId, path, name) => onOpenObject(connId, { path, kind: '', name })}
-              act={acts.length > 0 ? <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} /> : null}
+              act={acts.length > 0 ? <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} label={row.node.data.t === 'container' ? t('xfer.act.menu') : undefined} /> : null}
             />
           </TreeRow>
           {menuFor === row.node.key && acts.length > 0 && (
             <TreeMenu
               acts={acts}
+              label={row.node.data.t === 'container' ? t('xfer.act.menu') : t('design.act.menu')}
               onAct={(a) => doAct(row, a)}
               onClose={() => {
                 setMenuFor(null);
@@ -788,6 +799,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
           <span className="lb" title={itemTitle(d.obj)}>
             <Shown text={d.obj.name} oneLine className="name" />
           </span>
+          {act}
         </>
       );
     case 'group':

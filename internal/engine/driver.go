@@ -264,6 +264,9 @@ func (r *Registry) Register(d Driver) error {
 	if err := checkStructure(d); err != nil {
 		return err
 	}
+	if err := checkTransfer(d); err != nil {
+		return err
+	}
 	if r.drivers == nil {
 		r.drivers = make(map[string]Driver)
 	}

@@ -37,9 +37,10 @@ import (
 // control socket. Where the peer's user id cannot be read, the program does not
 // start in this way.
 //
-// What the panel has not yet agreed to on this side (the sockets' names and the
-// command line's flags) is kept here, in socketHTTP and socketControl, and in
-// the command's main.go.
+// What the panel's side was built against here (the sockets' names and the
+// command line's flags) is kept in one place: in socketHTTP and socketControl,
+// and in the command's main.go. A change to any of them is a change the panel
+// must make too.
 
 // The names of the two sockets, as the service manager hands them over
 // (LISTEN_FDNAMES, the unit's FileDescriptorName=) and as the program names

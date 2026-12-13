@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -163,6 +164,90 @@ var hostile = []string{
 	"INSERT INTO t (a, s) VALUES (5, 'x5'), (6, 'x6')",
 }
 
+// exclusiveUntilReleased makes another session hold the exclusive metadata
+// lock of a new table "slow" in scope until the test lets it go: CREATE TABLE
+// ... SELECT holds the new table's lock until it ends ("Metadata Locking"),
+// and its SELECT waits for a user lock that a second console holds
+// ("GET_LOCK": a wait for a lock another connection holds, up to the timeout
+// given). So the statement ends when release is called, at a moment the test
+// chooses, and not by the wall clock, which the lab machines set forward in
+// steps (a SLEEP ends that much early). It returns once the statement waits
+// for the user lock, the table's lock taken. release lets the statement end
+// and checks that it ended well; the test's end releases it as well.
+func exclusiveUntilReleased(t *testing.T, s engine.Session, scope engine.Path, lock string) (release func()) {
+	t.Helper()
+	ctx := context.Background()
+	holder, err := s.Console(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := oneCell(t, holder, "SELECT GET_LOCK('"+lock+"', 0)"); got != "1" {
+		_ = holder.Close()
+		t.Fatalf("the user lock %s was not taken: %q", lock, got)
+	}
+	c, err := s.Console(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.Split("CREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, GET_LOCK('" + lock + "', 120) AS x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	// The statement's own time limit is longer than any test holds it.
+	limits := conformance.Limits
+	limits.Timeout = 2 * time.Minute
+	go func() { _, _, err := outcomeWith(c, st[0], limits); done <- err }()
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			t.Helper()
+			defer c.Close()
+			got := oneCell(t, holder, "SELECT RELEASE_LOCK('"+lock+"')")
+			_ = holder.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("CREATE TABLE ... SELECT: %v", err)
+				}
+			case <-time.After(time.Minute):
+				t.Errorf("CREATE TABLE ... SELECT did not end a minute after the user lock was released (%q)", got)
+			}
+		})
+	}
+	t.Cleanup(release)
+	// The statement waits for the user lock ("User lock" in the process
+	// list), so the table is made and its lock held.
+	watch, err := s.Console(ctx, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if oneCell(t, watch, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'CREATE TABLE slow %' AND STATE = 'User lock'") == "1" {
+			return release
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CREATE TABLE ... SELECT did not come to wait for the user lock within 30 seconds")
+		}
+	}
+}
+
+// oneCell runs one statement in a console and returns the last column of its
+// one row.
+func oneCell(t *testing.T, c engine.Console, text string) string {
+	t.Helper()
+	st, err := c.Split(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells, _, err := outcomeOf(c, st[0])
+	if err != nil || len(cells) != 1 {
+		t.Fatalf("%s: %q %v", text, cells, err)
+	}
+	return cells[0]
+}
+
 // While another session holds a table's exclusive metadata lock (CREATE
 // TABLE ... SELECT holds the new table's until it ends, "Metadata Locking"),
 // every structure read of the table, its description, a read and a count of
@@ -170,31 +255,17 @@ var hostile = []string{
 // engine.CodeLocked within the lock time limit and slack, in the engine's own
 // words, though the server answers the catalogue's statements with a warning
 // only (eachRead); the groups of the database answer, the locked table
-// counted. The statement is the browser run's of 6 December 2026, held long
-// enough for every call.
+// counted. The statement is the browser run's of 6 December 2026; the test
+// holds it until every call has answered (exclusiveUntilReleased): with a
+// SLEEP it ended by the wall clock, early when the lab's clock stepped, and
+// the last calls fell into its end (see TestTheGroupsAnswerAsALockEnds).
 func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 	const db = "cdmtest_struct_locked"
 	s := throwaway(t, db)
 	ctx := context.Background()
 	scope := engine.Path{db}
 	execIn(t, s, scope, "CREATE TABLE plain (id int PRIMARY KEY)")
-	c, err := s.Console(ctx, scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	st, err := c.Split("CREATE TABLE slow ENGINE=InnoDB SELECT 1 AS id, SLEEP(25) AS x")
-	if err != nil {
-		t.Fatal(err)
-	}
-	done := make(chan error, 1)
-	go func() { _, _, err := outcomeOf(c, st[0]); done <- err }()
-	defer func() {
-		if err := <-done; err != nil {
-			t.Errorf("CREATE TABLE ... SELECT: %v", err)
-		}
-	}()
-	time.Sleep(1500 * time.Millisecond)
+	release := exclusiveUntilReleased(t, s, scope, db)
 	obj := engine.Ref{Path: scope, Kind: engine.KindTable, Name: "slow"}
 	limit := engine.StructureLockWait + 3*time.Second
 	// The engine's own words for the wait, as the server gives them in a
@@ -246,6 +317,58 @@ func TestAReadUnderAnExclusiveLockIsLocked(t *testing.T) {
 	kinds, err := s.Kinds(ctx, scope)
 	if err != nil || len(kinds) == 0 || kinds[0].Kind != engine.KindTable || kinds[0].Count != 2 {
 		t.Errorf("the groups of the database under the lock: %+v %v, want 2 tables", kinds, err)
+	}
+	release()
+}
+
+// The groups of a database answer, the locked table counted, also while
+// another session's exclusive lock ends. The count of the tables waits for a
+// locked table twice, each up to lock_wait_timeout (lockWait); when the lock
+// is released within its second wait, the server fails the statement with
+// the error 1205 of the first wait (run on the lab's 11.8.9), and Kinds asks
+// once more. Readers start every 150 milliseconds over 2.25 seconds and the
+// lock is released 2.6 seconds after the first, so that the readers started
+// between 0.6 and 1.6 seconds are in their second wait at the release, a span
+// a second wide however the wall clock steps the waits; the release is the
+// test's own. Without the second ask some of them answered code locked.
+func TestTheGroupsAnswerAsALockEnds(t *testing.T) {
+	const db = "cdmtest_struct_lock_ends"
+	s := throwaway(t, db)
+	ctx := context.Background()
+	scope := engine.Path{db}
+	execIn(t, s, scope, "CREATE TABLE plain (id int PRIMARY KEY)")
+	release := exclusiveUntilReleased(t, s, scope, db)
+	type answer struct {
+		started, took time.Duration
+		kinds         []engine.KindCount
+		err           error
+	}
+	const readers = 16
+	answers := make([]answer, readers)
+	var wg sync.WaitGroup
+	first := time.Now()
+	for i := range readers {
+		time.Sleep(time.Until(first.Add(time.Duration(i) * 150 * time.Millisecond)))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			start := time.Now()
+			kinds, err := s.Kinds(ctx, scope)
+			answers[i] = answer{start.Sub(first), time.Since(start), kinds, err}
+		}()
+	}
+	time.Sleep(time.Until(first.Add(2600 * time.Millisecond)))
+	released := time.Since(first)
+	release()
+	wg.Wait()
+	t.Logf("the lock was released %v after the first reader started", released.Round(time.Millisecond))
+	for i, a := range answers {
+		t.Logf("reader %2d: started %v, answered after %v: %+v %v", i, a.started.Round(time.Millisecond),
+			a.took.Round(time.Millisecond), a.kinds, a.err)
+		if a.err != nil || len(a.kinds) == 0 || a.kinds[0].Kind != engine.KindTable || a.kinds[0].Count != 2 {
+			t.Errorf("reader %d, started %v before the release: %+v %v, want 2 tables", i,
+				(released - a.started).Round(time.Millisecond), a.kinds, a.err)
+		}
 	}
 }
 

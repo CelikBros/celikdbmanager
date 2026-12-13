@@ -21,9 +21,35 @@
 // edit from another window answers not_open, and is said the same way. Any
 // 401 (the sign-in ended while a request was under way) ends the page
 // (lib/api.ts).
+//
+// Closing, as with a console (lib/consoleSession.ts): a close the person asks
+// for (askClose) is sent first, and the connection goes only when the close
+// is known done or the connection known not open: the close answered with
+// success, or 409 not_open, or 404 (deleted), or 401 (the sign-in ended,
+// which ends the page). Not sent while the page gets no answer, the
+// connection stays as it was and the page says the close was not sent and
+// nothing was closed; sent without an answer, it stays too, the page says the
+// close may or may not have reached the program, and asks the program whether
+// the connection is still open (closeAnswered, a read that answers only on an
+// open connection and never signs in) when answers come again and at its own
+// regular check (every CHECK_MS while the page is shown): not open, the
+// connection goes, with its tabs, without a second close (onClosed); read
+// with success, the page says the program has it open; any other answer
+// decides nothing and it is asked again at the next check. Any other answer of
+// the close itself (the panel's door holding it, too many requests, a failure
+// of the program, another refusal): nothing goes, the connection keeps its
+// phase and its documents, and the page says the close was refused, with the
+// answer's own words. Its consoles are forgotten here (no close of their own)
+// only when the connection's close is known done (askClose answers 'done').
+// A close the page makes by itself (close: after an edit of a connection that
+// did not open) and the page leaving (dispose) stay as they were:
+// best-effort, never said.
 
-import { ApiError, connectionPath, type Client } from './api.ts';
+import { ApiError, connectionPath, NO_ANSWER, type Client } from './api.ts';
+import { closeOutcome, type CloseAsked } from './consoleSession.ts';
 import { changedError, guardedClient, readFresh, type Fresh } from './guard.ts';
+import { noAnswer } from './reach.ts';
+import { StatementWatch } from './statementWait.ts';
 import type { Connection, Opened } from './wire.ts';
 
 /** How often an open connection is read again, to see a change made in another window. */
@@ -66,31 +92,74 @@ export interface ConnView {
   phase: ConnPhase;
   /** The connection as read when it was opened here; until then, as the list showed it. */
   identity: Connection;
+  /** A close the person asked for did not close: why (lib/consoleSession.ts, CloseAsked). */
+  closeAsked: CloseAsked;
+  /** The answer that refused the close (closeAsked refused); null otherwise. */
+  closeError: unknown;
+}
+
+/**
+ * What came of a close the person asked for (askClose). done: the close is
+ * known done (answered with success, or the connection was not open or is
+ * deleted): the connection goes, and its consoles went with it on the
+ * program's side. let_go: nothing was sent (not opened here, or closed,
+ * changed or deleted elsewhere), or the sign-in ended: the connection goes,
+ * and its consoles are closed each as before. kept: not sent, not answered or
+ * refused: nothing goes (closeAsked says why).
+ */
+export type CloseResult = 'done' | 'let_go' | 'kept';
+
+/** The program says the connection is not open (409 not_open) or not there (404). */
+function notOpenOrDeleted(err: ApiError): boolean {
+  return (err.status === 409 && err.code === 'not_open') || err.status === 404;
 }
 
 export class OpenConnection {
   readonly id: string;
-  /** The client for this connection's work: checked before anything that may sign in (lib/guard.ts). */
+  /**
+   * The client for this connection's work: checked before anything that may
+   * sign in (lib/guard.ts); a read refused because a statement of this page's
+   * console holds the connection waits for it (lib/statementWait.ts); and,
+   * outermost, what the page does while it gets no answer (outer).
+   */
   readonly work: Client;
+  /** The statements of this page's consoles running on the connection, and the reads that wait for them. */
+  readonly statements = new StatementWatch();
   private readonly client: Client;
   private readonly timers: ConnTimers | null;
   private expected: Connection;
   private view: ConnView;
   private timer: unknown = null;
   private readonly listeners = new Set<() => void>();
+  private readonly closedListeners = new Set<() => void>();
   /** Counts opens: the answer of an open that a later one replaced is dropped. */
   private round = 0;
+  /** A close the person asked for is under way. */
+  private closing = false;
+  /** A close the person asked for was sent and got no answer: the program is asked when an answer comes. */
+  private closeUnanswered = false;
 
-  constructor(client: Client, connection: Connection, timers: ConnTimers | null = null) {
-    this.client = client;
+  /**
+   * outer: the page's gate while it gets no answer (lib/reach.ts). It wraps
+   * this connection's own requests (the open, the close, the check), and the
+   * work client outermost, so that it sees each request as the screens ask
+   * it, before the check that may come first.
+   */
+  constructor(client: Client, connection: Connection, timers: ConnTimers | null = null, outer: (c: Client) => Client = (c) => c) {
+    this.client = outer(client);
     this.id = connection.id;
     this.expected = connection;
     this.timers = timers;
-    this.view = { phase: { kind: 'idle' }, identity: connection };
-    this.work = guardedClient(client, connection.id, {
-      check: () => this.check(),
-      onNotOpen: () => this.notOpen(),
-    });
+    this.view = { phase: { kind: 'idle' }, identity: connection, closeAsked: null, closeError: null };
+    this.work = outer(
+      this.statements.client(
+        guardedClient(client, connection.id, {
+          check: () => this.check(),
+          onNotOpen: () => this.notOpen(),
+        }),
+        connection.id,
+      ),
+    );
   }
 
   get state(): ConnView {
@@ -127,7 +196,9 @@ export class OpenConnection {
   async open(want: Connection = this.expected): Promise<void> {
     const mine = ++this.round;
     this.expected = want;
-    this.set({ phase: { kind: 'opening' } });
+    // What came of an earlier close that got no answer is not read any more: an answer from now on belongs to this open.
+    this.closeUnanswered = false;
+    this.set({ phase: { kind: 'opening' }, closeAsked: null, closeError: null });
     const current = () => mine === this.round;
     try {
       const before = await readFresh(this.client, want.id, want.version);
@@ -182,6 +253,8 @@ export class OpenConnection {
    */
   private notOpen(): Promise<void> {
     if (this.view.phase.kind !== 'open') return Promise.resolve();
+    // The person's close that got no answer went through after all: not said as a close elsewhere.
+    if (this.closeUnanswered) return this.closeAnswered();
     this.notOpenRead ??= (async () => {
       const mine = this.round;
       const want = this.expected;
@@ -211,12 +284,13 @@ export class OpenConnection {
   }
 
   /**
-   * Closes the connection on the program's side and forgets it here. Closed,
-   * changed or deleted elsewhere, nothing is sent: another window may use it
-   * now.
+   * A close the page makes by itself (best-effort, never said): closes the
+   * connection on the program's side and forgets it here. Closed, changed or
+   * deleted elsewhere, nothing is sent: another window may use it now.
    */
   async close(): Promise<void> {
     this.round++;
+    this.closeUnanswered = false;
     const was = this.view.phase;
     if (was.kind === 'open' || was.kind === 'opening' || was.kind === 'failed') {
       this.set({ phase: { kind: 'closing' } });
@@ -226,13 +300,109 @@ export class OpenConnection {
         // Closed already, or the sign-in ended: either way the page lets it go.
       }
     }
-    this.set({ phase: { kind: 'idle' } });
+    this.set({ phase: { kind: 'idle' }, closeAsked: null, closeError: null });
   }
+
+  /** Whether a close of this connection would be sent (it is opened or opening here). */
+  sendsClose(): boolean {
+    const k = this.view.phase.kind;
+    return k === 'open' || k === 'opening' || k === 'failed';
+  }
+
+  /**
+   * The person closes the connection (head of this file; CloseResult). Closed,
+   * changed or deleted elsewhere, or not opened here, nothing is sent and it
+   * goes (let_go).
+   */
+  async askClose(): Promise<CloseResult> {
+    if (this.closing || this.view.phase.kind === 'closing') return 'kept';
+    if (!this.sendsClose()) {
+      await this.close();
+      return 'let_go';
+    }
+    const was = this.view.phase;
+    this.closing = true;
+    this.closeUnanswered = false;
+    this.set({ phase: { kind: 'closing' }, closeAsked: null, closeError: null });
+    let result: CloseResult = 'done';
+    try {
+      await this.client.post(connectionPath(this.id, '/close'));
+    } catch (err) {
+      const outcome = noAnswer(err) ? null : closeOutcome(err, notOpenOrDeleted);
+      if (outcome === null || outcome === 'refused') {
+        this.closing = false;
+        // As it was, unless an open's answer came meanwhile.
+        // (Read again: the close was awaited, the phase may have moved.)
+        const now = this.view.phase as ConnPhase;
+        const sent = noAnswer(err) && err.code === NO_ANSWER;
+        this.closeUnanswered = sent;
+        const why: CloseAsked = outcome === 'refused' ? 'refused' : sent ? 'no_answer' : 'not_sent';
+        this.set({ phase: now.kind === 'closing' ? was : now, closeAsked: why, closeError: why === 'refused' ? err : null });
+        return 'kept';
+      }
+      // Not open any more, or deleted (done); or the sign-in ended (the page ends).
+      result = outcome === 'gone' ? 'done' : 'let_go';
+    }
+    this.closing = false;
+    // An open's answer that comes after this close is dropped.
+    this.round++;
+    this.set({ phase: { kind: 'idle' }, closeAsked: null, closeError: null });
+    return result;
+  }
+
+  /** A reading of what came of an unanswered close is under way. */
+  private closeReading = false;
+
+  /**
+   * After a close the person asked for got no answer, when answers come again
+   * and at each regular check until it is known: the program is asked whether
+   * the connection is still open, by a read that answers only on an open
+   * connection and never signs in (open_only, internal/core/httpapi/routes.go,
+   * readCall). Not open (or deleted): the close went through, the connection
+   * goes here, and its documents with it (onClosed), without a second close.
+   * Answered with success: the program has it open, and the page says so. Any
+   * other answer, or none, decides nothing: asked again at the next check.
+   */
+  async closeAnswered(): Promise<void> {
+    if (!this.closeUnanswered || this.closeReading) return;
+    const mine = this.round;
+    this.closeReading = true;
+    try {
+      await this.client.post(connectionPath(this.id, '/kinds'), { path: [], open_only: true });
+    } catch (err) {
+      if (!this.closeUnanswered || mine !== this.round) return;
+      if (err instanceof ApiError && notOpenOrDeleted(err)) {
+        this.closeUnanswered = false;
+        this.round++;
+        this.set({ phase: { kind: 'idle' }, closeAsked: null, closeError: null });
+        for (const l of [...this.closedListeners]) l();
+      }
+      // Anything else (no answer, the door holding it, too many requests, a failure) decides nothing.
+      return;
+    } finally {
+      this.closeReading = false;
+    }
+    if (!this.closeUnanswered || mine !== this.round) return;
+    this.closeUnanswered = false;
+    this.set({ closeAsked: 'still_open' });
+  }
+
+  /** The note of a close that did not close is dismissed; what is read when an answer comes is still read. */
+  dismissCloseNote(): void {
+    if (this.view.closeAsked !== null) this.set({ closeAsked: null, closeError: null });
+  }
+
+  /** Told when a close the person asked for that got no answer is found done (closeAnswered). */
+  onClosed = (listener: () => void): (() => void) => {
+    this.closedListeners.add(listener);
+    return () => this.closedListeners.delete(listener);
+  };
 
   /** The page leaves (sign-out, the sign-in ended): no more checks, nothing sent. */
   dispose(): void {
     this.round++;
     this.stopChecks();
+    this.statements.dispose();
     this.listeners.clear();
   }
 
@@ -240,7 +410,10 @@ export class OpenConnection {
     if (this.timer !== null || !this.timers) return;
     const t = this.timers;
     this.timer = t.setInterval(() => {
-      if (t.visible()) void this.check().catch(() => undefined);
+      if (!t.visible()) return;
+      void this.check().catch(() => undefined);
+      // A close the person asked for that got no answer is asked about again here too.
+      void this.closeAnswered();
     }, CHECK_MS);
   }
 

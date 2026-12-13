@@ -44,11 +44,16 @@ const API_ROOTS = [
   '/api/v1/connections',
   '/api/v1/connections/',
   '/api/v1/connections/test',
+  // The jobs of export and import (lib/transfer.ts): asked for in the stand-alone way only.
+  '/api/v1/transfers',
+  '/api/v1/transfers/',
+  '/api/v1/transfers/forms',
 ];
 
 /**
  * The parts joined after a connection's or a console's path
- * (connectionPath, consolePath in lib/api.ts), so under /api/v1/connections/.
+ * (connectionPath, consolePath in lib/api.ts), so under /api/v1/connections/,
+ * or after a job's path (jobPath in lib/transfer.ts), so under /api/v1/transfers/.
  */
 const API_PARTS = [
   '/',
@@ -74,6 +79,10 @@ const API_PARTS = [
   '/tables/describe',
   '/changes/run',
   '/changes/plan',
+  '/exports',
+  '/imports',
+  '/file',
+  '/cancel',
 ];
 
 /** The string literals of a bundle that begin with "/": the paths it can name. */

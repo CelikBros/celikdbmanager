@@ -7,9 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
+	"github.com/CelikBros/celikdbmanager/internal/core/transfer"
 	"github.com/CelikBros/celikdbmanager/internal/product"
 )
 
@@ -57,6 +59,17 @@ const setupCodeFile = "setup-code.txt"
 // lockFile is the file in the data directory that a running program holds.
 const lockFile = ".lock"
 
+// clientHome is the home directory the client programs of exports and imports
+// are given (transfer.LocalRunner.Home): on Windows a path under the lock file,
+// which is a file the running program holds, so that nothing can be made
+// beneath it; elsewhere "", the runner's own /nonexistent.
+func clientHome(data string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(data, lockFile, "no-home")
+	}
+	return ""
+}
+
 // ownFile reports whether a name in the data directory is one of the program's
 // own files: the store, the lock file, the setup code, or a temporary file the
 // store writes before it replaces itself (see standalone's Store.write).
@@ -67,9 +80,10 @@ func ownFile(name string) bool {
 // leftover reports whether a name is one of the store's temporary files, which
 // a program that was stopped while writing leaves behind (the store removes
 // them when it is opened, once the directory is held: standalone's
-// OpenStore).
+// OpenStore), or a file of an export or an import (see transfer.OwnFile),
+// which does not outlive the program that made it (removeTransferFiles).
 func leftover(name string) bool {
-	return strings.HasPrefix(name, ".store-") && strings.HasSuffix(name, ".tmp")
+	return strings.HasPrefix(name, ".store-") && strings.HasSuffix(name, ".tmp") || transfer.OwnFile(name)
 }
 
 // isRoot reports whether a clean absolute path is the root of a volume or of
@@ -252,6 +266,27 @@ func checkEntries(dir string, names []string, check func(name string) error) err
 		}
 		if err := check(name); err != nil {
 			return fmt.Errorf("the file %s in the data directory is refused: %w", filepath.Join(dir, name), err)
+		}
+	}
+	return nil
+}
+
+// removeTransferFiles removes the files of exports and imports (transfer.OwnFile)
+// that a program stopped while a job ran left behind: a job does not outlive
+// the program that ran it, and a command's private file holds a password. It
+// runs once the directory is held, so that no other program is using one. The
+// store's own temporary files are the store's to remove (standalone's
+// OpenStore).
+func removeTransferFiles(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if transfer.OwnFile(e.Name()) {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

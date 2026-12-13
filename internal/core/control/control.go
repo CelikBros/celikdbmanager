@@ -22,9 +22,10 @@
 // request's bytes until it is reused, and the drivers hold the password for
 // the life of the sign-in (strict.go).
 //
-// The routes and their shapes are a proposal the panel has not yet agreed to.
-// They are kept in this file only: the paths, the members of each body and
-// each answer, the codes.
+// The routes and their shapes are the ones the panel's side was built against
+// (the first beta). They are kept in this file only: the paths, the members of
+// each body and each answer, the codes. A change to any of them is a change
+// the panel must make too.
 package control
 
 import (

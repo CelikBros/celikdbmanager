@@ -17,6 +17,9 @@ import {
   current,
   dropFixture,
   HIDDEN,
+  inBackground,
+  labUntil,
+  labValue,
   leftovers,
   makeFixture,
   makeHiddenTables,
@@ -24,6 +27,7 @@ import {
   openConnectionsDoc,
   openRelationDoc,
   expandPath,
+  pgAs,
   PG_PORT,
   prefs,
   shot,
@@ -489,29 +493,52 @@ test('activity: the Stop window closes when its statement ends, and the next sta
   await ensureOpen();
   await ensurePath([fixture.name, 'public']);
   await ensureConsole();
-  await byId('sql-area').fill('SELECT pg_sleep(6);\nSELECT pg_sleep(30)');
-  await byId('sql-run').click();
-  await visible(byId('sql-running'));
-  await toActivity(page);
-  const first = await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(6)' }), 10_000);
-  const stopSent: string[] = [];
-  page.on('request', (r) => {
-    if (r.url().includes('/activity/stop')) stopSent.push(r.postData() ?? '');
-  });
-  await first.getByTestId('activity-stop').click();
-  await visible(byId('activity-confirm'));
-  await textMatches(byId('activity-confirm-statement'), /pg_sleep\(6\)/);
-  // Nobody presses anything: the statement ends, the next one starts.
-  await visible(byId('activity-ended'), 20_000);
-  await byId('activity-confirm').waitFor({ state: 'detached' });
-  await shot(page, '05-stop-window-closed-statement-ended');
-  assert.deepEqual(stopSent, [], 'nothing was sent to stop');
+  // The first statement ends when the test lets it, never before its Stop
+  // window is open and read: it waits for a lock that a session of the test's
+  // own holds (a sleep of six seconds left too little to spare when the lab
+  // answered slowly, and the lab's clock steps forward, which ends a sleep
+  // early). ACCESS EXCLUSIVE conflicts with the ACCESS SHARE a SELECT takes,
+  // and a lock taken by LOCK TABLE is held until the transaction ends
+  // (PostgreSQL's "Explicit Locking", "Table-Level Locks").
+  pgAs(fixture, 'CREATE TABLE public.stop_gate (id integer);');
+  const gate = "FROM pg_locks WHERE relation = 'public.stop_gate'::regclass AND mode = 'AccessExclusiveLock' AND granted";
+  const held = inBackground('postgresql', fixture, 'BEGIN;\nLOCK TABLE public.stop_gate IN ACCESS EXCLUSIVE MODE;\nSELECT pg_sleep(60);\nROLLBACK;');
+  // The holder's sleep cancelled, its client stops at the error (ON_ERROR_STOP)
+  // and its transaction ends, which gives the lock back. The holder signs in
+  // as the lab's administrator, so the cancel is asked as that user.
+  const openGate = () => labValue('postgresql', fixture!, `RESET ROLE;\nSELECT count(pg_cancel_backend(pid)) ${gate};`);
+  try {
+    await labUntil('postgresql', fixture, `SELECT count(*) ${gate};`, /^1$/);
+    await byId('sql-area').fill('SELECT count(*) FROM public.stop_gate;\nSELECT pg_sleep(30)');
+    await byId('sql-run').click();
+    await visible(byId('sql-running'));
+    await toActivity(page);
+    const first = await visible(page.getByTestId('activity-row').filter({ hasText: 'FROM public.stop_gate' }), 10_000);
+    const stopSent: string[] = [];
+    page.on('request', (r) => {
+      if (r.url().includes('/activity/stop')) stopSent.push(r.postData() ?? '');
+    });
+    await first.getByTestId('activity-stop').click();
+    await visible(byId('activity-confirm'));
+    await textMatches(byId('activity-confirm-statement'), /SELECT count\(\*\) FROM public\.stop_gate/);
+    // Nobody presses anything: the statement ends, the next one starts.
+    assert.equal(openGate(), '1', 'the lock the first statement waits for is given back');
+    await visible(byId('activity-ended'), 20_000);
+    await byId('activity-confirm').waitFor({ state: 'detached' });
+    await shot(page, '05-stop-window-closed-statement-ended');
+    assert.deepEqual(stopSent, [], 'nothing was sent to stop');
+  } finally {
+    // Also when a check above failed: the lock is given back and its session ended.
+    openGate();
+    assert.match(await held.ended, /canceling statement due to user request/, 'the holder ended at the test’s cancel, not by itself');
+  }
   await visible(page.getByTestId('activity-row').filter({ hasText: 'pg_sleep(30)' }), 10_000);
   await toConsole(page);
   assert.equal(await byId('sql-running').count(), 1, 'the second statement still runs');
   await byId('sql-stop').click();
   await waitRunEnd();
   await textMatches(byId('statement-failed'), /stopped/);
+  pgAs(fixture, 'DROP TABLE public.stop_gate;');
   await closeConnection();
   await clean('activity', [/status of 4\d\d/]);
 });

@@ -1500,3 +1500,71 @@ func waitReady(t *testing.T, out *lockedWriter) (string, string, string) {
 	t.Fatalf("the door did not say it is ready: %q", out.String())
 	return "", "", ""
 }
+
+// The hook that closes the door's own port: a request meets a refused
+// connection, as a browser's does when the panel's door stops answering;
+// the windows and the door's other listeners stay; open=1 serves the same
+// address again, and the window goes on; the door's run does not end for it.
+func TestThePortHookClosesTheDoorsPortAndOpensItAgain(t *testing.T) {
+	_, env := startStandIns(t)
+	d := startDoor(t, env)
+	b := open(t, d.base)
+	if a := b.do(http.MethodGet, ".celikpanel/state", nil); a.status != http.StatusOK {
+		t.Fatalf("state before: %d", a.status)
+	}
+	refused := func() bool {
+		c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+		resp, err := c.Get(d.base + ".celikpanel/state")
+		if err == nil {
+			resp.Body.Close()
+			return false
+		}
+		return true
+	}
+	for _, q := range []string{"", "open=", "open=2", "open=true"} {
+		if a := d.hook(http.MethodPost, "port?"+q); a.status != http.StatusBadRequest {
+			t.Fatalf("port?%s: %d", q, a.status)
+		}
+	}
+	for range 2 {
+		if a := d.hook(http.MethodPost, "port?open=0"); a.status != http.StatusNoContent {
+			t.Fatalf("close: %d", a.status)
+		}
+		if !refused() {
+			t.Fatal("the door's port still answers")
+		}
+	}
+	// The hooks and the panel's page still answer; the door still runs.
+	if a := d.hook(http.MethodGet, "counts"); a.status != http.StatusOK {
+		t.Fatalf("the hooks while the port is closed: %d", a.status)
+	}
+	if a := do(t, http.MethodGet, d.panel, nil, nil); a.status != http.StatusOK {
+		t.Fatalf("the panel's page while the port is closed: %d", a.status)
+	}
+	select {
+	case err := <-d.done:
+		t.Fatalf("the door ended when its port closed: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	for range 2 {
+		if a := d.hook(http.MethodPost, "port?open=1"); a.status != http.StatusNoContent {
+			t.Fatalf("open: %d %s", a.status, a.body)
+		}
+	}
+	if refused() {
+		t.Fatal("the door's port did not open again")
+	}
+	if a := b.do(http.MethodGet, ".celikpanel/state", nil); a.status != http.StatusOK || !a.marked() {
+		t.Fatalf("the same window after the port opened again: %d", a.status)
+	}
+	// Closed when the door stops: it stops as always, without an error.
+	if a := d.hook(http.MethodPost, "port?open=0"); a.status != http.StatusNoContent {
+		t.Fatalf("close: %d", a.status)
+	}
+	if err := d.halt(); err != nil {
+		t.Fatalf("the door's stop: %v", err)
+	}
+	if !strings.Contains(d.out.String(), "DOOR STOPPED") {
+		t.Fatalf("out: %q", d.out.String())
+	}
+}

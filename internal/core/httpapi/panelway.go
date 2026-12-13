@@ -21,9 +21,10 @@ import (
 // used. No cookie, no program password, no setup, no saved connections: the
 // stand-alone way's routes do not exist here.
 //
-// What the panel has not yet agreed to (the header's name and the form of its
-// value, what the state answer adds) is kept in this file, in BindingHeader,
-// bindingChars, bindingOf and panelState.
+// What the panel's side was built against (the header's name and the form of
+// its value, what the state answer adds) is kept in this file, in
+// BindingHeader, bindingChars, bindingOf and panelState. A change to any of
+// them is a change the panel must make too.
 type panelMode struct {
 	s   *Server
 	reg *panel.Registry

@@ -92,6 +92,9 @@ func (s *Server) routes() {
 	s.handleLarge("POST "+v1+"/connections/{id}/consoles/{cid}/run", s.run)
 	s.handle("POST "+v1+"/connections/{id}/consoles/{cid}/stop", signedIn, s.stopConsole)
 
+	// Exports and imports (transfer.go).
+	s.transferRoutes(v1)
+
 	// Anything else under /api/ is unknown; everything outside it is the
 	// screens.
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -156,6 +159,12 @@ func (s *Server) presence(c *call) {
 
 // --- what the program can do ----------------------------------------------
 
+// drivers answers each driver's declaration: what the driver can do with an
+// engine, the same in either way of running and for every sign-in. It is not
+// what a sign-in may do. That is read from the features the open route answers
+// for the connection (offeredSet: export and import are not supported in the
+// panel's way, without a runner, or under a budget of connections), and from
+// the forms route's offered (transferForms); the screens take those.
 func (s *Server) drivers(c *call) {
 	out := []driverJSON{}
 	for _, d := range s.reg.Drivers() {
@@ -310,7 +319,7 @@ func (s *Server) open(c *call) {
 	defer release()
 	writeJSON(c.w, http.StatusOK, openJSON{
 		Server:     toServerJSON(ec.Session.Server()),
-		Features:   setJSON(ec.Session.Features()),
+		Features:   setJSON(s.offeredSet(ec.Session.Features())),
 		Levels:     levelsJSON(ec.Driver),
 		Connection: conn,
 	})

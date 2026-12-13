@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApiError } from './api.ts';
+import { ApiError, DOOR_HOLD, NO_ANSWER, NOT_SENT } from './api.ts';
 import { ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type Confirmation, type ConsoleClient } from './consoleSession.ts';
 import type { RunAnswer } from './wire.ts';
 
@@ -480,4 +480,328 @@ test('a confirmed run that ran, failed inside or was stopped while it ran leaves
   s.confirmRun();
   await settle();
   assert.deepEqual(tokensSent(p), [first, second], 'each token went once, each with its own run');
+});
+
+// Closing: a close the person asks for (askClose) against one the page makes
+// by itself (close). NOT_SENT and NO_ANSWER are the page's own errors while it
+// gets no answer (lib/reach.ts).
+
+const notSent = () => new ApiError(0, { code: NOT_SENT, message: '' });
+const noAnswer = () => new ApiError(0, { code: NO_ANSWER, message: '' });
+
+/** A program whose answers to a console's close and to its reading are set by the test. */
+function closeProgram() {
+  const sent: string[] = [];
+  const answers: { del: () => unknown; get: () => unknown } = { del: () => undefined, get: () => ({ running: false, in_transaction: true }) };
+  /** Set: the run is answered only when the test lets it. */
+  let hold: Promise<void> | null = null;
+  const reply = (f: () => unknown) => {
+    const out = f();
+    if (out instanceof Error) throw out;
+    return out;
+  };
+  const client: ConsoleClient = {
+    post: (async (path: string) => {
+      sent.push(`POST ${path}`);
+      if (path.endsWith('/consoles')) return { console: 'k1' };
+      if (hold) await hold;
+      return { ...done, in_transaction: true };
+    }) as ConsoleClient['post'],
+    get: (async (path: string) => {
+      sent.push(`GET ${path}`);
+      return reply(answers.get);
+    }) as ConsoleClient['get'],
+    del: (async (path: string) => {
+      sent.push(`DELETE ${path}`);
+      return reply(answers.del);
+    }) as ConsoleClient['del'],
+  };
+  return { client, sent, answers, hold: (p: Promise<void> | null) => (hold = p) };
+}
+
+/** A console with a transaction open in it, on console k1. */
+async function openTx(p: ReturnType<typeof closeProgram>, onClosed: () => void = () => undefined, onRunning: (r: boolean) => void = () => undefined) {
+  const s = new ConsoleSession(p.client, 'c', { onClosed, onRunning });
+  s.edit('BEGIN');
+  s.run(['app']);
+  await settle();
+  assert.equal(s.state.inTransaction, true);
+  return s;
+}
+
+const K1 = '/api/v1/connections/c/consoles/k1';
+
+test('a close the person asks for that is not sent keeps the console, with its id, and says so; asked again it is sent for the same console', async () => {
+  const p = closeProgram();
+  let closed = 0;
+  const s = await openTx(p, () => closed++);
+  p.answers.del = notSent;
+  assert.equal(await s.askClose(), false, 'the tab stays');
+  assert.equal(s.state.closeAsked, 'not_sent');
+  assert.equal(s.state.inTransaction, true, 'nothing was closed: the transaction is still said');
+  // Not sent: nothing is read or sent later by itself.
+  await s.closeAnswered();
+  assert.deepEqual(p.sent.filter((x) => !x.startsWith('POST')), [`DELETE ${K1}`]);
+  // The id is kept: the regular reading still reads this console.
+  await s.poll();
+  assert.equal(p.sent.at(-1), `GET ${K1}`);
+
+  p.answers.del = () => undefined;
+  assert.equal(await s.askClose(), true, 'asked again and done: the tab goes');
+  assert.deepEqual(p.sent.filter((x) => x.startsWith('DELETE')), [`DELETE ${K1}`, `DELETE ${K1}`], 'the same console both times');
+  assert.equal(closed, 0, 'gone by the person\'s own close, not found later');
+  const before = p.sent.length;
+  await s.poll();
+  s.close();
+  assert.equal(p.sent.length, before, 'nothing of it is held any more: nothing more is read or closed');
+});
+
+test('a close sent without an answer keeps the console and says it may or may not have reached the program; read again when an answer comes', async () => {
+  // Found gone: the tab goes, without a second close.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = noAnswer;
+    assert.equal(await s.askClose(), false);
+    assert.equal(s.state.closeAsked, 'no_answer');
+    // Still no answer: it is read again at the next answer.
+    p.answers.get = notSent;
+    await s.closeAnswered();
+    assert.equal(closed, 0);
+    assert.equal(s.state.closeAsked, 'no_answer');
+    p.answers.get = () => new ApiError(404, { code: 'not_found', message: '' });
+    await s.closeAnswered();
+    assert.equal(closed, 1, 'found closed: the tab goes');
+    assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'no second close');
+    const before = p.sent.length;
+    await s.closeAnswered();
+    await s.poll();
+    assert.equal(p.sent.length, before, 'nothing more is read');
+  }
+  // Found still open: said, nothing closed; nothing more is read for it.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = noAnswer;
+    assert.equal(await s.askClose(), false);
+    await s.poll(); // the regular reading reads it too
+    assert.equal(s.state.closeAsked, 'still_open');
+    assert.equal(s.state.inTransaction, true);
+    assert.equal(closed, 0);
+    const gets = p.sent.filter((x) => x.startsWith('GET')).length;
+    await s.closeAnswered();
+    assert.equal(p.sent.filter((x) => x.startsWith('GET')).length, gets, 'settled: not read again for the close');
+  }
+  // Its connection found closed meanwhile: the tab goes, without a close.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = noAnswer;
+    await s.askClose();
+    s.connectionClosed();
+    assert.equal(closed, 1);
+    assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1);
+  }
+});
+
+test('the person\'s close lets the tab go only when it is known done or the console known gone: done, gone already (404), the sign-in ended (401)', async () => {
+  for (const answer of [() => undefined, () => new ApiError(404, { code: 'not_found', message: '' }), () => new ApiError(401, { code: 'sign_in_required', message: '' })]) {
+    const p = closeProgram();
+    const s = await openTx(p);
+    p.answers.del = answer;
+    assert.equal(await s.askClose(), true, 'the tab goes');
+    assert.equal(s.state.closeAsked, null);
+    const before = p.sent.length;
+    await s.poll();
+    assert.equal(p.sent.length, before, 'nothing of it is held any more');
+  }
+});
+
+const refusals = () => [
+  new ApiError(500, { code: 'internal_error', message: 'the close failed' }),
+  new ApiError(503, { code: DOOR_HOLD, message: '' }),
+  new ApiError(401, { code: DOOR_HOLD, message: '' }),
+  new ApiError(429, { code: 'too_many_requests', message: 'slow down' }),
+  new ApiError(409, { code: 'console_busy', message: 'busy' }),
+];
+
+test('any other answer to the person\'s close (a failure, the panel\'s door holding it, too many requests, another refusal) keeps the tab and its console, says it was refused, and shows the answer', async () => {
+  for (const err of refusals()) {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = () => err;
+    assert.equal(await s.askClose(), false, `${err.status} ${err.code}: the tab stays`);
+    assert.equal(s.state.closeAsked, 'refused');
+    assert.equal(s.state.closeError, err, 'the answer itself, for the screen to show');
+    assert.equal(s.state.inTransaction, true, 'nothing was closed');
+    assert.equal(s.state.closing, false);
+    // The id is kept: the regular reading still reads this console, and the
+    // refusal is not taken for a close without an answer.
+    await s.poll();
+    assert.equal(p.sent.at(-1), `GET ${K1}`);
+    assert.equal(s.state.closeAsked, 'refused', 'a reading does not replace what the refusal said');
+    assert.equal(closed, 0);
+    // Asked again and done: the same console, then the tab goes.
+    p.answers.del = () => undefined;
+    assert.equal(await s.askClose(), true);
+    assert.deepEqual(p.sent.filter((x) => x.startsWith('DELETE')), [`DELETE ${K1}`, `DELETE ${K1}`]);
+    assert.equal(s.state.closeError, null);
+  }
+});
+
+test('after a close without an answer, only a reading that succeeds says the console is still open; any other answer decides nothing and it is read again at the next regular reading', async () => {
+  for (const err of [...refusals(), notSent(), noAnswer()]) {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = noAnswer;
+    assert.equal(await s.askClose(), false);
+    p.answers.get = () => err;
+    await s.closeAnswered();
+    assert.equal(s.state.closeAsked, 'no_answer', `${err.status} ${err.code}: not said as still open`);
+    assert.equal(closed, 0);
+    // The next regular reading asks again; it succeeds: still open.
+    p.answers.get = () => ({ running: false, in_transaction: true });
+    const gets = p.sent.filter((x) => x === `GET ${K1}`).length;
+    await s.poll();
+    assert.equal(p.sent.filter((x) => x === `GET ${K1}`).length, gets + 1, 'read again');
+    assert.equal(s.state.closeAsked, 'still_open');
+  }
+});
+
+test('a second close asked while one is under way sends nothing: one close for the console', async () => {
+  const p = closeProgram();
+  const s = await openTx(p);
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((r) => (release = r));
+  p.answers.del = () => undefined;
+  const del = p.client.del;
+  p.client.del = (async (path: string) => {
+    await held;
+    return del(path);
+  }) as ConsoleClient['del'];
+  const first = s.askClose();
+  await settle();
+  assert.equal(s.state.closing, true, 'said as being closed');
+  // Bounded: a second close that were sent would wait with the first.
+  const second = await Promise.race([s.askClose(), new Promise<'still waiting'>((r) => setTimeout(() => r('still waiting'), 1_000))]);
+  assert.equal(second, false, 'the second is not sent');
+  release();
+  assert.equal(await first, true);
+  assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'one close');
+});
+
+test('a run or a confirmed run asked while the console\'s close is under way is not sent; the window stays, its token unspent', async () => {
+  // A plain run.
+  {
+    const p = closeProgram();
+    const s = await openTx(p);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    const del = p.client.del;
+    p.client.del = (async (path: string) => {
+      await held;
+      return del(path);
+    }) as ConsoleClient['del'];
+    p.answers.del = notSent;
+    const closing = s.askClose();
+    await settle();
+    const before = p.sent.length;
+    s.edit('UPDATE t SET a = 1 WHERE b = 2');
+    s.run(['app']);
+    await settle();
+    assert.equal(p.sent.length, before, 'nothing sent');
+    assert.equal(s.state.running, false);
+    release();
+    assert.equal(await closing, false);
+    // The close was not sent: the console is the person's again, and a run goes.
+    s.run(['app']);
+    await settle();
+    assert.equal(p.sent.at(-1), `POST ${K1}/run`);
+  }
+  // A confirmed run: the window stays as it was, and Confirm sends it once the close is over.
+  {
+    const p = fakeProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('DROP TABLE t');
+    s.run(['app']);
+    await settle();
+    assert.ok(s.state.confirm);
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((r) => (release = r));
+    p.client.del = (async () => {
+      await held;
+      throw notSent();
+    }) as ConsoleClient['del'];
+    const closing = s.askClose();
+    await settle();
+    const runs = p.runs().length;
+    s.confirmRun();
+    await settle();
+    assert.equal(p.runs().length, runs, 'nothing sent');
+    assert.ok(s.state.confirm, 'the window stays');
+    release();
+    assert.equal(await closing, false);
+    s.confirmRun();
+    await settle();
+    assert.equal(p.runs().length, runs + 1);
+    assert.ok(p.runs().at(-1)?.body?.confirmation, 'sent with its token');
+  }
+});
+
+test('a console forgotten (its connection\'s close done) is closed by nothing of its own: no close is sent, nothing more is read', async () => {
+  const p = closeProgram();
+  const told: boolean[] = [];
+  const s = await openTx(p, () => undefined, (r) => told.push(r));
+  const before = p.sent.length;
+  s.forget();
+  await settle();
+  await s.poll();
+  await s.closeAnswered();
+  assert.equal(p.sent.length, before, 'nothing sent');
+  assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 0);
+});
+
+test('a console whose statement runs: a close not answered keeps the run; a close done ends it and lets the reads that wait go', async () => {
+  const p = closeProgram();
+  const told: boolean[] = [];
+  const s = new ConsoleSession(p.client, 'c', { onRunning: (r) => told.push(r) });
+  s.edit('BEGIN');
+  s.run(['app']);
+  await settle();
+  let release: () => void = () => undefined;
+  p.hold(new Promise<void>((r) => (release = r)));
+  s.edit('SELECT pg_sleep(60)');
+  s.run(['app']);
+  await settle();
+  assert.equal(s.state.running, true);
+  p.answers.del = notSent;
+  assert.equal(await s.askClose(), false);
+  assert.equal(s.state.running, true, 'not closed: the run goes on');
+  assert.deepEqual(told, [true, false, true]);
+  p.answers.del = () => undefined;
+  assert.equal(await s.askClose(), true);
+  assert.equal(s.state.running, false);
+  assert.deepEqual(told, [true, false, true, false], 'the run ended with the close');
+  release();
+});
+
+test('the page\'s own close (leaving) is best-effort: an error is not said, and nothing is kept', async () => {
+  for (const err of [notSent(), noAnswer(), new ApiError(404, { code: 'not_found', message: '' })]) {
+    const p = closeProgram();
+    const s = await openTx(p);
+    p.answers.del = () => err;
+    s.close();
+    await settle();
+    assert.equal(s.state.closeAsked, null);
+    assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1);
+    const before = p.sent.length;
+    await s.poll();
+    await s.closeAnswered();
+    assert.equal(p.sent.length, before, 'nothing of it is read again');
+  }
 });

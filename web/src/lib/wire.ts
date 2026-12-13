@@ -36,6 +36,12 @@ export interface Field {
   default: string;
   choices: Choice[];
   shown_when: { key: string; values: string[] } | null;
+  /**
+   * True on the one field whose value names the database the connection
+   * signs in to (its default when empty); absent on every other field. A
+   * connection whose driver's form has none signs in to no database of its own.
+   */
+  database?: boolean;
 }
 
 export type Support = 'supported' | 'not_supported' | 'differs';

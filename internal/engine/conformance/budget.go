@@ -42,6 +42,9 @@ type BudgetFixture struct {
 	// Privileged are sign-ins the driver must refuse under
 	// OpenOptions.RefusePrivileged, each with the words it must name.
 	Privileged []PrivilegedLogin
+	// Everyone are rights given to every user of the server at once (PUBLIC,
+	// where the engine has it); none where the engine cannot give one.
+	Everyone []EveryoneGrant
 	// Sleep is Harness.Sleep.
 	Sleep func(seconds int) string
 	// Begin and Rollback are the engine's statements that open and end a
@@ -65,6 +68,18 @@ type BudgetFixture struct {
 type PrivilegedLogin struct {
 	Name    string
 	Login   Login
+	Details []string
+}
+
+// EveryoneGrant is a right given to every user at once. Grant gives it and
+// returns what takes it back, which also checks that every user's grants are
+// as they were before; the fixture takes it back as well should the test end
+// before. Under OpenOptions.RefusePrivileged, bound to Scope's database,
+// Limited is then refused naming Details (in any order), or let in when
+// Details is empty: a right every user holds counts as the user's own.
+type EveryoneGrant struct {
+	Name    string
+	Grant   func(t *testing.T) (revoke func())
 	Details []string
 }
 
@@ -165,6 +180,10 @@ func budget(t *testing.T, h Harness) {
 		if len(f.Privileged) == 0 {
 			t.Fatal("the fixture names no privileged sign-in")
 		}
+	})
+
+	t.Run("a right given to every user counts as the user's own", func(t *testing.T) {
+		everyone(t, h, f)
 	})
 
 	t.Run("one connection: everything the screens do works in order and side by side, and the engine never sees a second", func(t *testing.T) {
@@ -406,6 +425,10 @@ func budget(t *testing.T, h Harness) {
 		listedDatabases(t, h, f)
 	})
 
+	t.Run("exports and imports: none under a budget, and only the listed databases under a list", func(t *testing.T) {
+		transferUnderOptions(t, h, f)
+	})
+
 	t.Run("options out of their bounds are refused before anything is opened", func(t *testing.T) {
 		for _, o := range []engine.OpenOptions{{Connections: -1}, {Wait: -time.Second}, {MaxRow: 1024}} {
 			if _, err := engine.OpenWith(ctx, h.Driver, f.Limited.Target, f.Limited.Secrets, o); !errors.Is(err, engine.ErrOpenOptions) {
@@ -565,6 +588,11 @@ func listedDatabases(t *testing.T, h Harness, f BudgetFixture) {
 		} {
 			err := call()
 			wantCode(t, name+" in a database outside the list", err, engine.CodeDatabaseNotListed)
+		}
+	}
+	if tr, ok := s.(engine.Transfers); ok {
+		for name, call := range transferCalls(ctx, tr, f.Other, inOther) {
+			wantCode(t, name+" in a database outside the list", call(), engine.CodeDatabaseNotListed)
 		}
 	}
 	c, err := s.Console(ctx, f.Scope)

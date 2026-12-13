@@ -3,30 +3,39 @@ import { useEffect, useRef, type KeyboardEvent } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import type { TextKey } from '../i18n/i18n.ts';
 import type { TreeAct } from '../lib/design.ts';
+import type { TransferKind } from '../lib/transfer.ts';
 import { Icon, type IconName } from '../ui/Icon.tsx';
 import '../styles/design.css';
 
-// What the tree offers on a group of tables and on a table, where the
-// connection changes tables (lib/design.ts, treeActs): a new table; the
-// table's designer, a rename, an emptying and a drop. Where the connection
-// does not offer changes of structure, neither the button nor the menu exists.
-// The menu opens from its button on the row, from the other mouse button on
-// the row, or from the keyboard on the row (the context-menu key, Shift+F10);
-// the arrows move in it, Esc closes it and gives the focus back to the row.
+// What the tree offers on a row. On a group of tables and on a table, where
+// the connection changes tables (lib/design.ts, treeActs): a new table; the
+// table's designer, a rename, an emptying and a drop. On a database, where the
+// connection offers them (lib/transfer.ts, transferActs): its export and its
+// import. Where the connection offers none, neither the button nor the menu
+// exists. The menu opens from its button on the row, from the other mouse
+// button on the row, or from the keyboard on the row (the context-menu key,
+// Shift+F10); the arrows move in it, Esc closes it and gives the focus back to
+// the row.
 
-const ACT_TEXT: Record<TreeAct, TextKey> = {
+/** An action of a row's menu. */
+export type RowAct = TreeAct | TransferKind;
+
+const ACT_TEXT: Record<RowAct, TextKey> = {
   new: 'design.act.new',
   design: 'design.act.design',
   rename: 'design.act.rename',
   truncate: 'design.act.truncate',
   drop: 'design.act.drop',
+  export: 'xfer.act.export',
+  import: 'xfer.act.import',
 };
 
-const ACT_ICON: Record<TreeAct, IconName> = { new: 'plus', design: 'edit', rename: 'edit', truncate: 'x', drop: 'trash' };
+const ACT_ICON: Record<RowAct, IconName> = { new: 'plus', design: 'edit', rename: 'edit', truncate: 'x', drop: 'trash', export: 'export', import: 'import' };
 
-/** The button on a row that opens its menu. */
-export function TreeMenuButton({ open, onOpen }: { open: boolean; onOpen: () => void }) {
+/** The button on a row that opens its menu. label: what the menu holds; the tables' actions when absent. */
+export function TreeMenuButton({ open, onOpen, label }: { open: boolean; onOpen: () => void; label?: string }) {
   const { t } = useI18n();
+  const name = label ?? t('design.act.menu');
   return (
     <button
       type="button"
@@ -38,8 +47,8 @@ export function TreeMenuButton({ open, onOpen }: { open: boolean; onOpen: () => 
         e.stopPropagation();
         onOpen();
       }}
-      title={t('design.act.menu')}
-      aria-label={t('design.act.menu')}
+      title={name}
+      aria-label={name}
       data-testid="tree-act-menu"
     >
       <Icon name="sliders" size="s" />
@@ -48,7 +57,7 @@ export function TreeMenuButton({ open, onOpen }: { open: boolean; onOpen: () => 
 }
 
 /** The menu of a row's actions, shown under the row. */
-export function TreeMenu({ acts, onAct, onClose }: { acts: TreeAct[]; onAct: (act: TreeAct) => void; onClose: () => void }) {
+export function TreeMenu({ acts, label, onAct, onClose }: { acts: RowAct[]; label?: string; onAct: (act: RowAct) => void; onClose: () => void }) {
   const { t } = useI18n();
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -78,7 +87,7 @@ export function TreeMenu({ acts, onAct, onClose }: { acts: TreeAct[]; onAct: (ac
       ref={ref}
       className="tree-menu"
       role="menu"
-      aria-label={t('design.act.menu')}
+      aria-label={label ?? t('design.act.menu')}
       onKeyDown={onKey}
       onBlur={(e) => {
         if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) onClose();

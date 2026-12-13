@@ -2,7 +2,9 @@
 # Runs the tests of the panel way (the program run inside the hosting panel)
 # against the lab machine: the control API's own tests, the command's, and the
 # program's, among them those that need root, other accounts and the real
-# engines (internal/app/panelway_lab_linux_test.go).
+# engines (internal/app/panelway_lab_linux_test.go), and the transfer stage's,
+# whose client programs are tied to the tool by Linux's own means
+# (internal/core/transfer/proc_linux_test.go, runner_linux_test.go).
 #
 # Run it from the developer's machine (Git Bash on Windows). It builds the
 # test programs for Linux, then runs itself inside the lab machine as root with
@@ -57,7 +59,7 @@ cd "$root"
 # The compiler is a Windows program: give it the folder's Windows form, which
 # holds whether or not the shell converts paths for it.
 win_out="$(cd "$out" && pwd -W)"
-for pkg in internal/app internal/core/control cmd/celikdbmanager; do
+for pkg in internal/app internal/core/control internal/core/transfer cmd/celikdbmanager; do
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$win_out/$(echo "$pkg" | tr '/' '-').test" "./$pkg"
 done
 

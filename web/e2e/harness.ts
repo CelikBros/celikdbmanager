@@ -86,6 +86,13 @@ export interface Program {
   setupCode: () => string | null;
   /** Where the program keeps the setup code. */
   setupCodeFile: () => string;
+  /**
+   * The program stops (its port closes with it) and its data stay: requests
+   * to its address are refused at the network level until resume().
+   */
+  halt: () => Promise<void>;
+  /** The program starts again on the same address with the same data, as a person starts it again. */
+  resume: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -96,19 +103,43 @@ export async function startProgram(name: string): Promise<Program> {
   mkdirSync(data, { recursive: true });
   const log = createWriteStream(join(work, `program-${name}.log`));
   let out = '';
-  const child: ChildProcess = spawn(exe, ['-listen', `127.0.0.1:${port}`, '-data', data], { stdio: ['ignore', 'pipe', 'pipe'] });
   const take = (b: Buffer) => {
     out += b.toString('utf8');
     log.write(b);
   };
-  child.stdout?.on('data', take);
-  child.stderr?.on('data', take);
-  const deadline = Date.now() + 30_000;
-  while (!/is running at/.test(out)) {
-    if (child.exitCode !== null) throw new Error(`the program ended at start: ${out}`);
-    if (Date.now() > deadline) throw new Error(`the program did not start: ${out}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  let child: ChildProcess;
+  const launch = async () => {
+    const from = out.length;
+    // The address may be held a moment after the program before ended: the
+    // start is tried again for a while.
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      child = spawn(exe, ['-listen', `127.0.0.1:${port}`, '-data', data], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stdout?.on('data', take);
+      child.stderr?.on('data', take);
+      while (!/is running at/.test(out.slice(from))) {
+        if (child.exitCode !== null) break;
+        if (Date.now() > deadline) throw new Error(`the program did not start: ${out}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      if (/is running at/.test(out.slice(from))) return;
+      if (Date.now() > deadline) throw new Error(`the program ended at start: ${out}`);
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  };
+  /** Ends the program and waits for its exit. */
+  const end = async () => {
+    const c = child;
+    if (c.exitCode !== null || c.signalCode !== null) return;
+    const ended = new Promise<void>((resolve) => c.once('exit', () => resolve()));
+    c.kill();
+    const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), 30_000))]);
+    if (timedOut) {
+      c.kill('SIGKILL');
+      await ended;
+    }
+  };
+  await launch();
   return {
     base: `http://127.0.0.1:${port}`,
     port,
@@ -125,19 +156,17 @@ export async function startProgram(name: string): Promise<Program> {
       return printed ? printed[1]! : null;
     },
     setupCodeFile: () => join(data, 'setup-code.txt'),
+    halt: end,
+    resume: async () => {
+      // A program that still runs is left as it is.
+      if (child.exitCode === null && child.signalCode === null) return;
+      await launch();
+    },
     stop: async () => {
       // On Windows the running program holds its data directory: it can be
       // removed only after the program has exited, so the removal waits for
       // the exit (and says so if the program does not end).
-      if (child.exitCode === null && child.signalCode === null) {
-        const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-        child.kill();
-        const timedOut = await Promise.race([ended.then(() => false), new Promise<boolean>((r) => setTimeout(() => r(true), 30_000))]);
-        if (timedOut) {
-          child.kill('SIGKILL');
-          await ended;
-        }
-      }
+      await end();
       log.end();
       if (existsSync(data)) rmSync(data, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     },
@@ -476,6 +505,16 @@ export interface PanelRun {
    */
   hold: (code: string | null, status?: number) => Promise<void>;
   prepare: (p: Prepare) => Promise<void>;
+  /**
+   * The door's own port closes, every connection to it with it (the hook
+   * /port?open=0, lab/door/main.go): the browser's requests to the door are
+   * refused at the network level, as when the panel's door stops answering.
+   * The windows, the door's clocks and the program stay. Returns once a
+   * request from this side gets no answer.
+   */
+  closePort: () => Promise<void>;
+  /** The door listens on the same address again; returns once a request from this side is answered. */
+  openPort: () => Promise<void>;
   /** Stops the door (which ends every window) and the program; start.sh removes what it made. */
   stop: () => Promise<void>;
 }
@@ -630,11 +669,29 @@ export async function startPanel(name: string, o: PanelOptions): Promise<PanelRu
       if (p.connections !== undefined) q.set('connections', String(p.connections));
       await hook('POST', `/prepare?${q}`);
     },
+    closePort: async () => {
+      await hook('POST', '/port?open=0');
+      await reached('the door’s port still answered from this side', async () => {
+        try {
+          await fetch(`${base}/`, { redirect: 'manual', signal: AbortSignal.timeout(3_000) });
+          return false;
+        } catch {
+          return true;
+        }
+      });
+    },
+    openPort: async () => {
+      await hook('POST', '/port?open=1');
+      await reached('the door’s port was not answered again from this side', async () => (await fetch(`${base}/`, { redirect: 'manual' })).ok);
+    },
     stop: async () => {
       if (stopped) return;
       stopped = true;
       child.stdin?.end();
-      const code = await Promise.race([exited, new Promise<'late'>((r) => setTimeout(() => r('late'), 120_000))]);
+      // The timer is released once the stop has ended, so that a run ends
+      // when its tests end instead of waiting the timer out.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const code = await Promise.race([exited, new Promise<'late'>((r) => (timer = setTimeout(() => r('late'), 120_000)))]).finally(() => clearTimeout(timer));
       log.end();
       if (code === 'late') {
         child.kill();

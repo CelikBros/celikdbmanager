@@ -9,9 +9,11 @@
 # servicecheck (release/lab/servicecheck). The script verifies the release as
 # a carrier would, installs the program and the archive's unit exactly as the
 # unit's header says, starts it, shows what the sandbox holds, drives the
-# program through servicecheck (setup, the engines, sign-out and sign-in, and
-# with "idle" the idle end), shows that a unit with the same sandbox cannot
-# start a shell, and removes everything it made, also when a step fails.
+# program through servicecheck (setup, the engines, sign-out and sign-in, an
+# export and an import on each engine, which the sandbox must refuse as
+# client_blocked, and with "idle" the idle end), shows that a unit with the
+# same sandbox cannot start a shell, and removes everything it made, also when
+# a step fails.
 # It refuses to run where the service is already installed.
 set -eu
 
@@ -25,6 +27,8 @@ unit=/etc/systemd/system/celikdbmanager.service
 libdir=/usr/local/lib/celikdbmanager
 state=/var/lib/private/celikdbmanager
 port=8480
+# servicecheck's import account and database on each engine (transfers.go).
+account=cdmtest_svc_import
 
 say() { printf 'service-check: %s\n' "$*"; }
 
@@ -47,6 +51,21 @@ cleanup() {
 	systemctl reset-failed celikdbmanager.service cdm-shell-probe.service cdm-shell-control.service 2>/dev/null || true
 	rm -rf "$libdir" "$state" "$work"
 	rm -f /var/lib/celikdbmanager
+	# The import account servicecheck makes on each engine, and its database.
+	pgport=$(sed -n 's/^CDM_LAB_PG_PORT=//p' /root/celikdbmanager-lab.env)
+	msock=$(sed -n 's/^CDM_LAB_MARIADB_SOCKET=//p' /root/celikdbmanager-lab.env)
+	(cd / && printf 'DROP DATABASE IF EXISTS %s WITH (FORCE);\nDROP ROLE IF EXISTS %s;\n' "$account" "$account" |
+		runuser -u postgres -- psql -p "$pgport" -X -q -v ON_ERROR_STOP=1 -f -) || status=1
+	printf "DROP DATABASE IF EXISTS %s;\nDROP USER IF EXISTS '%s'@'%%';\n" "$account" "$account" |
+		mariadb -S "$msock" -u root --batch || status=1
+	if [ "$(cd / && runuser -u postgres -- psql -p "$pgport" -X -At -c "SELECT count(*) FROM pg_roles WHERE rolname = '$account'")" = 0 ] &&
+		[ "$(cd / && runuser -u postgres -- psql -p "$pgport" -X -At -c "SELECT count(*) FROM pg_database WHERE datname = '$account'")" = 0 ] &&
+		[ "$(mariadb -S "$msock" -u root --batch --skip-column-names -e "SELECT COUNT(*) FROM mysql.user WHERE user = '$account'")" = 0 ] &&
+		[ "$(mariadb -S "$msock" -u root --batch --skip-column-names -e "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = '$account'")" = 0 ]; then
+		say "gone: the import account $account and its database on each engine"
+	else
+		say "STILL THERE: the import account $account or its database"; status=1
+	fi
 	for p in "$unit" "$libdir" "$state" /var/lib/celikdbmanager "$work"; do
 		if [ -e "$p" ] || [ -L "$p" ]; then say "STILL THERE: $p"; status=1; else say "gone: $p"; fi
 	done
@@ -98,8 +117,11 @@ say "driving the program"
 # A copy of the code, in this check's own folder (mode 0700), to look for it
 # in the journal afterwards; it is never printed or passed as an argument.
 cp "$state/setup-code.txt" "$work/code"
+# With the data folder and the process, servicecheck also starts an export and
+# an import on each engine, which the unit's sandbox must refuse as
+# client_blocked (release/lab/servicecheck/transfers.go).
 "$work/servicecheck" -base "http://127.0.0.1:$port" -code-file "$state/setup-code.txt" \
-	-env /root/celikdbmanager-lab.env -version "${version#v}" ${idle:+-idle}
+	-env /root/celikdbmanager-lab.env -version "${version#v}" -data "$state" -pid "$pid" ${idle:+-idle}
 if journalctl -u celikdbmanager.service -o cat --no-pager | grep -qFf "$work/code"; then
 	say "FAILED: the setup code is in the journal"; exit 1
 fi

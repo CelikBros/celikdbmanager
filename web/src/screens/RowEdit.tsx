@@ -7,6 +7,7 @@ import {
   CHANGE_SECONDS,
   PARAM_ROLES,
   PROBLEM_CODES,
+  UNANSWERED,
   choicesFor,
   planExpired,
   shownValue,
@@ -135,7 +136,7 @@ function ProblemView({ problem, kind }: { problem: ChangeProblem; kind: ChangeKi
   const next: TextKey = problem.fix === 'correct' && kind === 'delete' ? 'edit.problem.delete_next' : (`edit.problem.${code}.next` as TextKey);
   return (
     <div data-testid="plan-problem" data-code={problem.code} data-fix={problem.fix}>
-      <Guidance tone="failed" title={t(`edit.problem.${code}.title` as TextKey)} who={t('who.you')} next={t(next)}>
+      <Guidance tone={code === UNANSWERED ? 'unknown' : 'failed'} title={t(`edit.problem.${code}.title` as TextKey)} who={code === UNANSWERED ? undefined : t('who.you')} next={t(next)}>
         {problem.words !== '' && (
           <p className="guide-words">
             <span className="muted">{t(problem.fix === 'report' || problem.code === 'plan_gone' ? 'guide.words' : 'guide.words_db')} </span>

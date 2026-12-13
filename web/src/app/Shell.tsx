@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText } from '../i18n/i18n.ts';
 import type { Client } from '../lib/api.ts';
 import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
+import { consolePlace, homeOf, noPlaceKey } from '../lib/consolePlace.ts';
 import { ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
-import { closeDocs, docKey, docsOf, findDoc, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { closeDocs, docKey, docsOf, findDoc, holdJob, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
+import { JobStore } from '../lib/jobStore.ts';
+import { FORMS_PATH, type Job, type TransferForms, type TransferKind } from '../lib/transfer.ts';
+import { Jobs } from '../screens/Jobs.tsx';
+import { readJob, Transfer } from '../screens/Transfer.tsx';
 import { warningText } from '../lib/doorClock.ts';
 import { engineMark } from '../lib/engines.ts';
 import { FEATURE, has } from '../lib/features.ts';
@@ -26,7 +31,7 @@ import type { PanelLive } from '../lib/way.ts';
 import { PanelBack } from '../ui/PanelBack.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Guidance } from '../ui/Guidance.tsx';
+import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ScopeText } from '../screens/SqlConsole.tsx';
@@ -50,6 +55,8 @@ import { TableActHost, type TableAct } from '../screens/TablePlan.tsx';
 const REFRESH_MS = 30_000;
 /** How often a console's state is read while nothing runs; reading extends nothing. */
 const CONSOLE_STATUS_MS = 20_000;
+/** How often an export or an import that works is read; reading extends nothing. */
+const JOB_READ_MS = 2_000;
 
 /** The explorer's widths: 200 px and then 24 px a step (styles/app.css, .sw-N). */
 export const SIDE_STEPS = 15;
@@ -70,8 +77,13 @@ type Ask =
 
 type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
 
-export function Shell({ client, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, panel = null, panelUser = null, onPanelEnded, notice }: {
+export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, unreached = false, panel = null, panelUser = null, onPanelEnded, notice }: {
   client: Client;
+  /**
+   * What the page does while it gets no answer (lib/reach.ts): it wraps the
+   * screens' client, and each connection's work client outermost; none when absent.
+   */
+  gate?: (c: Client) => Client;
   drivers: Driver[];
   product: string;
   version: string;
@@ -88,6 +100,12 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   warnLife?: number | null;
   idleLimit: number | null;
   unreachable: boolean;
+  /**
+   * The page's requests get no answer now (lib/reach.ts, ReachView.unreached).
+   * When answers come again, a close the person asked for that got no answer
+   * is checked (lib/consoleSession.ts, lib/openConn.ts: closeAnswered).
+   */
+  unreached?: boolean;
   /**
    * The panel way's sign-in; null in the stand-alone way. In the panel way
    * the one connection opens by itself, and what leads to a route this way
@@ -106,12 +124,14 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
    * with its fix (app/App.tsx, panelProblem).
    */
   onPanelEnded?: () => void;
-  /** A notice above the documents (the panel way's "cannot pass this on right now"). */
+  /** Notices above the documents: the page gets no answer (lib/reach.ts), the panel way's "cannot pass this on right now". */
   notice?: ReactNode;
 }) {
   const { t, lang } = useI18n();
   const sentence = warningText(warnLife);
   const [, bump] = useReducer((n: number) => n + 1, 0);
+  /** The screens' own client; a connection's work wraps base itself (OpenConnection). */
+  const client = useMemo(() => (gate ? gate(base) : base), [base, gate]);
 
   // --- the saved connections ------------------------------------------------
   const [conns, setConns] = useState<ConnList>({ list: null, error: null, readAt: null, refusals: 0 });
@@ -140,17 +160,21 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   // --- one controller per connection touched --------------------------------
   const ctls = useRef(new Map<string, OpenConnection>());
+  /** A connection's close that got no answer was found done: its documents go (set below). */
+  const connClosedLater = useRef<(connId: string) => void>(() => undefined);
   const ensureCtl = useCallback(
     (c: Connection) => {
       let ctl = ctls.current.get(c.id);
       if (!ctl) {
-        ctl = new OpenConnection(client, c, browserConnTimers());
+        ctl = new OpenConnection(base, c, browserConnTimers(), gate);
         ctl.subscribe(bump);
+        ctl.statements.subscribe(bump);
+        ctl.onClosed(() => connClosedLater.current(c.id));
         ctls.current.set(c.id, ctl);
       }
       return ctl;
     },
-    [client],
+    [base, gate],
   );
   useEffect(() => {
     for (const c of conns.list ?? []) ensureCtl(c).listed(c);
@@ -164,6 +188,8 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
 
   // --- documents and their consoles -----------------------------------------
   const [docs, setDocs] = useState<Docs>(NO_DOCS);
+  const docsNow = useRef(docs);
+  docsNow.current = docs;
   const sessions = useRef(new Map<string, ConsoleSession>());
   const [versions, setVersions] = useState<Record<string, number>>({});
   const bumpVersion = useCallback((connId: string) => setVersions((v) => ({ ...v, [connId]: (v[connId] ?? 0) + 1 })), []);
@@ -175,7 +201,17 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     return () => clearInterval(timer);
   }, []);
 
-  // Leaving (sign-out, the sign-in ended): no more checks, every console closed.
+  // Answers come again: a close the person asked for that got no answer is
+  // checked (each knows whether it has one).
+  useEffect(() => {
+    if (unreached) return;
+    for (const s of sessions.current.values()) void s.closeAnswered();
+    for (const c of ctls.current.values()) void c.closeAnswered();
+  }, [unreached]);
+
+  // Leaving (sign-out, the sign-in ended): no more checks, every console
+  // closed. Closes the page makes by itself, best-effort: the program ends
+  // these consoles with the sign-in (lib/consoleSession.ts, close).
   useEffect(
     () => () => {
       for (const s of sessions.current.values()) s.close();
@@ -193,7 +229,15 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
       if (made && made.kind === 'sql' && !sessions.current.has(made.id)) {
         const ctl = ctls.current.get(made.connId);
         if (ctl) {
-          const s = new ConsoleSession(ctl.work, made.connId, { onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined) });
+          const s = new ConsoleSession(ctl.work, made.connId, {
+            onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined),
+            onRunning: (running) => ctl.statements.mark(made.id, running),
+            // The person's close that got no answer was found done: the tab goes, nothing more is sent.
+            onClosed: () => {
+              sessions.current.delete(made.id);
+              setDocs((d) => closeDocs(d, [made.id]));
+            },
+          });
           sessions.current.set(made.id, s);
         }
       }
@@ -244,22 +288,48 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     setDropped(out.dropped);
   };
 
-  const dropDocs = useCallback((ids: string[]) => {
+  /**
+   * Documents go. Their consoles: closed best-effort when it went elsewhere
+   * (closed, changed or deleted there) or nothing was sent for them; forgotten
+   * when their connection's close went through (forget: they went with it).
+   */
+  const dropDocs = useCallback((ids: string[], forget = false) => {
     for (const id of ids) {
-      sessions.current.get(id)?.close();
+      const s = sessions.current.get(id);
+      if (forget) s?.forget();
+      else s?.close();
       sessions.current.delete(id);
     }
     setDocs((d) => closeDocs(d, ids));
   }, []);
 
+  /**
+   * The person closes an SQL tab (lib/consoleSession.ts, askClose): the tab
+   * goes once its console's close is done; a close not sent or not answered
+   * keeps it, shown, with what happened.
+   */
+  const askCloseDoc = useCallback(async (id: string, fromKeys = false) => {
+    const s = sessions.current.get(id);
+    if (s && !(await s.askClose())) {
+      setDocs((d) => (d.list.some((x) => x.id === id) ? showDoc(d, id) : d));
+      return;
+    }
+    if (fromKeys) focusStrip.current = true;
+    sessions.current.delete(id);
+    setDocs((d) => closeDocs(d, [id]));
+  }, []);
+
   /** Closes a document, or asks first when its console has work under way; true when it closed. */
-  const closeDoc = (doc: Doc): boolean => {
+  const closeDoc = (doc: Doc, fromKeys = false): boolean => {
     if (doc.kind === 'sql') {
       const v = sessions.current.get(doc.id)?.state;
       if (v && (v.running || v.inTransaction) && !elsewhere(ctls.current.get(doc.connId)?.state.phase ?? { kind: 'idle' })) {
         setAsk({ kind: 'close-doc', doc, running: v.running });
         return false;
       }
+      // Its console closes first (said in the tab when it cannot); the strip's focus follows when it went.
+      void askCloseDoc(doc.id, fromKeys);
+      return false;
     }
     dropDocs([doc.id]);
     return true;
@@ -348,12 +418,68 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
     if (!conns.list.some((c) => c.id === panelConnId.current)) endedRef.current?.();
   }, [panelWay, conns.list, openConnection]);
 
+  // --- exports and imports (screens/Transfer.tsx, screens/Jobs.tsx) -----------
+  // The stand-alone way only: the panel way offers neither (no connection's
+  // features hold them there), and nothing of them is read. The program's
+  // forms and limits are read once; every reading of a job goes through the
+  // store, which re-reads a database's part of the tree once an import seen
+  // running has ended (lib/jobStore.ts). The jobs that work are read again on
+  // the window's own clock, whether a tab of theirs is open or not; reading
+  // extends nothing.
+  const [forms, setForms] = useState<TransferForms | null>(null);
+  const [formsProblem, setFormsProblem] = useState<unknown>(null);
+  const loadForms = useCallback(async () => {
+    if (panelWay) return;
+    setFormsProblem(null);
+    try {
+      setForms(await client.get<TransferForms>(FORMS_PATH));
+    } catch (err) {
+      setFormsProblem(err);
+    }
+  }, [client, panelWay]);
+  useEffect(() => {
+    void loadForms();
+  }, [loadForms]);
+  const jobStore = useMemo(() => new JobStore((job) => bumpVersion(job.connection)), [bumpVersion]);
+  useEffect(() => {
+    if (panelWay) return;
+    const reading = new Set<string>();
+    let tick = 0;
+    const timer = setInterval(() => {
+      tick += 1;
+      // A hidden page reads its working jobs less often.
+      if (document.visibilityState !== 'visible' && tick % 5 !== 0) return;
+      for (const id of jobStore.due(JOB_READ_MS - 500)) {
+        if (reading.has(id)) continue;
+        reading.add(id);
+        void readJob(client, jobStore, id).finally(() => reading.delete(id));
+      }
+    }, JOB_READ_MS);
+    return () => clearInterval(timer);
+  }, [client, jobStore, panelWay]);
+  const openTransfer = useCallback(
+    (what: TransferKind, connId: string, path: string[]) => open({ kind: 'transfer', what, connId, path, job: null }),
+    [open],
+  );
+  const openJob = (job: Job) => open({ kind: 'transfer', what: job.kind, connId: job.connection, path: job.path, job: job.id });
+
+  /**
+   * The person closes a connection (lib/openConn.ts, askClose): it goes, with
+   * its documents, once its close is done; a close not sent, not answered or
+   * refused keeps it and its documents as they were, and the page says so.
+   */
   const reallyClose = async (connId: string) => {
     const ctl = ctls.current.get(connId);
-    dropDocs(docsOf(docs, connId).map((d) => d.id));
+    const result = ctl ? await ctl.askClose() : 'let_go';
+    if (result === 'kept') return;
+    // Its consoles went with a close known done; otherwise each is closed as before.
+    dropDocs(docsOf(docsNow.current, connId).map((d) => d.id), result === 'done');
     // A place picked on it does not outlive it: opened again, it starts at its top.
     setPicked((p) => (p && p.connId === connId ? null : p));
-    if (ctl) await ctl.close();
+  };
+  connClosedLater.current = (connId: string) => {
+    dropDocs(docsOf(docsNow.current, connId).map((d) => d.id), true);
+    setPicked((p) => (p && p.connId === connId ? null : p));
   };
 
   const closeConnection = (connId: string) => {
@@ -388,16 +514,25 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   // --- what the window works on now -----------------------------------------
   const activeDoc = docs.list.find((d) => d.id === docs.active) ?? null;
   activeKind.current = activeDoc?.kind ?? null;
-  const currentConnId = activeDoc && activeDoc.kind !== 'connections' ? activeDoc.connId : picked?.connId ?? null;
+  const currentConnId = activeDoc && activeDoc.kind !== 'connections' && activeDoc.kind !== 'jobs' ? activeDoc.connId : picked?.connId ?? null;
   const currentCtl = currentConnId ? ctls.current.get(currentConnId) : undefined;
   const currentPhase = currentCtl?.state.phase;
   const currentOpened = currentPhase?.kind === 'open' ? currentPhase.opened : null;
   const openCount = [...ctls.current.values()].filter((c) => c.state.phase.kind === 'open').length;
 
-  /** Where a new console opens: the container picked in the explorer when it is on this connection. */
+  /**
+   * Where a new console opens: the container picked in the explorer when it
+   * is on this connection; with none picked, on a connection that signs in to
+   * no database of its own, the first of the databases the panel opened the
+   * window for (lib/consolePlace.ts).
+   */
   const newConsole = () => {
     if (!currentConnId || !currentOpened) return;
-    const place = picked && picked.connId === currentConnId ? picked.place : [];
+    const chosen = picked && picked.connId === currentConnId ? picked.place : [];
+    const identity = currentCtl?.state.identity ?? null;
+    const driver = driverOf(identity);
+    // A driver the page does not know says nothing about where it signs in: the place stays as picked.
+    const place = identity && driver ? consolePlace(chosen, homeOf(driver, identity), panel?.databases ?? null) : chosen;
     open({ kind: 'sql', connId: currentConnId, place });
   };
 
@@ -434,7 +569,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   const onStripKey = (e: KeyboardEvent<HTMLButtonElement>, doc: Doc) => {
     if (e.key === 'Delete') {
       e.preventDefault();
-      if (closeDoc(doc)) focusStrip.current = true;
+      if (closeDoc(doc, true)) focusStrip.current = true;
       return;
     }
     const to = docKey(docs, doc.id, e.key);
@@ -447,11 +582,76 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
   const driverOf = useCallback((c: Connection | null | undefined) => (c ? drivers.find((d) => d.id === c.driver) ?? null : null), [drivers]);
   const identityOf = (connId: string) => ctls.current.get(connId)?.state.identity ?? conns.list?.find((c) => c.id === connId) ?? null;
 
+  // A connection held by a statement of one of this page's consoles: said
+  // once, above the documents, with the way to its console; what could not be
+  // read waits and is asked for again when the statement ends, and is answered
+  // once a connection is free: an open console keeps its own until it is
+  // closed (lib/statementWait.ts).
+  const heldNotices = [...ctls.current.values()].map((ctl) => {
+    const watch = ctl.statements.state;
+    if (!watch.held) return null;
+    const doc = docs.list.find((d): d is Extract<Doc, { kind: 'sql' }> => d.kind === 'sql' && d.id === watch.running[0]);
+    if (!doc) return null;
+    const name = t('doc.sql', { n: doc.n });
+    return (
+      <div key={ctl.id} className="statement-held">
+        <Guidance
+          tone="waiting"
+          testId="statement-held"
+          title={t('busy.statement.title', { console: name })}
+          next={t('busy.statement.next', { console: name })}
+          action={
+            doc.id !== docs.active ? (
+              <button type="button" className="btn" onClick={() => setDocs((d) => showDoc(d, doc.id))} data-testid="statement-held-show">
+                {t('busy.statement.show', { console: name })}
+              </button>
+            ) : undefined
+          }
+        >
+          <p className="muted" data-testid="statement-held-conn">
+            <Shown text={ctl.state.identity.name} oneLine className="name" />
+          </p>
+        </Guidance>
+      </div>
+    );
+  });
+
+  // A close of a connection the person asked for that did not close: said
+  // above the documents, with the connection's name, until dismissed, closed
+  // or opened again (lib/openConn.ts, askClose).
+  const closeNotices = [...ctls.current.values()].map((ctl) => {
+    const why = ctl.state.closeAsked;
+    if (why === null) return null;
+    return (
+      <div key={`close-${ctl.id}`} className="conn-close-note">
+        <Guidance
+          tone={why === 'no_answer' ? 'unknown' : 'failed'}
+          testId={`conn-close-${why.replace('_', '-')}`}
+          title={t(`ws.close.${why}.title`)}
+          next={t(`ws.close.${why}.next`)}
+          action={
+            <button type="button" className="btn" onClick={() => ctl.dismissCloseNote()} data-testid="conn-close-dismiss">
+              {t('note.dismiss')}
+            </button>
+          }
+        >
+          <p className="muted" data-testid="conn-close-conn">
+            <Shown text={ctl.state.identity.name} oneLine className="name" />
+          </p>
+        </Guidance>
+        {/* The refusal itself, as a refused request is said everywhere else. */}
+        {why === 'refused' && ctl.state.closeError !== null && <ErrorGuide error={ctl.state.closeError} testId="conn-close-answer" />}
+      </div>
+    );
+  });
+
   const docTitle = (doc: Doc): { icon: IconName; name: string; where: string[] } => {
     if (doc.kind === 'connections') return { icon: 'plug', name: t('conn.title'), where: [] };
     if (doc.kind === 'activity') return { icon: 'activity', name: t('activity.title'), where: [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'sql') return { icon: 'sql', name: t('doc.sql', { n: doc.n }), where: doc.place.length > 0 ? doc.place : [identityOf(doc.connId)?.name ?? ''] };
     if (doc.kind === 'design') return { icon: 'edit', name: doc.fresh ? t('design.new_table') : doc.ref.name, where: doc.ref.path };
+    if (doc.kind === 'jobs') return { icon: 'jobs', name: t('jobs.title'), where: [] };
+    if (doc.kind === 'transfer') return { icon: doc.what, name: t(doc.what === 'export' ? 'doc.export' : 'doc.import'), where: doc.path };
     return { icon: kindIcon(doc.ref.kind), name: doc.ref.name, where: doc.ref.path };
   };
 
@@ -474,6 +674,12 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
         <button type="button" className="btn btn-icon" onClick={newConsole} title={t('doc.new_sql')} aria-label={t('doc.new_sql')} data-testid="new-sql">
           <Icon name="sqlnew" />
           <span className="tl">{t('doc.new_sql')}</span>
+        </button>
+      )}
+      {!panelWay && forms?.offered === true && (
+        <button type="button" className="btn btn-icon" onClick={() => open({ kind: 'jobs' })} title={t('jobs.title')} aria-label={t('jobs.title')} data-testid="open-jobs">
+          <Icon name="jobs" />
+          <span className="tl">{t('jobs.short')}</span>
         </button>
       )}
       {currentOpened && currentConnId && has(currentOpened.features, FEATURE.activityList) && (
@@ -547,6 +753,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             </>
           }
           onTableAct={onTableAct}
+          onTransfer={panelWay ? undefined : openTransfer}
           redescribe={redescribe}
         />
       </aside>
@@ -582,6 +789,8 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           )}
         </div>
         {notice}
+        {closeNotices}
+        {heldNotices}
         {unreachable && (
           <div className="cover" data-testid="not-answering">
             <Guidance tone="failed" title={t('gone.title')} why={t('gone.why')} next={t('gone.next')} />
@@ -593,7 +802,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
               {docs.list.map((doc) => {
                 const title = docTitle(doc);
                 const on = doc.id === docs.active;
-                const ident = doc.kind === 'connections' ? null : identityOf(doc.connId);
+                const ident = doc.kind === 'connections' || doc.kind === 'jobs' ? null : identityOf(doc.connId);
                 const mark = ident ? engineMark(drivers, ident.driver) : null;
                 return (
                   <div key={doc.id} className={`doc${on ? ' on' : ''}`} data-testid="doc-tab" data-kind={doc.kind} data-name={title.name}>
@@ -644,9 +853,11 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             )}
             {docs.list.map((doc) => {
               const on = doc.id === docs.active;
-              const ctl = doc.kind === 'connections' ? null : ctlOf(doc.connId);
+              const ctl = doc.kind === 'connections' || doc.kind === 'jobs' ? null : ctlOf(doc.connId);
               const phase = ctl?.state.phase;
-              const away = ctl && phase && phase.kind !== 'open' ? (
+              // A tab of a job stands on the job alone, whatever its connection's state.
+              const standsAlone = doc.kind === 'transfer' && doc.job !== null;
+              const away = !standsAlone && ctl && phase && phase.kind !== 'open' ? (
                 <div className="doc-away">
                   <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
                 </div>
@@ -690,6 +901,24 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
                       onRun={(id, was, result) => onTableRun(doc.connId, was, result, id)}
                     />
                   )}
+                  {!away && doc.kind === 'transfer' && !panelWay && (
+                    <Transfer
+                      key={doc.id}
+                      doc={doc}
+                      client={client}
+                      work={ctl && phase?.kind === 'open' ? ctl.work : null}
+                      connName={identityOf(doc.connId)?.name ?? ''}
+                      driver={driverOf(identityOf(doc.connId))}
+                      forms={forms}
+                      formsProblem={formsProblem}
+                      onRetryForms={() => void loadForms()}
+                      store={jobStore}
+                      active={on}
+                      onHold={(job) => setDocs((d) => holdJob(d, doc.id, job))}
+                      onJobs={() => open({ kind: 'jobs' })}
+                    />
+                  )}
+                  {doc.kind === 'jobs' && !panelWay && <Jobs client={client} store={jobStore} forms={forms} conns={conns.list} active={on} onOpen={openJob} />}
                 </section>
               );
             })}
@@ -747,7 +976,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
           confirmLabel={t('doc.close_confirm.yes')}
           danger
           onConfirm={() => {
-            dropDocs([ask.doc.id]);
+            void askCloseDoc(ask.doc.id);
             setAsk(null);
           }}
           onCancel={() => setAsk(null)}
@@ -783,7 +1012,7 @@ export function Shell({ client, drivers, product, version, look, onSettings, onS
             <p id="ws-close-lead">{ask.running ? t('ws.close_confirm.running') : t('ws.close_confirm.tx')}</p>
             {ask.scope && (
               <p className="muted">
-                <ScopeText scope={ask.scope} fallback={t('sql.scope.default')} />
+                <ScopeText scope={ask.scope} fallback={t(noPlaceKey(identity ? homeOf(driverOf(identity), identity) : null))} />
               </p>
             )}
           </ConfirmDialog>

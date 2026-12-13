@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { ApiError, Client, type Method } from './api.ts';
+import { ConsoleSession, type ConsoleClient } from './consoleSession.ts';
+import { immediate } from './reach.ts';
+import { deferrable, heldByConsole, StatementWatch } from './statementWait.ts';
+import type { RunAnswer } from './wire.ts';
+
+const settle = async () => {
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+};
+
+const busy = (...details: string[]) => new ApiError(409, { code: 'connection_busy', message: '', details });
+const BASE = '/api/v1/connections/c1';
+
+/** Settles within ms, or fails: a read that must go at once never hangs the test. */
+function within<T>(p: Promise<T>, ms = 1_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`still waiting after ${ms} ms`)), ms);
+  });
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
+/** A program whose every answer is decided by answer(path, n): n counts the requests of that path, from 1. */
+function fakeInner(answer: (path: string, n: number) => unknown) {
+  // An answer may be a promise: it is awaited, and a promise rejected is a refusal.
+  const sent: string[] = [];
+  // The client's own get and post, over a request of the fake's.
+  const inner = Object.create(Client.prototype) as Client;
+  inner.request = async <T>(method: Method, path: string): Promise<T> => {
+    sent.push(`${method} ${path}`);
+    const n = sent.filter((s) => s === `${method} ${path}`).length;
+    const out = await answer(path, n);
+    if (out instanceof Error) throw out;
+    return out as T;
+  };
+  return { inner, sent };
+}
+
+test('only the reads of the connection may wait for its statement', () => {
+  for (const r of ['list', 'describe', 'kinds', 'outline', 'facts', 'section', 'read', 'count', 'tables/form', 'tables/describe', 'definitions/kinds', 'definitions/read']) {
+    assert.ok(deferrable('POST', `${BASE}/${r}`, 'c1'), r);
+  }
+  assert.ok(deferrable('GET', `${BASE}/activity`, 'c1'));
+  for (const r of ['open', 'close', 'consoles', 'consoles/k/run', 'consoles/k/stop', 'activity/stop', 'changes/plan', 'changes/run', 'tables/plan', 'tables/run', 'definitions/plan', 'definitions/run']) {
+    assert.ok(!deferrable('POST', `${BASE}/${r}`, 'c1'), r);
+  }
+  assert.ok(!deferrable('GET', `${BASE}/consoles/k`, 'c1'));
+  assert.ok(!deferrable('DELETE', `${BASE}/consoles/k`, 'c1'));
+  assert.ok(!deferrable('POST', '/api/v1/connections/c2/list', 'c1'), 'another connection');
+  assert.ok(!deferrable('GET', '/api/v1/connections', 'c1'));
+});
+
+test('a refusal is the statement\'s only when the program says a console holds the connection', () => {
+  assert.ok(heldByConsole(busy('console')));
+  assert.ok(heldByConsole(busy('request', 'console_transaction')));
+  assert.ok(!heldByConsole(busy('request')));
+  assert.ok(!heldByConsole(busy()));
+  assert.ok(!heldByConsole(new ApiError(409, { code: 'conflict', message: '', details: ['console'] })));
+  assert.ok(!heldByConsole(new Error('console')));
+});
+
+test('a read refused while a statement of this page runs waits, said once; later reads wait unsent; when it ends the first goes alone, then the others', async () => {
+  let running = true;
+  let gate: (() => void) | null = null;
+  const { inner, sent } = fakeInner((path) => {
+    if (running) return busy('console');
+    // The first read sent again is answered only when the test lets it.
+    if (path.endsWith('/list')) return new Promise((r) => (gate = () => r({ path })));
+    return { path };
+  });
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  let told = 0;
+  w.subscribe(() => told++);
+  w.mark('sql-1', true);
+  assert.deepEqual(w.state, { running: ['sql-1'], held: false, waiting: 0 }, 'not held before anything was refused');
+
+  const first = work.post(`${BASE}/list`, { path: [] });
+  await settle();
+  assert.deepEqual(w.state, { running: ['sql-1'], held: true, waiting: 1 });
+  assert.equal(sent.length, 1);
+  // Held: a further read waits on the page and is not sent.
+  const second = work.post(`${BASE}/describe`, {});
+  await settle();
+  assert.equal(sent.length, 1, 'nothing more is sent while the statement runs');
+  assert.equal(w.state.waiting, 2);
+  // Nothing else waits: a change goes as it is, and fails as it is.
+  await assert.rejects(work.post(`${BASE}/changes/run`, {}), (e: unknown) => heldByConsole(e));
+  assert.equal(sent.length, 2);
+
+  // The statement ends: the first waiting read goes alone; the second, and a read asked now, wait for its answer.
+  running = false;
+  w.mark('sql-1', false);
+  await settle();
+  assert.deepEqual(sent.slice(2), [`POST ${BASE}/list`]);
+  assert.deepEqual(w.state, { running: [], held: false, waiting: 1 });
+  const third = work.post(`${BASE}/count`, {});
+  await settle();
+  assert.equal(sent.length, 3, 'asked while the first goes alone: it waits too');
+  assert.ok(gate);
+  (gate as () => void)();
+  assert.deepEqual(await first, { path: `${BASE}/list` });
+  assert.deepEqual(await second, { path: `${BASE}/describe` });
+  assert.deepEqual(await third, { path: `${BASE}/count` });
+  assert.deepEqual(w.state, { running: [], held: false, waiting: 0 });
+  assert.deepEqual(sent, [`POST ${BASE}/list`, `POST ${BASE}/changes/run`, `POST ${BASE}/list`, `POST ${BASE}/describe`, `POST ${BASE}/count`]);
+  assert.ok(told > 0);
+});
+
+test('a read sent with immediate() (the stop window\'s) never waits for this page\'s statement: it is sent at once and answers what the program answers', async () => {
+  let answer: unknown = busy('console');
+  const { inner, sent } = fakeInner(() => answer);
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+
+  // Not held yet: the refusal naming the console is the read's own answer; nothing is marked held, nothing waits.
+  await assert.rejects(within(work.get(`${BASE}/activity`, immediate())), (e: unknown) => heldByConsole(e));
+  assert.deepEqual(w.state, { running: ['sql-1'], held: false, waiting: 0 });
+
+  // A read of the screens is refused so: it waits, and the connection is held.
+  const waiting = work.get(`${BASE}/activity`);
+  await settle();
+  assert.deepEqual(w.state, { running: ['sql-1'], held: true, waiting: 1 });
+  assert.equal(sent.length, 2);
+
+  // Held: the stop window's read is still sent at once, and its answer is given as it is.
+  await assert.rejects(within(work.get(`${BASE}/activity`, immediate())), (e: unknown) => heldByConsole(e));
+  assert.equal(sent.length, 3);
+  answer = { statements: [] };
+  assert.deepEqual(await within(work.get(`${BASE}/activity`, immediate())), { statements: [] });
+  assert.equal(sent.length, 4);
+  assert.deepEqual(w.state, { running: ['sql-1'], held: true, waiting: 1 }, 'the read that waits still waits');
+
+  w.mark('sql-1', false);
+  assert.deepEqual(await waiting, { statements: [] });
+});
+
+test('two statements of this page run on the connection: when one ends nothing is sent; when the last ends the first read goes alone, then the others', async () => {
+  let running = 2;
+  let gate: (() => void) | null = null;
+  const { inner, sent } = fakeInner((path) => {
+    if (running > 0) return busy('console');
+    if (path.endsWith('/list')) return new Promise((r) => (gate = () => r({ path })));
+    return { path };
+  });
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+  w.mark('sql-2', true);
+  const first = work.post(`${BASE}/list`, {});
+  await settle();
+  const second = work.post(`${BASE}/describe`, {});
+  await settle();
+  assert.deepEqual(w.state, { running: ['sql-1', 'sql-2'], held: true, waiting: 2 });
+  assert.equal(sent.length, 1);
+
+  // One ends; the other still holds the connection: nothing goes.
+  running = 1;
+  w.mark('sql-1', false);
+  await settle();
+  assert.equal(sent.length, 1, 'nothing is sent while a statement of this page still runs');
+  assert.deepEqual(w.state, { running: ['sql-2'], held: true, waiting: 2 });
+
+  // The last ends: the first goes alone, the other waits for its answer.
+  running = 0;
+  w.mark('sql-2', false);
+  await settle();
+  assert.deepEqual(sent, [`POST ${BASE}/list`, `POST ${BASE}/list`]);
+  assert.deepEqual(w.state, { running: [], held: false, waiting: 1 });
+  assert.ok(gate);
+  (gate as () => void)();
+  assert.deepEqual(await first, { path: `${BASE}/list` });
+  assert.deepEqual(await second, { path: `${BASE}/describe` });
+  assert.deepEqual(sent, [`POST ${BASE}/list`, `POST ${BASE}/list`, `POST ${BASE}/describe`]);
+  assert.deepEqual(w.state, { running: [], held: false, waiting: 0 });
+});
+
+test('read again after the statement and refused again with no statement running: that refusal is what every waiting read answers, sent once, never again by itself', async () => {
+  const { inner, sent } = fakeInner(() => busy('console'));
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+  const read = work.post(`${BASE}/read`, {}).catch((e: unknown) => e);
+  await settle();
+  const other = work.post(`${BASE}/describe`, {}).catch((e: unknown) => e);
+  await settle();
+  assert.equal(sent.length, 1);
+  w.mark('sql-1', false);
+  const [err, err2] = await Promise.all([read, other]);
+  assert.ok(heldByConsole(err), 'the open console still holds the one connection: its refusal is shown');
+  assert.equal(err2, err, 'the read that waited behind it answers the same refusal');
+  assert.deepEqual(sent, [`POST ${BASE}/read`, `POST ${BASE}/read`], 'the second was not sent');
+  assert.equal(w.state.waiting, 0);
+  await settle();
+  assert.equal(sent.length, 2);
+});
+
+test('the read sent first after the statement fails for its own reason: the others go', async () => {
+  let running = true;
+  const { inner, sent } = fakeInner((path) => (running ? busy('console') : path.endsWith('/read') ? new ApiError(422, { code: 'permission_denied', message: '' }) : { path }));
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+  const read = work.post(`${BASE}/read`, {}).catch((e: unknown) => e);
+  await settle();
+  const other = work.post(`${BASE}/describe`, {});
+  await settle();
+  running = false;
+  w.mark('sql-1', false);
+  const err = await read;
+  assert.ok(err instanceof ApiError && err.code === 'permission_denied');
+  assert.deepEqual(await other, { path: `${BASE}/describe` });
+  assert.equal(sent.length, 3);
+});
+
+test('a refusal no statement of this page explains is shown at once', async () => {
+  // A console holds it but runs nothing here (an idle console, another tab's).
+  const idle = fakeInner(() => busy('console'));
+  const w1 = new StatementWatch();
+  await assert.rejects(w1.client(idle.inner, 'c1').post(`${BASE}/list`, {}), (e: unknown) => heldByConsole(e));
+  assert.equal(w1.state.held, false);
+  // A statement runs, but what holds the connection is another request.
+  const other = fakeInner(() => busy('request'));
+  const w2 = new StatementWatch();
+  w2.mark('sql-1', true);
+  await assert.rejects(w2.client(other.inner, 'c1').post(`${BASE}/list`, {}), (e: unknown) => e instanceof ApiError && e.details.join() === 'request');
+  assert.equal(w2.state.held, false);
+  assert.equal(other.sent.length, 1);
+});
+
+test('a statement that ended while the read waited on the program\'s side: the read is sent again once', async () => {
+  const w = new StatementWatch();
+  let release: () => void = () => undefined;
+  const { inner, sent } = fakeInner((_path, n) => {
+    if (n === 1) return new Promise((_, reject) => (release = () => reject(busy('console'))));
+    return { ok: true };
+  });
+  w.mark('sql-1', true);
+  const read = w.client(inner, 'c1').post(`${BASE}/count`, {});
+  await settle();
+  w.mark('sql-1', false);
+  release();
+  assert.deepEqual(await read, { ok: true });
+  assert.equal(sent.length, 2);
+});
+
+test('a waiting read can be stopped, and the page leaving lets what waits go', async () => {
+  const { inner, sent } = fakeInner((_p, n) => (n === 1 ? busy('console') : { ok: n }));
+  const w = new StatementWatch();
+  const work = w.client(inner, 'c1');
+  w.mark('sql-1', true);
+  const stopper = new AbortController();
+  const stopped = work.post(`${BASE}/list`, {}, stopper.signal).catch((e: unknown) => e);
+  await settle();
+  assert.equal(w.state.waiting, 1);
+  stopper.abort();
+  const e = await stopped;
+  assert.ok(e instanceof DOMException && e.name === 'AbortError');
+  assert.equal(w.state.waiting, 0);
+  // Another read waits; the page leaves: it is sent once more and answers as it answers.
+  const late = work.post(`${BASE}/list`, {});
+  await settle();
+  assert.equal(sent.length, 1, 'held: not sent');
+  w.dispose();
+  assert.deepEqual(await late, { ok: 2 });
+  w.mark('sql-2', true);
+  assert.deepEqual(w.state.running, [], 'nothing is marked after the page left');
+});
+
+test('a console tells when its run begins and ends, also when it is closed while it runs', async () => {
+  const done: RunAnswer = { statements: 1, results: [], in_transaction: false };
+  let finish: (a: RunAnswer) => void = () => undefined;
+  const client: ConsoleClient = {
+    post: (async (path: string) => {
+      if (path.endsWith('/consoles')) return { console: 'k1' };
+      if (path.endsWith('/run')) return new Promise<RunAnswer>((r) => (finish = r));
+      return undefined;
+    }) as ConsoleClient['post'],
+    get: (async () => ({ in_transaction: false })) as ConsoleClient['get'],
+    del: (async () => undefined) as ConsoleClient['del'],
+  };
+  const marks: boolean[] = [];
+  const s = new ConsoleSession(client, 'c1', { onRunning: (r) => marks.push(r) });
+  s.edit('SELECT 1');
+  s.run([]);
+  await settle();
+  assert.deepEqual(marks, [true]);
+  finish(done);
+  await settle();
+  assert.deepEqual(marks, [true, false]);
+  s.run([]);
+  await settle();
+  assert.deepEqual(marks, [true, false, true]);
+  s.close();
+  assert.deepEqual(marks, [true, false, true, false], 'closed while it ran: its end is told');
+  assert.equal(s.state.running, false);
+  s.close();
+  assert.deepEqual(marks, [true, false, true, false], 'told once');
+});

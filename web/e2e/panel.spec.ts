@@ -44,6 +44,9 @@ import { after, afterEach, before, describe, test } from 'node:test';
 
 import { chromium, type Locator, type Page } from 'playwright-core';
 
+import { en } from '../src/i18n/en.ts';
+import { tr } from '../src/i18n/tr.ts';
+
 import {
   buildPanelBins,
   cspViolations,
@@ -88,6 +91,50 @@ const heldWordsEn = (code: string) => `The stand-in door holds this request for 
 /** A pattern that finds the text s, as it is, inside another. */
 const within = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 
+/** One state of the page as the browser would paint it: when, the html element's language, and the text shown. */
+interface Shown {
+  t: number;
+  lang: string;
+  text: string;
+}
+
+/**
+ * Run in the page before any of its scripts: records every state of the page
+ * from the document's start (a change is recorded before the browser can paint
+ * it), and the moment the page read the body of the program's state answer,
+ * the first moment it can know the sign-in's language.
+ */
+function recordShown() {
+  const w = window as unknown as { __shown?: Shown[]; __stateRead?: number };
+  const shown: Shown[] = [];
+  w.__shown = shown;
+  const snap = () => {
+    if (shown.length < 5000) shown.push({ t: performance.now(), lang: document.documentElement?.getAttribute('lang') ?? '', text: document.body ? document.body.innerText : '' });
+  };
+  new MutationObserver(snap).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['lang'] });
+  const text = Response.prototype.text;
+  Response.prototype.text = function (this: Response) {
+    const out = text.call(this);
+    if (w.__stateRead === undefined && new URL(this.url).pathname === '/api/v1/state') void out.then(() => (w.__stateRead ??= performance.now()));
+    return out;
+  };
+}
+
+/**
+ * The sentences of the screens' catalogue of the other language found in a
+ * text: each text of it with a space in it, at least 8 characters, that is not
+ * the same in this language and is no part of any text of this one.
+ */
+function foreignSentences(text: string, lang: 'en' | 'tr'): string[] {
+  const mine: Record<string, string> = lang === 'en' ? en : tr;
+  const theirs: Record<string, string> = lang === 'en' ? tr : en;
+  const own = Object.values(mine);
+  return Object.entries(theirs)
+    .filter(([k, v]) => v.length >= 8 && v.includes(' ') && !v.includes('{') && mine[k] !== v && !own.some((o) => o.includes(v)))
+    .map(([, v]) => v)
+    .filter((v) => text.includes(v));
+}
+
 interface Engine {
   id: 'postgresql' | 'mariadb';
   label: string;
@@ -128,6 +175,7 @@ for (const e of ENGINES) {
     let passwordChanged = false;
     let reached = false;
     let limited = false;
+    let portClosed = false;
     const byId = (id: string, p: Page = page): Locator => p.locator(`[data-testid=${JSON.stringify(id)}]:not([hidden] *)`);
     const f = () => {
       assert.ok(fixture);
@@ -294,6 +342,10 @@ for (const e of ENGINES) {
       if (t.passed) return;
       await shot(page, `failed-panel-${e.id}-${t.name.slice(0, 40).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
       await run.hold(null).catch(() => undefined);
+      if (portClosed) {
+        await run.openPort().catch(() => undefined);
+        portClosed = false;
+      }
       await page.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => undefined);
       if (passwordChanged) {
         setFixturePassword(e.id, f(), f().password);
@@ -506,6 +558,88 @@ for (const e of ENGINES) {
       await fresh();
       assert.equal(await page.locator('html').getAttribute('lang'), 'tr', 'without a choice, the registration’s language again');
       await clean('language');
+    });
+
+    test('the language from the first paint after the start: the registration’s from the moment the page has read it, in a browser of the other language', async () => {
+      await page.goto(`${run.base}/.celikpanel/back`);
+      await run.endOpen();
+      for (const c of [
+        { language: 'tr', locale: 'en-GB', browser: 'en' },
+        { language: 'en', locale: 'tr-TR', browser: 'tr' },
+      ] as const) {
+        const other = await openBrowser(run, { panel: true, locale: c.locale });
+        try {
+          const p = other.page;
+          await p.addInitScript(recordShown);
+          await run.prepare({ language: c.language });
+          await run.enter(p);
+          await workspace(p);
+          // The workspace, a table's document and the SQL console: the whole page in the registration's language.
+          await expandPath(p, e.home(f()));
+          await openRelationDoc(p, 'items');
+          await toConsole(p);
+          const seen = await p.evaluate(() => {
+            const w = window as unknown as { __shown?: Shown[]; __stateRead?: number };
+            return { shown: w.__shown ?? [], stateRead: w.__stateRead ?? null };
+          });
+          assert.ok(seen.stateRead !== null, 'the page read the program’s state answer');
+          const read = seen.stateRead;
+          const before = seen.shown.filter((s) => s.t < read);
+          const after = seen.shown.filter((s) => s.t >= read);
+          assert.ok(after.length > 0, 'the page changed after it read the state answer');
+          // From the moment the page has read the registration's language, every
+          // state of the page it shows is in that language: the html element's
+          // and every sentence's.
+          for (const s of after) {
+            assert.equal(s.lang, c.language, `the html element's language at ${Math.round(s.t)} ms`);
+            assert.deepEqual(foreignSentences(s.text, c.language), [], `no sentence of the other language at ${Math.round(s.t)} ms`);
+          }
+          // Before it, the page cannot know it (the door's start answer carries
+          // no language): it speaks the browser's, as the stand-alone way does.
+          // (A state with no text yet, before the look's script set the html
+          // element's language, shows nothing.)
+          for (const s of before.filter((x) => x.text.trim() !== '')) assert.equal(s.lang, c.browser, `before the state answer, the browser's language at ${Math.round(s.t)} ms`);
+          const said = [...new Set(before.map((s) => s.text.trim()).filter((x) => x !== ''))];
+          console.log(`registration ${c.language}, browser ${c.locale}: the state answer was read ${Math.round(read)} ms after the document began; before it ${before.length} states in ${c.browser} (${said.map((x) => JSON.stringify(x.replace(/\s+/g, ' '))).join(', ') || 'no text'}); after it ${after.length} states, all in ${c.language}`);
+          assert.equal(await p.evaluate(() => localStorage.getItem('cdm.lang')), null, 'no language was stored as a choice');
+          await byId('panel-back', p).click();
+          await p.waitForURL((u) => u.origin === run.panel);
+          assert.deepEqual([...other.problems, ...(await cspViolations(p).catch(() => []))], [], `${c.locale}: the browser's guards`);
+        } finally {
+          await other.close();
+        }
+      }
+      await clean('language at the start');
+    });
+
+    test('a console opened from the toolbar with nothing picked: where the connection signs in to no database, in the first database the panel named; the line and the window say where', async () => {
+      await fresh();
+      // Nothing is picked in the tree: the console's place is the page's own choice.
+      await page.getByTestId('new-sql').click();
+      await current(page).locator('[data-testid="sql-area"]').waitFor({ state: 'visible' });
+      const scope = await visible(current(page).locator('[data-testid="sql-scope"]'));
+      // The connection's driver says whether it signs in to a database: the
+      // PostgreSQL connection names one, the MariaDB connection none.
+      if (e.id === 'mariadb') await textMatches(scope, new RegExp(`^Açıldığı yer: ${f().name}$`));
+      else await textMatches(scope, /^Açıldığı yer: bağlantının giriş yaptığı veritabanı$/);
+      await shot(page, `panel-${e.id}-console-place`);
+      await runSql(e.id === 'mariadb' ? 'SELECT DATABASE() AS db' : 'SELECT current_database() AS db');
+      await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+      const cell = current(page).locator('[data-testid="sql-results"] tbody tr').first().locator('td.cell').first();
+      assert.equal((await cell.textContent())?.trim(), f().name, 'the database the console is in');
+      assert.equal(await current(page).locator('[data-testid="statement-failed"]').count(), 0, 'no error of the engine: a database is selected');
+      // The confirmation window names where the statements would run.
+      await current(page).locator('[data-testid="sql-area"]').fill('DROP TABLE IF EXISTS cdm_never_made');
+      await current(page).locator('[data-testid="sql-run"]').click();
+      await visible(byId('sql-confirm'), 30_000);
+      await textMatches(byId('confirm-runs-in'), new RegExp(`^Çalışacağı yer: ${f().name}( › public)?$`));
+      // Nothing moved the session: the window does not say it did.
+      assert.equal(await byId('confirm-moved').count(), 0, 'no move is claimed');
+      if (e.id === 'mariadb') assert.equal(await byId('confirm-opened-in').count(), 0, 'opened where it runs: said once, as where it runs');
+      else await textMatches(byId('confirm-opened-in'), /^SQL sekmesinin oturumunun açıldığı yer: bağlantının giriş yaptığı veritabanı$/);
+      await page.keyboard.press('Escape');
+      await byId('sql-confirm').waitFor({ state: 'detached' });
+      await clean('console place');
     });
 
     test('a reload: the window ends as the page goes (the end beacon), and the reloaded page shows the door’s page; the key lived in memory only', async () => {
@@ -956,6 +1090,40 @@ for (const e of ENGINES) {
       await clean('held', [/status of 503/]);
     });
 
+    test('the door’s passing sentence goes with the next answer the door passes on, without Try again, and stays while requests are still held', async () => {
+      for (const code of ['DBM_TOO_MANY', 'DBM_BUSY']) {
+        await fresh();
+        const w = await run.last();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        const refresh = current(page).locator('[data-testid="grid-refresh"]');
+        await run.hold(code);
+        await refresh.click();
+        // Said in place, where the rows were asked, and above the documents.
+        const held = await visible(byId('door-hold'), 30_000);
+        await textMatches(held, within(heldWords(code)));
+        await textMatches(await visible(current(page).locator('[data-testid="grid-failed"]')), within(heldWords(code)));
+        // Asked again while the door still holds: both stay.
+        const sends = requestsOf(page, 0).filter((r) => r.path.endsWith('/read')).length;
+        await refresh.click();
+        const until = Date.now() + 10_000;
+        while (requestsOf(page, 0).filter((r) => r.path.endsWith('/read')).length === sends && Date.now() < until) await page.waitForTimeout(100);
+        await page.waitForTimeout(1_000);
+        assert.equal(await byId('door-hold').count(), 1, `${code}: still held, still said above`);
+        assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 1, `${code}: still said where the rows were asked`);
+        // The door passes requests on again: the next Refresh's rows take both
+        // sentences away at once, with no Try again pressed.
+        await run.hold(null);
+        await refresh.click();
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        assert.equal(await byId('door-hold').count(), 0, `${code}: the notice above the documents went with the rows`);
+        assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0, `${code}: the grid's own sentence went with the rows`);
+        assert.equal((await windowOf(w.n)).ended, '', `${code}: the window lives`);
+      }
+      await clean('held, then passed', [/status of 503/]);
+    });
+
     test('an answer of the door that is not passing ends the window: the page leaves for the door’s page', async () => {
       for (const [code, status] of [
         ['DBM_ENDED_REFUSED', undefined],
@@ -976,6 +1144,79 @@ for (const e of ENGINES) {
         assert.deepEqual({ ended: now.ended, by: now.by, program_end: now.program_end }, { ended: code, by: 'door', program_end: 1 }, code);
       }
       await clean('over');
+    });
+
+    /** What the browser says of a request to a closed port, and nothing else. */
+    const CLOSED = [/ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE|ERR_FAILED|Failed to load resource/];
+
+    test('the door’s port closed: one notice in the panel way’s words, reads wait, nothing else is sent, nothing restarts a clock; opened again, the notice goes by itself and what waited is read', { timeout: 240_000 }, async () => {
+      await fresh();
+      const w = await run.last();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await clean('ready');
+
+      await run.closePort();
+      portClosed = true;
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      const n = await visible(byId('reach'), 20_000);
+      assert.equal(await n.getAttribute('data-guidance'), 'waiting');
+      await textMatches(n, /Bu sayfa yanıt alamıyor\./);
+      await textMatches(n, /araç durdurulmuş ya da aradaki panel veya ağ çalışmıyor olabilir/);
+      await textMatches(n, /panele dönüp veritabanını yeniden açın/);
+      assert.equal(((await n.textContent()) ?? '').includes('hâlâ çalıştığına'), false, 'no fix of the stand-alone way');
+      assert.equal(await page.locator('[data-testid="reach"]').count(), 1, 'one notice for the page');
+      assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0, 'the read waits; nothing failed in place');
+      await shot(page, `panel-${e.id}-port-closed`);
+
+      // A statement is not sent, and says so.
+      await toConsole(page);
+      await current(page).locator('[data-testid="sql-area"]').fill('SELECT 1');
+      await current(page).locator('[data-testid="sql-run"]').click();
+      const notSent = await visible(current(page).locator('[data-testid="sql-failed"]'));
+      assert.equal(await notSent.getAttribute('data-guidance'), 'blocked');
+      await textMatches(notSent, /Gönderilmedi: bu sayfa şu anda yanıt alamıyor\. Hiçbir şey yapılmadı\./);
+      await page.locator('[data-testid="doc-tab"][data-kind="object"]').first().getByRole('tab').click();
+
+      // Left alone: the page asks the door's state ("never use") after growing
+      // pauses, and calls nothing that restarts a clock.
+      const since = Date.now();
+      await page.waitForTimeout(20_000);
+      const seen = requestsOf(page, since);
+      assert.deepEqual(seen.filter((r) => r.path === '/.celikpanel/activity' || r.path === '/api/v1/presence').map((r) => r.path), [], 'nothing restarts a clock');
+      const asked = seen.filter((r) => r.method === 'GET' && r.path === '/.celikpanel/state').length;
+      assert.ok(asked >= 1 && asked <= 5, `the door's state was asked ${asked} times in 20 s`);
+      assert.deepEqual(
+        seen.filter((r) => !(r.method === 'GET' && r.path === '/.celikpanel/state')).map((r) => `${r.method} ${r.path}`),
+        [],
+        'the lists that refresh by themselves wait unsent',
+      );
+      assert.equal(new URL(page.url()).pathname, '/', 'the page stays');
+      assert.equal(await byId('reach').count(), 1, 'still said');
+
+      // Opened again: the notice goes by itself, and the rows that waited are read.
+      await run.openPort();
+      portClosed = false;
+      await byId('reach').waitFor({ state: 'detached', timeout: 60_000 });
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      assert.equal(await current(page).locator('[data-testid="grid-failed"]').count(), 0);
+      assert.equal((await windowOf(w.n)).ended, '', 'the window lives');
+      await clean('the door’s port closed and opened again', CLOSED);
+    });
+
+    test('the door’s port closed while the door ends the window: opened again, the page finds the window over by itself and leaves for the door’s page', { timeout: 180_000 }, async () => {
+      await fresh();
+      const w = await run.last();
+      await run.closePort();
+      portClosed = true;
+      await byId('tree-refresh').first().click();
+      await visible(byId('reach'), 20_000);
+      await run.end(w.n);
+      await run.openPort();
+      portClosed = false;
+      await atDoorsEnd(page, 'DBM_ENDED_REFUSED', 90_000);
+      await clean('the door’s port closed while the window ended', [...CLOSED, /status of 4\d\d/]);
     });
 
     test('a statement larger than 1 MiB is not sent: the problem and its fix in place, and the window lives', async () => {
@@ -1028,8 +1269,19 @@ for (const e of ENGINES) {
       await openRelationDoc(page, 'items');
       // More than the page's minute between two activity calls passes with
       // the page's own requests and no input: the program's clock runs on.
+      // The page's minute is this computer's, the program's clock the lab
+      // machine's, and the lab's steady clock can run several per cent slower
+      // (measured 59.98 s there for 65.29 s here). So both must pass: this
+      // computer's 65 seconds, then the program's own clock is read until it
+      // has run a minute, bounded generously. A clock that a page's request
+      // restarted would never get there.
       await page.waitForTimeout(65_000);
-      const quiet = await programIdle();
+      let quiet = await programIdle();
+      const bound = Date.now() + 120_000;
+      while (quiet > first - 60 && Date.now() < bound) {
+        await page.waitForTimeout(2_000);
+        quiet = await programIdle();
+      }
       assert.ok(quiet <= first - 60, `the program's idle clock ran while nobody used the window (${first} -> ${quiet})`);
       let now = (await run.windows()).find((x) => x.n === w.n);
       assert.equal(now?.activity, 0, 'no activity without the person');
@@ -1147,6 +1399,62 @@ for (const e of ENGINES) {
       await clean('two connections');
     });
 
+    test('a statement of this page’s console holds the one connection: said once, calmly, with the way to its console; what waited is read when it ends and the console is closed', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await toConsole(page);
+      // MariaDB stops a statement only from a second connection, which a
+      // window of one connection does not have (the driver's budget.go): there
+      // the statement is let end by itself, within the test's time.
+      await current(page).locator('[data-testid="sql-area"]').fill(e.id === 'mariadb' ? 'SELECT SLEEP(30)' : e.sleep);
+      await current(page).locator('[data-testid="sql-run"]').click();
+      await visible(current(page).locator('[data-testid="sql-stop"]'), 30_000);
+      const busyTitle = 'Bu pencerenin veritabanına açabileceği bağlantıların hepsi kullanımda.';
+      // A table opened while the statement runs: its reads wait for the one
+      // connection and are refused after the program's wait.
+      await page.locator('[data-testid="tree-relation"][data-name="items_view"]').first().dblclick();
+      const notice = await visible(byId('statement-held'), 40_000);
+      await textMatches(notice, within('Bu bağlantı, SQL 1 içinde çalışan komutla meşgul.'));
+      await textMatches(notice, within('Bu arada okunamayanlar bekler; komut bitince ya da SQL 1 kapatılınca kendiliğinden yeniden istenir. Açık bir SQL konsolu, kapatılana kadar bağlantısını tutar.'));
+      assert.equal(await notice.getAttribute('data-guidance'), 'waiting', 'a waiting notice, not a failure');
+      await shot(page, `panel-${e.id}-statement-held`);
+      // Another table opened now: its reads wait on the page and are not sent.
+      const reads = () => requestsOf(page, 0).filter((r) => /\/connections\/[^/]+\/(list|describe|kinds|outline|facts|section|read|count)$/.test(r.path)).length;
+      const sentBefore = reads();
+      await page.locator('[data-testid="tree-relation"][data-name="Mixed Case  Table"]').first().dblclick();
+      await page.waitForTimeout(3_000);
+      assert.equal(reads(), sentBefore, 'nothing more is sent while the statement runs');
+      // Said once, and nowhere as an error.
+      assert.equal(await byId('statement-held').count(), 1, 'said once');
+      assert.equal(await page.getByText(busyTitle).count(), 0, 'no refusal is said where a read was asked');
+      assert.equal(await page.locator('[data-testid$="-failed"]:not([hidden] *)').count(), 0, 'no place says it failed');
+      // The way to the console, where the statement is stopped.
+      await byId('statement-held-show').click();
+      await visible(current(page).locator('[data-testid="sql-stop"]'));
+      const consoleTab = page.locator('[data-testid="doc-tab"][data-kind="sql"]').first();
+      if (e.id === 'postgresql') {
+        // Stopped there; the console holds the window's one connection while
+        // it is open: closed, what waited is read (the program waits up to 10
+        // seconds for the connection).
+        await current(page).locator('[data-testid="sql-stop"]').click();
+        await page.locator('[data-testid="sql-running"]').waitFor({ state: 'detached', timeout: 30_000 });
+        await consoleTab.getByTestId('doc-close').click();
+      } else {
+        // The statement ends by itself; then the console is closed.
+        await page.locator('[data-testid="sql-running"]').waitFor({ state: 'detached', timeout: 60_000 });
+        await consoleTab.getByTestId('doc-close').click();
+      }
+      await byId('statement-held').waitFor({ state: 'detached', timeout: 10_000 });
+      for (const name of ['items_view', 'Mixed Case']) {
+        await page.locator('[data-testid="doc-tab"]').filter({ hasText: name }).first().getByRole('tab').click();
+        await current(page).locator('[data-testid="grid"] tbody tr').first().waitFor({ state: 'visible', timeout: 30_000 });
+        assert.equal(await current(page).locator('[data-testid$="-failed"]').count(), 0, `${name}: read, with no error`);
+      }
+      assert.equal(await page.getByText(busyTitle).count(), 0);
+      await clean('statement held');
+    });
+
     test('the database server refuses a further connection at the user’s own limit: said as such', async () => {
       await run.prepare({ connections: 2 });
       await fresh();
@@ -1193,6 +1501,26 @@ for (const e of ENGINES) {
       await visible(page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`), 40_000);
       assert.equal((await run.last()).ended, '');
       await clean('privileged');
+    });
+
+    test('no export and no import anywhere: no entry on the database, no menu, no jobs button, and the page never asks the program’s transfer routes', async () => {
+      const since = Date.now();
+      await fresh();
+      await expandPath(page, e.home(f()));
+      const db = page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`).first();
+      await db.locator('.lb').first().click();
+      assert.equal(await db.getByTestId('tree-act-menu').count(), 0, 'no menu button on the database');
+      // The other mouse button on the database opens no menu of ours either.
+      await db.locator('.lb').first().click({ button: 'right' });
+      await page.waitForTimeout(300);
+      assert.equal(await page.getByTestId('tree-menu').count(), 0, 'no menu on the database');
+      for (const id of ['tree-act-export', 'tree-act-import', 'open-jobs', 'transfer-view', 'jobs-view']) {
+        assert.equal(await page.locator(`[data-testid=${JSON.stringify(id)}]`).count(), 0, id);
+      }
+      await page.keyboard.press('Escape');
+      const asked = requestsOf(page, since).filter((r) => r.path.startsWith('/api/v1/transfers') || /\/(exports|imports)$/.test(r.path));
+      assert.deepEqual(asked.map((r) => `${r.method} ${r.path}`), [], 'no request to the transfer routes');
+      await clean('no transfers');
     });
 
     test('a whole visit: session storage stays empty and local storage holds the look, the language and the density only; no presence call, no service worker, no policy violation', async () => {

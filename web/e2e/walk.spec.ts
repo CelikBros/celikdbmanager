@@ -540,6 +540,43 @@ for (const e of ENGINES) {
   });
 }
 
+test('a console opened with no place says truly where it was opened: no database where the connection signs in to none, the connection’s database where it signs in to one', async () => {
+  assert.ok(fixture);
+  const name = fixture.name;
+  await arrive();
+  await ensureSaved();
+  // MariaDB: the connection's driver names no database it signs in to.
+  await openConnection(ENGINES[1]!.conn);
+  await toConsole(page);
+  await textMatches(byId('sql-scope'), /^Opened in: no database \(the connection signs in to none; pick one in the tree, or name it in the SQL\)$/);
+  await prefs(page, { lang: 'tr' });
+  await textMatches(byId('sql-scope'), /^Açıldığı yer: veritabanı yok \(bağlantı hiçbir veritabanına giriş yapmıyor; ağaçta birini seçin ya da SQL’de adını yazın\)$/);
+  await prefs(page, { lang: 'en' });
+  await shot(page, 'console-no-database');
+  // Moved into a database by a statement: the window says where it was opened, as that.
+  await runSql(`USE \`${name}\``);
+  await waitRunEnd();
+  await runSql('DROP TABLE IF EXISTS cdm_never_made');
+  await visible(byId('sql-confirm'));
+  await textMatches(byId('confirm-runs-in'), new RegExp(`^Runs in: ${name}$`));
+  await textMatches(byId('confirm-moved'), /a statement run in it earlier moved it\. It was opened in: no database \(the connection signs in to none; pick one in the tree, or name it in the SQL\)$/);
+  await dialogCancel('sql-confirm');
+  await closeConnection();
+  // PostgreSQL: the connection signs in to the database its form names.
+  await openConnection(ENGINES[0]!.conn);
+  await toConsole(page);
+  await textMatches(byId('sql-scope'), /^Opened in: the database the connection signs in to$/);
+  await runSql('DROP TABLE IF EXISTS public.cdm_never_made');
+  await visible(byId('sql-confirm'));
+  await textMatches(byId('confirm-runs-in'), new RegExp(`^Runs in: ${name} › public$`));
+  assert.equal(await byId('confirm-moved').count(), 0, 'nothing moved the session: no move is claimed');
+  await textMatches(byId('confirm-opened-in'), /^The SQL tab's session was opened in: the database the connection signs in to$/);
+  await dialogCancel('sql-confirm');
+  await closeConnection();
+  await visible(byId('connections'));
+  await clean('console place');
+});
+
 async function mainScreens(prefix: string, opts: { sql: boolean }) {
   if ((await byId('connections').count()) === 0) await openConnectionsDoc(page);
   await visible(byId('connections'));

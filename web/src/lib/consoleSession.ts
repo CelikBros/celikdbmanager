@@ -47,10 +47,36 @@
 // A script whose request would pass the program's 1 MiB limit on a request's
 // size (internal/core/httpapi, maxBody) is not sent: the screen says to split
 // it.
+//
+// Closing. Two kinds of close, kept apart:
+//   - A close the person asks for (the SQL tab's close, askClose): the close
+//     is sent first, and the tab goes only when the close is known done or
+//     the console known gone: the close answered with success, or 404 (gone
+//     already), or 401 (the sign-in ended, which ends the page). While the
+//     page gets no answer (lib/reach.ts) it fails in place, as everything
+//     else does then: not sent (NOT_SENT), the console stays as it was, with
+//     its id, and the screen says the close was not sent and nothing was
+//     closed, so the person can ask again; sent without an answer
+//     (NO_ANSWER), the console stays too, the screen says the close may or
+//     may not have reached the program, and its state is read again when an
+//     answer comes and at the regular reading (closeAnswered): gone (404),
+//     the tab goes without a second close (onClosed); read (200), the screen
+//     says the program has it open and nothing was closed; any other answer
+//     decides nothing, and it is read again at the next regular reading. Any
+//     other answer of the close itself (the panel's door holding it, too
+//     many requests, a failure of the program, another refusal): nothing
+//     goes, the console keeps its id, and the screen says the close was
+//     refused, with the answer's own words. Nothing is sent again by itself.
+//     While the close is under way, a run asked on the console is not sent.
+//   - A close the page makes by itself when everything ends anyway (the
+//     sign-in ended or was signed out, the window leaves; close): best-effort,
+//     never said on the screen. The program ends those consoles with the
+//     sign-in, and its connection's close ends them with it (forget).
 
-import { ApiError, connectionPath, consolePath, type Client } from './api.ts';
+import { ApiError, connectionPath, consolePath, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, type Client } from './api.ts';
 import { tooManyAnswers } from './busy.ts';
 import { hasMarked } from './marks.ts';
+import { noAnswer } from './reach.ts';
 import { runScript } from './run.ts';
 import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.ts';
 
@@ -69,6 +95,32 @@ import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.
  * "stopped" in place of a run's answer).
  */
 export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | 'refused' | 'refused_confirmed' | 'stopped_before' | null;
+
+/**
+ * What came of a close the person asked for that did not close (askClose):
+ * not_sent: not sent, the page gets no answer, nothing was closed; no_answer:
+ * sent without an answer, it may or may not have reached the program, read
+ * again when an answer comes; still_open: read again, the program says the
+ * console is still open, nothing was closed; refused: the close was answered
+ * with a refusal (closeError holds the answer), nothing was closed.
+ */
+export type CloseAsked = 'not_sent' | 'no_answer' | 'still_open' | 'refused' | null;
+
+/**
+ * What the answer to a close the person asked for means (head of this file,
+ * and lib/openConn.ts): done (the close answered with success), gone (it was
+ * not there any more), ended (the sign-in ended: the page ends), or refused
+ * (any other answer: nothing was closed). gone takes the statuses of the
+ * thing closed; a console is gone on 404. An answer of the panel's door
+ * (lib/api.ts, DOOR_HOLD, DOOR_LEFT) is never the program's: it closed
+ * nothing, whatever its status.
+ */
+export function closeOutcome(err: unknown, gone: (err: ApiError) => boolean): 'gone' | 'ended' | 'refused' {
+  if (!(err instanceof ApiError) || err.code === DOOR_HOLD || err.code === DOOR_LEFT) return 'refused';
+  if (err.status === 401) return 'ended';
+  if (gone(err)) return 'gone';
+  return 'refused';
+}
 
 /** The program refuses a request body larger than this (internal/core/httpapi/server.go, maxBody). */
 export const MAX_REQUEST_BYTES = 1 << 20;
@@ -122,6 +174,12 @@ export interface ConsoleView {
    * spent, and the next Run is asked about again. The screen says so.
    */
   confirmSpent: boolean;
+  /** A close the person asked for did not close: why (CloseAsked). */
+  closeAsked: CloseAsked;
+  /** The answer that refused the close (closeAsked refused); null otherwise. */
+  closeError: unknown;
+  /** A close the person asked for is under way: nothing is run meanwhile. */
+  closing: boolean;
 }
 
 export const EMPTY_CONSOLE: ConsoleView = {
@@ -139,6 +197,9 @@ export const EMPTY_CONSOLE: ConsoleView = {
   tooLarge: null,
   stopping: false,
   confirmSpent: false,
+  closeAsked: null,
+  closeError: null,
+  closing: false,
 };
 
 function samePath(a: string[] | null, b: string[]): boolean {
@@ -152,16 +213,34 @@ export class ConsoleSession {
   private readonly connId: string;
   private readonly now: () => number;
   private readonly finished: (answer: RunAnswer) => void;
+  private readonly runningNow: (running: boolean) => void;
+  private readonly closedLater: () => void;
   private view: ConsoleView = EMPTY_CONSOLE;
   private id: string | null = null;
   private abort: AbortController | null = null;
   private readonly listeners = new Set<() => void>();
+  /** A close the person asked for is under way. */
+  private closing = false;
+  /** A close the person asked for was sent and got no answer: the console's state is read when an answer comes. */
+  private closeUnanswered = false;
 
-  constructor(client: ConsoleClient, connId: string, options: { now?: () => number; onFinished?: (answer: RunAnswer) => void } = {}) {
+  /**
+   * onRunning: told each time a run of this console begins (true) and ends
+   * (false), whatever ends it, the console's close included; the connection's
+   * reads wait for it (lib/statementWait.ts). onClosed: a close the person
+   * asked for that got no answer was found done (closeAnswered): the tab goes.
+   */
+  constructor(
+    client: ConsoleClient,
+    connId: string,
+    options: { now?: () => number; onFinished?: (answer: RunAnswer) => void; onRunning?: (running: boolean) => void; onClosed?: () => void } = {},
+  ) {
     this.client = client;
     this.connId = connId;
     this.now = options.now ?? Date.now;
     this.finished = options.onFinished ?? (() => undefined);
+    this.runningNow = options.onRunning ?? (() => undefined);
+    this.closedLater = options.onClosed ?? (() => undefined);
   }
 
   get state(): ConsoleView {
@@ -174,7 +253,9 @@ export class ConsoleSession {
   };
 
   private set(p: Partial<ConsoleView>): void {
+    const was = this.view.running;
     this.view = { ...this.view, ...p };
+    if (this.view.running !== was) this.runningNow(this.view.running);
     for (const l of this.listeners) l();
   }
 
@@ -283,7 +364,8 @@ export class ConsoleSession {
 
   /** Runs the script in the text area, in scope. */
   run(scope: string[]): void {
-    if (this.view.running || this.view.confirm) return;
+    // A close of this console is under way: nothing is sent on it (the screen offers no Run meanwhile).
+    if (this.closing || this.view.running || this.view.confirm) return;
     const script = this.view.script;
     if (script.trim() === '') return;
     const bytes = runRequestBytes(script);
@@ -291,7 +373,9 @@ export class ConsoleSession {
       this.set({ error: null, note: null, answer: null, tooLarge: bytes });
       return;
     }
-    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false });
+    // A run asked after a close that did not close: the person goes on here, and what came of that close is not read any more.
+    this.closeUnanswered = false;
+    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false, closeAsked: null, closeError: null });
     void this.go(script, scope, '');
   }
 
@@ -299,6 +383,8 @@ export class ConsoleSession {
   confirmRun(): void {
     const c = this.view.confirm;
     if (!c) return; // no window, nothing to confirm
+    // A close of this console is under way: nothing is sent; the window stays, its token unspent.
+    if (this.closing) return;
     const scope = this.view.scope;
     if (scope === null || this.id === null) {
       // The console ended behind the window: say so instead of doing nothing.
@@ -311,7 +397,8 @@ export class ConsoleSession {
     }
     // The window closes before the run is sent: its token goes with this run
     // alone and is never sent again, whatever the answer.
-    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, confirmSpent: false });
+    this.closeUnanswered = false;
+    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, confirmSpent: false, closeAsked: null, closeError: null });
     void this.go(c.script, scope, c.token);
   }
 
@@ -322,6 +409,12 @@ export class ConsoleSession {
    * again.
    */
   connectionClosed(): void {
+    if (this.closeUnanswered) {
+      // The person had asked to close it, without an answer: it is closed now, and the tab goes.
+      this.end();
+      this.closedLater();
+      return;
+    }
     this.abort?.abort();
     this.lost();
     if (this.view.running) this.set({ running: false, startedAt: null, stopping: false });
@@ -344,6 +437,7 @@ export class ConsoleSession {
 
   /** Reads the console's state while nothing runs; reading extends nothing. */
   async poll(): Promise<void> {
+    if (this.closeUnanswered) return this.closeAnswered();
     const id = this.id;
     if (!id || this.view.running) return;
     try {
@@ -355,14 +449,109 @@ export class ConsoleSession {
   }
 
   /**
-   * Leaving the workspace ends a run that is still waiting and closes the
-   * console, so that none is left open behind a closed view (the program
-   * allows only a few per connection and per sign-in).
+   * The person closes the SQL tab: the close is sent, and the tab goes (true)
+   * only when the close is known done or the console known gone (head of this
+   * file). Not sent, sent without an answer, or refused, the console stays
+   * with its id and the screen says why (closeAsked); false.
+   */
+  async askClose(): Promise<boolean> {
+    if (this.closing) return false;
+    const id = this.id;
+    if (!id) {
+      this.end();
+      return true;
+    }
+    this.closing = true;
+    this.closeUnanswered = false;
+    this.set({ closing: true, closeAsked: null, closeError: null });
+    try {
+      await this.client.del(consolePath(this.connId, id));
+    } catch (err) {
+      if (this.id !== id) return true; // ended meanwhile (its connection closed): nothing more of it here
+      if (noAnswer(err)) {
+        const sent = err.code === NO_ANSWER;
+        this.closeUnanswered = sent;
+        this.set({ closeAsked: sent ? 'no_answer' : 'not_sent' });
+        return false;
+      }
+      if (closeOutcome(err, (e) => e.status === 404) === 'refused') {
+        this.set({ closeAsked: 'refused', closeError: err });
+        return false;
+      }
+      // Gone already (404), or the sign-in ended (401, which ends the page): the tab goes.
+    } finally {
+      this.closing = false;
+      if (this.view.closing) this.set({ closing: false });
+    }
+    this.end();
+    return true;
+  }
+
+  /** A reading of what came of an unanswered close is under way. */
+  private closeReading = false;
+
+  /**
+   * The page gets answers again after a close the person asked for got none,
+   * and at each regular reading (poll) until it is known: the console's state
+   * is read. Gone (404), the close went through: the tab goes, without a
+   * second close (onClosed). Read (200): the screen says the program has it
+   * open and nothing was closed. Any other answer, or none, decides nothing:
+   * it is read again at the next regular reading.
+   */
+  async closeAnswered(): Promise<void> {
+    const id = this.id;
+    if (!this.closeUnanswered || !id || this.closeReading) return;
+    this.closeReading = true;
+    let status: ConsoleStatus;
+    try {
+      status = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
+    } catch (err) {
+      if (!this.closeUnanswered || this.id !== id) return;
+      if (err instanceof ApiError && err.status === 404) {
+        this.end();
+        this.closedLater();
+      }
+      return;
+    } finally {
+      this.closeReading = false;
+    }
+    if (!this.closeUnanswered || this.id !== id) return;
+    this.closeUnanswered = false;
+    this.set({ closeAsked: 'still_open', inTransaction: status.in_transaction });
+  }
+
+  /** This page holds nothing of the console any more; nothing is sent. */
+  private end(): void {
+    this.abort?.abort();
+    this.id = null;
+    this.closeUnanswered = false;
+    // Nothing of this console runs any more: what waits for it may go.
+    if (this.view.running) {
+      this.view = { ...this.view, running: false, startedAt: null, stopping: false };
+      this.runningNow(false);
+    }
+  }
+
+  /**
+   * The person's close of its connection went through: the console went with
+   * it on the program's side (internal/core/work/work.go, CloseConnection).
+   * Nothing is sent.
+   */
+  forget(): void {
+    this.end();
+  }
+
+  /**
+   * A close the page makes by itself, best-effort: leaving the workspace (the
+   * sign-in ended or was signed out, the window leaves) ends a run that is
+   * still waiting and closes the console, so that none is left open behind a
+   * closed view (the program allows only a few per connection and per
+   * sign-in). An error is not said: the program ends these consoles with the
+   * sign-in.
    */
   close(): void {
-    this.abort?.abort();
     const id = this.id;
-    this.id = null;
+    this.end();
     if (id) void this.client.del(consolePath(this.connId, id)).catch(() => undefined);
   }
 }

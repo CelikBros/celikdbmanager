@@ -25,7 +25,9 @@ const STANDALONE_TR =
   /yeniden giriş|giriş yapın|çıkış yap|bağlantıyı düzenle|yeniden sınayın|kayıtlı bağlantı|kayıtlı parola|programı yeniden başlat|hâlâ çalıştığına|bağlantı listesi|listeye dön|kurulum kodu|yönetici parolası|\+ düğme|parolayı yeniden yaz/i;
 
 /** Screens and controls the panel way never shows (App.tsx, Shell.tsx). */
-const STANDALONE_SCREEN_PREFIXES = ['setup.', 'signin.', 'form.'];
+// The exports and imports (screens/Transfer.tsx, screens/Jobs.tsx): Shell.tsx
+// shows them in the stand-alone way only, and no connection offers them in the panel way.
+const STANDALONE_SCREEN_PREFIXES = ['setup.', 'signin.', 'form.', 'xfer.', 'jobs.'];
 const STANDALONE_SCREEN_KEYS = new Set<string>([
   'action.sign_out', // the top bar's sign-out: not given in the panel way
   'ws.edit_connection', // ConnProblem's edit: onEdit is not given in the panel way

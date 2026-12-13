@@ -80,6 +80,10 @@ func (Driver) Declaration() engine.Declaration {
 		engine.StructureIndexRename: {Support: engine.Differs, Note: "On MariaDB only, not on MySQL."},
 		engine.DefinitionChange: {Support: engine.Differs,
 			Note: "On MariaDB only, not on MySQL; each change is one statement that commits at once, a stored routine and a trigger cannot be renamed, and the server does not refuse a drop that others depend on."},
+		engine.TransferExport: {Support: engine.Differs,
+			Note: "MariaDB only, not MySQL; mariadb-dump must be on this computer."},
+		engine.TransferImport: {Support: engine.Differs,
+			Note: "MariaDB only, not MySQL; mariadb must be on this computer; the file does not run in one transaction, so a failure keeps what ran before it; a user with rights beyond databases is refused."},
 	}
 }
 
@@ -420,6 +424,15 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 			engine.StructureIndexPrefix, engine.StructureIndexRename, engine.DefinitionChange} {
 			answers[f] = engine.Answer{Support: engine.NotSupported, Note: "This driver changes structure on MariaDB only."}
 		}
+		// Export and import are described for MariaDB's own client
+		// programs, and were run against MariaDB only (transfer.go).
+		answers[engine.TransferExport] = engine.Answer{Support: engine.NotSupported, Note: "MariaDB only."}
+		answers[engine.TransferImport] = engine.Answer{Support: engine.NotSupported, Note: "MariaDB only."}
+	}
+	// A client program of an export or an import would sign in beside the
+	// budget of connections (engine.Transfers).
+	if st.budget != nil {
+		engine.WithoutTransfers(answers)
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil

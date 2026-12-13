@@ -67,6 +67,10 @@ func (Driver) Declaration() engine.Declaration {
 		engine.StructureIndexRename: yes,
 		engine.DefinitionChange: {Support: engine.Differs,
 			Note: "A materialized view, and a trigger before version 14, are replaced by a drop and a make; a replace of a view or a trigger always asks for a confirmation, as the text sets every option anew. Each change runs in one transaction."},
+		engine.TransferExport: {Support: engine.Differs,
+			Note: "pg_dump of the server's major version or newer, and 16 at least, must be on this computer; owners and rights are left out of the file."},
+		engine.TransferImport: {Support: engine.Differs,
+			Note: "psql 17.6 or newer must be on this computer; the file runs in one transaction; a superuser, or a user who may make roles, run programs or reach the server's files, is refused."},
 	}
 }
 
@@ -565,6 +569,11 @@ func (d Driver) open(ctx context.Context, target engine.Target, secrets engine.S
 	answers := make(map[engine.Feature]engine.Answer)
 	for id, a := range d.Declaration() {
 		answers[id] = a
+	}
+	// A client program of an export or an import would sign in beside the
+	// budget of connections (engine.Transfers).
+	if st.budget != nil {
+		engine.WithoutTransfers(answers)
 	}
 	s.features = engine.NewSet(answers)
 	return s, nil

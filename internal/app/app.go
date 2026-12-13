@@ -18,6 +18,7 @@ import (
 
 	"github.com/CelikBros/celikdbmanager/internal/core/httpapi"
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
+	"github.com/CelikBros/celikdbmanager/internal/core/transfer"
 	"github.com/CelikBros/celikdbmanager/internal/drivers"
 	"github.com/CelikBros/celikdbmanager/internal/product"
 	"github.com/CelikBros/celikdbmanager/internal/webui"
@@ -95,6 +96,10 @@ type Config struct {
 	// KDF overrides the key derivation parameters for a new setup (tests
 	// only: the real ones take 64 MiB and a noticeable time per attempt).
 	KDF *standalone.KDF
+	// Transfer sets the limits of exports and imports (the largest file, the
+	// time limits, how long a finished job is kept); transfer.DefaultLimits
+	// when nil.
+	Transfer *transfer.Limits
 }
 
 // App is the running program.
@@ -218,6 +223,9 @@ func New(cfg Config) (a *App, err error) {
 			_ = lock.Close()
 		}
 	}()
+	if err := removeTransferFiles(cfg.Data); err != nil {
+		return nil, fmt.Errorf("the data directory %s cannot be cleaned: %w", cfg.Data, err)
+	}
 
 	reg, err := drivers.Registry()
 	if err != nil {
@@ -256,7 +264,16 @@ func New(cfg Config) (a *App, err error) {
 	// localSetupCheck and httpapi's setupCodeNeeded).
 	sameAccount := localSetupCheck(raw)
 
+	limits := transfer.DefaultLimits
+	if cfg.Transfer != nil {
+		limits = *cfg.Transfer
+	}
 	api := httpapi.New(httpapi.Options{
+		// The files of exports and imports live in the data directory, which
+		// is closed to other accounts, and the client programs are those of
+		// this computer (see transfer.LocalRunner).
+		Transfer: httpapi.TransferOptions{Dir: cfg.Data, Runner: transfer.LocalRunner{Dir: cfg.Data, Home: clientHome(cfg.Data)},
+			Limits: limits},
 		Registry:    reg,
 		Auth:        auth,
 		Port:        port,

@@ -133,6 +133,9 @@ func TestEveryRouteWhoseAnswerTheDataSizeIsLarge(t *testing.T) {
 		"POST " + v1 + "/connections/{id}/definitions/run": {"POST", conn + "/definitions/run",
 			map[string]string{"plan": definitionPlanned.Plan}, 0},
 	}
+	for pattern, c := range transferCalls(t, e, made.ID) {
+		recipes[pattern] = recipe{c.method, c.path, c.body, c.late}
+	}
 	var patterns []string
 	for pattern := range e.srv.routeOf {
 		if _, ok := recipes[pattern]; !ok {

@@ -74,14 +74,18 @@ func TestCloseEndsTheCallsThatRun(t *testing.T) {
 }
 
 // TestActivityIsBoundedOnTheServer: with the bound lowered to one, two running
-// statements of the session list as one, the longest running, and more.
+// statements of the session list as one, the longest running, and more. The
+// statements run far longer than the test looks at them and are ended when it
+// has seen what it came for: a statement of a few seconds left a window of
+// under a second, which a busy machine or a clock that steps forward closed.
 func TestActivityIsBoundedOnTheServer(t *testing.T) {
 	s := throwaway(t, "cdmtest_fix9_my_activity")
 	defer func(n int) { maxActivity = n }(maxActivity)
 	maxActivity = 1
-	ctx := context.Background()
+	ctx, end := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer end()
 	for i := range 2 {
 		c, err := s.Console(ctx, engine.Path{"cdmtest_fix9_my_activity"})
 		if err != nil {
@@ -91,7 +95,7 @@ func TestActivityIsBoundedOnTheServer(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			st, _ := c.Split(fmt.Sprintf("SELECT SLEEP(3), %d", i))
+			st, _ := c.Split(fmt.Sprintf("SELECT SLEEP(20), %d", i))
 			if out, err := c.Run(ctx, st[0], conformance.Limits); err == nil {
 				for {
 					if _, err := out.Next(ctx); err != nil {
