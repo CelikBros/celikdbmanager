@@ -26,9 +26,10 @@ work (`internal/core/work`) and the JSON API (`internal/core/httpapi`) serve bot
 written (`web`) and built into the program: a tree on the left, a tabbed editor per open
 object on the right, a dense grid and the console, one page for both ways. The tools that
 build, sign and verify a release are in `release` (`release/RELEASE.md`); the first release
-is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`). The statement check, the drivers, the core and the screens have each been
-reviewed independently more than once; what the reviews found, what was closed and what is
-still open is written in the sections on known limits below. Every
+is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`), the second `v0.1.0-beta.2`
+(`docs/RELEASE-NOTES-v0.1.0-beta.2.md`). The statement check, the drivers, the core and the
+screens have each been reviewed independently more than once; what the reviews found, what
+was closed and what is still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
 fact in the table of differences counts as proven only for an engine whose driver passes the
 suite; for the others it is stated from general knowledge of the engine and waits for its
@@ -369,7 +370,15 @@ never called a restore; backup and restore as such are planned (the end of this 
   without the variables that name them; it reads the standard output first and the standard
   error when that holds nothing (a system's wrapper writes on the standard error first, seen
   on the second lab machine), within 10 seconds. A program not found is `client_missing`, an
-  older one `client_old`, each with the driver's fix. The input is fed through a pipe of the
+  older one `client_old`, each with the driver's fix. A program that is found but whose start
+  the system refuses is `client_blocked`, with the program and no fix, from the version
+  question and from the run alike: on Linux the start fails with `EACCES` or `EPERM` while
+  the tool may enter the working directory (`start_linux.go`; `execve(2)`, "ERRORS";
+  `systemd.exec(5)`, `NoExecPaths=`), as under a service whose sandbox executes nothing but
+  the tool, on a mount without the right to execute, or for a file the account may not run.
+  Installing the program again changes nothing there, so no fix is given. A program that
+  started and failed stays `client_failed`; on other systems a start that fails is answered
+  as before. The input is fed through a pipe of the
   runner's own (`feed.go`): once the program has ended, the runner asks the system how many
   bytes it left in the pipe (Linux: `FIONREAD`, seen in this package's tests in the lab;
   Windows: `PeekNamedPipe`, seen in this package's tests on Windows 11). That proves that the
@@ -411,7 +420,8 @@ never called a restore; backup and restore as such are planned (the end of this 
   `too_many_working`, `wrong_confirmation`, `plan_changed`; 413 `too_large` with the limit,
   and 507 `too_large` when the disk the files live on is full; 400 `invalid_request`; 408
   `request_timeout` for a file that did not arrive in time; 422 `client_missing` or
-  `client_old` with the program, the version found, the least and the fix. An import's
+  `client_old` with the program, the version found, the least and the fix; 422
+  `client_blocked` with the program alone. An import's
   refusal (the file, the database, `privileged_user`) is the job's error, with the state
   `refused` or `failed`. A program given no runner answers `not_supported` on every transfer
   route before anything of a request is read.
@@ -496,11 +506,16 @@ never called a restore; backup and restore as such are planned (the end of this 
   sends what the inspection read (`TestPsqlSendsWhatTheInspectionRead`,
   `TestTheClientSendsWhatTheInspectionRead`), and in `internal/drivers`, run inside the lab
   machine by `lab/conformance.sh`, a round trip into a fresh database, a 64 MiB file read in
-  bounded memory and stopped, a missing or older client, a privileged user refused, hostile
-  files refused with their line, a stopped import that leaves nothing running on the server,
-  a PostgreSQL import that commits nothing when its input ends early or the tool dies, and
-  each guard of the clients proven, and again with the guard taken out
-  (`transfer_guard_lab_test.go`).
+  bounded memory and stopped, a missing, an older and a blocked client, a privileged user
+  refused, hostile files refused with their line, a stopped import that leaves nothing
+  running on the server, a PostgreSQL import that commits nothing when its input ends early
+  or the tool dies, and each guard of the clients proven, and again with the guard taken out
+  (`transfer_guard_lab_test.go`). A refused start is proven in the lab by
+  `TestAProgramTheSystemDoesNotLetStartIsBlocked`, `TestMissingAndFailedProgramsAreNotBlocked`,
+  `TestAStartedProgramIsNeverBlocked` and `TestTheStartsErrorsThatAreARefusal`, and under the
+  release's own service unit by the release's lab check, which requires `client_blocked` for
+  an export and for an import on each engine, with no client run, no job left working and
+  nothing left in the data folder or in memory (`release/lab/servicecheck/transfers.go`).
 - **Reviews.** The stage was reviewed independently four times (December 2026), each
   reviewer given the code and never the author's conclusion, each review followed by its fix
   round. The fourth found no critical, high or medium defect and six low ones. Four were
@@ -570,12 +585,65 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
   named from the job's own reading; the chosen file's name only while it is the file this
   tab sent and the program took"). Known and left: the program keeps no name for an import's
   file, so a tab rebuilt from the list names it by the job.
-- Reviews. The screens were reviewed independently once (13 December 2026), the reviewer
-  given the code and never the author's conclusion: no critical or high defect, one medium
-  (the tab of a file being sent said that the program read it, and offered a stop the
-  program refuses) and nine low ones, with six behaviours that no test held. All are closed
-  in the fix round, each with a test that fails with the fault put back. A review of that
-  round is owed.
+- A sending of a file that the tab itself stopped is said as stopped in time, or as gone on,
+  only from a reading of the job asked for after the stop (`lib/jobStore.ts`, `ask`;
+  `lib/transfer.ts`, `afterStoppedSending`). Until one comes the tab says that the stop is
+  being confirmed, and after five seconds by the clock, also while the page gets no answer,
+  that what the program made of it is not known yet; it then reads the job again every three
+  seconds while the tab is shown. A reading that failed, or one taken before the stop, never
+  decides ("after this tab stopped its sending: a verdict only from a reading asked since the
+  stop"). A tab closed while it sends stops the sending and reads nothing more. Known and left:
+  when another window sends a file to the same job in that moment, the verdict may be said from
+  that file.
+- The answer of a sent file is followed by one more reading of the job: the job's JSON carries
+  nothing that puts two readings in order (its times are whole seconds), so the page never
+  orders readings by what they say.
+- The confirmation window also says when the job is no longer there (removed, or its time
+  passed), and then sends nothing (`confirmSays`; "the confirmation window says why it confirms
+  nothing").
+- A file is saved only under a name of letters, digits, "-" and ".", at most 128, that begins
+  with a letter or a digit; the answer's offered name and the job's own name go through that
+  one rule (`safeFileName`), and the page's own name says `.sql.gz` when the bytes are
+  compressed ("the offered name is taken only as the program makes it"; "the page's own name
+  for an export's file is true to its bytes"). Known and left: the rule does not know the names
+  a system keeps for its devices; the browser's own saving decides those.
+- A file arriving that another window sends is said as that, in the tab and in the list of
+  jobs: it can be stopped only where it is sent from.
+- `client_blocked` is said in the page's own words, in both languages, as a refusal of the
+  start and as a job's failure: the client program is on the tool's computer and the system did
+  not let the tool start it; the text names the case of the service the release ships, and
+  otherwise the file's permissions or the settings of its disk; the program is named, and no
+  advice to install it is given ("every state, failure, refusal of a route and content has its
+  text in both languages"; the browser test "a client program the system does not let the tool
+  start").
+- Reviews. The screens were reviewed independently (13 December 2026), each reviewer given the
+  code and never the author's conclusion. The first review found no critical or high defect,
+  one medium (the tab of a file being sent said that the program read it, and offered a stop
+  the program refuses) and nine low ones, with six behaviours that no test held; its fix round
+  closed them. The second review, of that round, found no critical or high defect, one medium
+  (after a stopped sending the tab could say "went on" from a reading that had failed or was
+  still arriving) and low ones (a silent confirmation window when the job was gone; a plain
+  name for a compressed file and names such as "."; readings that went on after a closed tab;
+  no words for a file arriving from another window; an older reading that could replace a newer
+  one; tests that proved less than they said); the second fix round closed them as the points
+  above say. A third review, of that second fix round, of the closes below ("A page whose
+  requests get no answer at all") and of `client_blocked` in the program and in the release's
+  check, found no critical or high defect, one medium (a connection's close that was answered
+  with an error let the connection go and let its consoles go without closing them, so an open
+  transaction kept its locks until its idle end) and low ones (an SQL tab's close that was
+  refused let the tab go; "still open" said from an answer that decided nothing; the wait after
+  a stopped sending held by a reading that waited; the program's `client_blocked` message said
+  the service's case as the fact; a run sent on a console whose close was under way); the third
+  fix round closed them as written here and there. A fourth review, of that round, found no
+  critical, high or medium defect and four low ones, known and left: a reading sent for an
+  earlier unanswered close may answer for a second close asked meanwhile, and then says "still
+  open" for it; a note of a refused close stays beside the note that the session was closed
+  elsewhere; after a stopped sending, while the program takes the job's readings and answers
+  none, one more reading is sent every three seconds; and "nothing was closed" is said for any
+  failure answered to a close, also one a proxy answers after the program closed the console.
+  It also named behaviours that only the browser tests or no test hold: which closes let
+  consoles go without a close of their own, and that Run is not offered while a tab's close is
+  under way.
 
 ### Users and rights
 
@@ -1208,6 +1276,12 @@ client programs:
 - **On its own:** the person signs in to the tool; stored connection passwords are encrypted
   with a key the person holds, decrypted into a `Secret` in memory for the sign-in. For an
   export or an import the program runs the engine's client programs of its own computer.
+  Installed as the service the release ships, it cannot: that unit lets nothing but the
+  program itself be executed (`release/systemd/celikdbmanager.service`, `NoExecPaths=/`), so
+  an export is refused and an import fails there with `client_blocked`, and the screen says
+  so; export and import work when a person starts the program directly. Opening the unit
+  for the engines' client programs is *planned*: it is a change of the sandbox, which needs
+  its own review and proof in the lab.
 - **Inside CelikPanel (the panel way):** the panel registers each person's sign-in with the
   program, the connection's password included, which the program holds in memory for the
   sign-in's life and stores nowhere; the panel's door stands in front of the person's page.
@@ -1479,7 +1553,8 @@ review of that round is owed.
   and verified with the tools in `release` (`build.sh`, `export.sh`, `cmd/release-tool`,
   `cmd/release-verify`); the service units of both ways are in `release/systemd`.
   `release/RELEASE.md` is the authority for the procedure, the files of a release and the
-  units. The first release is `v0.1.0-beta.1`.
+  units. The first release is `v0.1.0-beta.1`; the second is `v0.1.0-beta.2`
+  (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`).
 
 ### What the panel way does, and its known limits
 
@@ -1650,6 +1725,27 @@ for each connection.
   the page and are sent once, each the same read once, when an answer comes again; nothing
   else is sent meanwhile and nothing is held to be sent later: a change, a plan, a console's
   run, an open or a close asked then fails in place as not sent, with "nothing was done".
+  A close of an SQL tab or of a connection that the person asks for is sent first, and the tab
+  or the connection goes only when the close is known done or the thing is known gone: the
+  close answered with success; a console answered 404; a connection answered 409 `not_open` or
+  404; or 401, which ends the page (`lib/consoleSession.ts` and `lib/openConn.ts`, `askClose`).
+  Not sent, it stays as it was and the page says that nothing was closed. Sent without an
+  answer, it stays, the page says that the close may or may not have reached the program, and
+  the program is asked when answers come again and at the regular reading (a console's state
+  every 20 seconds; for a connection, every 10 seconds while the page is shown, a read that
+  answers only on an open connection and never signs in): gone, the tab or the connection goes
+  without a second close; read with success, the page says that the program has it open; any
+  other answer decides nothing and it is asked again. Any other answer of the close itself (the
+  panel's door holding it, too many requests, a failure of the program) closed nothing: nothing
+  goes, and the page says that the close was refused, with the answer. A connection's consoles
+  are let go without a close of their own only when the connection's close is known done. While
+  a console's close is under way no run is sent on it. The closes the page makes by itself when
+  the sign-in ends or the window leaves stay best-effort and are never said. A read a window
+  waits on with its buttons disabled (the stop window of the running statements, the
+  description before a table is dropped or emptied) is sent at once: it waits neither for the
+  page's next answer nor behind the page's own running statement (`lib/statementWait.ts`), and
+  behind a console that holds the connection it is answered `connection_busy`, as the program
+  answers it.
   A request that was sent and got no answer is never said as failed or as done: a run "may
   or may not have run", and its window never offers to run the same plan again. The page
   asks by itself whether anything answers, one question at a time, after 2,
@@ -1660,7 +1756,9 @@ for each connection.
   sign-in still ends by its own clocks, and the stand-alone cover after two missed state
   readings stays as it was. Known and left: the status line keeps its last sentence while
   reads wait; a list that refreshes by itself adds a waiting caller for each refresh during
-  a long outage (one request is sent for all of them).
+  a long outage (one request is sent for all of them); reads that wait have no upper bound
+  of their own and go when an answer comes, when their place closes or when the sign-in
+  ends; the notice of a held connection names only the first console that holds it.
 - No export and no import: the panel way runs its transfers with no options whatever it is
   given (`transferOptions` in `internal/core/httpapi/transfer.go`), so no connection offers
   them, every transfer route answers `not_supported` before anything of a request is read,

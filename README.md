@@ -4,9 +4,9 @@ A database management tool: one program, written in Go, with its web screens bui
 It manages PostgreSQL and MariaDB databases today, each through a driver of its own, and
 shows for each engine what that engine has.
 
-**State: first beta, `v0.1.0-beta.1`.** It is a beta: use it on data you have a copy of.
+**State: second beta, `v0.1.0-beta.2`.** It is a beta: use it on data you have a copy of.
 What was checked, what was not, and the defects known and left are written in the
-release's notes, published with the release (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`).
+release's notes, published with the release (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`).
 
 ## What it does
 
@@ -18,6 +18,13 @@ release's notes, published with the release (`docs/RELEASE-NOTES-v0.1.0-beta.1.m
 - An SQL console under a time limit and a row limit; the running statements, and a stop.
 - Every change is shown as SQL before it runs, and the SQL shown is the SQL that runs. A
   statement that destroys data asks first, in the tool's own window.
+- Export a database, or chosen tables of it, to an SQL file, and import an SQL file into a
+  database of the same engine, each by the engine's own client program on the program's
+  computer. An import's file is inspected first; what it holds and what would run are
+  shown, and it runs only after the tool's own confirmation window. Two limits. Installed
+  as the service the release ships, the tool may start no other program: an export or an
+  import is refused there, and the screen says so; start the program directly to use
+  them. Inside CelikPanel the tool offers neither.
 
 What each engine's driver answers for each feature is in
 [docs/FEATURES.md](docs/FEATURES.md), generated from the drivers themselves. The drivers
