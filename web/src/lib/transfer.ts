@@ -180,13 +180,116 @@ export function notStopped(job: Pick<Job, 'state' | 'error'>): boolean {
 }
 
 /**
- * How a job's present state is said: each end as what it is and no more. A
- * stop that could not be confirmed is its own end, never cancelled or done.
+ * Whether an import's file is still arriving. The program takes the state
+ * "inspecting" as soon as a file starts to arrive and names the job's file
+ * only once all of it is in (internal/core/transfer, Upload), so an
+ * inspecting job without a file is one whose file is being sent, from this
+ * window or another. The program cannot stop that (its stop answers
+ * wrong_state); the sending is stopped where it is sent from.
  */
-export type Said = 'awaiting_file' | 'inspecting' | 'ready' | 'refused' | 'running' | 'done' | 'failed' | 'cancelled' | 'not_stopped';
+export function arriving(job: Pick<Job, 'kind' | 'state' | 'file'>): boolean {
+  return job.kind === 'import' && job.state === 'inspecting' && job.file === null;
+}
 
-export function saidOf(job: Pick<Job, 'state' | 'error'>): Said {
-  return notStopped(job) ? 'not_stopped' : job.state;
+/**
+ * How a job's present state is said: each end as what it is and no more. A
+ * stop that could not be confirmed is its own end, never cancelled or done; a
+ * file still arriving is not said as being read.
+ */
+export type Said = 'awaiting_file' | 'arriving' | 'inspecting' | 'ready' | 'refused' | 'running' | 'done' | 'failed' | 'cancelled' | 'not_stopped';
+
+export function saidOf(job: Pick<Job, 'kind' | 'state' | 'error' | 'file'>): Said {
+  if (notStopped(job)) return 'not_stopped';
+  if (arriving(job)) return 'arriving';
+  return job.state;
+}
+
+/**
+ * Whether a stop the program refused with wrong_state is one of a job whose
+ * file may still be arriving: an inspecting job (its file may be on its way
+ * from another window, or the job has just changed). The page says that, and
+ * reads the job again, instead of the general sentence.
+ */
+export function stopMetArriving(job: Pick<Job, 'state'>, code: string): boolean {
+  return job.state === 'inspecting' && code === 'wrong_state';
+}
+
+/**
+ * After this tab stopped its own sending: whether the job still waits for its
+ * file (the sending was stopped in time). Any other state means the whole
+ * file had already gone and the job went on; the page then says what the job
+ * says. A reading of an inspecting job without its file is not yet the
+ * answer: the program is still finding out that the sending ended.
+ */
+export function sendingStopped(job: Pick<Job, 'kind' | 'state' | 'file'>): 'stopped' | 'went_on' | 'not_yet' {
+  if (job.state === 'awaiting_file') return 'stopped';
+  return arriving(job) ? 'not_yet' : 'went_on';
+}
+
+/** What this tab sent: the file the person chose and the job the program took it for. */
+export interface Sent {
+  job: string;
+  name: string;
+  size: number;
+}
+
+/**
+ * The name the page gives a job's file. The job's own reading names it (an
+ * import's as the program keeps it); the name of the file chosen in this tab
+ * only while it is known to be the file the job holds: this tab sent it to
+ * this job, the program took it, and the job's file is of its size.
+ */
+export function fileNameOf(job: Pick<Job, 'id' | 'file'>, sent: Sent | null): string {
+  if (!job.file) return '';
+  if (sent !== null && sent.job === job.id && sent.size === job.file.size) return sent.name;
+  return job.file.name;
+}
+
+/** Why a chosen file is not sent: it is empty, or past the program's bound; null to send it. */
+export function sendBlocked(size: number, limit: number | null | undefined): 'empty' | 'too_large' | null {
+  if (size <= 0) return 'empty';
+  return tooLarge(size, limit) ? 'too_large' : null;
+}
+
+/**
+ * Whether a refused run is said by the page's own note "nothing ran: what the
+ * import would run changed": only for plan_changed. wrong_confirmation says
+ * that nothing ran in its own words.
+ */
+export function nothingRanNote(code: string): boolean {
+  return code === 'plan_changed';
+}
+
+/** What the confirmation window was opened with: the confirmation and the plan shown. */
+export interface Opened {
+  confirmation: string;
+  plan: string;
+}
+
+/** The confirmation window's hold on the reading it was opened with. */
+export function openedOf(job: Pick<Job, 'confirmation' | 'plan'>): Opened {
+  return { confirmation: job.confirmation, plan: JSON.stringify(job.plan) };
+}
+
+/** Whether the job's present reading is still the one the window was opened with. */
+export function stillOpened(opened: Opened, job: Pick<Job, 'confirmation' | 'plan'>): boolean {
+  return opened.confirmation === job.confirmation && opened.plan === JSON.stringify(job.plan);
+}
+
+/**
+ * The body of a run, or null when none may be sent: the job may run now
+ * (canRun) and its reading is the one the window was opened with; what is
+ * sent is the confirmation of the plan that was shown, never a later one.
+ */
+export function runToSend(job: Job | null, opened: Opened | null): { confirmation: string } | null {
+  if (job === null || opened === null || !canRun(job) || !stillOpened(opened, job)) return null;
+  return { confirmation: opened.confirmation };
+}
+
+/** A table as the page names it for a database: the containers below the database (a schema), then the name. */
+export function tableLabel(ref: Pick<Ref, 'path' | 'name'>, database: string[]): { below: string; name: string } {
+  const inside = ref.path.length > database.length && database.every((p, i) => ref.path[i] === p);
+  return { below: inside ? ref.path.slice(database.length).join(' › ') : '', name: ref.name };
 }
 
 /**
@@ -203,9 +306,12 @@ export function stopAsks(job: Pick<Job, 'kind' | 'state' | 'plan'>): boolean {
   return job.kind === 'import' && job.state === 'running' && keepsWhatRan(job);
 }
 
-/** Whether the person may stop the job now. An upload under way is stopped in the page, not here. */
-export function canStop(job: Pick<Job, 'state'>): boolean {
-  return job.state === 'running' || job.state === 'inspecting';
+/**
+ * Whether the person may stop the job now: it runs, or its file is being
+ * read. A file still arriving is stopped where it is sent from, not here.
+ */
+export function canStop(job: Pick<Job, 'kind' | 'state' | 'file'>): boolean {
+  return job.state === 'running' || (job.state === 'inspecting' && !arriving(job));
 }
 
 /** Whether the job may be removed now: anything that does not work on the server. */
@@ -237,11 +343,6 @@ export function canRun(job: Pick<Job, 'kind' | 'state' | 'plan' | 'inspection' |
   );
 }
 
-/** The body of a run: the confirmation the job carries now, and nothing else. */
-export function runBody(job: Pick<Job, 'confirmation'>): { confirmation: string } {
-  return { confirmation: job.confirmation };
-}
-
 /** Whether a job is one of the ends. */
 export function ended(job: Pick<Job, 'state'>): boolean {
   return job.state === 'done' || job.state === 'failed' || job.state === 'cancelled' || job.state === 'refused';
@@ -256,6 +357,15 @@ export function treeAfter(before: Pick<Job, 'state'> | null | undefined, now: Jo
   if (now.kind !== 'import' || before?.state !== 'running' || now.state === 'running') return false;
   if (now.state === 'done' || now.state === 'failed') return true;
   return now.state === 'cancelled' && keepsWhatRan(now);
+}
+
+/**
+ * The name a fetched file is saved under, by the rule the page reads the
+ * answer's offered name with (lib/api.ts, offeredName): letters, digits, "-"
+ * and "." only, at most 128; anything else is not taken.
+ */
+export function safeFileName(name: string): string {
+  return /^[A-Za-z0-9.-]{1,128}$/.test(name) ? name : '';
 }
 
 /** Whether a file is past the program's bound, before it is sent. */

@@ -230,7 +230,7 @@ test('the one address set from code is an object URL of bytes the page fetched i
   assert.equal(save.match(/\burl\s*=[^=]/g)?.length, 1, 'url is never given another value');
   assert.match(save, /urls\.revokeObjectURL\(url\)/, 'the address is given back');
   // Only the file of a job is saved so: saveBlob takes a Blob, and only
-  // screens/Transfer.tsx calls it.
+  // lib/save.ts (saveExport, for screens/Transfer.tsx) calls it.
   assert.match(save, /export function saveBlob\(link: HTMLAnchorElement, blob: Blob, name: string,/);
   for (const { p, text } of code) {
     if (isSave(p) || p.endsWith(join('screens', 'Transfer.tsx'))) continue;

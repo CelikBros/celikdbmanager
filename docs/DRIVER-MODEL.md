@@ -553,6 +553,29 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
 - Watching a job extends no sign-in: the list and the tabs read jobs on their own clock, and
   only the stand-alone presence report extends one (`lib/jobStore.ts`; "only the client
   fetches, no worker, and presence only in the stand-alone way").
+- The confirmation window holds the reading it was opened with. When the job is read again
+  meanwhile and its plan or its confirmation differs, or it may no longer run, the window
+  says so, its confirm is not offered and nothing is sent; what a run sends is the
+  confirmation of the plan that was shown ("the confirmation window holds the reading it was
+  opened with; a run sends that confirmation, and none once the reading differs").
+- A file still arriving is said as arriving, not as being read, and is stopped only where it
+  is sent from. The program takes the state `inspecting` when a file starts to arrive and
+  names the job's file once all of it is in, so the page reads an inspecting import without
+  a file as arriving and offers no job Stop for it ("an import whose file is arriving is said
+  as that, and its job Stop is not offered"). Known and left: the program has no state of
+  its own for it; a Stop sent in that moment is answered `wrong_state`, and the page says
+  that the file may still be arriving.
+- A job's file is named from the job's own reading; the name of the file chosen in the tab
+  is shown only while it is the file this tab sent and the program took ("a job's file is
+  named from the job's own reading; the chosen file's name only while it is the file this
+  tab sent and the program took"). Known and left: the program keeps no name for an import's
+  file, so a tab rebuilt from the list names it by the job.
+- Reviews. The screens were reviewed independently once (13 December 2026), the reviewer
+  given the code and never the author's conclusion: no critical or high defect, one medium
+  (the tab of a file being sent said that the program read it, and offered a stop the
+  program refuses) and nine low ones, with six behaviours that no test held. All are closed
+  in the fix round, each with a test that fails with the fault put back. A review of that
+  round is owed.
 
 ### Users and rights
 

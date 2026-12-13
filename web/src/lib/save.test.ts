@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { KEEP_MS, saveBlob } from './save.ts';
+import { FALLBACK_NAME, KEEP_MS, saveBlob, saveExport } from './save.ts';
+import { jobPath } from './transfer.ts';
 
-test('a fetched file is saved through the hidden link, and its address is given back later', () => {
-  const made: Blob[] = [];
-  const revoked: string[] = [];
-  const timers: Array<{ fn: () => void; ms: number }> = [];
+function fakeLink() {
   const attrs = new Set<string>(['href']);
   let clicks = 0;
   const link = {
@@ -17,6 +15,17 @@ test('a fetched file is saved through the hidden link, and its address is given 
     },
     removeAttribute: (name: string) => void attrs.delete(name),
   } as unknown as HTMLAnchorElement;
+  return { link, attrs, clicks: () => clicks };
+}
+
+const urls = { createObjectURL: () => 'blob:own/1', revokeObjectURL: () => {} };
+const timers = { setTimeout: () => 0 };
+
+test('a fetched file is saved through the hidden link, and its address is given back later', () => {
+  const made: Blob[] = [];
+  const revoked: string[] = [];
+  const later: Array<{ fn: () => void; ms: number }> = [];
+  const { link, attrs, clicks } = fakeLink();
   const blob = new Blob(['CREATE TABLE t (a int);']);
   saveBlob(link, blob, 'export-0123456789ab.sql', {
     createObjectURL: (b) => {
@@ -24,15 +33,45 @@ test('a fetched file is saved through the hidden link, and its address is given 
       return 'blob:own/1';
     },
     revokeObjectURL: (u) => void revoked.push(u),
-  }, { setTimeout: (fn, ms) => timers.push({ fn, ms }) });
+  }, { setTimeout: (fn, ms) => later.push({ fn, ms }) });
   assert.equal(made[0], blob, 'the address is made of the fetched bytes');
   assert.equal(link.download, 'export-0123456789ab.sql');
   assert.equal(link.href, 'blob:own/1');
-  assert.equal(clicks, 1);
+  assert.equal(clicks(), 1);
   assert.deepEqual(revoked, [], 'kept while the browser takes it');
-  assert.equal(timers.length, 1);
-  assert.equal(timers[0]!.ms, KEEP_MS);
-  timers[0]!.fn();
+  assert.equal(later.length, 1);
+  assert.equal(later[0]!.ms, KEEP_MS);
+  later[0]!.fn();
   assert.deepEqual(revoked, ['blob:own/1']);
   assert.ok(!attrs.has('href'), 'the link points nowhere afterwards');
+});
+
+test('an export is saved under the name the answer offers; without one, the job’s own name through the same rule, else a plain name', async () => {
+  const blob = new Blob(['x']);
+  const asked: Array<{ path: string; signal: AbortSignal }> = [];
+  const get = (name: string) => async (path: string, signal: AbortSignal) => {
+    asked.push({ path, signal });
+    return { blob, name };
+  };
+  const stop = new AbortController();
+  const job = (name: string) => ({ id: 'a'.repeat(32), file: { name, size: 1, sha256: '', compressed: false } });
+
+  const offered = fakeLink();
+  assert.equal(await saveExport(get('export-0123456789ab.sql'), offered.link, job('other.sql'), stop.signal, urls, timers), 'export-0123456789ab.sql');
+  assert.equal(offered.link.download, 'export-0123456789ab.sql');
+  assert.equal(asked[0]!.path, jobPath('a'.repeat(32), '/file'));
+  assert.equal(asked[0]!.signal, stop.signal, 'the fetch is stoppable by the caller’s signal');
+
+  const own = fakeLink();
+  await saveExport(get(''), own.link, job('export-fedcba987654.sql'), stop.signal, urls, timers);
+  assert.equal(own.link.download, 'export-fedcba987654.sql', 'the job’s own name when it keeps to the rule');
+
+  for (const bad of ['../../evil.sql', 'a b.sql', 'name"with.sql', 'x/y.sql', '']) {
+    const l = fakeLink();
+    await saveExport(get(''), l.link, job(bad), stop.signal, urls, timers);
+    assert.equal(l.link.download, FALLBACK_NAME, `the job’s name ${JSON.stringify(bad)} is not taken`);
+  }
+  const none = fakeLink();
+  await saveExport(get(''), none.link, { id: 'b'.repeat(32), file: null }, stop.signal, urls, timers);
+  assert.equal(none.link.download, FALLBACK_NAME);
 });

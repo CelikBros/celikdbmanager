@@ -6,7 +6,7 @@ import { ApiError, connectionPath, NO_ANSWER, type Client } from '../lib/api.ts'
 import { sizeText } from '../lib/cells.ts';
 import { explain } from '../lib/explain.ts';
 import type { Held, JobStore } from '../lib/jobStore.ts';
-import { saveBlob } from '../lib/save.ts';
+import { saveExport } from '../lib/save.ts';
 import {
   canCancel,
   canDownload,
@@ -16,24 +16,33 @@ import {
   CONTENTS,
   exportBody,
   failureCode,
+  fileNameOf,
   importBody,
   jobPath,
   keepsWhatRan,
   listTables,
+  nothingRanNote,
+  openedOf,
   optionsOf,
   removedAt,
   routeCode,
-  runBody,
+  runToSend,
   saidOf,
+  sendBlocked,
+  sendingStopped,
   shownFields,
   startValues,
+  stillOpened,
   stopAsks,
-  tooLarge,
+  stopMetArriving,
+  tableLabel,
   type Content,
   type DriverForms,
   type Job,
   type JobFailure,
+  type Opened,
   type Said,
+  type Sent,
   type TransferForms,
   type TransferKind,
 } from '../lib/transfer.ts';
@@ -101,6 +110,7 @@ export function useWhen(): (iso: string) => string {
 
 const SAID_ICON: Record<Said, IconName> = {
   awaiting_file: 'import',
+  arriving: 'import',
   inspecting: 'search',
   ready: 'ok',
   refused: 'err',
@@ -113,6 +123,7 @@ const SAID_ICON: Record<Said, IconName> = {
 
 const SAID_TONE: Record<Said, string> = {
   awaiting_file: '',
+  arriving: 'acc',
   inspecting: 'acc',
   ready: 'acc',
   refused: 'danger',
@@ -124,9 +135,9 @@ const SAID_TONE: Record<Said, string> = {
 };
 
 /** A job's state, as a chip. */
-export function JobState({ job }: { job: Job }) {
+export function JobState({ job, sending = false }: { job: Job; sending?: boolean }) {
   const { t } = useI18n();
-  const said = saidOf(job);
+  const said = sending ? 'arriving' : saidOf(job);
   return (
     <span className={`chip xfer-state ${SAID_TONE[said]}`} data-testid="xfer-state" data-state={said}>
       <Icon name={SAID_ICON[said]} size="s" />
@@ -213,15 +224,37 @@ function ClientLine({ program, found, least, fix }: { program: string; found: st
  * for the transfer's codes, with the fix; the general guidance otherwise.
  * start: the start of a job, where not_found is the connection's, not a job's.
  */
-export function TransferProblem({ error, start = false, limits, onJobs, action }: {
+export function TransferProblem({ error, start = false, upload = false, limits, onJobs, action }: {
   error: unknown;
   start?: boolean;
+  /** The answer of the file route (PUT .../file): its 400 is an empty file. */
+  upload?: boolean;
   limits: TransferForms['limits'] | null;
   onJobs?: () => void;
   action?: ReactNode;
 }) {
   const { t, locale, lang } = useI18n();
   const whoText = useWho();
+  if (upload && error instanceof ApiError && error.status === 400 && error.code === 'invalid_request') {
+    // The file route takes any bytes; the one body it refuses is an empty one (transfer.go).
+    return (
+      <Guidance
+        tone="failed"
+        title={t('xfer.err.upload_empty.title')}
+        who={whoText('you')}
+        next={t('xfer.err.upload_empty.next')}
+        testId="xfer-problem"
+        action={action}
+        details={
+          <p className="mono">
+            {t('guide.code')}: <Shown text={error.code} oneLine />
+          </p>
+        }
+      >
+        <span hidden data-testid="xfer-problem-code" data-code="upload_empty" />
+      </Guidance>
+    );
+  }
   if (!(error instanceof ApiError) || error.status === 0 || !routeCode(error.code) || (start && error.code === 'not_found')) {
     if (error instanceof ApiError && error.code === NO_ANSWER && error.unanswered !== null && error.unanswered !== 'nothing') {
       return (
@@ -270,6 +303,51 @@ export function TransferProblem({ error, start = false, limits, onJobs, action }
       <span hidden data-testid="xfer-problem-code" data-code={code} />
       {error.client && <ClientLine program={error.client.program} found={error.client.found} least={error.client.least} fix={error.client.fix} />}
     </Guidance>
+  );
+}
+
+/**
+ * A stop the program refused with wrong_state while the job said it was
+ * reading its file: the file may still be arriving from another window, or
+ * the job has just changed. Said as that; the job is read again.
+ */
+export function StopMetArriving() {
+  const { t } = useI18n();
+  return <Guidance tone="neutral" title={t('xfer.stop.arriving')} next={t('xfer.stop.arriving_next')} testId="xfer-stop-arriving" />;
+}
+
+/** A table as the start form and the job's facts name it: the containers below the database (a schema), then its name. */
+function TableName({ table, database }: { table: Pick<Ref, 'path' | 'name'>; database: string[] }) {
+  const label = tableLabel(table, database);
+  return (
+    <span data-testid="xfer-table-name">
+      {label.below !== '' && (
+        <span className="muted">
+          <Shown text={label.below} oneLine />
+          {' › '}
+        </span>
+      )}
+      <Shown text={label.name} oneLine className="name" />
+    </span>
+  );
+}
+
+/** The file chosen for an import: its name and size, and why it is not sent where it is not. */
+function ChosenFile({ file, limit }: { file: File; limit: number | null }) {
+  const { t, locale } = useI18n();
+  const blocked = sendBlocked(file.size, limit);
+  return (
+    <>
+      <p data-testid="xfer-file-chosen">
+        <span className="muted">{t('xfer.file.chosen')} </span>
+        <Shown text={file.name} oneLine className="name" />
+        {` · ${sizeText(file.size, locale)}`}
+      </p>
+      {blocked === 'empty' && <Guidance tone="blocked" title={t('xfer.file.empty')} next={t('xfer.file.empty_next')} testId="xfer-file-empty" />}
+      {blocked === 'too_large' && limit !== null && (
+        <Guidance tone="blocked" title={t('xfer.file.too_large', { size: sizeText(file.size, locale), bound: sizeText(limit, locale) })} next={t('xfer.file.too_large_next')} testId="xfer-too-large" />
+      )}
+    </>
   );
 }
 
@@ -351,7 +429,10 @@ function OptionsShown({ fields, options }: { fields: Field[]; options: Record<st
 type Busy = 'start' | 'upload' | 'run' | 'stop' | 'cancel' | 'remove' | 'download' | 'read' | null;
 
 /** A note of the tab's own about the last thing done. */
-type Note = 'upload_stopped' | 'removed' | 'saved' | 'nothing_ran' | null;
+type Note = 'upload_stopped' | 'upload_went_on' | 'removed' | 'saved' | 'fetch_stopped' | 'nothing_ran' | 'stop_arriving' | null;
+
+/** How long the tab waits, at most, for the program to find that a stopped sending ended. */
+const STOPPED_SENDING_MS = 5_000;
 
 export function Transfer({ doc, client, work, connName, driver, forms, formsProblem, onRetryForms, store, active, onHold, onJobs }: {
   doc: { id: string; what: TransferKind; connId: string; path: string[]; job: string | null };
@@ -393,18 +474,29 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   const [upload, setUpload] = useState<{ sent: number; total: number } | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [problem, setProblem] = useState<unknown>(null);
-  const [problemAt, setProblemAt] = useState<'start' | 'job'>('job');
+  const [problemAt, setProblemAt] = useState<'start' | 'job' | 'upload'>('job');
   const [note, setNote] = useState<Note>(null);
   const [ask, setAsk] = useState<'run' | 'stop' | null>(null);
+  /** What the confirmation window was opened with (and the reading it shows); it holds that, whatever is read meanwhile. */
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const [shown, setShown] = useState<Job | null>(null);
+  /** The file this tab sent and the program took: its name may be shown for the job's file. */
+  const [sent, setSent] = useState<Sent | null>(null);
   /** When a run or a stop got no answer: nothing more is offered until a reading taken after it. */
   const [miss, setMiss] = useState<number | null>(null);
   const uploadStop = useRef<AbortController | null>(null);
   const saver = useSaveFile(client);
   const headRef = useRef<HTMLHeadingElement>(null);
 
-  // A file being sent stops with its tab.
-  useEffect(() => () => uploadStop.current?.abort(), []);
-
+  // A file being sent, and a file being fetched, stop with their tab.
+  const stopFetch = saver.stop;
+  useEffect(
+    () => () => {
+      uploadStop.current?.abort();
+      stopFetch();
+    },
+    [stopFetch],
+  );
   const read = useCallback(async (id: string) => {
     const err = await readJob(client, store, id);
     if (err !== null && !(err instanceof ApiError && err.code === 'not_found')) {
@@ -418,20 +510,25 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     if (active && doc.job !== null) void read(doc.job);
   }, [active, doc.job, read]);
 
-  const fail = (err: unknown, at: 'start' | 'job') => {
+  const fail = (err: unknown, at: 'start' | 'job' | 'upload') => {
     setProblemAt(at);
     setProblem(err);
   };
-  const begin = (what: Busy) => {
+  /**
+   * The start of an action. Nothing replaces this tab's own sending of a
+   * file: while it goes, only its own stop is offered, and no other action
+   * begins.
+   */
+  const begin = (what: Busy): boolean => {
+    if (uploadStop.current !== null && what !== 'upload') return false;
     setBusy(what);
     setProblem(null);
     setNote(null);
+    return true;
   };
 
   // --- the start ----------------------------------------------------------------
   const tableKey = (r: Ref) => JSON.stringify([...r.path, r.name]);
-  /** Whether a table stands in a container below the database (a schema): its path is shown beside its name. */
-  const below = (r: Ref) => r.path.length !== doc.path.length;
   const loadTables = async () => {
     if (!work || !driver) return;
     setTablesProblem(null);
@@ -456,8 +553,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   });
 
   const startExport = async () => {
-    if (!work) return;
-    begin('start');
+    if (!work || !begin('start')) return;
     try {
       const refs = allTables ? null : (tables?.list ?? []).filter((r) => chosen.has(tableKey(r)));
       const out = await work.post<Job>(connectionPath(doc.connId, '/exports'), exportBody(doc.path, content, refs, compress, optionsOf(fields, shownValues)));
@@ -470,28 +566,57 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     }
   };
 
+  /**
+   * After this tab stopped its sending: the job is read until the program has
+   * found that the sending ended (bounded), then what it says is said. Only a
+   * job that still waits for its file was stopped in time.
+   */
+  const afterStoppedSending = async (id: string) => {
+    const until = Date.now() + STOPPED_SENDING_MS;
+    for (;;) {
+      await readJob(client, store, id);
+      const now = store.get(id)?.job;
+      const verdict = now ? sendingStopped(now) : 'went_on';
+      if (verdict !== 'not_yet' || Date.now() >= until) {
+        setNote(verdict === 'stopped' ? 'upload_stopped' : now ? 'upload_went_on' : null);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  };
+
   const send = async (id: string, f: File) => {
+    if (sendBlocked(f.size, limits?.max_file_bytes) !== null) return;
     const stop = new AbortController();
+    if (!begin('upload')) return;
     uploadStop.current = stop;
-    begin('upload');
     setUpload({ sent: 0, total: f.size });
+    let took: Job | null = null;
     try {
-      store.seen(await client.upload<Job>(jobPath(id, '/file'), f, (sent, total) => setUpload({ sent, total }), stop.signal));
+      took = await client.upload<Job>(jobPath(id, '/file'), f, (sent, total) => setUpload({ sent, total }), stop.signal);
+      // The chosen file's name stands for the job's file only when the program took this file.
+      if (took.id === id && took.file !== null && took.file.size === f.size) setSent({ job: id, name: f.name, size: f.size });
+      store.seen(took);
     } catch (err) {
-      if (isAbort(err)) setNote('upload_stopped');
-      else fail(err, 'job');
-      // What the job says now: it waits for its file again, or it has it.
-      void readJob(client, store, id);
+      uploadStop.current = null;
+      setUpload(null);
+      if (isAbort(err)) await afterStoppedSending(id);
+      else {
+        fail(err, 'upload');
+        // What the job says now: it waits for its file again, or it has it.
+        void readJob(client, store, id);
+      }
     } finally {
       uploadStop.current = null;
       setUpload(null);
       setBusy(null);
+      // A file not taken is chosen again: the waiting section shows nothing chosen, and Send waits for a choice.
+      if (took === null) setFile(null);
     }
   };
 
   const startImport = async () => {
-    if (!work || !file || tooLarge(file.size, limits?.max_file_bytes)) return;
-    begin('start');
+    if (!work || !file || sendBlocked(file.size, limits?.max_file_bytes) !== null || !begin('start')) return;
     let made: Job;
     try {
       made = await work.post<Job>(connectionPath(doc.connId, '/imports'), importBody(doc.path, optionsOf(fields, shownValues)));
@@ -506,29 +631,44 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   };
 
   // --- the job's actions ------------------------------------------------------------
-  const run = async () => {
+  /** Opens the confirmation window on the reading shown now; the window holds it. */
+  const askRun = () => {
     if (!job || !canRun(job)) return;
-    begin('run');
+    setOpened(openedOf(job));
+    setShown(job);
+    setAsk('run');
+  };
+  const closeAsk = () => {
+    setAsk(null);
+    setOpened(null);
+    setShown(null);
+  };
+
+  const run = async () => {
+    // Only a job that may run now, still as the window showed it; what is
+    // sent is the confirmation of the plan that was shown (lib/transfer.ts).
+    const body = runToSend(job, opened);
+    if (!job || body === null || !begin('run')) return;
     try {
-      store.seen(await client.post<Job>(jobPath(job.id, '/run'), runBody(job)));
+      store.seen(await client.post<Job>(jobPath(job.id, '/run'), body));
     } catch (err) {
-      fail(err, 'job');
       if (err instanceof ApiError && err.code === NO_ANSWER) setMiss(Date.now());
-      if (err instanceof ApiError && (err.code === 'plan_changed' || err.code === 'wrong_confirmation')) setNote('nothing_ran');
+      if (err instanceof ApiError && nothingRanNote(err.code)) setNote('nothing_ran');
+      else fail(err, 'job');
       void read(job.id);
     } finally {
       setBusy(null);
-      setAsk(null);
+      closeAsk();
     }
   };
 
   const stop = async (what: 'stop' | 'cancel') => {
-    if (!job) return;
-    begin(what);
+    if (!job || !begin(what)) return;
     try {
       store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}));
     } catch (err) {
-      fail(err, 'job');
+      if (err instanceof ApiError && stopMetArriving(job, err.code)) setNote('stop_arriving');
+      else fail(err, 'job');
       if (err instanceof ApiError && err.code === NO_ANSWER) setMiss(Date.now());
       void read(job.id);
     } finally {
@@ -538,8 +678,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   };
 
   const remove = async () => {
-    if (!job) return;
-    begin('remove');
+    if (!job || !begin('remove')) return;
     try {
       await client.del(jobPath(job.id));
       store.forget(job.id);
@@ -553,10 +692,10 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   };
 
   const download = async () => {
-    if (!job || !canDownload(job)) return;
-    begin('download');
+    if (!job || !canDownload(job) || !begin('download')) return;
     const err = await saver.save(job);
     if (err === null) setNote('saved');
+    else if (isAbort(err)) setNote('fetch_stopped');
     else fail(err, 'job');
     setBusy(null);
   };
@@ -564,7 +703,11 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
   const fresh = miss === null || (held !== null && held.at > miss);
   const title = doc.what === 'export' ? 'xfer.title.export' : 'xfer.title.import';
   const dbName = doc.path.join(' › ');
-  const said = job ? saidOf(job) : null;
+  /** This tab sends the job's file now: the sending and its own stop are all that is shown of the job. */
+  const sending = upload !== null || busy === 'upload';
+  // While this tab sends, the program already says "inspecting" (it takes that
+  // state as the file starts to arrive): said here as the file arriving.
+  const said: Said | null = job ? (sending ? 'arriving' : saidOf(job)) : null;
   const working = busy !== null && busy !== 'read';
 
   const head = (
@@ -577,7 +720,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
       <span className="muted">
         <Shown text={connName} oneLine className="name" />
       </span>
-      {job && <JobState job={job} />}
+      {job && <JobState job={job} sending={sending} />}
       <div className="right">
         {job && (
           <button type="button" className="btn btn-icon" onClick={() => void read(job.id)} title={t('xfer.reread')} aria-label={t('xfer.reread')} data-testid="xfer-reread">
@@ -590,7 +733,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
 
   // --- before the job: the start form ------------------------------------------------
   if (doc.job === null) {
-    const tooBig = file !== null && tooLarge(file.size, limits?.max_file_bytes);
+    const blocked = file !== null && sendBlocked(file.size, limits?.max_file_bytes) !== null;
     const noneChosen = !allTables && chosen.size === 0;
     return (
       <section className="xfer-view" aria-label={t(title, { database: dbName })} data-testid="transfer-view" data-what={doc.what} data-state="start">
@@ -670,13 +813,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                                 })
                               }
                             />
-                            {below(r) && (
-                              <span className="muted">
-                                <Shown text={r.path.slice(doc.path.length).join(' › ')} oneLine />
-                                {' › '}
-                              </span>
-                            )}
-                            <Shown text={r.name} oneLine className="name" />
+                            <TableName table={r} database={doc.path} />
                           </label>
                         );
                       })}
@@ -720,19 +857,10 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 />
                 {limits && <span className="help muted">{t('xfer.file.bound', { size: sizeText(limits.max_file_bytes, locale) })}</span>}
               </div>
-              {file && (
-                <p data-testid="xfer-file-chosen">
-                  <span className="muted">{t('xfer.file.chosen')} </span>
-                  <Shown text={file.name} oneLine className="name" />
-                  {` · ${sizeText(file.size, locale)}`}
-                </p>
-              )}
-              {tooBig && limits && (
-                <Guidance tone="blocked" title={t('xfer.file.too_large', { size: sizeText(file!.size, locale), bound: sizeText(limits.max_file_bytes, locale) })} next={t('xfer.file.too_large_next')} testId="xfer-too-large" />
-              )}
+              {file && <ChosenFile file={file} limit={limits?.max_file_bytes ?? null} />}
               <OptionFields fields={fields} values={shownValues} onChange={(k, v) => setValues({ ...shownValues, [k]: v })} disabled={working} />
               <div className="xfer-actions">
-                <button type="button" className="btn btn-primary" disabled={work === null || working || file === null || tooBig} onClick={() => void startImport()} data-testid="xfer-send">
+                <button type="button" className="btn btn-primary" disabled={work === null || working || file === null || blocked} onClick={() => void startImport()} data-testid="xfer-send">
                   <Icon name="import" size="s" />
                   {t('xfer.import.send')}
                 </button>
@@ -781,7 +909,14 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
             <p>
               <span className="k">{t('xfer.tables')}</span>
               <span className="v" data-testid="xfer-fact-tables">
-                {job.tables.length === 0 ? t('xfer.tables.all') : job.tables.map((r, i) => <span key={i}>{i > 0 && ', '}<Shown text={r.name} oneLine className="name" /></span>)}
+                {job.tables.length === 0
+                  ? t('xfer.tables.all')
+                  : job.tables.map((r, i) => (
+                      <Fragment key={i}>
+                        {i > 0 && ', '}
+                        <TableName table={r} database={job.path} />
+                      </Fragment>
+                    ))}
               </span>
             </p>
             <p>
@@ -795,7 +930,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
           <p data-testid="xfer-fact-file">
             <span className="k">{t('xfer.fact.file')}</span>
             <span className="v">
-              <Shown text={job.kind === 'import' && file ? file.name : job.file.name} oneLine className="name" />
+              <Shown text={fileNameOf(job, sent)} oneLine className="name" />
               {` · ${sizeText(job.file.size, locale)}`}
             </span>
           </p>
@@ -804,12 +939,12 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     </section>
   );
 
-  const running = job && (job.state === 'running' || job.state === 'inspecting');
+  const running = said === 'running' || said === 'inspecting';
   const limitText =
     job && limits
-      ? job.state === 'inspecting'
+      ? said === 'inspecting'
         ? t('xfer.limit.inspect', { time: span(limits.inspect_seconds) })
-        : job.state === 'running'
+        : said === 'running'
           ? t(job.kind === 'export' ? 'xfer.limit.export' : 'xfer.limit.import', { time: span(job.kind === 'export' ? limits.export_seconds : limits.import_seconds) })
           : null
       : null;
@@ -830,9 +965,10 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
         {!gone && job && (
           <>
             {/* What the job says now, each state as what it is. */}
-            {said === 'awaiting_file' && upload === null && busy !== 'start' && (
+            {said === 'awaiting_file' && busy !== 'start' && (
               <section aria-label={t('xfer.file')}>
                 <Guidance tone="waiting" title={t('xfer.awaiting')} next={t('xfer.awaiting_next')} testId="xfer-awaiting" />
+                {/* The input and the file kept agree: this section starts with nothing chosen (a file not taken is let go, see send). */}
                 <div className="xfer-file">
                   <input
                     type="file"
@@ -844,15 +980,18 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                     }}
                     data-testid="xfer-file"
                   />
-                  {file && tooLarge(file.size, limits?.max_file_bytes) && limits ? (
-                    <Guidance tone="blocked" title={t('xfer.file.too_large', { size: sizeText(file.size, locale), bound: sizeText(limits.max_file_bytes, locale) })} next={t('xfer.file.too_large_next')} testId="xfer-too-large" />
-                  ) : (
-                    <button type="button" className="btn btn-primary" disabled={file === null || working} onClick={() => file && void send(job.id, file)} data-testid="xfer-send">
-                      <Icon name="import" size="s" />
-                      {t('xfer.import.send_again')}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={file === null || working || sendBlocked(file.size, limits?.max_file_bytes) !== null}
+                    onClick={() => file && void send(job.id, file)}
+                    data-testid="xfer-send"
+                  >
+                    <Icon name="import" size="s" />
+                    {t('xfer.import.send_again')}
+                  </button>
                 </div>
+                {file && <ChosenFile file={file} limit={limits?.max_file_bytes ?? null} />}
               </section>
             )}
             {upload !== null && (
@@ -869,6 +1008,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 </div>
               </section>
             )}
+            {said === 'arriving' && !sending && <Busy testId="xfer-arriving">{t('xfer.state.arriving')}</Busy>}
             {said === 'inspecting' && <Busy testId="xfer-inspecting">{t('xfer.inspecting')}</Busy>}
             {said === 'running' && (
               <section aria-label={t('xfer.state.running')}>
@@ -911,7 +1051,8 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 )}
               </Guidance>
             )}
-            {said === 'done' && job.kind === 'import' && <Guidance tone="success" title={t('xfer.done.import')} next={t('xfer.done.import_next')} testId="xfer-done" />}
+            {/* Said as done and no more: whether the tree was read again depends on what this page saw (lib/jobStore.ts). */}
+            {said === 'done' && job.kind === 'import' && <Guidance tone="success" title={t('xfer.done.import')} testId="xfer-done" />}
             {said === 'cancelled' && (
               <Guidance tone="neutral" title={t(job.kind === 'export' ? 'xfer.cancelled.export' : 'xfer.cancelled.import')} testId="xfer-cancelled">
                 {job.kind === 'import' && job.plan !== null && keepsWhatRan(job) && (
@@ -1019,18 +1160,18 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
             {/* The actions the state allows; nothing else is offered. */}
             <div className="xfer-actions" data-testid="xfer-actions">
               {said === 'ready' && canRun(job) && fresh && (
-                <button type="button" className="btn btn-primary" disabled={working} onClick={() => setAsk('run')} data-testid="xfer-run">
+                <button type="button" className="btn btn-primary" disabled={working} onClick={askRun} data-testid="xfer-run">
                   <Icon name="run" size="s" />
                   {t('xfer.run')}
                 </button>
               )}
-              {canStop(job) && fresh && (
+              {canStop(job) && fresh && !sending && (
                 <button type="button" className="btn btn-line" disabled={working} onClick={() => (stopAsks(job) ? setAsk('stop') : void stop('stop'))} data-testid="xfer-stop">
                   <Icon name="stop" size="s" />
                   {t('xfer.stop')}
                 </button>
               )}
-              {canCancel(job) && upload === null && (
+              {canCancel(job) && !sending && (
                 <button type="button" className="btn btn-line" disabled={working} onClick={() => void stop('cancel')} data-testid="xfer-cancel">
                   <Icon name="x" size="s" />
                   {t(job.state === 'ready' ? 'xfer.cancel.ready' : 'xfer.cancel.awaiting')}
@@ -1042,20 +1183,29 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                   {t('xfer.download')}
                 </button>
               )}
-              {canRemove(job) && upload === null && (
+              {canRemove(job) && !sending && (
                 <button type="button" className="btn btn-line" disabled={working} onClick={() => void remove()} data-testid="xfer-remove">
                   <Icon name="trash" size="s" />
                   {t('xfer.remove')}
                 </button>
               )}
               {busy === 'download' && <Busy testId="xfer-downloading">{t('xfer.downloading')}</Busy>}
+              {busy === 'download' && (
+                <button type="button" className="btn btn-line" onClick={() => saver.stop(job.id)} data-testid="xfer-fetch-stop">
+                  <Icon name="stop" size="s" />
+                  {t('xfer.fetch.stop')}
+                </button>
+              )}
               {(busy === 'stop' || busy === 'cancel') && <Busy>{t('xfer.stopping')}</Busy>}
               {busy === 'remove' && <Busy>{t('xfer.removing')}</Busy>}
               {busy === 'run' && <Busy>{t('xfer.run.sending')}</Busy>}
             </div>
             {!fresh && <Busy testId="xfer-rereading">{t('xfer.miss.reading')}</Busy>}
             {note === 'upload_stopped' && <Guidance tone="neutral" title={t('xfer.sending.stopped')} next={t('xfer.sending.stopped_next')} testId="xfer-upload-stopped" />}
+            {note === 'upload_went_on' && <p className="note" data-testid="xfer-upload-went-on">{t('xfer.sending.went_on')}</p>}
             {note === 'saved' && <Guidance tone="success" title={t('xfer.saved')} next={t('xfer.saved_next')} testId="xfer-saved" />}
+            {note === 'fetch_stopped' && <Guidance tone="neutral" title={t('xfer.fetch.stopped')} next={t('xfer.fetch.stopped_next')} testId="xfer-fetch-stopped" />}
+            {note === 'stop_arriving' && <StopMetArriving />}
             {note === 'nothing_ran' && (
               <Guidance
                 tone="blocked"
@@ -1069,7 +1219,22 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 }
               />
             )}
-            {problem !== null && <TransferProblem error={problem} start={problemAt === 'start'} limits={limits} onJobs={onJobs} />}
+            {problem !== null && (
+              <TransferProblem
+                error={problem}
+                start={problemAt === 'start'}
+                upload={problemAt === 'upload'}
+                limits={limits}
+                onJobs={onJobs}
+                action={
+                  problem instanceof ApiError && problem.code === 'wrong_confirmation' ? (
+                    <button type="button" className="btn btn-line" onClick={() => void read(job.id)} data-testid="xfer-inspect-again">
+                      {t('xfer.reread')}
+                    </button>
+                  ) : undefined
+                }
+              />
+            )}
             {problem instanceof ApiError && problem.code === NO_ANSWER && problem.unanswered === 'done' && busy === null && said === 'awaiting_file' && (
               <p className="muted" data-testid="xfer-upload-broken">{t('xfer.sending.broken')}</p>
             )}
@@ -1079,51 +1244,58 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
           </>
         )}
       </div>
-      {ask === 'run' && job && plan && (
+      {ask === 'run' && shown && shown.plan && opened && (
         <ConfirmDialog
           title={t('xfer.confirm.title')}
           confirmLabel={t('xfer.confirm.yes')}
-          danger={plan.unknown || (inspection?.destructive ?? 0) > 0}
+          danger={shown.plan.unknown || (shown.inspection?.destructive ?? 0) > 0}
           busy={busy === 'run'}
           onConfirm={() => void run()}
-          onCancel={() => setAsk(null)}
+          onCancel={closeAsk}
           returnFocus={headRef}
           describedBy="xfer-confirm-what"
           testId="xfer-run-confirm"
           wide
+          confirmDisabled={runToSend(job, opened) === null}
         >
+          {/* The window shows the reading it was opened with, and only that; a later reading that differs is said, and nothing is sent. */}
+          {job && !stillOpened(opened, job) ? (
+            <p className="note danger" data-testid="xfer-confirm-changed">{t('xfer.confirm.changed')}</p>
+          ) : job && !canRun(job) ? (
+            <p className="note danger" data-testid="xfer-confirm-cannot">{t('xfer.confirm.cannot')}</p>
+          ) : null}
           <p id="xfer-confirm-what" data-testid="xfer-confirm-what">
             <Say
               k="xfer.confirm.what"
-              data={{ database: dbName, file: file?.name ?? job.file?.name ?? '' }}
-              vars={{ size: job.file ? sizeText(job.file.size, locale) : '' }}
+              data={{ database: dbName, file: fileNameOf(shown, sent) }}
+              vars={{ size: shown.file ? sizeText(shown.file.size, locale) : '' }}
             />
           </p>
-          {plan.code !== '' && (
+          {shown.plan.code !== '' && (
             <div className="xfer-caution" role="note" data-testid="xfer-confirm-code">
               <Icon name="warn" />
               <div>
                 <p>
                   <strong>{t('xfer.plan.code')}</strong>
                 </p>
-                <p>{dt(plan.code)}</p>
+                <p>{dt(shown.plan.code)}</p>
               </div>
             </div>
           )}
-          {plan.unknown && <p className="note danger" data-testid="xfer-confirm-unknown">{t('xfer.confirm.unknown')}</p>}
-          {inspection && (
+          {shown.plan.unknown && <p className="note danger" data-testid="xfer-confirm-unknown">{t('xfer.confirm.unknown')}</p>}
+          {shown.inspection && (
             <p data-testid="xfer-confirm-counts">
               {t('xfer.confirm.counts', {
-                statements: numberText(inspection.statements, lang),
-                destructive: numberText(inspection.destructive, lang),
-                code: numberText(inspection.code, lang),
+                statements: numberText(shown.inspection.statements, lang),
+                destructive: numberText(shown.inspection.destructive, lang),
+                code: numberText(shown.inspection.code, lang),
               })}
             </p>
           )}
-          <PlanFacts plan={plan} />
+          <PlanFacts plan={shown.plan} />
           <p data-testid="xfer-confirm-note">
             <span className="muted">{t('xfer.plan.note')} </span>
-            {dt(plan.note)}
+            {dt(shown.plan.note)}
           </p>
         </ConfirmDialog>
       )}
@@ -1222,17 +1394,41 @@ export function StopDialog({ job, busy, onConfirm, onCancel }: { job: Job; busy:
   );
 }
 
-/** Fetches a finished export's file and hands it to the browser's saving (lib/save.ts). */
-export function useSaveFile(client: Client): { link: RefObject<HTMLAnchorElement | null>; save: (job: Job) => Promise<unknown> } {
+export interface SaveFile {
+  link: RefObject<HTMLAnchorElement | null>;
+  /** Fetches and saves the job's file: null when it was handed to the browser, else the error (an AbortError when it was stopped). */
+  save: (job: Job) => Promise<unknown>;
+  /** Stops the fetch of one job's file, or every fetch of this hook when no id is given. Stable. */
+  stop: (id?: string) => void;
+}
+
+/** Fetches a finished export's file and hands it to the browser's saving (lib/save.ts); each fetch can be stopped by its own signal. */
+export function useSaveFile(client: Client): SaveFile {
   const link = useRef<HTMLAnchorElement>(null);
-  const save = async (job: Job): Promise<unknown> => {
-    try {
-      const got = await client.download(jobPath(job.id, '/file'));
-      if (link.current) saveBlob(link.current, got.blob, got.name !== '' ? got.name : (job.file?.name ?? ''));
-      return null;
-    } catch (err) {
-      return err;
+  const fetches = useRef(new Map<string, AbortController>());
+  const save = useCallback(
+    async (job: Job): Promise<unknown> => {
+      const own = new AbortController();
+      fetches.current.get(job.id)?.abort();
+      fetches.current.set(job.id, own);
+      try {
+        if (!link.current) return null;
+        await saveExport((path, signal) => client.download(path, signal), link.current, job, own.signal);
+        return null;
+      } catch (err) {
+        return err;
+      } finally {
+        if (fetches.current.get(job.id) === own) fetches.current.delete(job.id);
+      }
+    },
+    [client],
+  );
+  const stop = useCallback((id?: string) => {
+    if (id !== undefined) {
+      fetches.current.get(id)?.abort();
+      return;
     }
-  };
-  return { link, save };
+    for (const c of fetches.current.values()) c.abort();
+  }, []);
+  return { link, save, stop };
 }

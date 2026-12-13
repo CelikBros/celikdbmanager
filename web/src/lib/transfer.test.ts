@@ -21,14 +21,24 @@ import {
   listTables,
   notStopped,
   optionsOf,
+  arriving,
+  fileNameOf,
+  nothingRanNote,
+  openedOf,
   removedAt,
   ROUTE_CODES,
   routeCode,
-  runBody,
+  runToSend,
+  safeFileName,
   saidOf,
+  sendBlocked,
+  sendingStopped,
   shownFields,
   startValues,
+  stillOpened,
   stopAsks,
+  stopMetArriving,
+  tableLabel,
   tooLarge,
   transferActs,
   treeAfter,
@@ -116,7 +126,6 @@ test('a job\'s state says what may be done: a run only from ready with its plan,
   assert.ok(!canRun(job({ kind: 'export' })));
   const refused = job().inspection!;
   assert.ok(!canRun(job({ inspection: { ...refused, refusals: [{ line: 3, rule: 'r', reason: 'k', excerpt: 'x' }] } })), 'a refusal keeps the file from running');
-  assert.deepEqual(runBody(job({ confirmation: 'c-9' })), { confirmation: 'c-9' }, 'the run carries the job\'s present confirmation, nothing else');
 
   const states: JobState[] = ['awaiting_file', 'inspecting', 'ready', 'refused', 'running', 'done', 'failed', 'cancelled'];
   for (const s of states) {
@@ -176,11 +185,90 @@ test('the tree reads the database again after an import seen running has ended, 
   assert.ok(!treeAfter(job({ kind: 'export', state: 'running' }), job({ kind: 'export', state: 'done' })), 'an export changes no database');
 });
 
-test('a file past the program\'s bound is refused before it is sent', () => {
+test('a file past the program\'s bound, or an empty one, is refused before it is sent', () => {
   assert.ok(tooLarge(11, 10));
   assert.ok(!tooLarge(10, 10));
   assert.ok(!tooLarge(10, null));
   assert.ok(!tooLarge(10, 0));
+  assert.equal(sendBlocked(0, 10), 'empty', 'the program refuses an empty file: it is not sent');
+  assert.equal(sendBlocked(0, null), 'empty');
+  assert.equal(sendBlocked(11, 10), 'too_large');
+  assert.equal(sendBlocked(10, 10), null);
+  assert.equal(sendBlocked(1, undefined), null);
+});
+
+test('an import whose file is arriving is said as that, and its job Stop is not offered', () => {
+  const coming = job({ state: 'inspecting', file: null, inspection: null, plan: null, confirmation: '' });
+  assert.ok(arriving(coming));
+  assert.equal(saidOf(coming), 'arriving', 'not said as the file being read');
+  assert.ok(!canStop(coming), 'the program cannot stop a file that is arriving (wrong_state): it is stopped where it is sent');
+  assert.ok(!canRemove(coming) && !canCancel(coming));
+  const read = job({ state: 'inspecting', inspection: null, plan: null, confirmation: '' });
+  assert.ok(!arriving(read), 'with its file in, it is being read');
+  assert.equal(saidOf(read), 'inspecting');
+  assert.ok(canStop(read));
+  assert.ok(!arriving(job({ kind: 'export', state: 'inspecting', file: null })), 'an export has no file arriving');
+  assert.ok(!arriving(job({ state: 'awaiting_file', file: null })));
+
+  // A stop answered wrong_state on an inspecting job: its file may be arriving from another window, or it just changed.
+  assert.ok(stopMetArriving(job({ state: 'inspecting' }), 'wrong_state'));
+  assert.ok(stopMetArriving(coming, 'wrong_state'));
+  assert.ok(!stopMetArriving(job({ state: 'running' }), 'wrong_state'), 'elsewhere the general sentence');
+  assert.ok(!stopMetArriving(job({ state: 'inspecting' }), 'not_found'));
+});
+
+test('after this tab stopped its sending, the stopped text holds only for a job that still waits for its file', () => {
+  assert.equal(sendingStopped(job({ state: 'awaiting_file', file: null })), 'stopped');
+  assert.equal(sendingStopped(job({ state: 'inspecting', file: null })), 'not_yet', 'the program has not yet found that the sending ended');
+  for (const s of ['inspecting', 'ready', 'refused', 'failed', 'cancelled'] as const) assert.equal(sendingStopped(job({ state: s })), 'went_on', s);
+});
+
+test('a job\'s file is named from the job\'s own reading; the chosen file\'s name only while it is the file this tab sent and the program took', () => {
+  const j = job({ file: { name: 'import-0123456789ab', size: 10, sha256: 'ab', compressed: false } });
+  assert.equal(fileNameOf(j, null), 'import-0123456789ab');
+  assert.equal(fileNameOf(j, { job: j.id, name: 'mine.sql', size: 10 }), 'mine.sql');
+  assert.equal(fileNameOf(j, { job: j.id, name: 'mine.sql', size: 11 }), 'import-0123456789ab', 'another size: not the file the job holds');
+  assert.equal(fileNameOf(j, { job: 'another', name: 'mine.sql', size: 10 }), 'import-0123456789ab', 'sent to another job');
+  assert.equal(fileNameOf(job({ file: null }), { job: j.id, name: 'mine.sql', size: 10 }), '', 'no file in the job: no name');
+});
+
+test('only plan_changed carries the note that what would run changed; wrong_confirmation says its own words', () => {
+  assert.ok(nothingRanNote('plan_changed'));
+  assert.ok(!nothingRanNote('wrong_confirmation'));
+  assert.ok(!nothingRanNote('wrong_state'));
+});
+
+test('the confirmation window holds the reading it was opened with; a run sends that confirmation, and none once the reading differs', () => {
+  const ready = job();
+  const opened = openedOf(ready);
+  assert.ok(stillOpened(opened, ready));
+  assert.deepEqual(runToSend(ready, opened), { confirmation: 'conf-1' });
+  assert.deepEqual(runToSend(job(), opened), { confirmation: 'conf-1' }, 'an equal reading read again still runs');
+
+  const otherConf = job({ confirmation: 'conf-2' });
+  assert.ok(!stillOpened(opened, otherConf));
+  assert.equal(runToSend(otherConf, opened), null, 'a new confirmation: the window must be opened anew');
+  const otherPlan = job({ plan: plan(false) });
+  assert.ok(!stillOpened(opened, otherPlan));
+  assert.equal(runToSend(otherPlan, opened), null, 'a new plan under the same confirmation is not run either');
+
+  assert.equal(runToSend(job({ state: 'running' }), opened), null, 'canRun is checked again at the run: the same plan running is not run again');
+  assert.equal(runToSend(job({ confirmation: '' }), openedOf(job({ confirmation: '' }))), null);
+  assert.equal(runToSend(null, opened), null);
+  assert.equal(runToSend(ready, null), null, 'no window opened: nothing is sent');
+});
+
+test('a chosen table is named with the containers below its database, as the start form names it', () => {
+  assert.deepEqual(tableLabel({ path: ['db', 'public'], name: 'items' }, ['db']), { below: 'public', name: 'items' });
+  assert.deepEqual(tableLabel({ path: ['db'], name: 'items' }, ['db']), { below: '', name: 'items' });
+  assert.deepEqual(tableLabel({ path: ['other', 's'], name: 't' }, ['db']), { below: '', name: 't' }, 'a path not under the database names no container');
+  assert.deepEqual(tableLabel({ path: ['db', 'a', 'b'], name: 't' }, ['db']), { below: 'a › b', name: 't' });
+});
+
+test('a saved file\'s name is taken by the rule the answer\'s offered name is read with', () => {
+  assert.equal(safeFileName('export-0123456789ab.sql.gz'), 'export-0123456789ab.sql.gz');
+  for (const bad of ['', '../x.sql', 'a b.sql', 'a/b', 'a\\b', 'name"x', 'x'.repeat(129), 'ç.sql']) assert.equal(safeFileName(bad), '', JSON.stringify(bad));
+  assert.equal(safeFileName('x'.repeat(128)), 'x'.repeat(128));
 });
 
 const toggle = (key: string, def = ''): Field => ({ key, kind: 'toggle', label: `l.${key}`, help: '', required: false, default: def, choices: [], shown_when: null });
@@ -219,7 +307,7 @@ test('the codes the page says in its own words', () => {
 });
 
 test('every state, failure, refusal of a route and content has its text in both languages', () => {
-  const said: Said[] = ['awaiting_file', 'inspecting', 'ready', 'refused', 'running', 'done', 'failed', 'cancelled', 'not_stopped'];
+  const said: Said[] = ['awaiting_file', 'arriving', 'inspecting', 'ready', 'refused', 'running', 'done', 'failed', 'cancelled', 'not_stopped'];
   const keys = [
     ...said.map((s) => `xfer.state.${s}`),
     ...FAILURE_CODES.flatMap((c) => [`xfer.fail.${c}.title`, `xfer.fail.${c}.next`]),

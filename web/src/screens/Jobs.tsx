@@ -3,12 +3,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n/context.tsx';
 import { ApiError, type Client } from '../lib/api.ts';
 import type { JobStore } from '../lib/jobStore.ts';
-import { canDownload, canRemove, canStop, jobPath, removedAt, stopAsks, TRANSFERS, working, type Job, type TransferForms } from '../lib/transfer.ts';
+import { canDownload, canRemove, canStop, jobPath, removedAt, saidOf, stopAsks, stopMetArriving, TRANSFERS, working, type Job, type TransferForms } from '../lib/transfer.ts';
 import type { Connection } from '../lib/wire.ts';
 import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Shown } from '../ui/Shown.tsx';
-import { JobState, StopDialog, TransferProblem, useHeld, useSaveFile, useSpan, useWhen } from './Transfer.tsx';
+import { JobState, StopDialog, StopMetArriving, TransferProblem, useHeld, useSaveFile, useSpan, useWhen } from './Transfer.tsx';
 import '../styles/transfer.css';
 
 // The sign-in's jobs of export and import (GET /transfers): what each is, its
@@ -39,9 +39,15 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
   const [readAt, setReadAt] = useState<number | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [problem, setProblem] = useState<unknown>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  /** What the list says after an action that ended without a problem of its own. */
+  const [note, setNote] = useState<'stop_arriving' | 'fetch_stopped' | null>(null);
+  /** The rows at work: only those are held; every other row's actions stay offered. */
+  const [busy, setBusy] = useState<ReadonlyMap<string, 'stop' | 'remove' | 'download'>>(() => new Map());
   const [stopping, setStopping] = useState<Job | null>(null);
   const saver = useSaveFile(client);
+  const stopFetches = saver.stop;
+  // A file being fetched stops with the list.
+  useEffect(() => () => stopFetches(), [stopFetches]);
   const activeRef = useRef(active);
   activeRef.current = active;
   const reading = useRef(false);
@@ -75,9 +81,19 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
     return () => clearInterval(timer);
   }, [anyWorking, load]);
 
+  const hold = (id: string, what: 'stop' | 'remove' | 'download' | null) =>
+    setBusy((m) => {
+      const next = new Map(m);
+      if (what === null) next.delete(id);
+      else next.set(id, what);
+      return next;
+    });
+
   const act = async (job: Job, what: 'stop' | 'remove' | 'download') => {
-    setBusyId(job.id);
+    if (busy.has(job.id)) return;
+    hold(job.id, what);
     setProblem(null);
+    setNote(null);
     try {
       if (what === 'stop') store.seen(await client.post<Job>(jobPath(job.id, '/cancel'), {}));
       else if (what === 'remove') {
@@ -88,11 +104,13 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
         if (err !== null) throw err;
       }
     } catch (err) {
-      setProblem(err);
+      if (what === 'download' && err instanceof DOMException && err.name === 'AbortError') setNote('fetch_stopped');
+      else if (what === 'stop' && err instanceof ApiError && stopMetArriving(job, err.code)) setNote('stop_arriving');
+      else setProblem(err);
       if (err instanceof ApiError && err.status === 404) store.forget(job.id);
     } finally {
-      setBusyId(null);
-      setStopping(null);
+      hold(job.id, null);
+      setStopping((s) => (s?.id === job.id ? null : s));
       void load();
     }
   };
@@ -122,6 +140,8 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
       <div className="notes">
         {error !== null && <ErrorGuide error={error} testId="jobs-failed" />}
         {problem !== null && <TransferProblem error={problem} limits={forms?.limits ?? null} />}
+        {note === 'stop_arriving' && <StopMetArriving />}
+        {note === 'fetch_stopped' && <Guidance tone="neutral" title={t('xfer.fetch.stopped')} next={t('xfer.fetch.stopped_next')} testId="jobs-fetch-stopped" />}
       </div>
       {readAt === null && error === null && <Busy>{t('jobs.loading')}</Busy>}
       {readAt !== null && jobs.length === 0 && <Guidance tone="neutral" title={t('jobs.empty')} next={t('jobs.empty_next')} testId="jobs-empty" />}
@@ -144,8 +164,9 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
             <tbody>
               {jobs.map((j) => {
                 const name = connName(j.connection);
+                const at = busy.get(j.id) ?? null;
                 return (
-                  <tr key={j.id} data-testid="jobs-row" data-id={j.id} data-kind={j.kind} data-state={j.state}>
+                  <tr key={j.id} data-testid="jobs-row" data-id={j.id} data-kind={j.kind} data-state={saidOf(j)}>
                     <td>
                       <Icon name={j.kind === 'export' ? 'export' : 'import'} size="s" />
                       {t(j.kind === 'export' ? 'jobs.export' : 'jobs.import')}
@@ -165,24 +186,30 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
                         {t('jobs.open')}
                       </button>
                       {canDownload(j) && (
-                        <button type="button" className="btn btn-line" disabled={busyId !== null} onClick={() => void act(j, 'download')} data-testid="jobs-download">
+                        <button type="button" className="btn btn-line" disabled={at !== null} onClick={() => void act(j, 'download')} data-testid="jobs-download">
                           <Icon name="download" size="s" />
                           {t('xfer.download')}
                         </button>
                       )}
                       {canStop(j) && (
-                        <button type="button" className="btn btn-line" disabled={busyId !== null} onClick={() => (stopAsks(j) ? setStopping(j) : void act(j, 'stop'))} data-testid="jobs-stop">
+                        <button type="button" className="btn btn-line" disabled={at !== null} onClick={() => (stopAsks(j) ? setStopping(j) : void act(j, 'stop'))} data-testid="jobs-stop">
                           <Icon name="stop" size="s" />
                           {t('xfer.stop')}
                         </button>
                       )}
                       {canRemove(j) && (
-                        <button type="button" className="btn btn-line" disabled={busyId !== null} onClick={() => void act(j, 'remove')} data-testid="jobs-remove">
+                        <button type="button" className="btn btn-line" disabled={at !== null} onClick={() => void act(j, 'remove')} data-testid="jobs-remove">
                           <Icon name="trash" size="s" />
                           {t('xfer.remove')}
                         </button>
                       )}
-                      {busyId === j.id && <Busy>{t('jobs.working')}</Busy>}
+                      {at !== null && <Busy>{t('jobs.working')}</Busy>}
+                      {at === 'download' && (
+                        <button type="button" className="btn btn-line" onClick={() => saver.stop(j.id)} data-testid="jobs-fetch-stop">
+                          <Icon name="stop" size="s" />
+                          {t('xfer.fetch.stop')}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -191,7 +218,7 @@ export function Jobs({ client, store, forms, conns, active, onOpen }: {
           </table>
         )}
       </div>
-      {stopping && <StopDialog job={stopping} busy={busyId === stopping.id} onConfirm={() => void act(stopping, 'stop')} onCancel={() => setStopping(null)} />}
+      {stopping && <StopDialog job={stopping} busy={busy.has(stopping.id)} onConfirm={() => void act(stopping, 'stop')} onCancel={() => setStopping(null)} />}
     </section>
   );
 }

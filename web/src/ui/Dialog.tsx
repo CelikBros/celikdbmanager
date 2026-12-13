@@ -41,9 +41,11 @@ export interface ConfirmProps {
   wide?: boolean;
   /** A quiet line at the left of the buttons (the limits in force). */
   footNote?: ReactNode;
+  /** The confirm button is not offered for use (what it would confirm is no longer what is shown). */
+  confirmDisabled?: boolean;
 }
 
-export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onConfirm, onCancel, returnFocus, describedBy, testId, wide, footNote }: ConfirmProps) {
+export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onConfirm, onCancel, returnFocus, describedBy, testId, wide, footNote, confirmDisabled }: ConfirmProps) {
   const { t } = useI18n();
   const covered = useContext(CoveredContext);
   const ref = useRef<HTMLDialogElement>(null);
@@ -109,7 +111,7 @@ export function ConfirmDialog({ title, children, confirmLabel, danger, busy, onC
         <button ref={cancelRef} type="button" className="btn btn-line" onClick={onCancel} disabled={busy} data-testid="confirm-no">
           {t('action.cancel')}
         </button>
-        <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} onClick={onConfirm} disabled={busy} data-testid="confirm-yes">
+        <button type="button" className={danger ? 'btn btn-danger' : 'btn btn-primary'} onClick={onConfirm} disabled={busy || confirmDisabled} data-testid="confirm-yes">
           {busy ? t('action.working') : confirmLabel}
         </button>
       </div>

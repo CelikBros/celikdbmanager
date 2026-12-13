@@ -9,6 +9,8 @@
 // that): an object URL the browser made for these bytes, never one from data.
 // It is given back a minute later, when the browser has taken the file.
 
+import { jobPath, safeFileName, type Job } from './transfer.ts';
+
 /** How long the bytes stay reachable for the browser's saving. */
 export const KEEP_MS = 60_000;
 
@@ -19,6 +21,29 @@ export interface SaveTimers {
 export interface SaveUrls {
   createObjectURL: (blob: Blob) => string;
   revokeObjectURL: (url: string) => void;
+}
+
+/** The name a finished export is saved under when the answer offers none. */
+export const FALLBACK_NAME = 'export.sql';
+
+/**
+ * Fetches a finished export's file (get: the client's download of the file
+ * route, stoppable by signal) and saves it through link. The name is the one
+ * the answer offers; without one, the job's own file name through the same
+ * rule; without either, FALLBACK_NAME.
+ */
+export async function saveExport(
+  get: (path: string, signal: AbortSignal) => Promise<{ blob: Blob; name: string }>,
+  link: HTMLAnchorElement,
+  job: Pick<Job, 'id' | 'file'>,
+  signal: AbortSignal,
+  urls: SaveUrls = URL,
+  timers: SaveTimers = globalThis,
+): Promise<string> {
+  const got = await get(jobPath(job.id, '/file'), signal);
+  const name = safeFileName(got.name) || safeFileName(job.file?.name ?? '') || FALLBACK_NAME;
+  saveBlob(link, got.blob, name, urls, timers);
+  return name;
 }
 
 /** Saves blob under name through link, a hidden anchor of the page's own. */
