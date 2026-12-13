@@ -225,6 +225,9 @@ type Server struct {
 
 	// log is the request log; nil when it is off.
 	log *requestLog
+
+	// transfer holds the jobs of exports and imports (see transfer.go).
+	transfer transferJobs
 }
 
 // New returns the server, run the panel's way over o.Panel when it is given,
@@ -281,6 +284,7 @@ func newServer(o Options, mode func(*Server) signins) *Server {
 	if s.writeTotal == 0 {
 		s.writeTotal = writeTotal
 	}
+	s.transfer.options = transferOptions(o)
 	s.web = webHandler(o.Web)
 	s.mode = mode(s)
 	s.routes()
@@ -319,6 +323,12 @@ type route struct {
 	// large marks a route whose answer's size the data decide, which counts
 	// against maxAnswers (see handleLarge).
 	large bool
+	// upload marks a route that takes a file as its body (see handleUpload):
+	// the body is not read before the handler, which streams it.
+	upload bool
+	// stream marks a route that writes a file as its answer (see
+	// handleStream), which is given longer than writeTotal.
+	stream bool
 }
 
 // call is one request to a route, with the sign-in it was made under.
@@ -461,14 +471,19 @@ func (s *Server) signedInCall(r *http.Request) (signin, *work.Workspace, error) 
 // writer, after the lines still queued are written (see requestLog.close). The
 // program calls it once the HTTP server has shut down; a request answered
 // after it is not logged.
-func (s *Server) Close() { s.log.close() }
+func (s *Server) Close() {
+	s.closeTransfers()
+	s.log.close()
+}
 
 // Sweep ends a sign-in that has been idle past its limit and closes consoles
 // idle past theirs. The program calls it now and then.
 func (s *Server) Sweep() {
-	for _, ws := range s.mode.sweep() {
+	live := s.mode.sweep()
+	for _, ws := range live {
 		ws.Sweep()
 	}
+	s.sweepTransfers(live)
 }
 
 // EndSignins ends every sign-in of the way the program runs, which closes their
@@ -704,6 +719,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	_, pattern := s.mux.Handler(r)
 	rt, known := s.routeOf[pattern]
+	if rt.stream {
+		rec.total = s.transferWriteTotal()
+	}
 	if !known {
 		// No such route, or not with this method: the answer needs no
 		// body.
@@ -719,7 +737,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if hasBody {
+	if hasBody && !rt.upload {
 		if err := readBody(rec, rc, r, rt.limit, bounded); err != nil {
 			var tooBig *http.MaxBytesError
 			var netErr net.Error
@@ -838,7 +856,10 @@ func (s *Server) wrongHost() error {
 //
 //   - The body is JSON, said by Content-Type. A plain HTML form cannot send
 //     that type, and a script on another site cannot send it, nor the header
-//     below, without a CORS preflight, which this program never answers.
+//     below, without a CORS preflight, which this program never answers. The
+//     one exception is a route that takes a file (see handleUpload), whose
+//     body is application/octet-stream: a type a form cannot send either, and
+//     a script only after a preflight.
 //   - The header X-CDM-Request: 1 is present, for the same reason.
 //   - An Origin header is present, once, and names this program's own scheme
 //     and host. A browser sends it with every request whose method is neither
@@ -855,7 +876,7 @@ func (s *Server) wrongHost() error {
 //     same-origin.
 func (s *Server) checkChange(r *http.Request) string {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || media != "application/json" {
+	if err != nil || media != "application/json" && (media != uploadType || !s.uploadRoute(r)) {
 		return "a request that changes something must carry Content-Type: application/json"
 	}
 	if r.Header.Get("X-CDM-Request") != "1" {

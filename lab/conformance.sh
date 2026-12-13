@@ -36,6 +36,9 @@ for dir in $(grep -rl --include='*_test.go' 'CDM_LAB_' cmd internal 2>/dev/null 
 	# internal/engine/postgres -> internal-engine-postgres
 	name="$(echo "$dir" | tr '/' '-')"
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -c -o "$out/$name.test" "./$dir"
+	# The package's directory, where the program runs, as go test runs it:
+	# some tests read files beside their source.
+	echo "$dir" >"$out/$name.dir"
 	built=$((built + 1))
 done
 if [ "$built" -eq 0 ]; then
@@ -44,9 +47,10 @@ if [ "$built" -eq 0 ]; then
 fi
 
 win="$(cd "$out" && pwd -W)"
+src="$(pwd -W)"
 MSYS_NO_PATHCONV=1 wsl -d "$LAB" -u root --exec bash -c '
 set -euo pipefail
-dir="$(wslpath -a "$1")"; env="$2"; shift 2
+dir="$(wslpath -a "$1")"; src="$(wslpath -a "$2")"; env="$3"; shift 3
 set -a; . "$env"; set +a
 export CDM_LAB_REQUIRED=1
 status=0
@@ -55,7 +59,7 @@ for t in "$dir"/*.test; do
 	# A time limit for each program, so that a test that hangs ends with
 	# the stack of every goroutine instead of holding the lab; a -test.timeout
 	# of the caller, given later, overrides it.
-	"$t" -test.count=1 -test.timeout=20m "$@" || status=1
+	(cd "$src/$(cat "${t%.test}.dir")" && "$t" -test.count=1 -test.timeout=20m "$@") || status=1
 done
 exit $status
-' lab "$win" "$LAB_ENV" "$@"
+' lab "$win" "$src" "$LAB_ENV" "$@"

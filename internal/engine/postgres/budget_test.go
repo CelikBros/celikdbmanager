@@ -135,6 +135,35 @@ func budgetFixture(env map[string]string, tls string) func(t *testing.T) conform
 		f.Privileged = append(f.Privileged, conformance.PrivilegedLogin{Name: "the lab's user",
 			Login:   conformance.Login{Target: network(env, env["USER"], tls), Secrets: password(env["PASSWORD"])},
 			Details: []string{rightCreateDB}})
+		// A right given to every role (PUBLIC) on the role's own listed
+		// database: no way of a sign-in, as the role's own is not. PUBLIC can
+		// hold no attribute and no membership ("GRANT": a role is granted to
+		// a role; "role \"public\" does not exist" on the lab's 17.12), so
+		// none of the sign-in's ways can come from it (rights.go).
+		f.Everyone = append(f.Everyone, conformance.EveryoneGrant{Name: "CREATE on the role's own listed database given to every role",
+			Grant: func(t *testing.T) func() {
+				// The rights in effect: a database with no explicit rights
+				// has its defaults (acldefault, "System Information
+				// Functions"), which a grant and its revoke write out.
+				acl := "SELECT string_agg(e.grantee || ':' || e.privilege_type || ':' || e.is_grantable, ',' ORDER BY e.grantee, e.privilege_type) " +
+					"FROM pg_catalog.pg_database d, pg_catalog.aclexplode(coalesce(d.datacl, pg_catalog.acldefault('d', d.datdba))) e " +
+					"WHERE d.datname = '" + budgetDB + "'"
+				before := asPostgres(t, env, "postgres", acl)
+				asPostgres(t, env, "postgres", "GRANT CREATE ON DATABASE "+budgetDB+" TO PUBLIC")
+				done := false
+				revoke := func() {
+					if done {
+						return
+					}
+					done = true
+					asPostgres(t, env, "postgres", "REVOKE CREATE ON DATABASE "+budgetDB+" FROM PUBLIC")
+					if after := asPostgres(t, env, "postgres", acl); after != before {
+						t.Errorf("the database's rights are %q after, %q before", after, before)
+					}
+				}
+				t.Cleanup(revoke)
+				return revoke
+			}})
 
 		// The sessions of the role, as every role may count them in
 		// pg_stat_activity ("The Cumulative Statistics System": usename is

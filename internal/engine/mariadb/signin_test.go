@@ -111,6 +111,9 @@ func (w *wire) quiet() bool {
 type standInResult struct {
 	password string
 	got      []byte
+	// answered says that the client sent its answer to the first packet:
+	// its sign-in (the user's name and the method's answer).
+	answered bool
 }
 
 // signinStandIn starts a server on network ("tcp" or "unix") that, after the
@@ -163,7 +166,7 @@ func signinStandIn(t *testing.T, network string, serverTLS *tls.Config, method s
 			return
 		}
 		recovered := script(w, answer)
-		done <- standInResult{password: recovered, got: w.got.Bytes()}
+		done <- standInResult{password: recovered, got: w.got.Bytes(), answered: true}
 	}()
 	return l.Addr().String(), func() standInResult {
 		select {

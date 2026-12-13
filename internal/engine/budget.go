@@ -71,7 +71,8 @@ type OpenOptions struct {
 	// not count as a sign-in (a request to cancel a statement that is not a
 	// session of its own) is not counted. A driver whose engine cannot stop
 	// a running statement without a second connection, and finds none free,
-	// says in its code what it does instead.
+	// says in its code what it does instead. Such a session offers no export
+	// and no import (transfer.go).
 	Connections int
 	// Wait bounds how long work waits for a connection of the budget;
 	// ConnectionWait when zero.

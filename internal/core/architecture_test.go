@@ -142,6 +142,11 @@ func allowedDependency(path string) bool {
 		// golang.org/x/crypto's own dependency, to choose its assembly
 		// code by what the processor offers.
 		return true
+	case path == "golang.org/x/sys/unix":
+		// The system calls the standard library does not offer on every
+		// processor: the runner's files in memory on Linux (memfd_create,
+		// its seals). It depends on the standard library only.
+		return true
 	}
 	return false
 }

@@ -459,7 +459,8 @@ func (Driver) Texts() engine.Texts {
 	keys := []engine.Text{"stub.level.database", "stub.via", "stub.via.network", "stub.via.socket", "stub.host",
 		"stub.port", "stub.socket", "stub.socket.help", "stub.user", "stub.password", "stub.compress", "stub.database",
 		"stub.pages", "stub.size", "stub.shelf", "stub.shelves", "stub.hash", "stub.engine", "stub.unread", "stub.caution",
-		"stub.edit.no_key", "stub.change.note", "stub.table.fast", "stub.column.numbered", "stub.index.method"}
+		"stub.edit.no_key", "stub.change.note", "stub.table.fast", "stub.column.numbered", "stub.index.method",
+		"stub.code"}
 	texts := engine.Texts{}
 	for _, lang := range engine.Languages {
 		texts[lang] = map[engine.Text]string{}
@@ -566,6 +567,7 @@ func (s *Session) Features() engine.Set {
 		answers[engine.StructureChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 		answers[engine.DefinitionChange] = engine.Answer{Support: engine.NotSupported, Note: "Not for this user."}
 	}
+	transferAnswers(s.user, answers)
 	return engine.NewSet(answers)
 }
 

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/CelikBros/celikdbmanager/internal/core/standalone"
+	"github.com/CelikBros/celikdbmanager/internal/core/transfer"
 )
 
 var cheapKDF = standalone.KDF{Time: 1, MemoryKiB: 64, Threads: 1}
@@ -132,6 +133,12 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A command's private file (a password file) that a tool killed while
+	// its client program ran left behind.
+	private := filepath.Join(own, transfer.FileName(transfer.EndingPrivate))
+	if err := os.WriteFile(private, []byte("stand-in secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	a, err := startOn(t, own)
 	if err != nil {
 		t.Fatalf("the program's own directory: %v", err)
@@ -141,6 +148,9 @@ func TestAnEmptyOrOwnDirectoryIsTaken(t *testing.T) {
 	}
 	if _, err := os.Stat(stale); err == nil {
 		t.Fatal("the leftover temporary file was kept")
+	}
+	if _, err := os.Stat(private); err == nil {
+		t.Fatal("the leftover private file of a command was kept")
 	}
 }
 
