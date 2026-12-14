@@ -286,7 +286,8 @@ written down.
 2. **Review.** Every security-relevant change has had an independent review (the reviewer
    is given the code, never the author's conclusion), its fix round, and a second review of
    the fix round.
-3. **Tag.** The commit is tagged `vX.Y.Z`. The tag is not moved afterwards.
+3. **Tag.** The release notes (step 7) are in the commit. The commit is tagged `vX.Y.Z`.
+   The tag is not moved afterwards.
 4. **Build.** In a fresh clone of that commit:
 
        release/build.sh vX.Y.Z ../out
@@ -329,15 +330,26 @@ written down.
    and the unit, then what the release changed. Record the systems and the engines'
    versions it printed. A finding blocks the
    release only for security or data loss; everything else is listed and moved.
-7. **Release notes** (`docs/RELEASE-NOTES-vX.Y.Z.md`), with these sections, always all:
+7. **Release notes** (`docs/RELEASE-NOTES-vX.Y.Z.md`). They are written before the tag
+   and are in the tagged commit, so that the tag's tree says what the release is (from
+   `v0.1.0-beta.3` on; the notes of the two releases before it were added after their
+   tags). With these sections, always all:
    - *Changes*: what the release does, in plain words.
-   - *Checked and passed*: what was checked, on which systems and engine versions, with
-     which archive (its SHA-256).
+   - *Checked and passed*: what was checked on the release's tree before the tag, on
+     which systems and engine versions.
    - *Not checked*: always present; what was not checked (other systems, other engine
      versions, the panel mode, ...).
    - *Defects found, left for the next release*.
-   - *Evidence*: the commit, the toolchain versions, the archives' SHA-256 from both
-     builds, the public key's SHA-256, the test and lab commands run.
+   - *Evidence*: the commit whose tree the checks ran on, the toolchain versions, the
+     public key's SHA-256, the test and lab commands run.
+
+   A tree cannot name the commit that holds it, nor the archive built from that commit
+   (the archive carries the commit in its `RELEASE` file). So what is known only after
+   the tag is written after the lab check into `docs/RELEASE-EVIDENCE-vX.Y.Z.md`: the
+   tagged commit, the archives' SHA-256 from both builds, and what the lab check of
+   step 6 showed with that archive, on which systems and engine versions. That file is
+   committed after the tag and published with the release, beside the notes, which name
+   it.
 8. **Sign**, on the owner's computer, in a fresh clone checked out at the tagged commit
    (no changed and no untracked file), with the release's toolchains (as for step 4: Go,
    Node and npm of their versions, git and a POSIX shell; on Windows, run it from the
@@ -543,6 +555,15 @@ of one value of 15 MB:
 | 5, 3 | 30, every one whole | 1.5 s | 182.4 MiB | 10 | no `oom_kill`, no `max` |
 | 10, 4 | 80, every one whole | 3.3 s | 191.5 MiB | 10 | no `oom_kill`, no `max` |
 
+Measured again on 14 December 2026 for `v0.1.0-beta.3`, on the same lab machine and under
+the same limits, with the program built from that release's tree (its own code is the
+code of `v0.1.0-beta.2`; only the screens built into it changed):
+
+| sign-ins, rounds | answers | answered in | peak memory | tasks at the peak | memory events |
+|---|---|---|---|---|---|
+| 5, 3 | 30, every one whole | 1.4 s | 172.1 MiB | 10 | no `oom_kill`, no `max` |
+| 10, 4 | 80, every one whole | 3.2 s | 158.6 MiB | 10 | no `oom_kill`, no `max` |
+
 The program needs at least `MemoryMax=224M` by the arithmetic above; 256 MiB leaves room.
 It runs Go code on at most 4 threads and measured 10 tasks; give it at least
 `TasksMax=32`, since a thread blocked in a system call does not count against the 4.
@@ -584,7 +605,10 @@ runs the same check under them. Measured on the lab machine (systemd 257) on 6 D
   2`): eight sign-ins asking the largest answers at once: 16 answers, every one whole, in 0.8 s
   (127 MiB in all); peak memory 163.8 MiB, and at the most memory sampled (161 MiB)
   6 tasks; a peak of 6 tasks; no `oom_kill`, no `max`; the service the same process
-  throughout, never restarted.
+  throughout, never restarted. Measured again on 14 December 2026 for `v0.1.0-beta.3`
+  (the program built from that release's tree): 16 answers, every one whole, in 0.8 s
+  (127 MiB in all); peak memory 134.6 MiB, and at the most memory sampled (127 MiB)
+  6 tasks; a peak of 7 tasks; no `oom_kill`, no `max`; the same process throughout.
 
 A sign-in to a database on an address the unit does not allow (`IPAddressDeny=`) gets
 no answer at all, so the registration ends at whichever bound passes first, both ten
