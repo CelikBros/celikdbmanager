@@ -14,6 +14,7 @@ import {
   keyId,
   keyOfRow,
   offered,
+  outcomeUnknownCode,
   updateBody,
   type Built,
   type ChangeProblem,
@@ -42,6 +43,14 @@ import { CellEditor, INPUT_PROBLEM_KEY, PlanWindow, RowForm, useChangeFlow } fro
 // A row is held by its key as read, never by its place on the page: an
 // editor, a form and the rows chosen follow their rows through a page read
 // again, and let go of a row that is no longer on the page.
+//
+// After a run whose outcome is not known (sent without an answer, or held by
+// the panel's door after it may have passed it on: lib/change.ts,
+// outcomeUnknownCode), no plan is made here until a read of the rows has
+// succeeded (unsettled): the same input planned on rows never read again
+// could run twice. Until then the status line says that it is not known
+// whether the change ran and that the rows have not been read since, and
+// offers reading them; a plan asked meanwhile says why it is not made.
 
 interface CellEdit {
   id: string;
@@ -124,6 +133,13 @@ export function useGridEditing({ client, connId, relation, described, page, page
   // still shows them as they were: nothing is planned against them, and the
   // status line says the rows are read again only once the page holds them.
   const rereading = useRef(false);
+  // A run's outcome is not known and the rows have not been read since: nothing is planned (head of this file).
+  const [unsettled, setUnsettled] = useState(false);
+  const unsettledRef = useRef(false);
+  const settle = (v: boolean) => {
+    unsettledRef.current = v;
+    setUnsettled(v);
+  };
 
   const ids = useMemo(() => {
     const cols = page?.columns ?? [];
@@ -173,6 +189,11 @@ export function useGridEditing({ client, connId, relation, described, page, page
   }, [focusAt, page, cellEdit, viewRef]);
 
   const flow = useChangeFlow(client, connId, (answer: ChangeAnswer, body: ChangeBody) => void after(answer, body));
+  // The plan's window says a run's outcome is not known: from now on nothing is planned until the rows are read.
+  const runUnknown = flow.flow?.problem ? outcomeUnknownCode(flow.flow.problem.code) : false;
+  useEffect(() => {
+    if (runUnknown) settle(true);
+  }, [runUnknown]);
 
   /** After a change ran: the result in the status line, the page read again, the row marked. */
   async function after(answer: ChangeAnswer, body: ChangeBody) {
@@ -212,11 +233,19 @@ export function useGridEditing({ client, connId, relation, described, page, page
 
   function plan(body: ChangeBody) {
     if (rereading.current) return;
+    if (unsettledRef.current) {
+      setNote({ key: 'edit.note.unsettled_plan', tone: 'warn' });
+      return;
+    }
     setNote(null);
     void flow.plan(body);
   }
 
-  /** Read the rows again after a refusal; the input stays where it is. */
+  /**
+   * Read the rows again after a refusal, or after a run whose outcome is not
+   * known; the input stays where it is. Only a read that succeeds lets a plan
+   * be made again after such a run.
+   */
   async function reread() {
     flow.close();
     rereading.current = true;
@@ -229,7 +258,9 @@ export function useGridEditing({ client, connId, relation, described, page, page
     }
     // The page is set before read() answers (Grid.tsx), so the render that
     // says this already holds the rows read again.
-    setNote(fresh ? { key: 'edit.note.reread', tone: 'info' } : { key: 'edit.note.reread_failed', tone: 'warn' });
+    if (fresh) settle(false);
+    // While the run's outcome is not known, the status line says so in its own place (unsettled).
+    setNote(fresh ? { key: 'edit.note.reread', tone: 'info' } : unsettledRef.current ? null : { key: 'edit.note.reread_failed', tone: 'warn' });
   }
 
   /** Edits a cell in place where it can be; else opens the row form on its column. */
@@ -494,6 +525,14 @@ export function useGridEditing({ client, connId, relation, described, page, page
       {chosen.length > 0 && (
         <span className={`cell${chosen.length > limit ? ' warn' : ''}`} data-testid="edit-chosen">
           {chosen.length > limit ? t(limit === 1 ? 'edit.chosen_one_at_a_time' : 'edit.chosen_over', { n: numberText(chosen.length, lang), max: numberText(limit, lang) }) : t('edit.chosen', { n: numberText(chosen.length, lang) })}
+        </span>
+      )}
+      {unsettled && !flow.flow && (
+        <span className="cell edit-note warn" role="status" data-testid="edit-unsettled">
+          {t('edit.unsettled')}{' '}
+          <button type="button" className="btn btn-line btn-small" onClick={() => void reread()} data-testid="edit-unsettled-reread">
+            {t('edit.fix.reread')}
+          </button>
         </span>
       )}
       {note && (

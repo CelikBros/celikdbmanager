@@ -2,11 +2,11 @@ import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText, type TextKey } from '../i18n/i18n.ts';
-import { ApiError } from '../lib/api.ts';
+import { ApiError, asideWords } from '../lib/api.ts';
 import { sizeText } from '../lib/cells.ts';
 import { firstLine, lineAndColumn } from '../lib/cells.ts';
 import { homeOf, noPlaceKey, openedVersusNow } from '../lib/consolePlace.ts';
-import type { ConsoleSession } from '../lib/consoleSession.ts';
+import { closeUnknown, type ConsoleSession } from '../lib/consoleSession.ts';
 import { engineMark } from '../lib/engines.ts';
 import { statementError } from '../lib/explain.ts';
 import { differs } from '../lib/guard.ts';
@@ -18,7 +18,7 @@ import type { ConfirmTarget, Connection, Driver, Effect, RunAnswer, Statement } 
 import { ResultTable } from '../ui/Cells.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Busy, DoorAside, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { EngineTag, Icon } from '../ui/Icon.tsx';
 import { usePanelInfo } from '../ui/panelInfo.ts';
 import { Shown } from '../ui/Shown.tsx';
@@ -215,11 +215,14 @@ export function SqlConsole({ session, place, connection, drivers }: {
       {view.closeAsked !== null && (
         <div className="sql-close-note">
           <Guidance
-            tone={view.closeAsked === 'no_answer' ? 'unknown' : 'failed'}
+            tone={closeUnknown(view.closeAsked) ? 'unknown' : 'failed'}
             testId={`sql-close-${view.closeAsked.replace('_', '-')}`}
             title={t(`sql.close.${view.closeAsked}.title`)}
             next={t(`sql.close.${view.closeAsked}.next`)}
-          />
+          >
+            {/* A close the door held: its own sentence beside the page's words. */}
+            {view.closeAsked === 'held' && <DoorAside words={asideWords(view.closeError)} />}
+          </Guidance>
           {/* The refusal itself, as a refused request is said everywhere else. */}
           {view.closeAsked === 'refused' && view.closeError !== null && <ErrorGuide error={view.closeError} testId="sql-close-answer" />}
         </div>

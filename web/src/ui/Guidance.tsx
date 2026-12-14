@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
-import { doorSentence } from '../lib/door.ts';
+import { doorSentence, type DoorWords } from '../lib/door.ts';
 import { explain, type Who } from '../lib/explain.ts';
 import { Shown } from './Shown.tsx';
 
@@ -95,6 +95,9 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
   const e = explain(error, { passwordGiven });
   // The door's own sentence of a passing answer, as text, in the person's
   // language; the page's own title and next step only when it gives none.
+  // For a request whose outcome is not known, the page's own title and next
+  // step always, and the door's sentence beside them only when the door said
+  // it passed the request on (DoorAside; lib/api.ts, asideWords).
   const door = doorSentence(e.doorWords, lang);
   return (
     <Guidance
@@ -116,6 +119,7 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
         </p>
       }
     >
+      <DoorAside words={e.doorAside} />
       {e.rights.length > 0 && (
         <p className="guide-words" data-testid="error-rights">
           <span className="muted">{t('err.engine.privileged_user.rights')} </span>
@@ -130,6 +134,24 @@ export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
       )}
       {children}
     </Guidance>
+  );
+}
+
+/**
+ * The panel's door's own sentence of a hold, as text, in the person's
+ * language, said beside the page's own words (a hold of a request the door
+ * said it passed on: lib/api.ts, asideWords); nothing when it gives none in
+ * that language.
+ */
+export function DoorAside({ words }: { words: DoorWords | null }) {
+  const { t, lang } = useI18n();
+  const said = doorSentence(words, lang);
+  if (said === '') return null;
+  return (
+    <p className="guide-words" data-testid="door-aside">
+      <span className="muted">{t('guide.words_door')} </span>
+      <Shown text={said} />
+    </p>
   );
 }
 

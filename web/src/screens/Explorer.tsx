@@ -307,13 +307,19 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   );
 
   // A connection that opened lists its top level and shows it open; one
-  // that is no longer open forgets what it listed.
+  // that is no longer open forgets what it listed. A close the person asked
+  // for that is under way (closing) changes nothing here: a close that did not
+  // close (not sent, refused, or of an outcome not known) keeps the tree as it
+  // was, and lists nothing again. A listing asked for then would sign in
+  // again (it is not quiet) and open again on the program a connection whose
+  // close may have gone through (lib/openConn.ts, askClose and closeAnswered).
   const phaseOf = useRef(new Map<string, string>());
   const phaseKey = shownConns.map((c, i) => `${c.id}:${ctlStates[i]?.phase.kind ?? 'idle'}`).join(',');
   useEffect(() => {
     for (const c of shownConns) {
-      const now = ctlOf(c.id)?.state.phase.kind ?? 'idle';
       const was = phaseOf.current.get(c.id);
+      const kind = ctlOf(c.id)?.state.phase.kind ?? 'idle';
+      const now = kind === 'closing' ? (was ?? 'idle') : kind;
       phaseOf.current.set(c.id, now);
       if (now === was) continue;
       if (now === 'open') {

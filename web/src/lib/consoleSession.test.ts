@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApiError, DOOR_HOLD, NO_ANSWER, NOT_SENT } from './api.ts';
-import { ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type Confirmation, type ConsoleClient } from './consoleSession.ts';
+import { ApiError, asideWords, Client, DOOR_HOLD, NO_ANSWER, NOT_SENT, type Env } from './api.ts';
+import { DOOR_SENT } from './door.ts';
+import { closeUnknown, ConsoleSession, MAX_REQUEST_BYTES, runRequestBytes, type Confirmation, type ConsoleClient } from './consoleSession.ts';
 import type { RunAnswer } from './wire.ts';
 
 // The confirmation flow of the SQL console, driven without a screen: what the
@@ -484,10 +485,11 @@ test('a confirmed run that ran, failed inside or was stopped while it ran leaves
 
 // Closing: a close the person asks for (askClose) against one the page makes
 // by itself (close). NOT_SENT and NO_ANSWER are the page's own errors while it
-// gets no answer (lib/reach.ts).
+// gets no answer (lib/reach.ts); a close sent without an answer carries what
+// it may have done, as the client says it (lib/routes.ts, unansweredOf).
 
 const notSent = () => new ApiError(0, { code: NOT_SENT, message: '' });
-const noAnswer = () => new ApiError(0, { code: NO_ANSWER, message: '' });
+const noAnswer = () => new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' });
 
 /** A program whose answers to a console's close and to its reading are set by the test. */
 function closeProgram() {
@@ -530,6 +532,12 @@ async function openTx(p: ReturnType<typeof closeProgram>, onClosed: () => void =
 }
 
 const K1 = '/api/v1/connections/c/consoles/k1';
+
+test('what came of a close says it may have reached the program only when it got no answer, or the door held it after it may have passed it on', () => {
+  assert.equal(closeUnknown('no_answer'), true);
+  assert.equal(closeUnknown('held'), true);
+  for (const why of ['not_sent', 'still_open', 'refused', null] as const) assert.equal(closeUnknown(why), false, String(why));
+});
 
 test('a close the person asks for that is not sent keeps the console, with its id, and says so; asked again it is sent for the same console', async () => {
   const p = closeProgram();
@@ -607,6 +615,47 @@ test('a close sent without an answer keeps the console and says it may or may no
   }
 });
 
+// The panel's door answers a hold also after it wrote the close to the
+// program (the connection to it broke, or it refused the program's answer):
+// such a close may have been done, as one sent without an answer.
+const heldPassed = (status = 503) => new ApiError(status, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorWords: { en: 'Held.', tr: 'Tutuldu.' } });
+
+test('a close the panel\'s door held after it may have passed it on is not said as refused: the console stays, the screen says it may have reached the program, and it is read again', async () => {
+  for (const status of [503, 429]) {
+    // Found gone: the tab goes, without a second close.
+    {
+      const p = closeProgram();
+      let closed = 0;
+      const s = await openTx(p, () => closed++);
+      const held = heldPassed(status);
+      p.answers.del = () => held;
+      assert.equal(await s.askClose(), false, 'the tab stays');
+      assert.equal(s.state.closeAsked, 'held', 'never "refused", never "nothing was closed"');
+      assert.equal(s.state.closeError, held, 'the hold itself, for the door\'s sentence');
+      assert.equal(s.state.inTransaction, true);
+      // Held again: decides nothing, read again later.
+      p.answers.get = () => heldPassed(status);
+      await s.closeAnswered();
+      assert.equal(closed, 0);
+      assert.equal(s.state.closeAsked, 'held');
+      p.answers.get = () => new ApiError(404, { code: 'not_found', message: '' });
+      await s.poll(); // the regular reading reads it
+      assert.equal(closed, 1, 'found closed: the tab goes');
+      assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'no second close');
+    }
+    // Found still open: said, and the hold is dropped.
+    {
+      const p = closeProgram();
+      const s = await openTx(p);
+      p.answers.del = () => heldPassed(status);
+      await s.askClose();
+      await s.closeAnswered();
+      assert.equal(s.state.closeAsked, 'still_open');
+      assert.equal(s.state.closeError, null);
+    }
+  }
+});
+
 test('the person\'s close lets the tab go only when it is known done or the console known gone: done, gone already (404), the sign-in ended (401)', async () => {
   for (const answer of [() => undefined, () => new ApiError(404, { code: 'not_found', message: '' }), () => new ApiError(401, { code: 'sign_in_required', message: '' })]) {
     const p = closeProgram();
@@ -622,8 +671,9 @@ test('the person\'s close lets the tab go only when it is known done or the cons
 
 const refusals = () => [
   new ApiError(500, { code: 'internal_error', message: 'the close failed' }),
-  new ApiError(503, { code: DOOR_HOLD, message: '' }),
-  new ApiError(401, { code: DOOR_HOLD, message: '' }),
+  // The door's hold of a close it said it did not pass on (lib/api.ts: unanswered 'nothing').
+  new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing' }),
+  new ApiError(401, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing' }),
   new ApiError(429, { code: 'too_many_requests', message: 'slow down' }),
   new ApiError(409, { code: 'console_busy', message: 'busy' }),
 ];
@@ -803,5 +853,837 @@ test('the page\'s own close (leaving) is best-effort: an error is not said, and 
     await s.poll();
     await s.closeAnswered();
     assert.equal(p.sent.length, before, 'nothing of it is read again');
+  }
+});
+
+// A second close after a close whose outcome is not known may be sent, but
+// not sent or refused it settles nothing: the first may have been done. The
+// screen keeps saying what it said of the first, and the console is still
+// read; only an answer settles it.
+test('a second close after one whose outcome is not known: not sent or refused, the first stays not known and is still read; answered gone, the tab goes', async () => {
+  const notPassed = () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'no', doorWords: { en: 'Busy.', tr: 'Meşgul.' } });
+  for (const first of [noAnswer, () => heldPassed()]) {
+    for (const second of ['not sent', 'held with 0', 'refused', 'gone'] as const) {
+      const p = closeProgram();
+      let closed = 0;
+      const s = await openTx(p, () => closed++);
+      const err1 = first();
+      p.answers.del = () => err1;
+      assert.equal(await s.askClose(), false);
+      const said = { closeAsked: s.state.closeAsked, closeError: s.state.closeError };
+      assert.ok(said.closeAsked === 'no_answer' || said.closeAsked === 'held');
+      p.answers.del =
+        second === 'not sent'
+          ? notSent
+          : second === 'held with 0'
+            ? notPassed
+            : second === 'refused'
+              ? () => new ApiError(500, { code: 'internal_error', message: 'failed' })
+              : () => new ApiError(404, { code: 'not_found', message: '' });
+      const result = await s.askClose();
+      const label = `${err1.code} then ${second}`;
+      if (second === 'gone') {
+        assert.equal(result, true, `${label}: the tab goes`);
+        assert.equal(s.state.closeAsked, null);
+        continue;
+      }
+      assert.equal(result, false, `${label}: the tab stays`);
+      assert.equal(s.state.closeAsked, said.closeAsked, `${label}: still not known, never "nothing was closed"`);
+      assert.equal(s.state.closeError, said.closeError, `${label}: the first close's error`);
+      // Still read: found gone, the tab goes without a third close.
+      p.answers.get = () => new ApiError(404, { code: 'not_found', message: '' });
+      await s.poll();
+      assert.equal(closed, 1, `${label}: settled by the reading`);
+      assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 2, `${label}: no third close`);
+    }
+  }
+  // A second close that is itself unanswered: the not-known state of the new one.
+  {
+    const p = closeProgram();
+    const s = await openTx(p);
+    p.answers.del = noAnswer;
+    await s.askClose();
+    const held = heldPassed();
+    p.answers.del = () => held;
+    await s.askClose();
+    assert.equal(s.state.closeAsked, 'held');
+    assert.equal(s.state.closeError, held);
+  }
+  // After a close that was refused (its outcome known), a second refusal is said as refused.
+  {
+    const p = closeProgram();
+    const s = await openTx(p);
+    p.answers.del = () => new ApiError(500, { code: 'internal_error', message: 'failed' });
+    await s.askClose();
+    const err = notPassed();
+    p.answers.del = () => err;
+    await s.askClose();
+    assert.equal(s.state.closeAsked, 'refused');
+    assert.equal(s.state.closeError, err);
+  }
+});
+
+// While a close the person asked for is under way, no answer to a reading of
+// the console decides anything, neither open nor gone: that close's own answer
+// decides, or the next reading after it. A reading asked before a second close
+// was sent that finds the console open after that close decides nothing
+// either.
+test('while a close the person asked for is under way, no answer to a reading decides anything, open or gone; that close\'s answer decides, or the next reading after it', async () => {
+  const open = { running: false, in_transaction: true };
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  /** The reading's answer, given when the test lets it. */
+  const gated = () => {
+    let let_: (v: unknown) => void = () => undefined;
+    const gate = new Promise<unknown>((r) => (let_ = r));
+    return { answer: () => gate.then((v) => (v instanceof Error ? Promise.reject(v) : v)), give: (v: unknown) => let_(v) };
+  };
+  const gets = (p: ReturnType<typeof closeProgram>) => p.sent.filter((x) => x === `GET ${K1}`).length;
+  const deletes = (p: ReturnType<typeof closeProgram>) => p.sent.filter((x) => x.startsWith('DELETE')).length;
+  // Asked before the second close, answered open after that close (held with 1) ended: decides nothing.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = () => heldPassed();
+    assert.equal(await s.askClose(), false);
+    const reading = gated();
+    p.answers.get = reading.answer;
+    const asked = s.closeAnswered();
+    await settle();
+    assert.equal(await s.askClose(), false, 'the second close: not known either');
+    reading.give(open);
+    await asked;
+    assert.equal(s.state.closeAsked, 'held', 'an "open" asked before the second close says nothing of now');
+    // The next reading, asked after it, decides: gone, the tab goes without a third close.
+    p.answers.get = gone;
+    await s.poll();
+    assert.equal(closed, 1);
+    assert.equal(deletes(p), 2);
+  }
+  // Answered open while the second close is still under way: decides nothing; a reading after it does.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.del = noAnswer;
+    assert.equal(await s.askClose(), false);
+    const reading = gated();
+    p.answers.get = reading.answer;
+    const asked = s.closeAnswered();
+    await settle();
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () => closeOut.then(() => Promise.reject(noAnswer()));
+    const second = s.askClose();
+    await settle();
+    reading.give(open);
+    await asked;
+    assert.equal(s.state.closeAsked, null, 'nothing said while a close is under way');
+    assert.equal(s.state.closing, true);
+    release();
+    assert.equal(await second, false);
+    assert.equal(s.state.closeAsked, 'no_answer', 'the second close, not known');
+    // An "open" asked after the second close: the program has it open.
+    p.answers.get = () => open;
+    await s.poll();
+    assert.equal(s.state.closeAsked, 'still_open');
+    assert.equal(closed, 0);
+  }
+  // While the second close is under way, nothing is read at all.
+  {
+    const p = closeProgram();
+    const s = await openTx(p);
+    p.answers.del = noAnswer;
+    assert.equal(await s.askClose(), false);
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () => closeOut.then(() => Promise.reject(noAnswer()));
+    const second = s.askClose();
+    await settle();
+    const before = gets(p);
+    await s.closeAnswered();
+    await s.poll();
+    assert.equal(gets(p), before, 'not read while a close is under way');
+    release();
+    assert.equal(await second, false);
+    assert.equal(s.state.closeAsked, 'no_answer');
+  }
+  // The first close under way: the regular reading reads nothing, and one asked before it decides nothing, gone or open.
+  for (const answer of [gone, () => ({ running: false, in_transaction: false })]) {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    const reading = gated();
+    p.answers.get = reading.answer;
+    const asked = s.poll();
+    await settle();
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () => closeOut.then(() => Promise.reject(new ApiError(500, { code: 'internal_error', message: 'failed' })));
+    const first = s.askClose();
+    await settle();
+    const before = gets(p);
+    await s.poll();
+    assert.equal(gets(p), before, 'not read while the close is under way');
+    reading.give(answer());
+    await asked;
+    assert.equal(s.state.inTransaction, true, 'the reading\'s answer decides nothing');
+    release();
+    assert.equal(await first, false, 'refused: the tab stays');
+    assert.equal(s.state.closeAsked, 'refused');
+    assert.equal(closed, 0);
+    // The console is still its own: it is read again.
+    p.answers.get = () => ({ running: false, in_transaction: true });
+    await s.poll();
+    assert.equal(p.sent.at(-1), `GET ${K1}`);
+    assert.equal(s.state.inTransaction, true);
+  }
+  // Found gone while the second close is under way: the tab does not go; that close's answer decides.
+  for (const then of ['refused', 'held with 0', 'done'] as const) {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    const first = heldPassed();
+    p.answers.del = () => first;
+    assert.equal(await s.askClose(), false);
+    const reading = gated();
+    p.answers.get = reading.answer;
+    const asked = s.closeAnswered();
+    await settle();
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () =>
+      closeOut.then(() =>
+        then === 'done'
+          ? undefined
+          : Promise.reject(then === 'refused' ? new ApiError(500, { code: 'internal_error', message: 'failed' }) : new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'no' })),
+      );
+    const second = s.askClose();
+    await settle();
+    reading.give(gone());
+    await asked;
+    assert.equal(closed, 0, `${then}: the tab does not go while a close is under way`);
+    assert.equal(s.state.closing, true);
+    release();
+    if (then === 'done') {
+      assert.equal(await second, true, 'the second close is done: the tab goes, once');
+      assert.equal(closed, 0, 'by the close\'s own answer, not as found later');
+      assert.equal(s.state.closeAsked, null);
+      const before = p.sent.length;
+      await s.poll();
+      await s.closeAnswered();
+      assert.equal(p.sent.length, before, 'settled: nothing more is read');
+      continue;
+    }
+    assert.equal(await second, false, `${then}: the tab stays`);
+    assert.equal(s.state.closeAsked, 'held', `${then}: still not known, as said before`);
+    assert.equal(s.state.closeError, first, `${then}: the first close's hold`);
+    assert.equal(s.state.inTransaction, true);
+    // The next reading takes it away, without a third close.
+    p.answers.get = gone;
+    await s.poll();
+    assert.equal(closed, 1, `${then}: settled by the next reading`);
+    assert.equal(deletes(p), 2, `${then}: no third close`);
+  }
+});
+
+// A request of the console already on its way when the person's close was
+// sent (the regular reading, or a run) can find it gone after that close's
+// outcome was said not known: the close went through, and the tab goes as a
+// reading of the close makes it go, never left "not known" with nothing more
+// to ask.
+test('a reading or a run sent before a close whose outcome is not known that finds the console gone settles that close: the tab goes, with no "closed" note', async () => {
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  const gated = () => {
+    let let_: (v: unknown) => void = () => undefined;
+    const gate = new Promise<unknown>((r) => (let_ = r));
+    return { answer: () => gate.then((v) => (v instanceof Error ? Promise.reject(v) : v)), give: (v: unknown) => let_(v) };
+  };
+  for (const first of [noAnswer, () => heldPassed()]) {
+    // The regular reading.
+    {
+      const p = closeProgram();
+      let closed = 0;
+      const s = await openTx(p, () => closed++);
+      const reading = gated();
+      p.answers.get = reading.answer;
+      const asked = s.poll();
+      await settle();
+      p.answers.del = first;
+      assert.equal(await s.askClose(), false);
+      assert.ok(s.state.closeAsked === 'no_answer' || s.state.closeAsked === 'held');
+      reading.give(gone());
+      await asked;
+      assert.equal(closed, 1, 'the close went through: the tab goes');
+      assert.equal(s.state.note, null, 'not said as closed elsewhere');
+      const before = p.sent.length;
+      await s.poll();
+      await s.closeAnswered();
+      assert.equal(p.sent.length, before, 'nothing more is read');
+      assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'no second close');
+    }
+    // A run on its way.
+    {
+      const p = closeProgram();
+      let closed = 0;
+      const told: boolean[] = [];
+      const s = await openTx(p, () => closed++, (r) => told.push(r));
+      const answer = gated();
+      const post = p.client.post;
+      p.client.post = (async (path: string, body?: unknown) => {
+        if (path.endsWith('/run')) {
+          p.sent.push(`POST ${path}`);
+          return answer.answer();
+        }
+        return post(path, body);
+      }) as ConsoleClient['post'];
+      s.edit('SELECT 1');
+      s.run(['app']);
+      await settle();
+      assert.equal(s.state.running, true);
+      p.answers.del = first;
+      assert.equal(await s.askClose(), false);
+      answer.give(gone());
+      await settle();
+      assert.equal(closed, 1, 'the close went through: the tab goes');
+      assert.notEqual(s.state.note, 'closed_tx', 'not said as a transaction lost elsewhere');
+      assert.notEqual(s.state.note, 'closed');
+      assert.equal(told.at(-1), false, 'the run ended');
+      const before = p.sent.length;
+      await s.poll();
+      await s.closeAnswered();
+      assert.equal(p.sent.length, before, 'nothing more is read');
+    }
+  }
+  // Found gone with no close of unknown outcome: lost, as before, and said so.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.get = gone;
+    await s.poll();
+    assert.equal(closed, 0);
+    assert.equal(s.state.note, 'closed_tx');
+  }
+  // A run on its way finds the console gone while a second close is under way:
+  // the console is lost here (its id dropped), nothing goes by itself, and the
+  // close then lets the tab go whatever it answers (refused here): the console
+  // is gone either way. Nothing of the first close is left behind on a
+  // session without a console.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    const answer = gated();
+    const post = p.client.post;
+    p.client.post = (async (path: string, body?: unknown) => {
+      if (path.endsWith('/run')) return answer.answer();
+      return post(path, body);
+    }) as ConsoleClient['post'];
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    p.answers.del = () => heldPassed();
+    assert.equal(await s.askClose(), false);
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () => closeOut.then(() => Promise.reject(new ApiError(500, { code: 'internal_error', message: 'failed' })));
+    const second = s.askClose();
+    await settle();
+    answer.give(gone());
+    await settle();
+    assert.equal(closed, 0, 'nothing goes by itself while the close is under way');
+    release();
+    assert.equal(await second, true, 'the console was lost meanwhile: the close lets the tab go, though it was refused');
+    assert.equal(closed, 0, 'not as a close found done later');
+    // Nothing of the first close is left: a later word that the connection closed does not end the tab again.
+    s.connectionClosed();
+    assert.equal(closed, 0);
+  }
+});
+
+/** An answer the test gives when it likes; an Error given is thrown. */
+function later() {
+  let give: (v: unknown) => void = () => undefined;
+  const p = new Promise<unknown>((r) => (give = r));
+  return { answer: () => p.then((v) => (v instanceof Error ? Promise.reject(v) : v)), give };
+}
+
+/**
+ * A program whose answers are given by the test, per request: makes (POST
+ * /consoles), runs, stops, readings and closes each take the next answer of
+ * their queue, or answer at once when it is empty.
+ */
+function slowProgram() {
+  const sent: string[] = [];
+  const queue: Record<'make' | 'run' | 'stop' | 'get' | 'del', Array<() => Promise<unknown>>> = { make: [], run: [], stop: [], get: [], del: [] };
+  let made = 0;
+  const next = async (k: keyof typeof queue, now: () => unknown) => {
+    const f = queue[k].shift();
+    return f ? f() : now();
+  };
+  const client: ConsoleClient = {
+    post: (async (path: string) => {
+      sent.push(`POST ${path}`);
+      if (path.endsWith('/consoles')) return next('make', () => ({ console: `k${++made}` }));
+      if (path.endsWith('/stop')) return next('stop', () => undefined);
+      return next('run', () => ({ ...done, in_transaction: false }));
+    }) as ConsoleClient['post'],
+    get: (async (path: string) => {
+      sent.push(`GET ${path}`);
+      return next('get', () => ({ running: false, in_transaction: false }));
+    }) as ConsoleClient['get'],
+    del: (async (path: string) => {
+      sent.push(`DELETE ${path}`);
+      return next('del', () => undefined);
+    }) as ConsoleClient['del'],
+  };
+  return { client, sent, queue };
+}
+
+const C = '/api/v1/connections/c/consoles';
+
+// A console whose making is answered after its SQL tab went (askClose with no
+// console yet), after the page left (close), or after its run was given up
+// (the connection closed), is closed at once and never becomes the session's;
+// a session that ended while the old console's close was on its way makes none.
+test('a console made after its session ended, or after its run was given up, is closed at once and sets nothing; ended during the old console\'s close, none is made', async () => {
+  for (const how of ['askClose', 'close', 'connectionClosed'] as const) {
+    const p = slowProgram();
+    let closed = 0;
+    const s = new ConsoleSession(p.client, 'c', { onClosed: () => closed++ });
+    const making = later();
+    p.queue.make.push(making.answer);
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    assert.ok(p.sent.includes(`POST ${C}`), `${how}: the console is being made`);
+    if (how === 'askClose') assert.equal(await s.askClose(), true, 'no console yet: the tab goes at once');
+    else if (how === 'close') s.close();
+    else s.connectionClosed();
+    const view = s.state;
+    let told = 0;
+    s.subscribe(() => told++);
+    making.give({ console: 'k9' });
+    await settle();
+    assert.equal(p.sent.filter((x) => x === `DELETE ${C}/k9`).length, 1, `${how}: the console made is closed, once`);
+    assert.ok(!p.sent.some((x) => x.startsWith(`POST ${C}/k9`)), `${how}: nothing runs on it`);
+    assert.equal(s.state, view, `${how}: the view is not touched`);
+    assert.equal(told, 0, `${how}: nothing is said`);
+    assert.equal(closed, 0);
+    // Nothing of it is held: no reading, no close of it later.
+    const before = p.sent.length;
+    await s.poll();
+    s.close();
+    await settle();
+    assert.ok(!p.sent.slice(before).some((x) => x.includes('/k9')), `${how}: it is not this session's console`);
+  }
+  // The session ends, or its run is given up, while the old console's close (a run in another place) is on its way: no console is made.
+  for (const how of ['askClose', 'close', 'connectionClosed'] as const) {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, false, 'the first run ended, on k1');
+    const oldClose = later();
+    p.queue.del.push(oldClose.answer);
+    s.run(['other']);
+    await settle();
+    assert.ok(p.sent.includes(`DELETE ${C}/k1`), 'the old console is being closed');
+    if (how === 'askClose') assert.equal(await s.askClose(), true);
+    else if (how === 'close') s.close();
+    else s.connectionClosed();
+    const view = s.state;
+    oldClose.give(undefined);
+    await settle();
+    assert.equal(p.sent.filter((x) => x === `POST ${C}`).length, 1, `${how}: no second console is made`);
+    assert.equal(s.state, view, `${how}: the view is not touched`);
+  }
+});
+
+test('a session that ended sets nothing by a late answer: a run\'s (answered or refused), a Stop\'s, a close\'s', async () => {
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  /** A session with a run on its way (its answer given by the test), on console k1. */
+  const running = async () => {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    const run = later();
+    p.queue.run.push(run.answer);
+    s.edit('SELECT 2');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, true);
+    return { p, s, run };
+  };
+  const quiet = (s: ConsoleSession) => {
+    const view = s.state;
+    let told = 0;
+    s.subscribe(() => told++);
+    return () => {
+      assert.equal(s.state, view, 'the view is not touched');
+      assert.equal(told, 0, 'nothing is said');
+    };
+  };
+  // A run's answer, or its refusal, after the page left.
+  for (const answer of [() => ({ ...done, in_transaction: true }), () => new ApiError(500, { code: 'internal_error', message: 'failed' }), gone]) {
+    const { s, run } = await running();
+    s.close();
+    const check = quiet(s);
+    run.give(answer());
+    await settle();
+    check();
+  }
+  // A Stop's refusal after the page left.
+  {
+    const { p, s, run } = await running();
+    const stopOut = later();
+    p.queue.stop.push(stopOut.answer);
+    const stopping = s.stop();
+    await settle();
+    s.close();
+    const check = quiet(s);
+    stopOut.give(new ApiError(500, { code: 'internal_error', message: 'failed' }));
+    await stopping;
+    check();
+    run.give(gone());
+  }
+  // The person's close, answered after the page left.
+  for (const answer of [undefined, new ApiError(500, { code: 'internal_error', message: 'failed' })]) {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    const closeOut = later();
+    p.queue.del.push(closeOut.answer);
+    const closing = s.askClose();
+    await settle();
+    assert.equal(s.state.closing, true);
+    s.close();
+    const check = quiet(s);
+    closeOut.give(answer);
+    assert.equal(await closing, true, 'the page left meanwhile: nothing of it here');
+    check();
+  }
+});
+
+test('a run pressed again after its connection closed while the first making is on its way: each making is judged by its own run, in both orders of the answers', async () => {
+  for (const order of ['first answered first', 'second answered first'] as const) {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    const first = later();
+    const second = later();
+    p.queue.make.push(first.answer, second.answer);
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    s.connectionClosed();
+    assert.equal(s.state.running, false, `${order}: the first run was given up`);
+    s.run(['app']);
+    await settle();
+    assert.equal(p.sent.filter((x) => x === `POST ${C}`).length, 2, `${order}: two makings on their way`);
+    if (order === 'first answered first') {
+      first.give({ console: 'kA' });
+      await settle();
+      second.give({ console: 'kB' });
+    } else {
+      second.give({ console: 'kB' });
+      await settle();
+      first.give({ console: 'kA' });
+    }
+    await settle();
+    assert.equal(p.sent.filter((x) => x === `DELETE ${C}/kA`).length, 1, `${order}: the console of the run given up is closed, once`);
+    assert.ok(!p.sent.some((x) => x.startsWith(`POST ${C}/kA`)), `${order}: nothing runs on it`);
+    assert.ok(p.sent.includes(`POST ${C}/kB/run`), `${order}: the second run goes to the second console`);
+    assert.ok(!p.sent.includes(`DELETE ${C}/kB`), `${order}: the session's console is not closed`);
+    assert.equal(s.state.running, false, `${order}: the second run ended`);
+    s.close();
+    await settle();
+    assert.ok(p.sent.includes(`DELETE ${C}/kB`), `${order}: the second console is the session's: the page leaving closes it`);
+  }
+});
+
+test('a making that fails after the session ended sets nothing, says nothing and closes nothing', async () => {
+  const p = slowProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  const making = later();
+  p.queue.make.push(making.answer);
+  s.edit('SELECT 1');
+  s.run(['app']);
+  await settle();
+  s.close();
+  const view = s.state;
+  let told = 0;
+  s.subscribe(() => told++);
+  making.give(new ApiError(500, { code: 'internal_error', message: 'failed' }));
+  await settle();
+  assert.equal(s.state, view, 'the view is not touched');
+  assert.equal(told, 0, 'nothing is said');
+  assert.ok(!p.sent.some((x) => x.startsWith('DELETE')), 'nothing to close');
+});
+
+test('a reading sent before a run that began since decides nothing of the transaction, whether that run ended or not; the next reading decides', async () => {
+  for (const answer of [() => ({ running: false, in_transaction: false }), () => new ApiError(404, { code: 'not_found', message: '' })]) {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    const reading = later();
+    p.queue.get.push(reading.answer);
+    const asked = s.poll();
+    await settle();
+    // BEGIN is pressed and answered while the reading is out: a transaction is open.
+    p.queue.run.push(async () => ({ ...done, in_transaction: true }));
+    s.edit('BEGIN');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, false);
+    assert.equal(s.state.inTransaction, true, 'the run opened a transaction');
+    reading.give(answer());
+    await asked;
+    assert.equal(s.state.inTransaction, true, 'the run\'s answer stands');
+    assert.equal(s.state.note, null, 'nothing said by the reading');
+    // The next reading decides.
+    p.queue.get.push(async () => {
+      const a = answer();
+      if (a instanceof Error) throw a;
+      return a;
+    });
+    await s.poll();
+    if (answer() instanceof Error) assert.equal(s.state.note, 'closed_tx', 'the next reading: the console was gone, its transaction rolled back');
+    else assert.equal(s.state.inTransaction, false, 'the next reading: no transaction');
+  }
+});
+
+test('the reading of a close not known sent during a run and answered after that run ended: it says the program has it open, and the run\'s answer of the transaction stands', async () => {
+  const p = slowProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('SELECT 1');
+  s.run(['app']);
+  await settle();
+  const run = later();
+  p.queue.run.push(run.answer);
+  s.edit('BEGIN');
+  s.run(['app']);
+  await settle();
+  assert.equal(s.state.running, true);
+  p.queue.del.push(() => Promise.reject(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' })));
+  assert.equal(await s.askClose(), false);
+  assert.equal(s.state.closeAsked, 'no_answer');
+  // The reading is sent while the run is under way.
+  const reading = later();
+  p.queue.get.push(reading.answer);
+  const asked = s.poll();
+  await settle();
+  // The run ends first: a transaction is open.
+  run.give({ ...done, in_transaction: true });
+  await settle();
+  assert.equal(s.state.running, false);
+  assert.equal(s.state.inTransaction, true, 'the run opened a transaction');
+  // Then the reading is answered with the state it read during the run.
+  reading.give({ running: true, in_transaction: false });
+  await asked;
+  assert.equal(s.state.closeAsked, 'still_open', 'the program has it open');
+  assert.equal(s.state.inTransaction, true, 'the run\'s answer stands, not a state read during the run');
+});
+
+test('a reading sent before a confirmed run that began since decides nothing of the transaction either', async () => {
+  const p = fakeProgram();
+  const s = new ConsoleSession(p.client, 'c');
+  s.edit('DROP TABLE t');
+  s.run(['app']);
+  await settle();
+  assert.ok(s.state.confirm, 'the window asks');
+  const reading = later();
+  const get = p.client.get;
+  p.client.get = (async (path: string) => (reading.answer() as Promise<unknown>).then(() => get(path)).then(() => ({ running: false, in_transaction: true }))) as ConsoleClient['get'];
+  const asked = s.poll();
+  await settle();
+  s.confirmRun();
+  await settle();
+  assert.equal(s.state.running, false, 'the confirmed run ended');
+  assert.equal(s.state.inTransaction, false, 'it says no transaction');
+  reading.give(undefined);
+  await asked;
+  assert.equal(s.state.inTransaction, false, 'the reading from before the confirmed run says nothing of it');
+});
+
+test('the reading of a close not known is sent during a run too: open, it says so but sets nothing of the transaction; gone, the tab goes', async () => {
+  for (const found of ['open', 'gone'] as const) {
+    const p = slowProgram();
+    let closed = 0;
+    const s = new ConsoleSession(p.client, 'c', { onClosed: () => closed++ });
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    const run = later();
+    p.queue.run.push(run.answer);
+    s.edit('SELECT 2');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, true);
+    p.queue.del.push(() => Promise.reject(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' })));
+    assert.equal(await s.askClose(), false);
+    assert.equal(s.state.closeAsked, 'no_answer');
+    const gets = p.sent.filter((x) => x.startsWith('GET')).length;
+    p.queue.get.push(async () => {
+      if (found === 'gone') throw new ApiError(404, { code: 'not_found', message: '' });
+      return { running: true, in_transaction: true };
+    });
+    await s.poll();
+    assert.equal(p.sent.filter((x) => x.startsWith('GET')).length, gets + 1, 'read during the run');
+    if (found === 'gone') {
+      assert.equal(closed, 1, 'gone: the tab goes');
+      continue;
+    }
+    assert.equal(s.state.closeAsked, 'still_open', 'the program has it open');
+    assert.equal(s.state.inTransaction, false, 'nothing of the transaction from a reading taken during the run');
+    run.give({ ...done, in_transaction: true });
+    await settle();
+    assert.equal(s.state.inTransaction, true, 'the run\'s own answer says it');
+  }
+});
+
+test('a Stop that finds the console gone settles a close whose outcome is not known; with none, it shows no raw error', async () => {
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  // With a close not known: the tab goes, as a reading would make it go.
+  {
+    const p = slowProgram();
+    let closed = 0;
+    const s = new ConsoleSession(p.client, 'c', { onClosed: () => closed++ });
+    const run = later();
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    p.queue.run.push(run.answer);
+    s.edit('SELECT 2');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, true);
+    p.queue.del.push(() => Promise.reject(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' })));
+    assert.equal(await s.askClose(), false);
+    assert.equal(s.state.closeAsked, 'no_answer');
+    const stopOut = later();
+    p.queue.stop.push(stopOut.answer);
+    const stopping = s.stop();
+    await settle();
+    assert.equal(s.state.stopping, true);
+    let told = 0;
+    s.subscribe(() => told++);
+    stopOut.give(gone());
+    await stopping;
+    assert.equal(closed, 1, 'the close went through: the tab goes');
+    // The tab going ends the run here (end, which tells no listener); nothing is set after it.
+    assert.equal(told, 0, 'nothing is set or said after the tab went');
+    assert.equal(s.state.error, null, 'no raw error');
+    assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'no second close');
+    run.give(gone());
+  }
+  // With none: no raw error; the run's own answer says what happened.
+  {
+    const p = slowProgram();
+    let closed = 0;
+    const s = new ConsoleSession(p.client, 'c', { onClosed: () => closed++ });
+    const run = later();
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    p.queue.run.push(run.answer);
+    s.edit('SELECT 2');
+    s.run(['app']);
+    await settle();
+    p.queue.stop.push(() => Promise.reject(gone()));
+    await s.stop();
+    assert.equal(s.state.error, null, 'no raw error');
+    assert.equal(s.state.stopping, false);
+    assert.equal(s.state.running, true, 'the run waits for its own answer');
+    assert.equal(closed, 0);
+    run.give(gone());
+    await settle();
+    assert.equal(s.state.running, false);
+    assert.equal(s.state.note, 'closed', 'the run\'s own answer says the console was closed');
+    assert.equal(s.state.error, null);
+    // Another refusal of the Stop is still shown, with its own words.
+    const p2 = slowProgram();
+    const s2 = new ConsoleSession(p2.client, 'c');
+    s2.edit('SELECT 1');
+    s2.run(['app']);
+    await settle();
+    const run2 = later();
+    p2.queue.run.push(run2.answer);
+    s2.edit('SELECT 2');
+    s2.run(['app']);
+    await settle();
+    const refusal = new ApiError(500, { code: 'internal_error', message: 'failed' });
+    p2.queue.stop.push(() => Promise.reject(refusal));
+    await s2.stop();
+    assert.equal(s2.state.error, refusal);
+    run2.give({ ...done });
+  }
+});
+
+test('a reading\'s answer decides nothing while a run is under way: the run\'s own answer does', async () => {
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  for (const answer of [gone, () => ({ running: false, in_transaction: true })]) {
+    const p = slowProgram();
+    const s = new ConsoleSession(p.client, 'c');
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    const reading = later();
+    p.queue.get.push(reading.answer);
+    const asked = s.poll();
+    await settle();
+    const run = later();
+    p.queue.run.push(run.answer);
+    s.edit('SELECT 2');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.running, true);
+    reading.give(answer());
+    await asked;
+    assert.equal(s.state.note, null, 'nothing said by the reading');
+    assert.equal(s.state.inTransaction, false, 'nothing set by the reading');
+    run.give(gone());
+    await settle();
+    assert.equal(s.state.running, false);
+    assert.equal(s.state.note, 'closed', 'the run\'s own answer: the console was closed, nothing ran');
+    assert.equal(s.state.error, null, 'no raw not_found');
+  }
+});
+
+// From the door's header, through the client, to what a close ends as: the
+// same close held with 1, with no header, and with 0.
+test('the door\'s header decides through the client what a held close ends as: 1 and none not known (the door\'s sentence beside it only with 1), 0 refused', async () => {
+  for (const header of ['1', null, '0'] as const) {
+    const env: Env = {
+      fetch: async () =>
+        new Response(JSON.stringify({ error: { code: 'DBM_NOT_ANSWERING', message: 'Held.', message_tr: 'Tutuldu.' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'X-CelikPanel-Door': '1', 'Retry-After': '5', ...(header === null ? {} : { [DOOR_SENT]: header }) },
+        }),
+      storage: null,
+    };
+    const door = new Client(env);
+    const p = closeProgram();
+    // The console's own requests as the fake program answers them; its close through the client, answered by the door.
+    const s = new ConsoleSession({ ...p.client, del: door.del.bind(door) as ConsoleClient['del'] }, 'c');
+    s.edit('BEGIN');
+    s.run(['app']);
+    await settle();
+    assert.equal(s.state.inTransaction, true);
+    assert.equal(await s.askClose(), false);
+    if (header === '0') {
+      assert.equal(s.state.closeAsked, 'refused', 'not passed on: nothing was closed');
+      assert.equal(asideWords(s.state.closeError), null);
+    } else {
+      assert.equal(s.state.closeAsked, 'held', `${header}: it may have been done`);
+      assert.deepEqual(asideWords(s.state.closeError), header === '1' ? { en: 'Held.', tr: 'Tutuldu.' } : null, `${header}: the door's sentence beside it only when it said it passed it on`);
+    }
   }
 });

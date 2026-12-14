@@ -136,8 +136,25 @@ func TestTheProgramStartsAndKeepsItsDataPrivate(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Security-Policy") == "" {
 		t.Fatalf("the screens: %d", resp.StatusCode)
 	}
-	if lines := strings.Count(log.String(), "\n"); lines != 4 {
+	// The log is written by a goroutine of its own, after the answer was sent
+	// (internal/core/httpapi/requestlog.go): the last line may come a moment
+	// after its request was answered. The test waits up to 5 seconds for the
+	// fourth line, then 100 ms more, and counts again: exactly one line a
+	// request, so a missing line fails it, and so does a fifth line written a
+	// moment after the fourth.
+	lines := strings.Count(log.String(), "\n")
+	for wait := time.Now().Add(5 * time.Second); lines < 4 && time.Now().Before(wait); lines = strings.Count(log.String(), "\n") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	lines = strings.Count(log.String(), "\n")
+	if lines != 4 {
 		t.Fatalf("%d log lines for 4 requests:\n%s", lines, log.String())
+	}
+	// The check above, before the wait, read a log whose lines may still have
+	// been queued: the setup code is looked for in the whole log once more.
+	if text := log.String(); strings.Contains(text, code) || strings.Contains(text, strings.ReplaceAll(code, "-", "")) {
+		t.Fatal("the setup code was written to the store or the log")
 	}
 }
 

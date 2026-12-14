@@ -4,9 +4,9 @@ A database management tool: one program, written in Go, with its web screens bui
 It manages PostgreSQL and MariaDB databases today, each through a driver of its own, and
 shows for each engine what that engine has.
 
-**State: second beta, `v0.1.0-beta.2`.** It is a beta: use it on data you have a copy of.
+**State: third beta, `v0.1.0-beta.3`.** It is a beta: use it on data you have a copy of.
 What was checked, what was not, and the defects known and left are written in the
-release's notes, published with the release (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`).
+release's notes, published with the release (`docs/RELEASE-NOTES-v0.1.0-beta.3.md`).
 
 ## What it does
 

@@ -15,7 +15,7 @@
 // three different inputs. None is ever turned into another: a text field that
 // was emptied is a problem to fix, not an empty text and not NULL.
 
-import { ApiError, NO_ANSWER } from './api.ts';
+import { ApiError, DOOR_HOLD, unknownOutcome } from './api.ts';
 import type { Caution, Cell, ChangeBody, ChangeInput, ChangeKind, Column, Editing, Ref, RowValue } from './wire.ts';
 
 /** The most rows one delete may name (internal/engine/change.go, MaxChangeRows). */
@@ -321,7 +321,9 @@ export function shownValue(text: string, max = SHOWN_VALUE_CHARS): { text: strin
 /**
  * What the screen does about a refusal:
  *   reread       the row is no longer what was read (row_changed), or the run was sent and
- *                no answer came (unanswered: it may or may not have run): read the rows again;
+ *                no answer came (unanswered), or the panel's door held it after passing
+ *                it on or perhaps (unanswered_held): it may or may not have run; read the
+ *                rows again;
  *   replan       another session holds the row (locked), or the plan expired or ran (404 at a run): plan again;
  *   acknowledge  a caution holds the change: show it, and plan again with its token once accepted;
  *   correct      the engine refused the values: its words, and the input kept to correct;
@@ -346,9 +348,10 @@ export function changeProblem(error: unknown, phase: 'plan' | 'run'): ChangeProb
   if (!(error instanceof ApiError)) return { code: 'unknown', fix: 'general', words: '', caution: null, error };
   const base = { code: error.code, words: error.detail, caution: null, error };
   if (error.status === 409 && error.code === 'row_changed') return { ...base, fix: 'reread' };
-  // Sent and no answer came: it may or may not have run. The rows say which;
+  // Sent and no answer came, or held by the panel's door after it was (or
+  // may have been) passed on: it may or may not have run. The rows say which;
   // the same plan is never offered again here.
-  if (phase === 'run' && error.code === NO_ANSWER && error.unanswered === 'run') return { ...base, code: UNANSWERED, fix: 'reread' };
+  if (phase === 'run' && unknownOutcome(error) === 'run') return { ...base, code: error.code === DOOR_HOLD ? UNANSWERED_HELD : UNANSWERED, fix: 'reread' };
   if (error.status === 409 && error.code === 'locked') return { ...base, fix: 'replan' };
   if (error.status === 409 && error.code === 'caution' && error.caution) return { ...base, fix: 'acknowledge', caution: error.caution };
   if (error.status === 404 && error.code === 'not_found' && phase === 'run') return { ...base, code: 'plan_gone', fix: 'replan' };
@@ -359,9 +362,21 @@ export function changeProblem(error: unknown, phase: 'plan' | 'run'): ChangeProb
 
 /** The page's own code of a run that was sent and got no answer. */
 export const UNANSWERED = 'unanswered';
+/**
+ * The page's own code of a run the panel's door held after passing it on, or
+ * without saying that it did not: as UNANSWERED, said in words of its own,
+ * with the door's sentence beside them when it said it passed it on
+ * (lib/api.ts, asideWords).
+ */
+export const UNANSWERED_HELD = 'unanswered_held';
+
+/** Whether a problem's code says that the run's outcome is not known. */
+export function outcomeUnknownCode(code: string): boolean {
+  return code === UNANSWERED || code === UNANSWERED_HELD;
+}
 
 /** The refusals the plan's window explains in words of its own (edit.problem.<code>); any other is explained as every failure is. */
-export const PROBLEM_CODES = [UNANSWERED, 'row_changed', 'locked', 'plan_gone', 'caution', 'warning', 'statement_rejected', 'constraint_violated', 'time_limit', 'engine_error', 'invalid_request'] as const;
+export const PROBLEM_CODES = [UNANSWERED, UNANSWERED_HELD, 'row_changed', 'locked', 'plan_gone', 'caution', 'warning', 'statement_rejected', 'constraint_violated', 'time_limit', 'engine_error', 'invalid_request'] as const;
 
 /** The roles of a plan's parameters the window has words for (edit.role.<role>). */
 export const PARAM_ROLES = ['value', 'key', 'read', 'read_start', 'read_length'] as const;

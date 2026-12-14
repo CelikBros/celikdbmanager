@@ -490,6 +490,76 @@ test('closing an SQL tab or a connection while the page gets no answer: nothing 
   await clean('a close refused, then sent', [/status of 500/, /status of 404/]);
 });
 
+test('a connection close that reached the program without an answer keeps its open table document as the person left it, and nothing of it is read again: no read that signs in is sent, and once answered the connection goes without a second close', { timeout: 300_000 }, async () => {
+  await page.reload();
+  await visible(byId('start'));
+  await connAct(page, CONN, 'open');
+  await visible(byId('server'), 40_000);
+  await expandPath(page, [fixture!.name, 'public']);
+  await openRelationDoc(page, 'items');
+  await visible(inDoc('[data-testid="grid"]'), 30_000);
+  // Something the person did in it: sorted by id, the highest first.
+  const sortId = inDoc('[data-testid="sort"][data-column="id"]');
+  await sortId.click();
+  await visible(inDoc('[data-testid="sort-on"]'), 30_000);
+  await sortId.click();
+  await textMatches(inDoc('[data-testid="sort-on"]'), /descending/);
+  await clean('a sorted table');
+  const READ = /^\/api\/v1\/connections\/[^/]+\/(describe|outline|facts|section|read|count|list|kinds)$/;
+  const readings: Array<{ path: string; openOnly: boolean }> = [];
+  const listen = (r: import('playwright-core').Request) => {
+    const path = new URL(r.url()).pathname;
+    if (r.method() !== 'POST' || !READ.test(path)) return;
+    let openOnly = false;
+    try {
+      openOnly = (JSON.parse(r.postData() ?? 'null') as { open_only?: unknown } | null)?.open_only === true;
+    } catch {
+      // Not JSON: not open_only.
+    }
+    readings.push({ path, openOnly });
+  };
+  const closes = () => g.requests.filter((r) => r.method === 'POST' && /\/connections\/[^/]+\/close$/.test(r.path)).length;
+  const CONN_CLOSE = '**/api/v1/connections/*/close';
+  page.on('request', listen);
+  try {
+    // A close refused by its answer: the document is back as the person left it, and nothing of it is read.
+    const first = ((await inDoc('[data-testid="grid"] [data-pos="0,0"]').textContent()) ?? '').trim();
+    await page.route(CONN_CLOSE, (r) => (r.request().method() === 'POST' ? r.fulfill({ status: 500, json: { error: { code: 'internal_error', message: 'the close failed here' } } }) : r.fallback()));
+    await page.getByTestId('ws-close').first().click();
+    await visible(byId('conn-close-refused'), 30_000);
+    await textMatches(inDoc('[data-testid="sort-on"]'), /descending/);
+    assert.equal(((await inDoc('[data-testid="grid"] [data-pos="0,0"]').textContent()) ?? '').trim(), first, 'the same rows');
+    await wait(1_500);
+    assert.deepEqual(readings.filter((r) => !r.openOnly), [], 'nothing of it was read again');
+    assert.equal(readings.filter((r) => r.path.endsWith('/read')).length, 0, 'its rows were not read');
+    await byId('conn-close-dismiss').click();
+    await page.unroute(CONN_CLOSE);
+    readings.length = 0;
+
+    // The close reaches the program, and its answer is cut on the way back.
+    const before = closes();
+    await page.route(CONN_CLOSE, async (r) => {
+      if (r.request().method() !== 'POST') return r.fallback();
+      await r.fetch();
+      return r.abort('connectionrefused');
+    });
+    await page.getByTestId('ws-close').first().click();
+    await visible(byId('conn-close-no-answer'), 30_000);
+    await page.unroute(CONN_CLOSE);
+    // Once answered, the page asks whether the connection is still open
+    // (open_only), finds it closed, and it goes with its tabs.
+    await page.locator('[data-testid="server"]').waitFor({ state: 'detached', timeout: 60_000 });
+    assert.equal(closes(), before + 1, 'no second close');
+    assert.equal(await page.locator('[data-testid="doc-tab"][data-kind="object"]').count(), 0, 'its table document went with it');
+    assert.deepEqual(readings.filter((r) => !r.openOnly), [], 'no read that may sign in was sent after the close');
+    assert.ok(readings.some((r) => r.path.endsWith('/kinds')), 'the question was asked (open_only)');
+  } finally {
+    page.off('request', listen);
+    await page.unroute(CONN_CLOSE).catch(() => undefined);
+  }
+  await clean('a connection close refused, then without an answer', [...REFUSED, /status of 500/]);
+});
+
 test('the program stopped: the notice says so at once; Try again asks; started again, the notice goes by itself', { timeout: 300_000 }, async () => {
   await page.reload();
   await visible(byId('start'));

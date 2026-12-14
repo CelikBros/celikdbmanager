@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import {
   ApiError,
+  asideWords,
   BODY_MAX,
   BODY_TOO_LARGE,
   bodyBytes,
@@ -15,13 +16,14 @@ import {
   DOOR_LEFT,
   NO_ANSWER,
   offeredName,
+  unknownOutcome,
   PAGE_KEY_STORAGE,
   PANEL_IN_FLIGHT,
   RAW_LIMIT_MS,
   type Env,
   type UploadAnswer,
 } from './api.ts';
-import type { DoorReading } from './door.ts';
+import { DOOR_SENT, type DoorReading } from './door.ts';
 import { changesStructure, confirmGroups, runScript } from './run.ts';
 import { safeFileName } from './transfer.ts';
 import type { RunAnswer } from './wire.ts';
@@ -385,7 +387,7 @@ test('a marked 429, or 503 with Retry-After, is held in place; a marked 204 or 2
     const door: DoorReading[] = [];
     c.onDoor((r) => door.push(r));
     await assert.rejects(c.get('/api/v1/x'), (e: unknown) => e instanceof ApiError && e.code === DOOR_HOLD && e.doorWords === null);
-    assert.deepEqual(door, [{ kind: 'hold', words: null }]);
+    assert.deepEqual(door, [{ kind: 'hold', words: null, sent: 'unsaid' }]);
   }
   // The door's sentence goes with the hold, to be said in place; the error's own words stay empty.
   const said = new Client(fakeEnv(() => json(503, { error: { code: 'DBM_BUSY', message: 'Busy now.', message_tr: 'Şu an meşgul.' } }, { ...MARK, 'Retry-After': '5' })).env);
@@ -425,6 +427,25 @@ test('every answer to a request of the screens is heard with its number and how 
     ['program', 1, 3],
   ]);
   assert.equal(c.sent(), 4, 'the request with no answer was sent, and counts');
+});
+
+test('every answer is heard with whether its request may change something: a run or a change yes, a read or a plan no', async () => {
+  const c = new Client(fakeEnv(() => json(503, { error: { code: 'DBM_NOT_ANSWERING' } }, { ...MARK, 'Retry-After': '5', [DOOR_SENT]: '1' })).env);
+  const heard: Array<[string, boolean]> = [];
+  c.onAnswer((_r, _sent, _soFar, changes) => heard.push(['', changes]));
+  const cases: Array<[string, () => Promise<unknown>, boolean]> = [
+    ['a read', () => c.post(connectionPath('c1', '/list'), { path: [] }), false],
+    ['a plan', () => c.post(connectionPath('c1', '/changes/plan'), {}), false],
+    ['a console run', () => c.post(connectionPath('c1', '/consoles/k1/run'), {}), true],
+    ['a change run', () => c.post(connectionPath('c1', '/changes/run'), {}), true],
+    ['a close', () => c.post(connectionPath('c1', '/close'), {}), true],
+    ['a GET', () => c.get(connectionPath('c1', '')), false],
+  ];
+  for (const [label, send, changes] of cases) {
+    heard.length = 0;
+    await assert.rejects(send(), (e: unknown) => e instanceof ApiError && e.code === DOOR_HOLD, label);
+    assert.deepEqual(heard, [['', changes]], label);
+  }
 });
 
 test('an answer of the program that copies a door\'s code is the program\'s own error, never followed', async () => {
@@ -695,7 +716,7 @@ test('a 429 of the door that comes anyway is held in place, and the request can 
   const door: DoorReading[] = [];
   c.onDoor((r) => door.push(r));
   await assert.rejects(c.get('/api/v1/x'), (e: unknown) => e instanceof ApiError && e.code === DOOR_HOLD);
-  assert.deepEqual(door, [{ kind: 'hold', words: { en: 'Too many.', tr: 'Çok fazla.' } }]);
+  assert.deepEqual(door, [{ kind: 'hold', words: { en: 'Too many.', tr: 'Çok fazla.' }, sent: 'unsaid' }]);
   assert.deepEqual(await c.get('/api/v1/x'), { ok: true });
   assert.equal(c.busy(), false);
 });
@@ -711,6 +732,88 @@ test('details are kept only as plain words', () => {
 });
 
 const JOB = '/api/v1/transfers/0123456789abcdef0123456789abcdef';
+
+// The door answers a hold also after it wrote the request to the program
+// (the connection to it broke, or the door refused its answer): only its
+// header's exact 0 says the request was certainly not passed on.
+test('a hold of the door carries what the request may have done, unless the door said it did not pass it on', async () => {
+  let sent: string | null = null;
+  const { env } = fakeEnv(() =>
+    json(503, { error: { code: 'DBM_NOT_ANSWERING', message: 'Held.', message_tr: 'Tutuldu.' } }, { ...MARK, 'Retry-After': '5', ...(sent === null ? {} : { [DOOR_SENT]: sent }) }),
+  );
+  const c = new Client(env);
+  const missed: number[] = [];
+  c.onMiss((n) => missed.push(n));
+  const of = async (p: Promise<unknown>) => (await p.catch((e: unknown) => e)) as ApiError;
+  for (const value of ['1', null, 'yes']) {
+    sent = value;
+    const run = await of(c.post('/api/v1/connections/a/changes/run', {}));
+    assert.equal(run.code, DOOR_HOLD, 'a hold stays a hold');
+    assert.equal(run.unanswered, 'run', `${value}: it may have run`);
+    assert.equal(unknownOutcome(run), 'run');
+    assert.equal(run.doorWords?.en, 'Held.', 'the door\'s sentence goes with it');
+    assert.equal(run.doorSent, value === '1' ? 'yes' : 'unsaid', `${value}: what the door said goes with it`);
+    // Beside the page's words only when the door said it passed it on.
+    assert.deepEqual(asideWords(run), value === '1' ? { en: 'Held.', tr: 'Tutuldu.' } : null, `${value}`);
+    const read = await of(c.get('/api/v1/connections/a'));
+    assert.equal(asideWords(read), null, `${value}: a held read is said as before, never beside`);
+    assert.equal(read.doorWords?.en, 'Held.');
+    assert.equal((await of(c.post('/api/v1/connections/a/consoles/k/run', {}))).unanswered, 'run');
+    assert.equal((await of(c.del('/api/v1/connections/a/consoles/k'))).unanswered, 'done');
+    assert.equal((await of(c.post('/api/v1/connections/a/close', {}))).unanswered, 'done');
+    assert.equal((await of(c.post('/api/v1/connections/a/read', {}))).unanswered, 'nothing', 'a read changed nothing');
+    assert.equal((await of(c.get('/api/v1/connections/a'))).unanswered, 'nothing');
+    assert.equal(unknownOutcome(await of(c.get('/api/v1/connections/a'))), null);
+  }
+  sent = '0';
+  for (const [method, path] of [['POST', '/api/v1/connections/a/changes/run'], ['DELETE', '/api/v1/connections/a/consoles/k'], ['POST', '/api/v1/connections/a/close']] as const) {
+    const e = await of(method === 'POST' ? c.post(path, {}) : c.del(path));
+    assert.equal(e.code, DOOR_HOLD);
+    assert.equal(e.unanswered, 'nothing', `${method} ${path}: not passed on, so it did nothing`);
+    assert.equal(e.doorSent, 'no');
+    assert.equal(unknownOutcome(e), null);
+    assert.equal(asideWords(e), null, 'its sentence is said in place, as before');
+  }
+  assert.deepEqual(missed, [], 'a hold is an answer, never a miss');
+});
+
+test('the one question "may it have run or been done": a request sent without an answer, or held by the door after it may have passed it on', () => {
+  for (const u of ['run', 'done'] as const) {
+    assert.equal(unknownOutcome(new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: u })), u);
+    assert.equal(unknownOutcome(new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: u })), u);
+    assert.equal(unknownOutcome(new ApiError(429, { code: DOOR_HOLD, message: '' }, { unanswered: u })), u);
+    // Any other answer is an answer: what it says decides.
+    assert.equal(unknownOutcome(new ApiError(500, { code: 'internal_error', message: '' }, { unanswered: u })), null);
+    assert.equal(unknownOutcome(new ApiError(401, { code: DOOR_LEFT, message: '' }, { unanswered: u })), null);
+  }
+  for (const extra of [{ unanswered: 'nothing' as const }, {}]) {
+    assert.equal(unknownOutcome(new ApiError(0, { code: NO_ANSWER, message: '' }, extra)), null);
+    assert.equal(unknownOutcome(new ApiError(503, { code: DOOR_HOLD, message: '' }, extra)), null);
+  }
+  assert.equal(unknownOutcome(new TypeError('x')), null);
+  assert.equal(unknownOutcome(null), null);
+});
+
+test('a file sent and held by the door after it may have passed it on may or may not have arrived; a file fetched and held changed nothing', async () => {
+  const { env } = fakeEnv(() => json(503, { error: { code: 'DBM_BAD_ANSWER' } }, { ...MARK, 'Retry-After': '5', [DOOR_SENT]: '1' }));
+  let header = '1';
+  env.upload = async () => ({ status: 503, headers: new Headers({ ...MARK, 'Retry-After': '5', [DOOR_SENT]: header }), text: JSON.stringify({ error: { code: 'DBM_BAD_ANSWER' } }) });
+  const c = new Client(env);
+  // Each hold is heard with whether its request may change something: a file sent yes, a file fetched no.
+  const heard: Array<[string, boolean]> = [];
+  c.onAnswer((r, _sent, _soFar, changes) => heard.push([r.kind, changes]));
+  const put = await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(put instanceof ApiError && put.code === DOOR_HOLD && put.unanswered === 'done');
+  assert.deepEqual(heard, [['hold', true]], 'a file sent may change something');
+  header = '0';
+  const notSent = await c.upload(`${JOB}/file`, new Blob(['x']), () => {}, new AbortController().signal).catch((e: unknown) => e);
+  assert.ok(notSent instanceof ApiError && notSent.code === DOOR_HOLD && notSent.unanswered === 'nothing');
+  assert.deepEqual(heard[1], ['hold', true], 'a file sent may change something, also when the door says it kept it back');
+  heard.length = 0;
+  const got = await c.download(`${JOB}/file`).catch((e: unknown) => e);
+  assert.ok(got instanceof ApiError && got.code === DOOR_HOLD && got.unanswered === 'nothing');
+  assert.deepEqual(heard, [['hold', false]], 'a file fetched changes nothing');
+});
 
 test('a file is sent as the body of a PUT with the page key, its progress told, and its answer read as any other', async () => {
   const sent: Array<{ path: string; headers: Record<string, string>; size: number }> = [];
@@ -775,7 +878,10 @@ test('a file is fetched whole with the page key and the name the answer offers; 
   );
   env.storage!.setItem(PAGE_KEY_STORAGE, 'k-2');
   const c = new Client(env);
+  const heard: Array<[string, boolean]> = [];
+  c.onAnswer((r, _sent, _soFar, changes) => heard.push([r.kind, changes]));
   const got = await c.download(`${JOB}/file`);
+  assert.deepEqual(heard, [['program', false]], 'a file fetched is heard as a request that changes nothing');
   assert.equal(got.name, 'export-0123456789ab.sql');
   assert.equal(await got.blob.text(), 'CREATE TABLE t (a int);\n');
   assert.equal(headersOf(seen[0]!)['X-CDM-Key'], 'k-2');

@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type Key
 
 import { useI18n } from '../i18n/context.tsx';
 import { clockText, numberText } from '../i18n/i18n.ts';
-import type { Client } from '../lib/api.ts';
+import { asideWords, type Client } from '../lib/api.ts';
 import { nextRefusals, tooManyAnswers } from '../lib/busy.ts';
 import { consolePlace, homeOf, noPlaceKey } from '../lib/consolePlace.ts';
-import { ConsoleSession } from '../lib/consoleSession.ts';
+import { closeUnknown, ConsoleSession } from '../lib/consoleSession.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { closeDocs, docKey, docsOf, findDoc, holdJob, NO_DOCS, openDoc, showDoc, type Doc, type DocWish, type Docs } from '../lib/docs.ts';
 import { JobStore } from '../lib/jobStore.ts';
@@ -31,7 +31,7 @@ import type { PanelLive } from '../lib/way.ts';
 import { PanelBack } from '../ui/PanelBack.tsx';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { DoorAside, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ScopeText } from '../screens/SqlConsole.tsx';
@@ -77,7 +77,7 @@ type Ask =
 
 type Form = { kind: 'new' } | { kind: 'edit'; connection: Connection; round: number } | null;
 
-export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, unreached = false, panel = null, panelUser = null, onPanelEnded, notice }: {
+export function Shell({ client: base, gate, drivers, product, version, look, onSettings, onSignOut, warnLeft, warnLife = null, idleLimit, unreachable, unreached = false, held = false, panel = null, panelUser = null, onPanelEnded, notice }: {
   client: Client;
   /**
    * What the page does while it gets no answer (lib/reach.ts): it wraps the
@@ -106,6 +106,11 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
    * is checked (lib/consoleSession.ts, lib/openConn.ts: closeAnswered).
    */
   unreached?: boolean;
+  /**
+   * Panel way: the door holds requests now (app/App.tsx, heldAfter). When it
+   * passes them on again, a close the door held is checked as above.
+   */
+  held?: boolean;
   /**
    * The panel way's sign-in; null in the stand-alone way. In the panel way
    * the one connection opens by itself, and what leads to a route this way
@@ -201,13 +206,14 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     return () => clearInterval(timer);
   }, []);
 
-  // Answers come again: a close the person asked for that got no answer is
-  // checked (each knows whether it has one).
+  // Answers come again, or the panel passes requests on again: a close the
+  // person asked for that got no answer (or that the door held after it may
+  // have passed it on) is checked (each knows whether it has one).
   useEffect(() => {
-    if (unreached) return;
+    if (unreached || held) return;
     for (const s of sessions.current.values()) void s.closeAnswered();
     for (const c of ctls.current.values()) void c.closeAnswered();
-  }, [unreached]);
+  }, [unreached, held]);
 
   // Leaving (sign-out, the sign-in ended): no more checks, every console
   // closed. Closes the page makes by itself, best-effort: the program ends
@@ -625,7 +631,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     return (
       <div key={`close-${ctl.id}`} className="conn-close-note">
         <Guidance
-          tone={why === 'no_answer' ? 'unknown' : 'failed'}
+          tone={closeUnknown(why) ? 'unknown' : 'failed'}
           testId={`conn-close-${why.replace('_', '-')}`}
           title={t(`ws.close.${why}.title`)}
           next={t(`ws.close.${why}.next`)}
@@ -638,6 +644,8 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
           <p className="muted" data-testid="conn-close-conn">
             <Shown text={ctl.state.identity.name} oneLine className="name" />
           </p>
+          {/* A close the door held: its own sentence beside the page's words. */}
+          {why === 'held' && <DoorAside words={asideWords(ctl.state.closeError)} />}
         </Guidance>
         {/* The refusal itself, as a refused request is said everywhere else. */}
         {why === 'refused' && ctl.state.closeError !== null && <ErrorGuide error={ctl.state.closeError} testId="conn-close-answer" />}
@@ -857,66 +865,86 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
               const phase = ctl?.state.phase;
               // A tab of a job stands on the job alone, whatever its connection's state.
               const standsAlone = doc.kind === 'transfer' && doc.job !== null;
+              // The open phase the document stands on. A close under way keeps
+              // it (lib/openConn.ts, closing): the document stays mounted with
+              // what the person did in it, hidden behind the close's progress
+              // (nothing in it can be used then), and a close that did not
+              // close shows it again as it was, without reading it again: read
+              // as new, it would sign in again and open on the program a
+              // connection whose close may have gone through. Only a close
+              // known done takes it away (reallyClose, connClosedLater).
+              const live = phase?.kind === 'open' ? phase : phase?.kind === 'closing' && phase.was.kind === 'open' ? phase.was : null;
               const away = !standsAlone && ctl && phase && phase.kind !== 'open' ? (
                 <div className="doc-away">
                   <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
                 </div>
               ) : null;
+              const covered = away !== null;
               return (
                 <section key={doc.id} id={`pane-${doc.id}`} role="tabpanel" aria-labelledby={`tab-${doc.id}`} className="doc-pane" hidden={!on} data-testid="doc" data-kind={doc.kind}>
                   {doc.kind === 'connections' && !panelWay && (
                     <Connections client={client} drivers={drivers} conns={conns} onReload={() => loadList()} onAdd={() => setForm({ kind: 'new' })} onEdit={editConnection} onOpen={openConnection} onDeleted={(name) => setNote({ key: 'conn.deleted', name, where: 'connections' })} ctlOf={ctlOf} active={on} note={note?.where === 'connections' ? noteShown : null} />
                   )}
                   {away}
-                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'object' && (
-                    <ObjectDoc
-                      key={`${doc.id}:${rounds[doc.id] ?? 0}`}
-                      work={ctl.work}
-                      connId={doc.connId}
-                      identity={ctl.state.identity}
-                      relation={doc.ref}
-                      features={phase.opened.features}
-                      driver={driverOf(ctl.state.identity)}
-                      active={on}
-                      ask={askFor(doc)}
-                      onOpen={(ref) => openObject(doc.connId, ref)}
-                    />
+                  {ctl && live && doc.kind === 'object' && (
+                    <div hidden={covered} className="doc-fill" data-testid="doc-kept">
+                      <ObjectDoc
+                        key={`${doc.id}:${rounds[doc.id] ?? 0}`}
+                        work={ctl.work}
+                        connId={doc.connId}
+                        identity={ctl.state.identity}
+                        relation={doc.ref}
+                        features={live.opened.features}
+                        driver={driverOf(ctl.state.identity)}
+                        active={on}
+                        ask={askFor(doc)}
+                        onOpen={(ref) => openObject(doc.connId, ref)}
+                      />
+                    </div>
                   )}
                   {doc.kind === 'sql' && ctl && sessions.current.get(doc.id) && (
                     <div hidden={away !== null} className="doc-fill">
                       <SqlConsole session={sessions.current.get(doc.id)!} place={doc.place} connection={ctl.state.identity} drivers={drivers} />
                     </div>
                   )}
-                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'activity' && <Activity client={ctl.work} connId={doc.connId} active={on} />}
-                  {!away && ctl && phase?.kind === 'open' && doc.kind === 'design' && (
-                    <Designer
-                      key={doc.id}
-                      work={ctl.work}
-                      connId={doc.connId}
-                      connName={ctl.state.identity.name}
-                      doc={doc}
-                      features={phase.opened.features}
-                      active={on}
-                      outside={rounds[doc.id] ?? 0}
-                      onRun={(id, was, result) => onTableRun(doc.connId, was, result, id)}
-                    />
+                  {ctl && live && doc.kind === 'activity' && (
+                    <div hidden={covered} className="doc-fill" data-testid="doc-kept">
+                      <Activity client={ctl.work} connId={doc.connId} active={on} />
+                    </div>
                   )}
-                  {!away && doc.kind === 'transfer' && !panelWay && (
-                    <Transfer
-                      key={doc.id}
-                      doc={doc}
-                      client={client}
-                      work={ctl && phase?.kind === 'open' ? ctl.work : null}
-                      connName={identityOf(doc.connId)?.name ?? ''}
-                      driver={driverOf(identityOf(doc.connId))}
-                      forms={forms}
-                      formsProblem={formsProblem}
-                      onRetryForms={() => void loadForms()}
-                      store={jobStore}
-                      active={on}
-                      onHold={(job) => setDocs((d) => holdJob(d, doc.id, job))}
-                      onJobs={() => open({ kind: 'jobs' })}
-                    />
+                  {ctl && live && doc.kind === 'design' && (
+                    <div hidden={covered} className="doc-fill" data-testid="doc-kept">
+                      <Designer
+                        key={doc.id}
+                        work={ctl.work}
+                        connId={doc.connId}
+                        connName={ctl.state.identity.name}
+                        doc={doc}
+                        features={live.opened.features}
+                        active={on}
+                        outside={rounds[doc.id] ?? 0}
+                        onRun={(id, was, result) => onTableRun(doc.connId, was, result, id)}
+                      />
+                    </div>
+                  )}
+                  {(!away || live) && doc.kind === 'transfer' && !panelWay && (
+                    <div hidden={covered} className="doc-fill">
+                      <Transfer
+                        key={doc.id}
+                        doc={doc}
+                        client={client}
+                        work={ctl && live ? ctl.work : null}
+                        connName={identityOf(doc.connId)?.name ?? ''}
+                        driver={driverOf(identityOf(doc.connId))}
+                        forms={forms}
+                        formsProblem={formsProblem}
+                        onRetryForms={() => void loadForms()}
+                        store={jobStore}
+                        active={on}
+                        onHold={(job) => setDocs((d) => holdJob(d, doc.id, job))}
+                        onJobs={() => open({ kind: 'jobs' })}
+                      />
+                    </div>
                   )}
                   {doc.kind === 'jobs' && !panelWay && <Jobs client={client} store={jobStore} forms={forms} conns={conns.list} active={on} onOpen={openJob} />}
                 </section>

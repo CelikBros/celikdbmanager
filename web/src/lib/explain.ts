@@ -13,7 +13,7 @@
 // Why, Who acts and Next step; an unknown code gets a neutral sentence and the
 // code under the technical details.
 
-import { ApiError, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, NOT_SENT } from './api.ts';
+import { ApiError, asideWords, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, NOT_SENT, unknownOutcome } from './api.ts';
 import type { TextKey } from '../i18n/i18n.ts';
 import type { DoorWords } from './door.ts';
 import type { ErrorBody } from './wire.ts';
@@ -34,15 +34,29 @@ export interface Explained {
   /** With privileged_user: each way the database user's rights reach further, in the driver's words. */
   rights: string[];
   /**
-   * With DOOR_HOLD: the door's own sentence, said in place of the title and
-   * the next step when it gives one in the person's language (lib/door.ts,
-   * doorSentence); null otherwise.
+   * With DOOR_HOLD of a request whose outcome is no question (one the door
+   * said it did not pass on, or one that changes nothing: a read, a plan),
+   * when the door said it did not pass it on or did not say (lib/door.ts,
+   * doorSent no or unsaid): the door's own sentence, said in place of the
+   * title and the next step when it gives one in the person's language
+   * (lib/door.ts, doorSentence). Null otherwise, also after a door that said
+   * it passed the request on: its sentence speaks of a request that may have
+   * been done, and the page's own words for it stand instead (the panel
+   * could not bring the answer back: err.tool.door_hold.passed).
    */
   doorWords: DoorWords | null;
   /**
+   * With DOOR_HOLD of a request whose outcome is not known (lib/api.ts,
+   * unknownOutcome) that the door said it passed on: the door's own sentence,
+   * said beside the page's own title and next step, never in their place;
+   * null otherwise, also when the door did not say (lib/api.ts, asideWords).
+   */
+  doorAside: DoorWords | null;
+  /**
    * What the person knows of the outcome: failed (nothing was done, or the
-   * refusal says what was); unknown (a request was sent and no answer came:
-   * it may or may not have been done); blocked (it was not sent).
+   * refusal says what was); unknown (a request was sent, or may have been,
+   * and no answer says what came of it: it may or may not have been done);
+   * blocked (it was not sent).
    */
   tone: 'failed' | 'unknown' | 'blocked';
 }
@@ -224,7 +238,7 @@ export const READ_WROTE = 'read_wrote';
 
 export function explain(err: unknown, context: ExplainContext = {}): Explained {
   if (!(err instanceof ApiError)) {
-    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '', rights: [], doorWords: null, tone: 'failed' };
+    return { title: 'err.tool.unknown.title', next: 'err.tool.unknown.next', who: 'you', words: '', wordsFrom: 'program', code: 'unknown', state: '', rights: [], doorWords: null, doorAside: null, tone: 'failed' };
   }
   const engine = isEngineError(err);
   const table = engine ? ENGINE : TOOL;
@@ -242,15 +256,21 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       state: err.state,
       rights: [],
       doorWords: null,
+      doorAside: null,
       tone: 'failed',
     };
   }
-  if (!engine && err.code === NO_ANSWER && (err.unanswered === 'run' || err.unanswered === 'done')) {
-    // Sent, and no answer came: the page cannot know whether it was done,
-    // and says exactly that, never that it failed or was done.
+  const unknown = engine ? null : unknownOutcome(err);
+  if (unknown !== null) {
+    // Sent, or passed on by the panel's door (or perhaps), and no answer
+    // says what came of it: the page cannot know whether it was done, and
+    // says exactly that, never that it failed or was done, nor "try again".
+    // The door's sentence of a hold is said beside it only when the door
+    // said it passed the request on.
+    const held = err.code === DOOR_HOLD;
     return {
-      title: `err.tool.no_answer.${err.unanswered}.title`,
-      next: `err.tool.no_answer.${err.unanswered}.next`,
+      title: held ? `err.tool.door_hold.${unknown}.title` : `err.tool.no_answer.${unknown}.title`,
+      next: held ? `err.tool.door_hold.${unknown}.next` : `err.tool.no_answer.${unknown}.next`,
       who: 'nobody',
       words: '',
       wordsFrom: 'program',
@@ -258,6 +278,7 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       state: '',
       rights: [],
       doorWords: null,
+      doorAside: asideWords(err),
       tone: 'unknown',
     };
   }
@@ -273,12 +294,22 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
       state: err.state,
       rights: [],
       doorWords: null,
+      doorAside: null,
       tone: 'failed',
     };
   }
+  // A hold of a request the door said it passed on, whose outcome is no
+  // question (a read, a plan, a change not sent): the panel passed it on and
+  // could not bring the answer back. "Cannot pass this on" is not true of it.
+  const passedBack = !engine && err.code === DOOR_HOLD && err.doorSent === 'yes';
+  // A hold whose door did not say whether it passed the request on (a door of
+  // an earlier build may have), or whose error carries no word of it at all
+  // (as passedOn takes everything but 'no'): when its own sentence is not
+  // said in place, the general words, never "cannot pass this on".
+  const unsaid = !engine && err.code === DOOR_HOLD && err.doorSent !== 'no' && err.doorSent !== 'yes';
   return {
-    title: `err.${family}.${code}.title` as TextKey,
-    next: !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),
+    title: passedBack ? 'err.tool.door_hold.passed.title' : unsaid ? 'err.tool.door_hold.unsaid.title' : (`err.${family}.${code}.title` as TextKey),
+    next: passedBack ? 'err.tool.door_hold.passed.next' : !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
     // result_too_large arrives among the engine's answers but is the
@@ -292,7 +323,11 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
     code: err.code,
     state: err.state,
     rights: engine && err.code === PRIVILEGED_USER ? err.details : [],
-    doorWords: !engine && err.code === DOOR_HOLD ? err.doorWords : null,
+    // The door's sentence of a request it said it passed on speaks of a
+    // request that may have been done: never in place under a read, a plan
+    // or a change that was not sent, where the page's own words stand.
+    doorWords: !engine && err.code === DOOR_HOLD && !passedBack ? err.doorWords : null,
+    doorAside: null,
     tone: !engine && err.code === NOT_SENT ? 'blocked' : 'failed',
   };
 }
@@ -322,6 +357,7 @@ export function allExplainKeys(): string[] {
   for (const d of BUSY_DETAILS) keys.push(`err.tool.connection_busy.next_${d}`);
   keys.push('err.engine.privileged_user.rights');
   keys.push('err.engine.statement_rejected.read_wrote.title', 'err.engine.statement_rejected.read_wrote.next');
-  for (const u of ['run', 'done']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`);
+  for (const u of ['run', 'done']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`, `err.tool.door_hold.${u}.title`, `err.tool.door_hold.${u}.next`);
+  keys.push('err.tool.door_hold.passed.title', 'err.tool.door_hold.passed.next', 'err.tool.door_hold.unsaid.title');
   return keys;
 }

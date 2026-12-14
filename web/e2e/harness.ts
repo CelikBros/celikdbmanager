@@ -53,6 +53,8 @@ mkdirSync(shots, { recursive: true });
 // --- the program ------------------------------------------------------------
 
 let built: string | null = null;
+/** The programs this run started that have not ended. */
+const running = new Set<ChildProcess>();
 
 export function buildProgram(): string {
   if (built) return built;
@@ -62,7 +64,32 @@ export function buildProgram(): string {
   const r = spawnSync('go', ['build', '-o', exe, './cmd/celikdbmanager'], { cwd: repo, encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`go build failed: ${r.stderr}`);
   built = exe;
+  // The run's own copy goes when the run ends, also when it failed: a program
+  // of this run still running is ended first (a file that runs cannot be
+  // removed on Windows). Nothing else in the work folder is touched.
+  process.once('exit', () => {
+    for (const c of running) if (c.exitCode === null && c.signalCode === null) c.kill();
+    removeOwn(exe);
+  });
   return exe;
+}
+
+/**
+ * Removes the run's own program file (that one file, never a folder),
+ * trying again a bounded number of times while a program just ended still
+ * holds it. An exit handler runs no timers: the wait between tries blocks.
+ * Still held after the last try, it is left.
+ */
+function removeOwn(exe: string, tries = 20, waitMs = 100): void {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < tries; i++) {
+    try {
+      rmSync(exe, { force: true });
+      return;
+    } catch {
+      Atomics.wait(pause, 0, 0, waitMs);
+    }
+  }
 }
 
 async function freePort(): Promise<number> {
@@ -115,6 +142,9 @@ export async function startProgram(name: string): Promise<Program> {
     const deadline = Date.now() + 30_000;
     for (;;) {
       child = spawn(exe, ['-listen', `127.0.0.1:${port}`, '-data', data], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const started = child;
+      running.add(started);
+      started.once('exit', () => running.delete(started));
       child.stdout?.on('data', take);
       child.stderr?.on('data', take);
       while (!/is running at/.test(out.slice(from))) {
@@ -504,6 +534,17 @@ export interface PanelRun {
    * stops it.
    */
   hold: (code: string | null, status?: number) => Promise<void>;
+  /**
+   * The next request of any window to path (a part * stands for any one), with
+   * method when given, is answered with a hold (the hook /hold-next,
+   * lab/door/main.go): sent '1', it is passed on to the program first, the
+   * program's answer is dropped and the hold says 1 (X-CelikPanel-Door-Sent);
+   * 'none', the same with no such header at all; '0', it is not passed on and
+   * the hold says 0. code: a passing code (default DBM_NOT_ANSWERING). words
+   * 'en': the hold's sentence in English only, so a page in Turkish has none
+   * of its own. Each is taken once; null drops every one that waits.
+   */
+  holdNext: (h: { path: string; method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; sent: '1' | '0' | 'none'; code?: string; words?: 'en' } | null) => Promise<void>;
   prepare: (p: Prepare) => Promise<void>;
   /**
    * The door's own port closes, every connection to it with it (the hook
@@ -660,6 +701,17 @@ export async function startPanel(name: string, o: PanelOptions): Promise<PanelRu
       if (code !== null) q.set('code', code);
       if (status !== undefined) q.set('status', String(status));
       await hook('POST', `/hold?${q}`);
+    },
+    holdNext: async (h) => {
+      const q = new URLSearchParams();
+      if (h !== null) {
+        q.set('path', h.path);
+        q.set('sent', h.sent);
+        if (h.method !== undefined) q.set('method', h.method);
+        if (h.code !== undefined) q.set('code', h.code);
+        if (h.words !== undefined) q.set('words', h.words);
+      }
+      await hook('POST', `/hold-next?${q}`);
     },
     prepare: async (p) => {
       const q = new URLSearchParams();

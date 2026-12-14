@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { DOOR_BACK, DOOR_ENDED, doorSentence, doorWords, endedAddress, heldAfter, isEndedAddress, readDoorAnswer, type Held } from './door.ts';
+import { DOOR_BACK, DOOR_ENDED, DOOR_SENT, doorSent, doorSentence, doorWords, endedAddress, heldAfter, heldBy, heldForm, isEndedAddress, passedOn, readDoor, readDoorAnswer, type Held } from './door.ts';
 import { decideWay, firstAddress, readPanel } from './way.ts';
 
 const marked = (extra: Record<string, string> = {}) => new Headers({ 'X-CelikPanel-Door': '1', ...extra });
@@ -61,14 +61,67 @@ const ENDS: Array<[number, string]> = [
 
 test('the passing answers keep the page, with the door\'s sentence', () => {
   for (const code of PASSING_503) {
-    assert.deepEqual(readDoorAnswer(503, marked({ 'Retry-After': '5' }), said(code)), { kind: 'hold', words: { en: `en ${code}`, tr: `tr ${code}` } }, code);
+    assert.deepEqual(readDoorAnswer(503, marked({ 'Retry-After': '5' }), said(code)), { kind: 'hold', words: { en: `en ${code}`, tr: `tr ${code}` }, sent: 'unsaid' }, code);
   }
   for (const ra of ['60', '2']) {
-    assert.deepEqual(readDoorAnswer(429, marked({ 'Retry-After': ra }), said('DBM_TOO_MANY')), { kind: 'hold', words: { en: 'en DBM_TOO_MANY', tr: 'tr DBM_TOO_MANY' } });
+    assert.deepEqual(readDoorAnswer(429, marked({ 'Retry-After': ra }), said('DBM_TOO_MANY')), { kind: 'hold', words: { en: 'en DBM_TOO_MANY', tr: 'tr DBM_TOO_MANY' }, sent: 'unsaid' });
   }
   // The status decides, not the code: a 429 without Retry-After is passing too.
-  assert.deepEqual(readDoorAnswer(429, marked(), null), { kind: 'hold', words: null });
+  assert.deepEqual(readDoorAnswer(429, marked(), null), { kind: 'hold', words: null, sent: 'unsaid' });
   assert.deepEqual(readDoorAnswer(429, new Headers(), err('too_many_answers')), { kind: 'program' }, 'the program\'s own 429');
+});
+
+// A hold is not "not passed on": the door answers one also when the
+// connection to the program broke after it wrote the request, and when it
+// refused the program's answer. Its header says one of three: exactly 0, the
+// request was certainly not written to the program; exactly 1, it was; none
+// (a door of an earlier build) or anything else, the door does not say. Only
+// 'no' is "not passed on". The code is never read for this.
+test('a hold says whether the door passed the request on: exactly 0 no, exactly 1 yes, anything else unsaid', () => {
+  assert.equal(DOOR_SENT, 'X-CelikPanel-Door-Sent');
+  const sentOf = (r: ReturnType<typeof readDoorAnswer>) => (r.kind === 'hold' ? r.sent : `not a hold: ${r.kind}`);
+  const hold = (status: number, sent: string | null, code = 'DBM_BUSY') =>
+    readDoorAnswer(status, marked({ 'Retry-After': '5', ...(sent === null ? {} : { [DOOR_SENT]: sent }) }), said(code));
+  for (const status of [429, 503]) {
+    assert.deepEqual(hold(status, '0'), { kind: 'hold', words: { en: 'en DBM_BUSY', tr: 'tr DBM_BUSY' }, sent: 'no' }, `${status} 0`);
+    assert.deepEqual(hold(status, '1'), { kind: 'hold', words: { en: 'en DBM_BUSY', tr: 'tr DBM_BUSY' }, sent: 'yes' }, `${status} 1`);
+    for (const sent of [null, '', '00', '0.0', '01', 'no', 'yes', 'false', 'true', '2', '0 1']) {
+      assert.equal(sentOf(hold(status, sent)), 'unsaid', `${status} ${JSON.stringify(sent)}`);
+    }
+  }
+  // The header as an answer carries it: twice is no exact value; the
+  // protocol's own spaces around a value are not part of it (the browser
+  // takes them off), any other space is; the header's name is read in any case.
+  const twice = (v: string) => {
+    const h = marked({ 'Retry-After': '5' });
+    h.append(DOOR_SENT, v);
+    h.append(DOOR_SENT, v);
+    return sentOf(readDoorAnswer(503, h, said('DBM_BUSY')));
+  };
+  assert.equal(twice('0'), 'unsaid', '0, 0');
+  assert.equal(twice('1'), 'unsaid', '1, 1');
+  assert.equal(sentOf(hold(503, ' 0 ')), 'no', 'spaces around the value');
+  assert.equal(sentOf(hold(503, '\t1')), 'yes', 'a tab before the value');
+  assert.equal(sentOf(hold(503, '0 0')), 'unsaid', 'a space inside the value');
+  assert.equal(doorSent(' 0'), 'unsaid', 'a raw value is taken as it is');
+  for (const name of ['x-celikpanel-door-sent', 'X-CELIKPANEL-DOOR-SENT']) {
+    assert.equal(sentOf(readDoorAnswer(503, marked({ 'Retry-After': '5', [name]: '0' }), said('DBM_BUSY'))), 'no', name);
+    assert.equal(sentOf(readDoorAnswer(503, marked({ 'Retry-After': '5', [name]: '1' }), said('DBM_BUSY'))), 'yes', name);
+  }
+  // The code says nothing of it.
+  assert.equal(sentOf(hold(503, '1', 'DBM_BUSY')), 'yes');
+  assert.equal(sentOf(hold(503, '0', 'DBM_NOT_ANSWERING')), 'no');
+  // Only on a hold: the header changes nothing else the door says.
+  assert.deepEqual(readDoorAnswer(401, marked({ [DOOR_SENT]: '0' }), said('DBM_ENDED_IDLE')), { kind: 'leave', to: `${DOOR_ENDED}?c=DBM_ENDED_IDLE` });
+  assert.deepEqual(readDoorAnswer(503, new Headers({ 'Retry-After': '5', [DOOR_SENT]: '0' }), said('DBM_BUSY')), { kind: 'program' }, 'unmarked');
+  // The first answer of a window is read alike, with or without it.
+  assert.deepEqual(readDoor(503, true, true, said('DBM_BUSY')), { kind: 'hold', words: { en: 'en DBM_BUSY', tr: 'tr DBM_BUSY' }, sent: 'unsaid' });
+  assert.equal(sentOf(readDoor(503, true, true, said('DBM_BUSY'), '0')), 'no');
+  assert.equal(sentOf(readDoor(503, true, true, said('DBM_BUSY'), '1')), 'yes');
+  // Passed on, or may have been: everything but 'no'.
+  assert.ok(!passedOn('no'));
+  assert.ok(passedOn('yes'));
+  assert.ok(passedOn('unsaid'));
 });
 
 test('every other marked error is over: the page leaves for the door\'s page with its code', () => {
@@ -137,17 +190,17 @@ test('the panel part of the program\'s state answer', () => {
 
 test('the notice that the panel cannot pass requests on goes once a request sent after it passes the door, and only then', () => {
   const words = { en: 'Busy now.', tr: 'Şu an meşgul.' };
-  const hold = { kind: 'hold', words } as const;
+  const hold = { kind: 'hold', words, sent: 'no' } as const;
   // Request 3 is held while 1 to 4 have been sent: the notice counts from 4.
   let h: Held | null = heldAfter(null, hold, 3, 4);
-  assert.deepEqual(h, { words, after: 4 });
+  assert.deepEqual(h, { words, after: 4, sent: 'no', changes: false, unsure: false });
   // Requests sent before the hold say nothing of the door afterwards, whatever they answer.
   assert.equal(heldAfter(h, { kind: 'program' }, 4, 5), h);
   assert.equal(heldAfter(h, { kind: 'door' }, 1, 5), h);
   // The end of the window keeps it (the page leaves); a later hold renews it, with its own words.
   assert.equal(heldAfter(h, { kind: 'leave', to: DOOR_ENDED }, 6, 6), h);
-  h = heldAfter(h, { kind: 'hold', words: null }, 5, 6);
-  assert.deepEqual(h, { words: null, after: 6 });
+  h = heldAfter(h, { kind: 'hold', words: null, sent: 'no' }, 5, 6);
+  assert.deepEqual(h, { words: null, after: 6, sent: 'no', changes: false, unsure: false });
   assert.equal(heldAfter(h, { kind: 'program' }, 6, 7), h, 'sent before the last hold');
   // A request sent after it, which the door passed on, takes it away: the program's answer, whatever its status, or the door's own that is no error.
   assert.equal(heldAfter(h, { kind: 'program' }, 7, 7), null);
@@ -155,4 +208,47 @@ test('the notice that the panel cannot pass requests on goes once a request sent
   // Nothing held stays nothing held.
   assert.equal(heldAfter(null, { kind: 'program' }, 1, 1), null);
   assert.equal(heldAfter(null, { kind: 'leave', to: DOOR_ENDED }, 1, 1), null);
+});
+
+// The notice's two forms: until a hold leaves an outcome not known, the
+// first (the door's sentence in place, not after a 'yes'; Try again). A hold
+// of a request that may change something, which did not say 'no', turns it to
+// the second until the notice goes, also after later 'no' holds or held reads:
+// the page's own words, the door's sentence beside them only when the latest
+// hold was of such a request and said 'yes'. A held read or plan never turns it.
+test('the notice is in its second form once a hold left an outcome not known, until it goes; a held read never turns it', () => {
+  const busy = { en: 'Busy now.', tr: 'Şu an meşgul.' };
+  const lost = { en: 'Lost it.', tr: 'Kayboldu.' };
+  const hold = (words: typeof busy, sent: 'no' | 'yes' | 'unsaid') => ({ kind: 'hold', words, sent }) as const;
+  // 'no' only, of changes and of reads: the first form, the door's sentence in place.
+  let h: Held | null = heldAfter(null, hold(busy, 'no'), 1, 1, true);
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
+  h = heldAfter(h, hold(busy, 'no'), 2, 2, false);
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
+  // A read (or a plan) held with 'yes' or 'unsaid': still the first form; after 'yes' the page's own words, said as passed on.
+  h = heldAfter(h, hold(lost, 'yes'), 3, 3, false);
+  assert.deepEqual(heldForm(h!), { form: 'first', words: null, general: true }, 'a read held with yes: the page\'s own words, the general title');
+  h = heldAfter(h, hold(lost, 'unsaid'), 4, 4, false);
+  assert.deepEqual(heldForm(h!), { form: 'first', words: lost, general: true }, 'a read held unsaid: the door\'s sentence in place, the general title when it gives none in the page\'s language');
+  // A change held with 'yes': the second form, with the door's sentence beside the page's words.
+  h = heldAfter(h, hold(lost, 'yes'), 5, 5, true);
+  assert.deepEqual(heldForm(h!), { form: 'second', aside: lost });
+  // Then a 'no': still the second form, without a sentence beside it.
+  h = heldAfter(h, hold(busy, 'no'), 6, 6, true);
+  assert.deepEqual(heldForm(h!), { form: 'second', aside: null });
+  // Then a read held with 'yes': still the second form, its sentence not beside it.
+  h = heldAfter(h, hold(lost, 'yes'), 7, 7, false);
+  assert.deepEqual(heldForm(h!), { form: 'second', aside: null });
+  // A read of the door's own state held: the same.
+  h = heldBy(h, busy, 'no', 7);
+  assert.deepEqual(heldForm(h), { form: 'second', aside: null });
+  // A change held 'unsaid': the second form, the door's sentence never beside it.
+  const u = heldAfter(null, hold(lost, 'unsaid'), 1, 1, true);
+  assert.deepEqual(heldForm(u!), { form: 'second', aside: null });
+  // The notice goes (a request sent after the last hold passed the door); a new 'no': the first form again.
+  h = heldAfter(h, { kind: 'program' }, 8, 8);
+  assert.equal(h, null);
+  h = heldAfter(h, hold(busy, 'no'), 9, 9, true);
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
+  assert.deepEqual(heldBy(null, busy, 'no', 0), { words: busy, after: 0, sent: 'no', changes: false, unsure: false });
 });

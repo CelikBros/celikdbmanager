@@ -56,6 +56,8 @@ import {
   expandPath,
   fixtureSessions,
   keyedPath,
+  labUntil,
+  labValue,
   leftovers,
   makeFixture,
   openBrowser,
@@ -88,6 +90,8 @@ const PANEL_USER = 'Ayşe <b>Öz</b> & "Co" \'x\'';
 /** The stand-in door's sentence for a passing code, in Turkish (lab/door/main.go, words). */
 const heldWords = (code: string) => `Deneme kapısı bu isteği şimdilik bekletiyor (${code}). Bir şey yapmanız gerekmez; biraz bekleyin, sonra yeniden deneyin.`;
 const heldWordsEn = (code: string) => `The stand-in door holds this request for now (${code}). Nothing to do; wait a moment, then try again.`;
+/** The stand-in door's sentence, in Turkish, for a hold of a request it passed on to the program (lab/door/main.go, passedWords). */
+const passedWords = (code: string) => `Deneme kapısı bu isteğin yanıtını geri getiremedi (${code}). İstek yerine getirilmiş olabilir.`;
 /** A pattern that finds the text s, as it is, inside another. */
 const within = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
 
@@ -339,6 +343,8 @@ for (const e of ENGINES) {
     });
 
     afterEach(async (t) => {
+      // A hold of one request asked for and never taken waits for no later test.
+      await run.holdNext(null).catch(() => undefined);
       if (t.passed) return;
       await shot(page, `failed-panel-${e.id}-${t.name.slice(0, 40).replace(/[^A-Za-z0-9]+/g, '-')}`).catch(() => undefined);
       await run.hold(null).catch(() => undefined);
@@ -1122,6 +1128,592 @@ for (const e of ENGINES) {
         assert.equal((await windowOf(w.n)).ended, '', `${code}: the window lives`);
       }
       await clean('held, then passed', [/status of 503/]);
+    });
+
+    // The door answers a hold also after it passed the request on to the
+    // program (the connection to it broke, or it refused the program's
+    // answer): X-CelikPanel-Door-Sent 1, or no such header, says the request
+    // may have been done; only 0 says it was not passed on.
+    /** The fixture's items table, as a statement in the lab names it. */
+    const itemsTable = () => (e.id === 'postgresql' ? 'public.items' : `\`${f().name}\`.items`);
+    const noteOf = (id: string) => labValue(e.id, f(), `SELECT note FROM ${itemsTable()} WHERE id = ${id}`);
+    /** The note as it is, NULL told apart from the empty text. */
+    const noteRaw = (id: string) => labValue(e.id, f(), `SELECT CASE WHEN note IS NULL THEN '-null-' ELSE note END FROM ${itemsTable()} WHERE id = ${id}`);
+
+    test('a row change the door held after it may have passed it on is said as not known to have run: no Try again, the same plan never offered again, and the row is changed; held with 0 it is said as before and can be run again', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      const cellAt = (r: number, c: number) => current(page).locator(`[data-testid="grid"] [data-pos="${r},${c}"]`);
+      const RUN = '/api/v1/connections/*/changes/run';
+      const runs = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/changes\/run$/.test(r.path)).length;
+      const restore: Array<[string, string]> = [];
+      try {
+        /** Changes the note of row r to value; the run is held as the door is told. */
+        const changeHeld = async (r: number, value: string, sent: '1' | '0' | 'none', code?: string) => {
+          const id = ((await cellAt(r, 0).textContent()) ?? '').trim();
+          assert.match(id, /^\d+$/, `row ${r}: its key`);
+          restore.push([id, noteRaw(id)]);
+          await cellAt(r, 2).dblclick();
+          const input = current(page).locator('[data-testid="cell-editor-input"]');
+          await visible(input);
+          await input.fill(value);
+          await input.press('Enter');
+          const win = await visible(page.getByTestId('plan-window'));
+          await win.locator('[data-testid="plan-statement"]').first().waitFor();
+          await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.plan.run.update']}$`));
+          await run.holdNext({ path: RUN, method: 'POST', sent, code });
+          const before = runs();
+          await win.getByTestId('confirm-yes').click();
+          const problem = await visible(win.getByTestId('plan-problem'), 30_000);
+          assert.equal(runs(), before + 1, 'the run was sent once');
+          return { id, win, problem };
+        };
+        /**
+         * Said as one whose outcome is not known; the door's sentence beside
+         * it only when the door said it passed the run on (1), and nowhere when
+         * it did not say (none); the program ran it.
+         */
+        const notKnown = async (r: number, sent: '1' | 'none') => {
+          const value = `held ${sent} ${randomBytes(3).toString('hex')}`;
+          const { id, win, problem } = await changeHeld(r, value, sent);
+          // The notice at the top in its second form: the page's own words, never "try again".
+          const notice = await visible(byId('door-hold'));
+          const noticeSaid = (await notice.textContent()) ?? '';
+          assert.ok(noticeSaid.includes(tr['door.hold.unsure.title']) && noticeSaid.includes(tr['door.hold.unsure.next']), `${sent}: the notice's second form: ${noticeSaid}`);
+          assert.ok(!noticeSaid.includes('yeniden deneyin'), `${sent}: the notice never says "try again": ${noticeSaid}`);
+          await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['door.hold.ask_again']}$`));
+          assert.equal(await problem.getAttribute('data-code'), 'unanswered_held', `${sent}: not said as a plain hold`);
+          assert.equal(await problem.getAttribute('data-fix'), 'reread');
+          assert.equal(await problem.locator('[data-guidance]').first().getAttribute('data-guidance'), 'unknown');
+          await textMatches(problem, within(tr['edit.problem.unanswered_held.title']));
+          if (sent === '1') {
+            await textMatches(problem.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+            await textMatches(notice.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+          } else {
+            // A door that does not say whether it passed the run on: its sentence (its usual one, "try again") is nowhere.
+            assert.equal(await page.locator('[data-testid="door-aside"]').count(), 0, 'none: no sentence beside the page\'s words');
+            const all = (await page.locator('body').textContent()) ?? '';
+            assert.ok(!all.includes(heldWords('DBM_NOT_ANSWERING')) && !all.includes(passedWords('DBM_NOT_ANSWERING')), `none: the door's sentence is not on the screen: ${all}`);
+          }
+          const said = (await problem.textContent()) ?? '';
+          assert.ok(!said.includes('yeniden deneyin'), `${sent}: never "try again": ${said}`);
+          assert.ok(!said.includes(tr['err.tool.door_hold.next']), `${sent}: not the hold's own next step`);
+          // The same plan is not offered again: the one action reads the rows.
+          await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.fix.reread']}$`));
+          // A hold is not a page without answers: that notice does not come up; the door's does.
+          assert.equal(await page.locator('[data-testid="reach"]').count(), 0, `${sent}: no "no answer" notice`);
+          await shot(page, `panel-${e.id}-held-passed-${sent}`);
+          // The program ran it.
+          await labUntil(e.id, f(), `SELECT note FROM ${itemsTable()} WHERE id = ${id}`, new RegExp(`^${value}$`));
+          // Read again: the window goes, and the row shows what the program holds.
+          await win.getByTestId('confirm-yes').click();
+          await win.waitFor({ state: 'detached' });
+          await page.keyboard.press('Escape');
+          await textMatches(cellAt(r, 2), new RegExp(`^${value}$`), 30_000);
+          await byId('door-hold').waitFor({ state: 'detached', timeout: 30_000 });
+          assert.equal(noteOf(id), value, `${sent}: changed once, and only by that run`);
+        };
+        await notKnown(5, '1');
+        await notKnown(6, 'none');
+
+        // Held with 0: not passed on. Said as a hold always was ("try again"),
+        // nothing ran, and the change can be prepared and run again: once.
+        const value = `held 0 ${randomBytes(3).toString('hex')}`;
+        const { id, win, problem } = await changeHeld(7, value, '0', 'DBM_BUSY');
+        const was = restore.at(-1)![1];
+        await textMatches(problem, within(heldWords('DBM_BUSY')));
+        // The notice at the top as it always was: the door's sentence, and Try again.
+        const notice = await visible(byId('door-hold'));
+        await textMatches(notice, within(heldWords('DBM_BUSY')));
+        await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['action.try_again']}$`));
+        assert.ok(!((await problem.textContent()) ?? '').includes(tr['edit.problem.unanswered_held.title']), 'not said as one that may have run');
+        assert.equal(await page.locator('[data-testid="reach"]').count(), 0);
+        assert.equal(noteRaw(id), was, 'nothing ran');
+        await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.plan.again']}$`));
+        await shot(page, `panel-${e.id}-held-not-passed`);
+        await win.getByTestId('confirm-yes').click();
+        await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.plan.run.update']}$`), 30_000);
+        const before = runs();
+        await win.getByTestId('confirm-yes').click();
+        await win.waitFor({ state: 'detached', timeout: 30_000 });
+        assert.equal(runs(), before + 1, 'run once more');
+        assert.equal(noteOf(id), value, 'changed, once');
+        await textMatches(cellAt(7, 2), new RegExp(`^${value}$`), 30_000);
+        await clean('row changes held', [/status of 503/]);
+      } finally {
+        for (const [id, note] of restore) {
+          const v = note === '-null-' ? 'NULL' : `'${note.replace(/'/g, "''")}'`;
+          labValue(e.id, f(), `UPDATE ${itemsTable()} SET note = ${v} WHERE id = ${id}`);
+        }
+      }
+    });
+
+    test('a read the door held after it passed it on (1): in place, the panel could not bring the answer back; the notice’s first form with the general title, its own next step and Try again; the door’s sentence of a request that may have been done nowhere', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await run.holdNext({ path: '/api/v1/connections/*/read', method: 'POST', sent: '1' });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      const failed = await visible(current(page).locator('[data-testid="grid-failed"]'), 30_000);
+      await textMatches(failed, within(tr['err.tool.door_hold.passed.title']));
+      await textMatches(failed, within(tr['err.tool.door_hold.passed.next']));
+      const failedSaid = (await failed.textContent()) ?? '';
+      assert.ok(!failedSaid.includes(tr['err.tool.door_hold.title']), `not "cannot pass this on": ${failedSaid}`);
+      const notice = await visible(byId('door-hold'));
+      await textMatches(notice, within(tr['door.hold.unsure.title']));
+      await textMatches(notice, within(tr['door.hold.next']));
+      const noticeSaid = (await notice.textContent()) ?? '';
+      assert.ok(!noticeSaid.includes(tr['door.hold.title']) && !noticeSaid.includes(tr['door.hold.unsure.next']), `the first form, its title the general one: ${noticeSaid}`);
+      await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['action.try_again']}$`));
+      assert.equal(await page.locator('[data-testid="door-aside"]').count(), 0, 'no sentence beside the page\'s words');
+      const all = (await page.locator('body').textContent()) ?? '';
+      assert.ok(!all.includes(passedWords('DBM_NOT_ANSWERING')) && !all.includes(heldWords('DBM_NOT_ANSWERING')), `the door's sentence is not on the screen: ${all}`);
+      await shot(page, `panel-${e.id}-held-read-1`);
+      // Try again reads the rows: both go.
+      await byId('door-hold-retry').click();
+      await byId('door-hold').waitFor({ state: 'detached', timeout: 30_000 });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await clean('a read held with 1', [/status of 503/]);
+    });
+
+    test('a read the door held without saying whether it passed it on, with no sentence in the page’s language: in place the general title and Wait a moment, then try again; the notice’s first form with the general title, its own next step and Try again', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await run.holdNext({ path: '/api/v1/connections/*/read', method: 'POST', sent: 'none', code: 'DBM_BUSY', words: 'en' });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      const failed = await visible(current(page).locator('[data-testid="grid-failed"]'), 30_000);
+      await textMatches(failed, within(tr['err.tool.door_hold.unsaid.title']));
+      await textMatches(failed, within(tr['err.tool.door_hold.next']));
+      const failedSaid = (await failed.textContent()) ?? '';
+      assert.ok(!failedSaid.includes(tr['err.tool.door_hold.title']), `not "cannot pass this on": ${failedSaid}`);
+      const notice = await visible(byId('door-hold'));
+      await textMatches(notice, within(tr['door.hold.unsure.title']));
+      await textMatches(notice, within(tr['door.hold.next']));
+      const noticeSaid = (await notice.textContent()) ?? '';
+      assert.ok(!noticeSaid.includes(tr['door.hold.title']) && !noticeSaid.includes(tr['door.hold.unsure.next']), `the first form, its title the general one: ${noticeSaid}`);
+      await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['action.try_again']}$`));
+      const all = (await page.locator('body').textContent()) ?? '';
+      assert.ok(!all.includes(heldWordsEn('DBM_BUSY')) && !all.includes(heldWords('DBM_BUSY')), `no sentence of the door is on the screen: ${all}`);
+      await shot(page, `panel-${e.id}-held-read-unsaid`);
+      await byId('door-hold-retry').click();
+      await byId('door-hold').waitFor({ state: 'detached', timeout: 30_000 });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await clean('a read held without the header', [/status of 503/]);
+    });
+
+    test('a console statement the door held after it may have passed it on is said as not known to have run, with the door’s sentence; it ran once, and nothing runs it again', async () => {
+      const id = String(9000 + Math.floor(Math.random() * 900));
+      const count = () => labValue(e.id, f(), `SELECT count(*) FROM ${itemsTable()} WHERE id = ${id}`);
+      try {
+        await fresh();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await toConsole(page);
+        await runSql('SELECT 1');
+        await run.holdNext({ path: '/api/v1/connections/*/consoles/*/run', method: 'POST', sent: '1' });
+        const runsOf = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/consoles\/[^/]+\/run$/.test(r.path)).length;
+        const before = runsOf();
+        await current(page).locator('[data-testid="sql-area"]').fill(`INSERT INTO ${itemsTable()} (id, name) VALUES (${id}, 'held insert')`);
+        await current(page).locator('[data-testid="sql-run"]').click();
+        const unknown = await visible(current(page).locator('[data-testid="sql-failed"]'), 30_000);
+        assert.equal(await unknown.getAttribute('data-guidance'), 'unknown');
+        await textMatches(unknown, within(tr['err.tool.door_hold.run.title']));
+        await textMatches(unknown, within(tr['err.tool.door_hold.run.next']));
+        await textMatches(unknown.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+        assert.ok(!((await unknown.textContent()) ?? '').includes('yeniden deneyin'), 'never "try again"');
+        assert.equal(await page.locator('[data-testid="reach"]').count(), 0, 'no "no answer" notice');
+        await shot(page, `panel-${e.id}-held-console-run`);
+        await labUntil(e.id, f(), `SELECT count(*) FROM ${itemsTable()} WHERE id = ${id}`, /^1$/);
+        // What the page offers: look at the data before running it again.
+        await runSql(`SELECT count(*) AS n FROM ${itemsTable()} WHERE id = ${id}`);
+        await visible(current(page).locator('[data-testid="result-rows"]'), 30_000);
+        await page.waitForTimeout(2_000);
+        assert.equal(runsOf(), before + 2, 'the insert once, then the look; nothing ran it again by itself');
+        assert.equal(count(), '1', 'one row, not two');
+        await current(page).locator('[data-testid="sql-area"]').fill('');
+        await page.locator('[data-testid="doc-tab"][data-kind="sql"]').first().getByTestId('doc-close').click();
+        await page.locator('[data-testid="doc-tab"][data-kind="sql"]').waitFor({ state: 'detached', timeout: 30_000 });
+        await clean('a console run held', [/status of 503/]);
+      } finally {
+        labValue(e.id, f(), `DELETE FROM ${itemsTable()} WHERE id = ${id}`);
+      }
+    });
+
+    test('a row added and held after it may have passed it on: until a read of the rows succeeds no plan is made, and the screen keeps saying it is not known; the program holds one row', { timeout: 180_000 }, async () => {
+      const id = String(9100 + Math.floor(Math.random() * 800));
+      const count = () => labValue(e.id, f(), `SELECT count(*) FROM ${itemsTable()} WHERE id = ${id}`);
+      try {
+        await fresh();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        const plans = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/changes\/plan$/.test(r.path)).length;
+        const reads = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/read$/.test(r.path)).length;
+        const field = (c: string) => current(page).locator(`[data-testid="row-form"] [data-testid="form-field"][data-column="${c}"]`);
+        await current(page).locator('[data-testid="row-add"]').click();
+        await visible(current(page).locator('[data-testid="row-form"][data-kind="insert"]'));
+        await field('id').getByTestId('form-text').fill(id);
+        await field('name').getByTestId('form-text').fill('held add');
+        await current(page).locator('[data-testid="form-plan"]').click();
+        const win = await visible(page.getByTestId('plan-window'));
+        await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.plan.run.insert']}$`), 30_000);
+        // The run passed on and held (1); the read of the rows after it held without passing it on (0).
+        await run.holdNext({ path: '/api/v1/connections/*/changes/run', method: 'POST', sent: '1' });
+        await run.holdNext({ path: '/api/v1/connections/*/read', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+        await win.getByTestId('confirm-yes').click();
+        const problem = await visible(win.getByTestId('plan-problem'), 30_000);
+        assert.equal(await problem.getAttribute('data-code'), 'unanswered_held');
+        await labUntil(e.id, f(), `SELECT count(*) FROM ${itemsTable()} WHERE id = ${id}`, /^1$/);
+        const readsBefore = reads();
+        await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.fix.reread']}$`));
+        await win.getByTestId('confirm-yes').click();
+        await win.waitFor({ state: 'detached' });
+        const until = Date.now() + 30_000;
+        while (reads() === readsBefore && Date.now() < until) await page.waitForTimeout(100);
+        assert.equal(reads(), readsBefore + 1, 'the rows were asked for');
+        await current(page).locator('[data-testid="edit-status"][data-note="edit.note.rereading"]').waitFor({ state: 'detached', timeout: 30_000 });
+        // Held: the screen still says that it is not known, and that the rows were not read since.
+        const unsettled = await visible(current(page).locator('[data-testid="edit-unsettled"]'));
+        await textMatches(unsettled, within(tr['edit.unsettled']));
+        assert.equal(await current(page).locator('[data-testid="edit-status"][data-note="edit.note.reread_failed"]').count(), 0, 'not "your input is kept: review the change"');
+        // The same input asked to be planned again: no plan is made, and the screen says why.
+        const plansBefore = plans();
+        await visible(current(page).locator('[data-testid="row-form"][data-kind="insert"]'));
+        await current(page).locator('[data-testid="form-plan"]').click();
+        await textMatches(current(page).locator('[data-testid="edit-status"][data-note="edit.note.unsettled_plan"]'), within(tr['edit.note.unsettled_plan']));
+        await page.waitForTimeout(1_000);
+        assert.equal(plans(), plansBefore, 'no plan was asked');
+        assert.equal(await page.getByTestId('plan-window').count(), 0, 'no window');
+        assert.equal(count(), '1', 'one row');
+        await shot(page, `panel-${e.id}-held-unsettled`);
+        // A read that succeeds: planning works again.
+        await current(page).locator('[data-testid="edit-unsettled-reread"]').click();
+        await current(page).locator('[data-testid="edit-unsettled"]').waitFor({ state: 'detached', timeout: 30_000 });
+        await textMatches(current(page).locator('[data-testid="edit-status"]'), within(tr['edit.note.reread']));
+        await current(page).locator('[data-testid="form-plan"]').click();
+        const again = await visible(page.getByTestId('plan-window'));
+        await textMatches(again.getByTestId('confirm-yes'), new RegExp(`^${tr['edit.plan.run.insert']}$`), 30_000);
+        assert.equal(plans(), plansBefore + 1, 'planned again once the rows were read');
+        await again.getByTestId('confirm-no').click();
+        await again.waitFor({ state: 'detached' });
+        await current(page).locator('[data-testid="form-close"]').click();
+        assert.equal(count(), '1', 'still one row');
+        await clean('a row added and held', [/status of 503/]);
+      } finally {
+        labValue(e.id, f(), `DELETE FROM ${itemsTable()} WHERE id = ${id}`);
+      }
+    });
+
+    test('a table’s structure run the door held after it may have passed it on is said as not known to have run: the same plan is not offered, no plan is made until the table is read again, and the change was made once', { timeout: 180_000 }, async () => {
+      const table = 'held_design';
+      const q = e.id === 'postgresql' ? `public.${table}` : `\`${f().name}\`.${table}`;
+      const schema = e.id === 'postgresql' ? 'public' : f().name;
+      const made = () => labValue(e.id, f(), `SELECT count(*) FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = '${table}' AND column_name = 'held_c'`);
+      labValue(e.id, f(), `CREATE TABLE ${q} (id ${e.id === 'postgresql' ? 'integer' : 'INT'} PRIMARY KEY)`);
+      try {
+        await fresh();
+        await expandPath(page, e.home(f()));
+        const rel = page.locator(`[data-testid="tree-relation"][data-name="${table}"]`).first();
+        await visible(rel, 30_000);
+        await rel.locator('.lb').first().click();
+        await rel.getByTestId('tree-act-menu').click();
+        await visible(byId('tree-menu'));
+        await byId('tree-act-design').click();
+        const designer = await visible(current(page).locator('[data-testid="designer"]'), 30_000);
+        await designer.locator('[data-testid="design-grid"]').first().waitFor({ state: 'visible' });
+        await current(page).locator('[data-testid="design-add"][data-what="column"]').click();
+        const added = current(page).locator('[data-testid="design-grid"][data-part="columns"] [data-testid="design-row"]').last();
+        await added.locator('[data-testid="design-cell"][data-col="name"]').dblclick();
+        const input = current(page).locator('[data-testid="design-input"]');
+        await visible(input);
+        await input.fill('held_c');
+        await input.press('Enter');
+        await input.waitFor({ state: 'detached' });
+        await current(page).locator('[data-testid="design-detail"] [data-field="type"]').selectOption({ label: e.id === 'postgresql' ? 'integer' : 'int' });
+        const runs = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/tables\/run$/.test(r.path)).length;
+        const plans = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && /\/tables\/plan$/.test(r.path)).length;
+        await current(page).locator('[data-testid="design-review"]').click();
+        const win = await visible(byId('table-plan'), 30_000);
+        await win.locator('[data-testid="plan-statement"]').first().waitFor();
+        await run.holdNext({ path: '/api/v1/connections/*/tables/run', method: 'POST', sent: '1' });
+        await win.getByTestId('confirm-yes').click();
+        const problem = await visible(win.getByTestId('plan-problem'), 30_000);
+        assert.equal(await problem.getAttribute('data-code'), 'unanswered_held');
+        assert.equal(await problem.locator('[data-guidance]').first().getAttribute('data-guidance'), 'unknown');
+        await textMatches(problem, within(tr['design.problem.unanswered_held.title']));
+        await textMatches(problem.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+        assert.ok(!((await problem.textContent()) ?? '').includes('yeniden deneyin'), 'never "try again"');
+        // The same plan is not offered again: the one action closes the window.
+        await textMatches(win.getByTestId('confirm-yes'), new RegExp(`^${tr['action.close']}$`));
+        assert.equal(runs(), 1);
+        await labUntil(e.id, f(), `SELECT count(*) FROM information_schema.columns WHERE table_schema = '${schema}' AND table_name = '${table}' AND column_name = 'held_c'`, /^1$/);
+        await shot(page, `panel-${e.id}-held-design`);
+        await win.getByTestId('confirm-yes').click();
+        await win.waitFor({ state: 'detached' });
+        // Until the table is read again, Review SQL makes no plan, and says why.
+        const unsettled = await visible(current(page).locator('[data-testid="design-unsettled"]'));
+        await textMatches(unsettled, within(tr['design.unsettled']));
+        const plansBefore = plans();
+        await current(page).locator('[data-testid="design-review"]').click();
+        await textMatches(unsettled, within(tr['design.unsettled.asked']));
+        await page.waitForTimeout(1_000);
+        assert.equal(plans(), plansBefore, 'no plan was asked');
+        assert.equal(await byId('table-plan').count(), 0, 'no window');
+        // Read again: the table as it is now holds the column, made once.
+        await current(page).locator('[data-testid="design-unsettled-reread"]').click();
+        await current(page).locator('[data-testid="design-unsettled"]').waitFor({ state: 'detached', timeout: 30_000 });
+        await visible(current(page).locator('[data-testid="design-grid"][data-part="columns"] [data-testid="design-row"][data-state="read"]').filter({ hasText: 'held_c' }), 30_000);
+        assert.equal(runs(), 1, 'run once');
+        assert.equal(made(), '1', 'the column was made once');
+        await clean('a structure run held', [/status of 503/]);
+      } finally {
+        labValue(e.id, f(), `DROP TABLE IF EXISTS ${q}`);
+      }
+    });
+
+    /** The notice at the top in its second form: an outcome is not known, nothing is sent again by itself. */
+    const noticeSecondForm = async (label: string) => {
+      const notice = await visible(byId('door-hold'), 30_000);
+      await textMatches(notice, within(tr['door.hold.unsure.title']));
+      await textMatches(notice, within(tr['door.hold.unsure.next']));
+      await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['door.hold.ask_again']}$`));
+      const said = (await notice.textContent()) ?? '';
+      assert.ok(!said.includes(tr['door.hold.title']) && !said.includes(tr['door.hold.next']), `${label}: the notice's second form: ${said}`);
+    };
+
+    test('an SQL tab’s close the door held after it may have passed it on, then a second close held with 0: still not known, never "nothing was closed"; the program asked, the tab goes without a third close; a close held with 0 alone is refused, and a second one closes', { timeout: 240_000 }, async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      const docs = page.locator('[data-testid="doc-tab"]');
+      /** A new SQL tab with a transaction open in it; its console's path. */
+      const newTab = async () => {
+        const made = page.waitForResponse((r) => r.request().method() === 'POST' && /\/consoles$/.test(new URL(r.url()).pathname));
+        await page.getByTestId('new-sql').click();
+        await current(page).locator('[data-testid="sql-area"]').fill(e.id === 'postgresql' ? 'BEGIN' : 'START TRANSACTION');
+        await current(page).locator('[data-testid="sql-run"]').click();
+        const path = new URL((await made).url()).pathname + '/' + ((await (await made).json()) as { console: string }).console;
+        await visible(current(page).locator('[data-testid="tx-open"]'), 30_000);
+        return path;
+      };
+      const closeTab = async () => {
+        await page.locator('[data-testid="doc-tab"].on [data-testid="doc-close"]').click();
+        await (await visible(page.getByTestId('doc-close-confirm'))).getByTestId('confirm-yes').click();
+      };
+      const path = await newTab();
+      const tabs = await docs.count();
+      const deletes = (p: string) => requestsOf(page, 0).filter((r) => r.method === 'DELETE' && r.path === p).length;
+      const since = Date.now();
+      const reads = () => requestsOf(page, 0).filter((r) => r.method === 'GET' && r.path === path).length;
+      const readsBefore = reads();
+      await run.holdNext({ path, method: 'DELETE', sent: '1' });
+      // The console is really closed by the first close (passed on), and the
+      // page reads it when the door passes a request on again and at its own
+      // regular reading: those readings are held (0), asked for before the
+      // first close, for as long as the test needs the outcome not known, so
+      // that the second close goes first whatever the timing.
+      const READINGS = 20;
+      for (let i = 0; i < READINGS; i++) await run.holdNext({ path, method: 'GET', sent: '0', code: 'DBM_BUSY' });
+      await closeTab();
+      const note = await visible(current(page).locator('[data-testid="sql-close-held"]'), 30_000);
+      /** Said as not known, never "nothing was closed", never refused; the tab stays. */
+      const stillNotKnown = async (label: string) => {
+        assert.equal(await note.getAttribute('data-guidance'), 'unknown', label);
+        await textMatches(note, within(tr['sql.close.held.title']));
+        await textMatches(note.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+        const said = (await note.textContent()) ?? '';
+        assert.ok(!said.includes('Hiçbir şey kapatılmadı'), `${label}: never "nothing was closed": ${said}`);
+        assert.equal(await current(page).locator('[data-testid="sql-close-refused"]').count(), 0, `${label}: not said as refused`);
+        assert.equal(await docs.count(), tabs, `${label}: the tab stays until it is known`);
+      };
+      await stillNotKnown('the first close');
+      await noticeSecondForm('an SQL tab\'s close held with 1');
+      assert.equal(await page.locator('[data-testid="reach"]').count(), 0, 'no "no answer" notice');
+      await shot(page, `panel-${e.id}-held-close`);
+      // A second close, which the door holds without passing it on (0): it settles nothing.
+      await run.holdNext({ path, method: 'DELETE', sent: '0', code: 'DBM_BUSY' });
+      await closeTab();
+      const until = Date.now() + 30_000;
+      while (deletes(path) < 2 && Date.now() < until) await page.waitForTimeout(100);
+      assert.equal(deletes(path), 2, 'the second close was sent');
+      await page.waitForTimeout(1_000);
+      await stillNotKnown('after the second close');
+      await shot(page, `panel-${e.id}-held-close-again`);
+      assert.ok(reads() - readsBefore < READINGS, `the readings held outlasted the test's need (${reads() - readsBefore} asked)`);
+      // The readings are no longer held: the program is asked again (when the
+      // door passes requests on, or at the regular reading), finds the console
+      // gone, and the tab goes.
+      await run.holdNext(null);
+      await page.waitForFunction((n) => document.querySelectorAll('[data-testid="doc-tab"]').length === n, tabs - 1, { timeout: 90_000 });
+      assert.equal(deletes(path), 2, 'no third close');
+      assert.ok(
+        requestsOf(page, since).some((r) => r.method === 'GET' && r.path === path),
+        'the console was read again',
+      );
+      const key = g.requests.filter((r) => r.page === page && r.key !== null).at(-1)?.key;
+      const status = await page.evaluate(
+        async ([p, k]) => (await fetch(p!, { headers: { Accept: 'application/json', 'X-CDM-Window': k! } })).status,
+        [path, key],
+      );
+      assert.equal(status, 404, 'gone on the program');
+
+      // A close the door holds without passing it on (0), alone: said as
+      // refused, as before; asked again, it closes.
+      const path2 = await newTab();
+      const tabs2 = await docs.count();
+      await run.holdNext({ path: path2, method: 'DELETE', sent: '0', code: 'DBM_BUSY' });
+      await closeTab();
+      const refused = await visible(current(page).locator('[data-testid="sql-close-refused"]'), 30_000);
+      await textMatches(refused, within(tr['sql.close.refused.title']));
+      assert.equal(await current(page).locator('[data-testid="sql-close-held"]').count(), 0);
+      assert.equal(await docs.count(), tabs2);
+      await closeTab();
+      await page.waitForFunction((n) => document.querySelectorAll('[data-testid="doc-tab"]').length === n, tabs2 - 1, { timeout: 30_000 });
+      assert.equal(deletes(path2), 2, 'closed by the second close');
+      await clean('a close held', [/status of 503/, /status of 404/]);
+    });
+
+    test('a connection’s close the door held after it may have passed it on, then a second close held with 0: still not known, never "nothing was closed"; the program asked, it goes without a third close; a close held with 0 alone is refused, and a second one closes', { timeout: 240_000 }, async () => {
+      const CLOSE = /^\/api\/v1\/connections\/[^/]+\/close$/;
+      const closes = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && CLOSE.test(r.path)).length;
+      const server = page.locator('[data-testid="server"]');
+      /** Said as not known, never "nothing was closed", never refused; the connection stays. */
+      const stillNotKnown = async (label: string) => {
+        const note = await visible(byId('conn-close-held'), 30_000);
+        assert.equal(await note.getAttribute('data-guidance'), 'unknown', label);
+        await textMatches(note, within(tr['ws.close.held.title']));
+        await textMatches(note.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+        const said = (await note.textContent()) ?? '';
+        assert.ok(!said.includes('Hiçbir şey kapatılmadı'), `${label}: never "nothing was closed": ${said}`);
+        assert.equal(await byId('conn-close-refused').count(), 0, `${label}: not said as refused`);
+        assert.ok((await server.count()) > 0, `${label}: the connection stays until it is known`);
+      };
+      await fresh();
+      await visible(server.first(), 40_000);
+      const KINDS = /^\/api\/v1\/connections\/[^/]+\/kinds$/;
+      const kinds = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && KINDS.test(r.path)).length;
+      const kindsBefore = kinds();
+      await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '1' });
+      // The page asks the program whether the connection is still open as
+      // soon as the door passes a request on again, and the close did go
+      // through: those questions are held (0) for as long as the test needs the
+      // outcome not known, so that the second close goes first.
+      const QUESTIONS = 20;
+      for (let i = 0; i < QUESTIONS; i++) await run.holdNext({ path: '/api/v1/connections/*/kinds', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+      await byId('ws-close').click();
+      await stillNotKnown('the first close');
+      await noticeSecondForm('a connection\'s close held with 1');
+      await shot(page, `panel-${e.id}-held-conn-close`);
+      // A second close, held without passing it on (0): it settles nothing.
+      await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+      await byId('ws-close').click();
+      const until = Date.now() + 30_000;
+      while (closes() < 2 && Date.now() < until) await page.waitForTimeout(100);
+      assert.equal(closes(), 2, 'the second close was sent');
+      await page.waitForTimeout(1_000);
+      await stillNotKnown('after the second close');
+      assert.ok(kinds() - kindsBefore < QUESTIONS, `the questions held outlasted the test's need (${kinds() - kindsBefore} asked)`);
+      // The questions are no longer held: asked again (when the door passes a
+      // request on, or at the regular check), not open, it goes without a third close.
+      await run.holdNext(null);
+      await server.first().waitFor({ state: 'detached', timeout: 60_000 });
+      assert.equal(closes(), 2, 'no third close');
+      assert.equal(await byId('conn-close-held').count(), 0, 'settled');
+
+      // A close held without passing it on (0), alone: refused, as before; asked again, it closes.
+      await fresh();
+      await visible(server.first(), 40_000);
+      const before = closes();
+      await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+      await byId('ws-close').click();
+      const refused = await visible(byId('conn-close-refused'), 30_000);
+      await textMatches(refused, within(tr['ws.close.refused.title']));
+      assert.ok((await server.count()) > 0, 'the connection stays');
+      await byId('ws-close').click();
+      await server.first().waitFor({ state: 'detached', timeout: 30_000 });
+      assert.equal(closes(), before + 2, 'closed by the second close');
+      await clean('a connection close held', [/status of 503/]);
+    });
+
+    test('a connection’s close under way and one that did not close keep its open table document as the person left it, and nothing of it is read again: no read that signs in is sent, so a close that went through is found so', { timeout: 240_000 }, async () => {
+      const CLOSE = /^\/api\/v1\/connections\/[^/]+\/close$/;
+      const READ = /^\/api\/v1\/connections\/[^/]+\/(describe|outline|facts|section|read|count|list|kinds)$/;
+      const closes = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && CLOSE.test(r.path)).length;
+      const server = page.locator('[data-testid="server"]');
+      /** Every reading request the page sends from now on, with whether its body says open_only. */
+      const readings: Array<{ path: string; openOnly: boolean }> = [];
+      const listen = (r: import('playwright-core').Request) => {
+        const path = new URL(r.url()).pathname;
+        if (r.method() !== 'POST' || !READ.test(path)) return;
+        let openOnly = false;
+        try {
+          openOnly = (JSON.parse(r.postData() ?? 'null') as { open_only?: unknown } | null)?.open_only === true;
+        } catch {
+          // Not JSON: not open_only.
+        }
+        readings.push({ path, openOnly });
+      };
+      /** The items table open in a tab, sorted by id descending (something the person did in it); what it shows. */
+      const sortedTable = async () => {
+        await fresh();
+        await expandPath(page, e.home(f()));
+        await openRelationDoc(page, 'items');
+        await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+        const sortId = current(page).locator('[data-testid="sort"][data-column="id"]');
+        await sortId.click();
+        await visible(current(page).locator('[data-testid="sort-on"]'), 30_000);
+        await sortId.click();
+        await page.waitForTimeout(1_000);
+        const sortSaid = ((await current(page).locator('[data-testid="sort-on"]').textContent()) ?? '').trim();
+        const first = ((await current(page).locator('[data-testid="grid"] [data-pos="0,0"]').textContent()) ?? '').trim();
+        assert.notEqual(first, '1', 'sorted by id, the highest first');
+        return { sortSaid, first };
+      };
+      page.on('request', listen);
+      try {
+        // Held with 1: the close went through. Nothing of the document signs in
+        // again; the question finds the connection not open, and it goes with
+        // its tabs, without a second close.
+        await sortedTable();
+        const tabsBefore = await page.locator('[data-testid="doc-tab"][data-kind="object"]').count();
+        assert.ok(tabsBefore > 0);
+        readings.length = 0;
+        const before = closes();
+        await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '1' });
+        await byId('ws-close').click();
+        await server.first().waitFor({ state: 'detached', timeout: 60_000 });
+        assert.equal(closes(), before + 1, 'no second close');
+        assert.equal(await page.locator('[data-testid="doc-tab"][data-kind="object"]').count(), 0, 'its table document went with it');
+        assert.equal(await byId('conn-close-still-open').count(), 0, 'never said open');
+        const signing = readings.filter((r) => !r.openOnly);
+        assert.deepEqual(signing, [], 'no read that may sign in was sent after the close');
+        assert.ok(readings.some((r) => r.path.endsWith('/kinds')), 'the question was asked (open_only)');
+
+        // Held with 0: refused. The document is back as the person left it,
+        // and nothing of it was read.
+        const left = await sortedTable();
+        readings.length = 0;
+        await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+        await byId('ws-close').click();
+        await visible(byId('conn-close-refused'), 30_000);
+        await visible(current(page).locator('[data-testid="sort-on"]'), 30_000);
+        assert.equal(((await current(page).locator('[data-testid="sort-on"]').textContent()) ?? '').trim(), left.sortSaid, 'the same sort');
+        assert.equal(((await current(page).locator('[data-testid="grid"] [data-pos="0,0"]').textContent()) ?? '').trim(), left.first, 'the same rows');
+        await page.waitForTimeout(1_500);
+        assert.deepEqual(readings.filter((r) => !r.openOnly), [], 'nothing of it was read again');
+        assert.equal(readings.filter((r) => r.path.endsWith('/read')).length, 0, 'its rows were not read');
+        await shot(page, `panel-${e.id}-close-refused-kept`);
+        await clean('a connection close kept its document', [/status of 503/]);
+      } finally {
+        page.off('request', listen);
+      }
     });
 
     test('an answer of the door that is not passing ends the window: the page leaves for the door’s page', async () => {

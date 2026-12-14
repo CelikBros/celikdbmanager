@@ -23,9 +23,14 @@
 //     (lib/windowKey.ts, the header X-CDM-Window), and no other request does;
 //   - an answer the door marks as its own is read by lib/door.ts and only
 //     such an answer is followed: the window over (DOOR_LEFT), or the panel
-//     unable to pass the request on right now (DOOR_HOLD, with the door's own
-//     sentence). A marked 401 is the door's, not the program's, and does not
-//     end the sign-in here;
+//     unable to pass requests on right now (DOOR_HOLD, with the door's own
+//     sentence). A hold does not mean that the request was not passed on: it
+//     carries what the request may have done, as a request that got no answer
+//     does (ApiError.unanswered), unless the door named it as certainly not
+//     passed on (lib/door.ts, doorSent); unknownOutcome is the one question
+//     the screens ask of both, and asideWords says whether the door's own
+//     sentence stands beside the page's words of it. A marked 401 is the
+//     door's, not the program's, and does not end the sign-in here;
 //   - at most six requests of the screens are under way at once (the door
 //     takes eight of a window and answers the ninth 429); the others wait
 //     their turn, in the order they were asked (inFlightLimit);
@@ -38,7 +43,7 @@
 // sent and the request fails with the page's own code BODY_TOO_LARGE, said in
 // place with its fix.
 
-import { isMarked, readDoorAnswer, type DoorReading, type DoorWords } from './door.ts';
+import { isMarked, passedOn, readDoorAnswer, type DoorReading, type DoorSent, type DoorWords } from './door.ts';
 import { unansweredOf, type Unanswered } from './routes.ts';
 import { safeFileName } from './transfer.ts';
 import type { Caution, ConfirmTarget, ConfirmTargetWire, ErrorBody, PlaceUnknown, Statement } from './wire.ts';
@@ -91,9 +96,14 @@ export class ApiError extends Error {
   readonly index: number | null;
   /** With DOOR_HOLD: the door's own sentence, shown as text in the person's language; null when it gave none. */
   readonly doorWords: DoorWords | null;
+  /** With DOOR_HOLD: what the door said of the request (lib/door.ts, doorSent); null otherwise. */
+  readonly doorSent: DoorSent | null;
   /**
    * With NO_ANSWER for a request that was sent: what it may have done
-   * (lib/routes.ts, unansweredOf); null when no request of the screens says.
+   * (lib/routes.ts, unansweredOf). With DOOR_HOLD: the same, for a request
+   * the door passed on or may have passed on; 'nothing' when the door named
+   * it as certainly not passed on (lib/door.ts, passedOn). null when no
+   * request of the screens says. Read through unknownOutcome.
    */
   readonly unanswered: Unanswered | null;
   /**
@@ -107,7 +117,7 @@ export class ApiError extends Error {
   constructor(
     status: number,
     body: Partial<ErrorBody>,
-    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire; doorWords?: DoorWords | null; unanswered?: Unanswered } = {},
+    extra: { statements?: Statement[]; confirmation?: string; statementsTotal?: number; target?: ConfirmTargetWire; doorWords?: DoorWords | null; doorSent?: DoorSent; unanswered?: Unanswered } = {},
   ) {
     super(body.code ?? 'unknown');
     this.name = 'ApiError';
@@ -128,6 +138,7 @@ export class ApiError extends Error {
     this.details = Array.isArray(body.details) ? body.details.filter((d): d is string => typeof d === 'string' && /^[a-z_]{1,64}$/.test(d)).slice(0, 32) : [];
     this.index = typeof body.index === 'number' && Number.isSafeInteger(body.index) && body.index >= 0 ? body.index : null;
     this.doorWords = extra.doorWords ?? null;
+    this.doorSent = extra.doorSent ?? null;
     this.unanswered = extra.unanswered ?? null;
     this.client = clientProgramOf(body);
   }
@@ -194,12 +205,42 @@ export const NOT_SENT = 'not_sent';
 
 /**
  * The page's own codes for an answer of the door (the panel way, lib/door.ts):
- * the panel cannot pass the request on right now (a marked 429, or a marked
- * 503 with Retry-After), or the window is over and the page is leaving for
- * the door's page. The door's own words are never kept or shown.
+ * the panel cannot pass requests on right now (a marked 429, or a marked 503
+ * with Retry-After; the request may still have been passed on, see
+ * ApiError.unanswered), or the window is over and the page is leaving for the
+ * door's page. The door's words of an end are never kept or shown.
  */
 export const DOOR_HOLD = 'door_hold';
 export const DOOR_LEFT = 'door_left';
+
+/**
+ * The one question every screen asks of a failed request that may have
+ * changed something: was it sent, or may it have been, without an answer
+ * that says what came of it, and if so what may it have done ('run': it may
+ * or may not have run; 'done': it may or may not have been done)? So for a
+ * request that was sent and got no answer at all (NO_ANSWER), and for one the
+ * panel's door held after passing it on or without saying that it did not
+ * (DOOR_HOLD, lib/door.ts, passedOn). null otherwise: it was not sent, the
+ * door said it did not pass it on, it changes nothing (a read, a plan), or the
+ * answer says what happened. A request with an unknown outcome is never said
+ * as failed or as done, and the same thing is never offered again as if it
+ * had not run.
+ */
+export function unknownOutcome(err: unknown): 'run' | 'done' | null {
+  if (!(err instanceof ApiError) || (err.code !== NO_ANSWER && err.code !== DOOR_HOLD)) return null;
+  return err.unanswered === 'run' || err.unanswered === 'done' ? err.unanswered : null;
+}
+
+/**
+ * The door's own sentence to show beside the page's words of a request whose
+ * outcome is not known (unknownOutcome): only when the door said that it
+ * passed the request on ('yes'). A door that did not say ('unsaid') wrote its
+ * sentence without knowing either, and it never stands beside "it is not
+ * known whether it ran". null otherwise.
+ */
+export function asideWords(err: unknown): DoorWords | null {
+  return err instanceof ApiError && err.code === DOOR_HOLD && err.doorSent === 'yes' && unknownOutcome(err) !== null ? err.doorWords : null;
+}
 
 /** The page's own code: a body over BODY_MAX, which was not sent. */
 export const BODY_TOO_LARGE = 'body_too_large';
@@ -336,7 +377,7 @@ export class Client {
   private memoryKey: string | null = null;
   private readonly endedListeners = new Set<() => void>();
   private readonly doorListeners = new Set<(reading: DoorReading) => void>();
-  private readonly answerListeners = new Set<(reading: DoorReading, sent: number, sentSoFar: number) => void>();
+  private readonly answerListeners = new Set<(reading: DoorReading, sent: number, sentSoFar: number, changes: boolean) => void>();
   private readonly missListeners = new Set<(sent: number, sentSoFar: number) => void>();
   /** Requests of the screens sent so far (each numbered as it goes). */
   private sentCount = 0;
@@ -389,10 +430,12 @@ export class Client {
    * Called with the door's reading of every answer to a request of the
    * screens, marked or not: sent is the request's number in the order the
    * requests were sent (from 1), sentSoFar how many had been sent when the
-   * answer came. A request that got no answer is not heard. What passed the
-   * door after it last held is read from this (lib/door.ts, heldAfter).
+   * answer came, changes whether the request may change something (its
+   * route's unansweredOf is not 'nothing'). A request that got no answer is
+   * not heard. What passed the door after it last held is read from this
+   * (lib/door.ts, heldAfter).
    */
-  onAnswer(listener: (reading: DoorReading, sent: number, sentSoFar: number) => void): () => void {
+  onAnswer(listener: (reading: DoorReading, sent: number, sentSoFar: number, changes: boolean) => void): () => void {
     this.answerListeners.add(listener);
     return () => this.answerListeners.delete(listener);
   }
@@ -562,7 +605,7 @@ export class Client {
         throw new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: unansweredOf('PUT', path) });
       }
       if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
-      return this.answered<T>(a.status, a.headers, a.status === 204 ? '' : a.text, key, number);
+      return this.answered<T>(a.status, a.headers, a.status === 204 ? '' : a.text, key, number, unansweredOf('PUT', path));
     });
   }
 
@@ -591,10 +634,10 @@ export class Client {
       if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
       if (blob !== null) {
         const door = readDoorAnswer(res.status, res.headers, null);
-        for (const listener of this.answerListeners) listener(door, number, this.sentCount);
+        for (const listener of this.answerListeners) listener(door, number, this.sentCount, false);
         return { blob, name: offeredName(res.headers.get('Content-Disposition')) };
       }
-      await this.answered<unknown>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number);
+      await this.answered<unknown>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number, 'nothing');
       // An answer that is neither the file nor an error is not one the page can use.
       throw new ApiError(res.status, { code: 'unknown', message: '' });
     });
@@ -655,11 +698,15 @@ export class Client {
 
     // An answer that comes after the page's sign-in is over changes nothing.
     if (this.closed) throw new ApiError(401, { code: 'sign_in_required', message: '' });
-    return this.answered<T>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number);
+    return this.answered<T>(res.status, res.headers, res.status === 204 ? '' : await res.text(), key, number, unansweredOf(method, path));
   }
 
-  /** Reads one answer to a request of the screens: its key, the door's mark, the program's error, a 401. */
-  private answered<T>(status: number, resHeaders: Headers, answered: string, key: string | null, number: number): T {
+  /**
+   * Reads one answer to a request of the screens: its key, the door's mark,
+   * the program's error, a 401. unanswered: what the request may have done
+   * when its outcome is not known (lib/routes.ts, unansweredOf).
+   */
+  private answered<T>(status: number, resHeaders: Headers, answered: string, key: string | null, number: number, unanswered: Unanswered): T {
     const newKey = resHeaders.get(PAGE_KEY_HEADER);
     if (newKey) this.keepKey(newKey);
 
@@ -672,12 +719,17 @@ export class Client {
       }
     }
     // The door's answer (lib/door.ts): only a marked one is followed, and
-    // never reaches the program's error handling below.
+    // never reaches the program's error handling below. A hold carries what
+    // the request may have done, unless the door said it did not pass it on.
     const door = readDoorAnswer(status, resHeaders, data);
-    for (const listener of this.answerListeners) listener(door, number, this.sentCount);
-    if (door.kind === 'hold' || door.kind === 'leave') {
+    for (const listener of this.answerListeners) listener(door, number, this.sentCount, unanswered !== 'nothing');
+    if (door.kind === 'hold') {
       for (const listener of this.doorListeners) listener(door);
-      throw new ApiError(status, { code: door.kind === 'hold' ? DOOR_HOLD : DOOR_LEFT, message: '' }, { doorWords: door.kind === 'hold' ? door.words : null });
+      throw new ApiError(status, { code: DOOR_HOLD, message: '' }, { doorWords: door.words, doorSent: door.sent, unanswered: passedOn(door.sent) ? unanswered : 'nothing' });
+    }
+    if (door.kind === 'leave') {
+      for (const listener of this.doorListeners) listener(door);
+      throw new ApiError(status, { code: DOOR_LEFT, message: '' });
     }
     if (status === 204) return undefined as T;
     if (status >= 200 && status < 300) return data as T;
