@@ -557,15 +557,15 @@ export function App() {
   // back): the page's own words always, nothing is sent again by itself, and
   // the door's sentence beside them only when the latest hold was of such a
   // request and said it passed it on (lib/door.ts, heldForm). A first form
-  // after a hold that said it passed its read or plan on takes the second
-  // form's title (the panel cannot pass requests on right now: it did pass
-  // this one) with the first form's next step and Try again.
-  const heldShape = held !== null && phase !== 'door_hold' ? heldForm(held) : { form: 'first' as const, words: held?.words ?? null, passed: false };
+  // after a hold that said it passed its read or plan on, or did not say,
+  // takes the second form's title (the panel cannot pass requests on right
+  // now) with the first form's next step and Try again.
+  const heldShape = held !== null && phase !== 'door_hold' ? heldForm(held) : { form: 'first' as const, words: held?.words ?? null, general: false };
   const heldWords = heldShape.form === 'first' ? doorSentence(heldShape.words, lang) : '';
   const heldNotice = (
     <Guidance
       tone="waiting"
-      title={heldWords !== '' ? <Shown text={heldWords} /> : t(heldShape.form === 'second' || heldShape.passed ? 'door.hold.unsure.title' : 'door.hold.title')}
+      title={heldWords !== '' ? <Shown text={heldWords} /> : t(heldShape.form === 'second' || heldShape.general ? 'door.hold.unsure.title' : 'door.hold.title')}
       next={heldWords !== '' ? undefined : t(heldShape.form === 'second' ? 'door.hold.unsure.next' : 'door.hold.next')}
       testId="door-hold"
       action={

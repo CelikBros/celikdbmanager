@@ -1113,6 +1113,7 @@ export const tr: Record<keyof typeof en, string> = {
   'err.tool.door_hold.next': 'Biraz bekleyin, sonra yeniden deneyin.',
   'err.tool.door_hold.passed.title': 'Panel şu anda yanıtı geri getiremedi.',
   'err.tool.door_hold.passed.next': 'Biraz bekleyin, sonra yeniden deneyin.',
+  'err.tool.door_hold.unsaid.title': 'Panel şu anda istekleri iletemiyor.',
   'err.tool.door_hold.run.title': 'Panel şu anda istekleri iletemediğini bildirdi; bu isteğin programa ulaşıp çalışıp çalışmadığı bilinmiyor.',
   'err.tool.door_hold.run.next': 'Sayfanın üstündeki uyarı kalkınca, yeniden çalıştırmadan önce çalışıp çalışmadığını verilere bakarak görün.',
   'err.tool.door_hold.done.title': 'Panel şu anda istekleri iletemediğini bildirdi; bu isteğin programa ulaşıp yapılıp yapılmadığı bilinmiyor.',

@@ -302,8 +302,12 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
   // question (a read, a plan, a change not sent): the panel passed it on and
   // could not bring the answer back. "Cannot pass this on" is not true of it.
   const passedBack = !engine && err.code === DOOR_HOLD && err.doorSent === 'yes';
+  // A hold whose door did not say whether it passed the request on (a door of
+  // an earlier build may have): when its own sentence is not said in place,
+  // the general words, never "cannot pass this on".
+  const unsaid = !engine && err.code === DOOR_HOLD && err.doorSent === 'unsaid';
   return {
-    title: passedBack ? 'err.tool.door_hold.passed.title' : (`err.${family}.${code}.title` as TextKey),
+    title: passedBack ? 'err.tool.door_hold.passed.title' : unsaid ? 'err.tool.door_hold.unsaid.title' : (`err.${family}.${code}.title` as TextKey),
     next: passedBack ? 'err.tool.door_hold.passed.next' : !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
@@ -353,6 +357,6 @@ export function allExplainKeys(): string[] {
   keys.push('err.engine.privileged_user.rights');
   keys.push('err.engine.statement_rejected.read_wrote.title', 'err.engine.statement_rejected.read_wrote.next');
   for (const u of ['run', 'done']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`, `err.tool.door_hold.${u}.title`, `err.tool.door_hold.${u}.next`);
-  keys.push('err.tool.door_hold.passed.title', 'err.tool.door_hold.passed.next');
+  keys.push('err.tool.door_hold.passed.title', 'err.tool.door_hold.passed.next', 'err.tool.door_hold.unsaid.title');
   return keys;
 }

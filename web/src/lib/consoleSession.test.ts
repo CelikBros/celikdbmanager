@@ -1087,6 +1087,119 @@ test('while a close the person asked for is under way, no answer to a reading de
   }
 });
 
+// A request of the console already on its way when the person's close was
+// sent (the regular reading, or a run) can find it gone after that close's
+// outcome was said not known: the close went through, and the tab goes as a
+// reading of the close makes it go, never left "not known" with nothing more
+// to ask.
+test('a reading or a run sent before a close whose outcome is not known that finds the console gone settles that close: the tab goes, with no "closed" note', async () => {
+  const gone = () => new ApiError(404, { code: 'not_found', message: '' });
+  const gated = () => {
+    let let_: (v: unknown) => void = () => undefined;
+    const gate = new Promise<unknown>((r) => (let_ = r));
+    return { answer: () => gate.then((v) => (v instanceof Error ? Promise.reject(v) : v)), give: (v: unknown) => let_(v) };
+  };
+  for (const first of [noAnswer, () => heldPassed()]) {
+    // The regular reading.
+    {
+      const p = closeProgram();
+      let closed = 0;
+      const s = await openTx(p, () => closed++);
+      const reading = gated();
+      p.answers.get = reading.answer;
+      const asked = s.poll();
+      await settle();
+      p.answers.del = first;
+      assert.equal(await s.askClose(), false);
+      assert.ok(s.state.closeAsked === 'no_answer' || s.state.closeAsked === 'held');
+      reading.give(gone());
+      await asked;
+      assert.equal(closed, 1, 'the close went through: the tab goes');
+      assert.equal(s.state.note, null, 'not said as closed elsewhere');
+      const before = p.sent.length;
+      await s.poll();
+      await s.closeAnswered();
+      assert.equal(p.sent.length, before, 'nothing more is read');
+      assert.equal(p.sent.filter((x) => x.startsWith('DELETE')).length, 1, 'no second close');
+    }
+    // A run on its way.
+    {
+      const p = closeProgram();
+      let closed = 0;
+      const told: boolean[] = [];
+      const s = await openTx(p, () => closed++, (r) => told.push(r));
+      const answer = gated();
+      const post = p.client.post;
+      p.client.post = (async (path: string, body?: unknown) => {
+        if (path.endsWith('/run')) {
+          p.sent.push(`POST ${path}`);
+          return answer.answer();
+        }
+        return post(path, body);
+      }) as ConsoleClient['post'];
+      s.edit('SELECT 1');
+      s.run(['app']);
+      await settle();
+      assert.equal(s.state.running, true);
+      p.answers.del = first;
+      assert.equal(await s.askClose(), false);
+      answer.give(gone());
+      await settle();
+      assert.equal(closed, 1, 'the close went through: the tab goes');
+      assert.notEqual(s.state.note, 'closed_tx', 'not said as a transaction lost elsewhere');
+      assert.notEqual(s.state.note, 'closed');
+      assert.equal(told.at(-1), false, 'the run ended');
+      const before = p.sent.length;
+      await s.poll();
+      await s.closeAnswered();
+      assert.equal(p.sent.length, before, 'nothing more is read');
+    }
+  }
+  // Found gone with no close of unknown outcome: lost, as before, and said so.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    p.answers.get = gone;
+    await s.poll();
+    assert.equal(closed, 0);
+    assert.equal(s.state.note, 'closed_tx');
+  }
+  // A run on its way finds the console gone while a second close is under way:
+  // that close ends the tab, once, and nothing of the first close is left
+  // behind on a session without a console.
+  {
+    const p = closeProgram();
+    let closed = 0;
+    const s = await openTx(p, () => closed++);
+    const answer = gated();
+    const post = p.client.post;
+    p.client.post = (async (path: string, body?: unknown) => {
+      if (path.endsWith('/run')) return answer.answer();
+      return post(path, body);
+    }) as ConsoleClient['post'];
+    s.edit('SELECT 1');
+    s.run(['app']);
+    await settle();
+    p.answers.del = () => heldPassed();
+    assert.equal(await s.askClose(), false);
+    let release: () => void = () => undefined;
+    const closeOut = new Promise<void>((r) => (release = r));
+    p.answers.del = () => closeOut.then(() => Promise.reject(new ApiError(500, { code: 'internal_error', message: 'failed' })));
+    const second = s.askClose();
+    await settle();
+    answer.give(gone());
+    await settle();
+    assert.equal(closed, 0, 'nothing goes by itself while the close is under way');
+    release();
+    assert.equal(await second, true, 'the close ends the tab');
+    assert.equal(closed, 0, 'once, by the close\'s own answer');
+    // Nothing of the first close is left: a later word that the connection closed does not end the tab again.
+    s.connectionClosed();
+    assert.equal(closed, 0);
+  }
+});
+
 // From the door's header, through the client, to what a close ends as: the
 // same close held with 1, with no header, and with 0.
 test('the door\'s header decides through the client what a held close ends as: 1 and none not known (the door\'s sentence beside it only with 1), 0 refused', async () => {

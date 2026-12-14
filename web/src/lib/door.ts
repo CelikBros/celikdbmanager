@@ -199,15 +199,16 @@ export function heldBy(held: Held | null, words: DoorWords | null, sent: DoorSen
 
 /**
  * How the notice is said: 'first', words the door's sentence to say in place
- * of the page's words (null: the page's own), passed whether the latest hold
- * said it passed its request on (a read or a plan, whose outcome is no
- * question: the page's words then say the panel cannot pass requests on right
- * now, not that it cannot pass this one on); 'second', the page's own words,
- * with aside the door's sentence to show beside them (null when it is not
- * shown).
+ * of the page's words (null: the page's own), general whether the page's
+ * title is the general one (the panel cannot pass requests on right now): so
+ * after a hold that said it passed its request on (a read or a plan, whose
+ * outcome is no question), and after one that did not say (a door of an
+ * earlier build may have passed it on); only after 'no' does it say the panel
+ * cannot pass this one on. 'second', the page's own words, with aside the
+ * door's sentence to show beside them (null when it is not shown).
  */
-export function heldForm(held: Held): { form: 'first'; words: DoorWords | null; passed: boolean } | { form: 'second'; aside: DoorWords | null } {
-  if (!held.unsure) return held.sent === 'yes' ? { form: 'first', words: null, passed: true } : { form: 'first', words: held.words, passed: false };
+export function heldForm(held: Held): { form: 'first'; words: DoorWords | null; general: boolean } | { form: 'second'; aside: DoorWords | null } {
+  if (!held.unsure) return held.sent === 'yes' ? { form: 'first', words: null, general: true } : { form: 'first', words: held.words, general: held.sent === 'unsaid' };
   return { form: 'second', aside: held.sent === 'yes' && held.changes ? held.words : null };
 }
 

@@ -299,18 +299,22 @@ test('a request the panel\'s door held after it passed it on, or without saying 
   // as before, the door's sentence in place after 0 and when the door did not
   // say; after 1 the page's own words alone (that sentence speaks of a request
   // that may have been done), and they say the panel could not bring the
-  // answer back, not that it cannot pass this on.
-  for (const [extra, inPlace] of [
-    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'no' as const }, true],
-    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'unsaid' as const }, true],
-    [{ doorWords: words }, true],
-    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'yes' as const }, false],
-    [{ doorWords: words, doorSent: 'yes' as const }, false],
+  // answer back, not that it cannot pass this on. After a door that did not
+  // say, the page's own title (said when the door gives no sentence in the
+  // page's language) is the general one: a door of an earlier build may have
+  // passed it on.
+  for (const [extra, inPlace, title] of [
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'no' as const }, true, 'err.tool.door_hold.title'],
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'unsaid' as const }, true, 'err.tool.door_hold.unsaid.title'],
+    [{ unanswered: 'nothing' as const, doorSent: 'unsaid' as const }, true, 'err.tool.door_hold.unsaid.title'],
+    [{ doorWords: words }, true, 'err.tool.door_hold.title'],
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'yes' as const }, false, 'err.tool.door_hold.passed.title'],
+    [{ doorWords: words, doorSent: 'yes' as const }, false, 'err.tool.door_hold.passed.title'],
   ] as const) {
     const e = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, extra));
-    assert.equal(e.title, inPlace ? 'err.tool.door_hold.title' : 'err.tool.door_hold.passed.title', JSON.stringify(extra));
+    assert.equal(e.title, title, JSON.stringify(extra));
     assert.equal(e.next, inPlace ? 'err.tool.door_hold.next' : 'err.tool.door_hold.passed.next', JSON.stringify(extra));
-    assert.deepEqual(e.doorWords, inPlace ? words : null, JSON.stringify(extra));
+    assert.deepEqual(e.doorWords, inPlace && 'doorWords' in extra ? words : null, JSON.stringify(extra));
     assert.equal(e.doorAside, null);
     assert.equal(e.tone, 'failed');
   }
@@ -319,6 +323,14 @@ test('a request the panel\'s door held after it passed it on, or without saying 
   assert.equal(translate('en', passed.next), 'Wait a moment, then try again.');
   assert.equal(translate('tr', passed.title), 'Panel şu anda yanıtı geri getiremedi.');
   assert.equal(translate('tr', passed.next), 'Biraz bekleyin, sonra yeniden deneyin.');
+  const unsaid = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'unsaid' }));
+  assert.equal(translate('en', unsaid.title), 'The panel cannot pass requests on right now.');
+  assert.equal(translate('en', unsaid.next), 'Wait a moment, then try again.');
+  assert.equal(translate('tr', unsaid.title), 'Panel şu anda istekleri iletemiyor.');
+  assert.equal(translate('tr', unsaid.next), 'Biraz bekleyin, sonra yeniden deneyin.');
+  // After 'no' the words stay "cannot pass this on".
+  const no = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'no' }));
+  assert.equal(translate('en', no.title), 'The panel cannot pass this on right now.');
   assert.equal(explain(new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' })).doorAside, null);
 });
 

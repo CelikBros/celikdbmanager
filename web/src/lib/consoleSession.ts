@@ -302,12 +302,15 @@ export class ConsoleSession {
 
   /**
    * The console was found closed on the program's side. An open window closes
-   * with it, and the screen says what happened.
+   * with it, and the screen says what happened. Nothing of a close whose
+   * outcome was not known is kept on a session without an id (closeGone
+   * settles it first where a close's outcome may be what was found).
    */
   private lost(): boolean {
     const hadTx = this.view.inTransaction;
     const hadWindow = this.view.confirm !== null;
     this.id = null;
+    this.closeUnanswered = false;
     this.set({
       scope: null,
       inTransaction: false,
@@ -316,6 +319,20 @@ export class ConsoleSession {
       note: hadTx ? 'closed_tx' : hadWindow ? 'closed' : this.view.note,
     });
     return hadTx;
+  }
+
+  /**
+   * A request of this console (any reading, or a run) found it gone while a
+   * close the person asked for has an outcome not known and none is under
+   * way: that close went through. The tab goes as closeAnswered makes it go,
+   * with no note that it was closed elsewhere; true. Otherwise false, and
+   * nothing is done.
+   */
+  private closeGone(): boolean {
+    if (!this.closeUnanswered || this.closing) return false;
+    this.end();
+    this.closedLater();
+    return true;
   }
 
   private async ensure(scope: string[]): Promise<string> {
@@ -367,6 +384,8 @@ export class ConsoleSession {
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found' && this.id !== null) {
+        // Found gone after a close whose outcome is not known: that close went through.
+        if (this.closeGone()) return;
         // The console was closed on the program's side before this run
         // began (its time without use, or its connection closed, edited or
         // deleted), so nothing of the script ran. Nothing is sent again by
@@ -484,7 +503,9 @@ export class ConsoleSession {
       const s = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
       if (this.id === id && !this.closing) this.set({ inTransaction: s.in_transaction });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing) this.lost();
+      // Found gone after a close whose outcome is not known (this reading was sent before that
+      // close): the close went through, and the tab goes. Otherwise the console was lost.
+      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing && !this.closeGone()) this.lost();
     }
   }
 
@@ -515,8 +536,10 @@ export class ConsoleSession {
       await this.client.del(consolePath(this.connId, id));
     } catch (err) {
       // Ended meanwhile, not by a reading of its own (none decides while this close is under
-      // way): its connection's close was found done (forget), its connection closed or
-      // changed elsewhere (connectionClosed), or the page left (close). Nothing more of it here.
+      // way): a run already on its way when the close was asked found the console gone
+      // (lost, from go), its connection's close was found done (forget), its connection
+      // closed or changed elsewhere (connectionClosed), or the page left (close). Nothing
+      // more of it here.
       if (this.id !== id) return true;
       const outcome = err instanceof ApiError && err.code === NOT_SENT ? 'not_sent' : closeOutcome(err, (e) => e.status === 404);
       if (outcome === 'unknown') {

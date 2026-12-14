@@ -174,6 +174,8 @@ export class OpenConnection {
    * An answer that comes while a close is under way decides nothing at all.
    */
   private closesSent = 0;
+  /** The page left it (dispose): nothing starts the regular check again, and nothing is asked any more. */
+  private disposed = false;
 
   /**
    * outer: the page's gate while it gets no answer (lib/reach.ts). It wraps
@@ -213,7 +215,8 @@ export class OpenConnection {
     // the edit or the deletion that caused it can be read, or the reading
     // after it may fail; a later reading then says changed or deleted. A
     // close whose outcome is not known is asked about at the regular check
-    // whatever the phase, until it is settled (closeAnswered).
+    // whatever the phase, until it is settled (closeAnswered); never again
+    // after the page left it (startChecks, dispose).
     if (this.view.phase.kind === 'open' || this.view.phase.kind === 'closed' || this.closeUnanswered) this.startChecks();
     else this.stopChecks();
     for (const l of this.listeners) l();
@@ -424,7 +427,7 @@ export class OpenConnection {
    */
   async closeAnswered(): Promise<void> {
     // While a close is under way nothing is asked: that close's own answer decides, or the next question after it.
-    if (!this.closeUnanswered || this.closeReading || this.closing) return;
+    if (!this.closeUnanswered || this.closeReading || this.closing || this.disposed) return;
     const mine = this.round;
     const sentBefore = this.closesSent;
     this.closeReading = true;
@@ -464,6 +467,7 @@ export class OpenConnection {
 
   /** The page leaves (sign-out, the sign-in ended): no more checks, nothing sent. */
   dispose(): void {
+    this.disposed = true;
     this.round++;
     this.stopChecks();
     this.statements.dispose();
@@ -471,7 +475,8 @@ export class OpenConnection {
   }
 
   private startChecks(): void {
-    if (this.timer !== null || !this.timers) return;
+    // After the page left it (dispose), a late answer (a close's, an open's) starts nothing.
+    if (this.timer !== null || !this.timers || this.disposed) return;
     const t = this.timers;
     this.timer = t.setInterval(() => {
       if (!t.visible()) return;

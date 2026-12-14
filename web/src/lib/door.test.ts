@@ -222,14 +222,14 @@ test('the notice is in its second form once a hold left an outcome not known, un
   const hold = (words: typeof busy, sent: 'no' | 'yes' | 'unsaid') => ({ kind: 'hold', words, sent }) as const;
   // 'no' only, of changes and of reads: the first form, the door's sentence in place.
   let h: Held | null = heldAfter(null, hold(busy, 'no'), 1, 1, true);
-  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, passed: false });
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
   h = heldAfter(h, hold(busy, 'no'), 2, 2, false);
-  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, passed: false });
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
   // A read (or a plan) held with 'yes' or 'unsaid': still the first form; after 'yes' the page's own words, said as passed on.
   h = heldAfter(h, hold(lost, 'yes'), 3, 3, false);
-  assert.deepEqual(heldForm(h!), { form: 'first', words: null, passed: true }, 'a read held with yes: the page\'s own words, passed on');
+  assert.deepEqual(heldForm(h!), { form: 'first', words: null, general: true }, 'a read held with yes: the page\'s own words, the general title');
   h = heldAfter(h, hold(lost, 'unsaid'), 4, 4, false);
-  assert.deepEqual(heldForm(h!), { form: 'first', words: lost, passed: false }, 'a read held unsaid: the door\'s sentence in place, as before');
+  assert.deepEqual(heldForm(h!), { form: 'first', words: lost, general: true }, 'a read held unsaid: the door\'s sentence in place, the general title when it gives none in the page\'s language');
   // A change held with 'yes': the second form, with the door's sentence beside the page's words.
   h = heldAfter(h, hold(lost, 'yes'), 5, 5, true);
   assert.deepEqual(heldForm(h!), { form: 'second', aside: lost });
@@ -249,6 +249,6 @@ test('the notice is in its second form once a hold left an outcome not known, un
   h = heldAfter(h, { kind: 'program' }, 8, 8);
   assert.equal(h, null);
   h = heldAfter(h, hold(busy, 'no'), 9, 9, true);
-  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, passed: false });
+  assert.deepEqual(heldForm(h!), { form: 'first', words: busy, general: false });
   assert.deepEqual(heldBy(null, busy, 'no', 0), { words: busy, after: 0, sent: 'no', changes: false, unsure: false });
 });

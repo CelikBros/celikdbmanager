@@ -1041,6 +1041,45 @@ test('a close whose outcome is not known is asked about at the regular check wha
   }
 });
 
+// The page left a connection (dispose) while its close was on its way: the
+// close's late answer (none, or a hold after it may have passed it on) starts
+// no regular check again, and nothing is asked any more.
+test('after the page left a connection, a late answer to its close starts no check and asks nothing', async () => {
+  for (const answer of [() => new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' }), () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorSent: 'yes' })]) {
+    let asked = 0;
+    let give: () => void = () => undefined;
+    const out = new Promise<void>((r) => (give = r));
+    const { client } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : json(200, { kinds: [] })));
+    const outer = (inner: Client): Client => {
+      const w = Object.create(inner) as Client;
+      w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+        if (path.endsWith('/close')) {
+          await out;
+          throw answer();
+        }
+        if (path.endsWith('/kinds')) asked++;
+        return inner.request<T>(method, path, body, signal);
+      };
+      return w;
+    };
+    const t = fakeTimers();
+    const c = new OpenConnection(client, conn(3), t.timers, outer);
+    await c.open();
+    assert.equal(t.handles.size, 1, 'checked while open');
+    const closing = c.askClose();
+    await new Promise((r) => setTimeout(r, 0));
+    c.dispose();
+    assert.equal(t.handles.size, 0, 'the page left it: no check');
+    give();
+    assert.equal(await closing, 'kept');
+    assert.equal(t.handles.size, 0, 'the late answer starts no check');
+    await c.closeAnswered();
+    t.fire();
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    assert.equal(asked, 0, 'nothing is asked');
+  }
+});
+
 // The screens keep a connection's open documents mounted through a close
 // under way (app/Shell.tsx): the closing phase carries the very phase it came
 // from, and a close that did not close gives that same phase back.

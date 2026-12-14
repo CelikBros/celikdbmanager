@@ -656,14 +656,23 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
   closed in the round before) and two medium ones on two closes in a row. The third found one
   medium defect in the round's own code (a connection found gone while a second close was
   under way could be opened again, and that close's late answer then dropped the new open
-  and forgot its consoles) and low ones. The fourth, of the last round, found no defect of
-  that round and three older points that the rounds had not closed, known and left here: an
-  SQL tab's regular reading that was already on its way when a close was sent can find the
-  console gone and leave that close "not known" with nothing asking again (the tab goes with
-  the person's next close); a connection's regular check can start again after the page left
-  it, when a close's answer comes late; and after a hold that does not say whether it passed
-  a read on, the page's fallback words say "cannot pass this on", which may not be true of a
-  door of an earlier build. With these rounds the fourth screens review's first and last low
+  and forgot its consoles) and low ones. The fourth found no defect of its round and three
+  older points that the rounds had not closed, which the next round closed: an SQL tab's
+  regular reading that was already on its way when a close was sent could find the console
+  gone and leave that close "not known" with nothing asking again; a connection's regular
+  check could start again after the page left it, when a close's answer came late; and after
+  a hold that does not say whether it passed a read on, the page's fallback words said
+  "cannot pass this on", which may not be true of a door of an earlier build. A fifth
+  review, of that round, found no defect of its three rules that a person would meet and
+  named older points, known and left here: a console whose making is answered after its SQL
+  tab was closed (Run pressed on a tab without a console, the tab closed before the answer)
+  is not closed by the page and stays until its time without use is over, holding its
+  connection meanwhile; after the page left a connection, a request of a screen answered
+  "not open" can still make the page read that connection once, and reads that waited for
+  the connection are still sent; a Stop that finds the console gone shows the program's
+  bare answer; and a regular reading that finds the console gone just after Run was pressed
+  leaves that run's own answer shown as a bare error beside the note that the console was
+  closed. With these rounds the fourth screens review's first and last low
   ones are closed: a reading asked before a later close no longer says "still open" for it,
   and a hold after a close that was passed on is no longer said as "nothing was closed".
 
@@ -1720,8 +1729,11 @@ for each connection.
   question (a read, a plan, a change that was not sent) the door's sentence stands in place
   after no and after unsaid; after yes the page's own words stand alone, and say that the
   panel could not bring the answer back: the door's sentence then speaks of a request that
-  may have been done, and "cannot pass this on" is not true of one it passed on. After a run
-  of a row change whose
+  may have been done, and "cannot pass this on" is not true of one it passed on. After
+  unsaid, where the door gives no sentence in the page's language, the page's own title is
+  the general one (the panel cannot pass requests on right now), since a door of an earlier
+  build may have passed the request on; only after no do the page's words say that the
+  panel cannot pass this one on. After a run of a row change whose
   outcome is not known (held so, or sent without an answer, in both ways), the grid makes no
   plan until a read of the rows has succeeded: it keeps saying that it is not known whether
   the change ran, offers reading again, and says why a plan asked meanwhile is not made
@@ -1785,8 +1797,9 @@ for each connection.
   the workspace's notice goes with the first answer the door passes on for a request sent
   after the hold; each place's own notice goes with that place's next success. Until a hold
   leaves an outcome not known, the notice shows the door's sentence (after a hold that said
-  yes the page's own words: the panel cannot pass requests on right now) and "Try again". A
-  hold of a request that may change
+  yes the page's own words: the panel cannot pass requests on right now; the same words
+  after a hold that did not say, where the door gives no sentence in the page's language;
+  only after no "cannot pass this on") and "Try again". A hold of a request that may change
   something, which said anything but no, leaves its outcome not known while a place of the
   page says so, and the notice stays in a second form until it goes, also when later holds
   are of reads or say no: the page's own words (the panel cannot pass requests on right now;
@@ -1816,17 +1829,27 @@ for each connection.
   every 20 seconds; for a connection, every 10 seconds while the page is shown, a read that
   answers only on an open connection and never signs in): gone, the tab or the connection goes
   without a second close; read with success, the page says that the program has it open; any
-  other answer decides nothing and it is asked again. Any other answer of the close itself (the
+  other answer decides nothing and it is asked again. A request of an SQL tab that was already
+  on its way when the close was sent (its regular reading, a run) and finds the console gone
+  while that close is not known and none is under way settles it the same way: the tab goes,
+  and nothing says that it was closed elsewhere (`lib/consoleSession.ts`, `closeGone`); a
+  console found gone in any other way keeps nothing of a close that was not known. Any other
+  answer of the close itself (the
   panel's door holding it with the word that it did not pass it on, too many requests, a
   failure of the program) closed nothing: nothing goes, and the page says that the close was
   refused, with the answer. A close asked again while an earlier close's outcome is not known
   is sent; answered, it settles both; not sent or refused, it settles nothing, and the page
   keeps saying that the earlier close is not known and keeps asking the program, at the
-  regular reading in every phase of the connection until it is settled. While a close the
+  regular reading in every phase of the connection until it is settled; never after the page
+  left the connection (sign-out, the sign-in ended): a close's answer that comes then starts
+  no check, and that close is not asked about any more. While a close the
   person asked for is under way nothing is asked, and an answer to a question that comes
   then decides nothing, gone as little as open: that close's own answer decides, or the next
   question after it (a connection found gone meanwhile could be opened again, and the close's
-  late answer would then be taken for the new open). A question asked before a later close
+  late answer would then be taken for the new open). One answer is taken meanwhile: a run of
+  the SQL tab that was on its way and is answered that the console is gone. The console is
+  gone then, nothing can be run on the tab while its close is under way, and the tab goes
+  when that close's answer comes, whatever it says. A question asked before a later close
   was sent that finds the thing open decides nothing either, since that close may have closed
   it; one that finds it gone, answered when no close is under way, settles it. For a
   connection the page says "the program says the connection is open" and no more: a read the

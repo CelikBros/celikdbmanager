@@ -1115,6 +1115,7 @@ export const en = {
   'err.tool.door_hold.next': 'Wait a moment, then try again.',
   'err.tool.door_hold.passed.title': 'The panel could not bring the answer back right now.',
   'err.tool.door_hold.passed.next': 'Wait a moment, then try again.',
+  'err.tool.door_hold.unsaid.title': 'The panel cannot pass requests on right now.',
   'err.tool.door_hold.run.title': 'The panel answered that it cannot pass requests on right now, and it is not known whether this one reached the program and ran.',
   'err.tool.door_hold.run.next': 'Once the notice at the top of the page goes away, look at the data to see whether it ran, before you run it again.',
   'err.tool.door_hold.done.title': 'The panel answered that it cannot pass requests on right now, and it is not known whether this one reached the program and was done.',
