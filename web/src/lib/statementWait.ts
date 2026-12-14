@@ -43,6 +43,11 @@ import { ApiError, connectionPath, type Client, type Method } from './api.ts';
 import { isImmediate } from './reach.ts';
 import { CONNECTION_READS as READS } from './routes.ts';
 
+/** What a read that waited ends with once the page left: as a request the page stopped. */
+function leftError(): DOMException {
+  return new DOMException('The page left.', 'AbortError');
+}
+
 /** The words of a connection_busy that name a console (internal/engine/budget.go). */
 const CONSOLE_DETAILS = ['console', 'console_transaction'];
 
@@ -172,8 +177,12 @@ export class StatementWatch {
   /**
    * The page leaves: nothing waits any more, and what waited is given up as a
    * request the page stopped (AbortError), never sent: no screen is there to
-   * take its answer. Only the page leaving disposes (app/Shell.tsx); a close
-   * of the connection does not, and is not changed by this.
+   * take its answer. So is a read let go just before (a statement ended as
+   * the page left, app/Shell.tsx closing the consoles first) whose turn
+   * resumes after this, and a read refused as busy after it: that read ends
+   * as given up too, not with the refusal, which no screen is there to take.
+   * Only the page leaving disposes; a close of the connection does not, and
+   * is not changed by this.
    */
   dispose(): void {
     this.disposed = true;
@@ -182,7 +191,7 @@ export class StatementWatch {
     this.probing = false;
     const all = this.waiters;
     this.waiters = [];
-    for (const w of all) w.reject(new DOMException('The page left.', 'AbortError'));
+    for (const w of all) w.reject(leftError());
     this.view = NONE;
     this.listeners.clear();
   }
@@ -200,6 +209,8 @@ export class StatementWatch {
       for (;;) {
         if (!probe && !this.disposed && ((this.held && this.running.length > 0) || this.probing)) {
           probe = (await this.waitTurn(signal)) === 'probe';
+          // Let go before the page left (a statement ended first), resumed after: given up, never sent.
+          if (this.disposed) throw leftError();
           continue;
         }
         const endsBefore = this.ends;
@@ -207,6 +218,8 @@ export class StatementWatch {
         try {
           out = await inner.request<T>(method, path, body, signal);
         } catch (err) {
+          // Refused as busy after the page left: it ends as given up (a request the page stopped), not with the refusal, which no screen is there to take.
+          if (this.disposed && heldByConsole(err)) throw leftError();
           if (!this.disposed && heldByConsole(err)) {
             if (this.running.length > 0) {
               // A statement of this page runs: the read waits for it, and so does every later read.

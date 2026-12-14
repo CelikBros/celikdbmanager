@@ -673,12 +673,14 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
   the program's bare answer; and a regular reading that found the console gone just after
   Run was pressed left that run's own answer shown as a bare error beside the note that the
   console was closed. A sixth review, of that round, found no high or medium defect and
-  three low ones, known and left here: a regular reading sent before a run and answered
-  after that run's answer can overwrite the state of the transaction that the run's answer
-  gave; the reading of a close that is not known is still sent while a run is under way,
-  and sets that state too; and the first read that waited for a statement can still be sent
-  once after the page left, when the statement's tab is closed first. With these rounds the
-  fourth screens review's first and last low
+  three low ones, which a last round closed: a regular reading sent before a run and
+  answered after that run's answer could overwrite the state of the transaction that the
+  run's answer gave; the reading of a close that is not known, sent while a run was under
+  way, set that state too; and the first read that waited for a statement could still be
+  sent once after the page left, when the statement's tab was closed first. A seventh
+  review, of that last round, found no defect in its code and points of wording in comments
+  and in one test, which were corrected without a change to what the screens are built to.
+  With these rounds the fourth screens review's first and last low
   ones are closed: a reading asked before a later close no longer says "still open" for it,
   and a hold after a close that was passed on is no longer said as "nothing was closed".
 
@@ -1852,16 +1854,23 @@ for each connection.
   left the connection (sign-out, the sign-in ended): from then on the connection asks nothing
   of its own (no regular check, no check before a request, no reading after an answer that
   it is not open, no question about a close), its state changes no more whatever answer
-  comes late, and the reads that waited for a statement of the page are given up
-  (`lib/statementWait.ts`, `dispose`). While a close the
+  comes late, the reads that waited for a statement of the page are given up, also one
+  let go a moment before the page left, and a check that was on its way does not let the
+  request go that waited for it (`lib/statementWait.ts`, `dispose`; `lib/openConn.ts`,
+  `check`). While a close the
   person asked for is under way nothing is asked, and an answer to a question that comes
   then decides nothing, gone as little as open: that close's own answer decides, or the next
   question after it (a connection found gone meanwhile could be opened again, and the close's
   late answer would then be taken for the new open). One answer is taken meanwhile: a run of
   the SQL tab that was on its way and is answered that the console is gone. The console is
   gone then, nothing can be run on the tab while its close is under way, and the tab goes
-  when that close's answer comes, whatever it says. A regular reading's answer decides
-  nothing while a run is under way either: the run's own answer does. A Stop that finds the
+  when that close's answer comes, whatever it says. A regular reading is not sent while a
+  run is under way, and its answer decides nothing when a run began since it was sent,
+  ended or not: the run's own answer does, and the next reading; so a reading answered late
+  cannot overwrite what a run said of the open transaction. The reading of a close that is
+  not known is sent during a run too: gone, the tab goes; read, the page says that the
+  program has the console open, and takes the state of the transaction from it only when no
+  run was under way when it was sent. A Stop that finds the
   console gone shows nothing of its own; the run's answer says what happened. A console
   whose making is answered after its tab went, after the page left, or after its run was
   given up with its connection, is closed at once, best-effort and once (not sent or held,

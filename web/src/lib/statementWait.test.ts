@@ -274,6 +274,47 @@ test('a waiting read can be stopped, and the page leaving gives up what waits, n
   assert.deepEqual(w.state.running, [], 'nothing is marked after the page left');
 });
 
+// The workspace leaves in this order (app/Shell.tsx): each console is closed
+// first, which ends its statement here and lets the first waiting read go
+// alone, and only then is the connection disposed. The read let go resumes
+// after that: it is given up, never sent. A read refused as busy after the page
+// left is given up too, instead of waiting or going again.
+test('the page leaving in the workspace\'s order sends no read that waited; a read refused as busy after it is given up', async () => {
+  {
+    const { inner, sent } = fakeInner((_p, n) => (n === 1 ? busy('console') : { ok: n }));
+    const w = new StatementWatch();
+    const work = w.client(inner, 'c1');
+    w.mark('sql-1', true);
+    const read = work.get(`${BASE}/activity`).catch((e: unknown) => e);
+    await settle();
+    assert.equal(sent.length, 1, 'refused once, now waiting');
+    assert.equal(w.state.waiting, 1);
+    w.mark('sql-1', false);
+    w.dispose();
+    const out = await read;
+    await settle();
+    assert.ok(out instanceof DOMException && out.name === 'AbortError', 'given up');
+    assert.equal(sent.length, 1, `never sent after the page left: ${JSON.stringify(sent)}`);
+  }
+  {
+    let refuse: (e: unknown) => void = () => undefined;
+    const answer = new Promise<unknown>((r) => (refuse = r));
+    const { inner, sent } = fakeInner(() => answer);
+    const w = new StatementWatch();
+    const work = w.client(inner, 'c1');
+    w.mark('sql-1', true);
+    const read = work.get(`${BASE}/activity`).catch((e: unknown) => e);
+    await settle();
+    assert.equal(sent.length, 1, 'on its way');
+    w.dispose();
+    refuse(busy('console'));
+    const out = await read;
+    await settle();
+    assert.ok(out instanceof DOMException && out.name === 'AbortError', 'refused as busy after the page left: given up');
+    assert.equal(sent.length, 1, 'not sent again');
+  }
+});
+
 test('a console tells when its run begins and ends, also when it is closed while it runs', async () => {
   const done: RunAnswer = { statements: 1, results: [], in_transaction: false };
   let finish: (a: RunAnswer) => void = () => undefined;

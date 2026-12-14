@@ -91,8 +91,16 @@
 //     never said on the screen. The program ends those consoles with the
 //     sign-in, and its connection's close ends them with it (forget).
 //
-// A reading's answer decides nothing while a run is under way either: the
-// run's own answer does. Once the session has ended (end: the tab went, the
+// The regular reading of the console's state is not sent while a run is under
+// way, and its answer (open or gone) decides nothing when a run began since it
+// was sent, ended or not (runsBegun): the run's own answer does, and the next
+// reading after it. The reading of a close whose outcome is not known
+// (closeAnswered) is sent during a run too: gone, the tab goes; read, the
+// screen says the program has it open, but a reading sent while a run was
+// under way never sets the transaction state (runsBegun). A run that begins
+// after the reading was sent clears the close not known (run, confirmRun),
+// so that reading's answer sets nothing at all, and a later close is counted
+// apart (closesSent). Once the session has ended (end: the tab went, the
 // page left, its connection's close was found done), no late answer sets
 // anything; a console whose making is answered after that, or after its run
 // was given up (connectionClosed), is closed at once, best-effort, and never
@@ -278,6 +286,12 @@ export class ConsoleSession {
    * close is under way decides nothing at all.
    */
   private closesSent = 0;
+  /**
+   * Counts the runs begun (run, confirmRun): a reading of the console's state
+   * says nothing of the transaction when a run began after it was sent, ended
+   * or not; the run's own answer does.
+   */
+  private runsBegun = 0;
 
   /**
    * onRunning: told each time a run of this console begins (true) and ends
@@ -470,6 +484,7 @@ export class ConsoleSession {
     // A run asked after a close that did not close: the person goes on here, and what came of that close is not read any more.
     this.closeUnanswered = false;
     this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false, closeAsked: null, closeError: null });
+    this.runsBegun++;
     void this.go(script, scope, '');
   }
 
@@ -493,6 +508,7 @@ export class ConsoleSession {
     // alone and is never sent again, whatever the answer.
     this.closeUnanswered = false;
     this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, confirmSpent: false, closeAsked: null, closeError: null });
+    this.runsBegun++;
     void this.go(c.script, scope, c.token);
   }
 
@@ -544,21 +560,25 @@ export class ConsoleSession {
   }
 
   /**
-   * Reads the console's state while nothing runs; reading extends nothing.
-   * While a close or a run is under way it is not read, and an answer that
-   * comes then decides nothing: the close's or the run's own answer decides.
+   * Reads the console's state; reading extends nothing. After a close whose
+   * outcome is not known it is that close's reading (closeAnswered, sent also
+   * while a run is under way). Otherwise it is not sent while a close or a run
+   * is under way, and its answer decides nothing when one is under way when it
+   * comes or a run began since it was sent (runsBegun): the close's or the
+   * run's own answer decides, or the next reading.
    */
   async poll(): Promise<void> {
     if (this.closeUnanswered) return this.closeAnswered();
     const id = this.id;
     if (!id || this.view.running || this.closing) return;
+    const runs = this.runsBegun;
     try {
       const s = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
-      if (this.id === id && !this.closing && !this.view.running) this.set({ inTransaction: s.in_transaction });
+      if (this.id === id && !this.closing && this.runsBegun === runs) this.set({ inTransaction: s.in_transaction });
     } catch (err) {
       // Found gone after a close whose outcome is not known (this reading was sent before that
       // close): the close went through, and the tab goes. Otherwise the console was lost.
-      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing && !this.view.running && !this.closeGone()) this.lost();
+      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing && this.runsBegun === runs && !this.closeGone()) this.lost();
     }
   }
 
@@ -641,6 +661,9 @@ export class ConsoleSession {
     // While a close is under way nothing is read: that close's own answer decides, or the next reading after it.
     if (!this.closeUnanswered || !id || this.closeReading || this.closing) return;
     const sentBefore = this.closesSent;
+    // Sent while a run is under way (-1): its answer never sets the transaction state. (A run that
+    // begins after it was sent clears closeUnanswered, so that answer returns below before it sets anything.)
+    const runs = this.view.running ? -1 : this.runsBegun;
     this.closeReading = true;
     let status: ConsoleStatus;
     try {
@@ -660,7 +683,7 @@ export class ConsoleSession {
     // Read before a later close was sent (also one still under way: it was counted when it began): open then says nothing of now.
     if (this.closesSent !== sentBefore) return;
     this.closeUnanswered = false;
-    this.set({ closeAsked: 'still_open', closeError: null, inTransaction: status.in_transaction });
+    this.set({ closeAsked: 'still_open', closeError: null, ...(this.runsBegun === runs ? { inTransaction: status.in_transaction } : {}) });
   }
 
   /** This page holds nothing of the console any more; nothing is sent. */

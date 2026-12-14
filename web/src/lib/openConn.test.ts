@@ -1097,13 +1097,13 @@ test('after the page left a connection, it asks nothing of its own: no reading a
   let lists = 0;
   const { client } = fake(async (m, url) => {
     if (left) after.push(`${m} ${url}`);
-    if (m === 'GET') return json(200, conn(3));
+    if (m === 'GET' && !url.endsWith('/activity')) return json(200, conn(3));
     if (url.endsWith('/open')) return json(200, opened(conn(3)));
     if (url.endsWith('/kinds')) {
       await late;
       return err(409, 'not_open');
     }
-    if (url.endsWith('/list')) {
+    if (url.endsWith('/activity')) {
       lists++;
       return json(409, { error: { code: 'connection_busy', message: '', details: ['console'] } });
     }
@@ -1113,9 +1113,9 @@ test('after the page left a connection, it asks nothing of its own: no reading a
   const c = new OpenConnection(client, conn(3), t.timers);
   await c.open();
   const work = c.work.post(connectionPath('c1', '/kinds'), { path: [] }).catch(() => undefined);
-  // A read refused because a statement of this page runs waits on the page.
+  // A read refused because a statement of this page runs waits on the page: a GET, which the guarded client does not check first.
   c.statements.mark('sql-1', true);
-  const waiting = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+  const waiting = c.work.get(connectionPath('c1', '/activity')).catch((e: unknown) => e);
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
   assert.equal(c.statements.state.waiting, 1, 'the read waits');
   const listsBefore = lists;
@@ -1133,6 +1133,33 @@ test('after the page left a connection, it asks nothing of its own: no reading a
   assert.equal(lists, listsBefore, 'the waiting read was never sent');
   assert.equal(c.state.phase, phase, 'its state does not change');
   assert.equal(t.handles.size, 0, 'no check started');
+});
+
+// A check on its way when the page left gives up the request that waited for
+// it, whatever it finds: the request is not sent.
+test('a check on its way when the page left gives up the request that waited for it', async () => {
+  let release: () => void = () => undefined;
+  let reading = false;
+  let lists = 0;
+  const { client } = fake(async (m, url) => {
+    if (m === 'GET') {
+      if (reading) await new Promise<void>((r) => (release = r));
+      return json(200, conn(3));
+    }
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/list')) lists++;
+    return json(200, { objects: [], more: false });
+  });
+  const c = new OpenConnection(client, conn(3), fakeTimers().timers);
+  await c.open();
+  reading = true;
+  const read = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  c.dispose();
+  release();
+  const out = await read;
+  assert.ok(out instanceof DOMException && out.name === 'AbortError', 'given up');
+  assert.equal(lists, 0, 'the request that waited for the check is not sent');
 });
 
 // The screens keep a connection's open documents mounted through a close

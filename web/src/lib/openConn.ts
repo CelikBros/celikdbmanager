@@ -63,8 +63,11 @@
 // the connection (dispose), the connection sends no question of its own (no
 // regular check, no check before a request, no reading after a not_open
 // answer, no question about a close) and its state changes no more, whatever
-// answer comes late; the reads that waited for a statement of this page are
-// given up, never sent (lib/statementWait.ts).
+// answer comes late; the request that waited for a check already on its way
+// is not sent: when the check's reading comes back it gives up (AbortError),
+// and when that reading fails it ends with that failure; the reads that
+// waited for a statement of this page are given up, never sent
+// (lib/statementWait.ts).
 
 import { ApiError, connectionPath, DOOR_HOLD, NOT_SENT, type Client } from './api.ts';
 import { closeOutcome, type CloseAsked } from './consoleSession.ts';
@@ -327,6 +330,9 @@ export class OpenConnection {
     const want = this.expected;
     const mine = this.round;
     const f = await readFresh(this.client, want.id, want.version);
+    // On its way when the page left and its reading came back: given up, so the request that waited for it is not sent.
+    // (Had the reading failed, the check ended above with that failure; that request is not sent either.)
+    if (this.disposed) throw new DOMException('The page left the connection.', 'AbortError');
     if (f.kind === 'same') return;
     // Not said over a later open or a close here.
     if (mine === this.round) this.notFresh(f);

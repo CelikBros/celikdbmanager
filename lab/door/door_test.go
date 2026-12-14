@@ -1425,6 +1425,24 @@ func TestAHoldSaysWhetherTheDoorPassedTheRequestOn(t *testing.T) {
 	if _, ok := a.error()["message_tr"]; ok {
 		t.Fatalf("held in English only carries a Turkish sentence: %q", a.body)
 	}
+	// Passed on and held, in English only: the sentence of a request passed on, without its Turkish.
+	hold("path=/" + run + "&sent=1&words=en")
+	a = post(run)
+	if a.status != http.StatusServiceUnavailable || a.code() != codeNotAnswering || a.header.Get(sentHeader) != sentYes {
+		t.Fatalf("passed on and held in English only: %d %q %v", a.status, a.body, a.header)
+	}
+	if en, _ := passedWords(codeNotAnswering); a.error()["message"] != en {
+		t.Fatalf("passed on and held in English only says %q", a.error()["message"])
+	}
+	if _, ok := a.error()["message_tr"]; ok {
+		t.Fatalf("passed on and held in English only carries a Turkish sentence: %q", a.body)
+	}
+	// The next hold, without words=en: both sentences again.
+	hold("path=/" + run + "&sent=1")
+	a = post(run)
+	if en, tr := passedWords(codeNotAnswering); a.error()["message"] != en || a.error()["message_tr"] != tr {
+		t.Fatalf("the hold after one in English only: %q", a.body)
+	}
 
 	// Not passed on: the program never sees it; 0, and "try again".
 	hold("path=/" + run + "&sent=0&code=DBM_BUSY")
