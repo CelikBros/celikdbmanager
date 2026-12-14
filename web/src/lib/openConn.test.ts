@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { ApiError, Client, connectionPath, DOOR_HOLD, NO_ANSWER, NOT_SENT, type Env } from './api.ts';
+import { ApiError, asideWords, Client, connectionPath, DOOR_HOLD, NO_ANSWER, NOT_SENT, type Env } from './api.ts';
+import { DOOR_SENT } from './door.ts';
 import { CHANGED_ELSEWHERE } from './guard.ts';
 import { CHECK_MS, elsewhere, fixedByEdit, OpenConnection, type ConnPhase, type ConnTimers } from './openConn.ts';
 import type { Connection } from './wire.ts';
@@ -381,8 +382,9 @@ test('with the page\'s gate while it gets no answer: no check goes by itself, a 
 /**
  * The page's gate while it gets no answer (lib/reach.ts), reduced to what
  * these tests need: armed, a close is refused with the page's own error
- * (NOT_SENT: not sent; NO_ANSWER: sent without an answer), never reaching the
- * fake program. One flag for every client it wraps (the connection's own and
+ * (NOT_SENT: not sent; NO_ANSWER: sent without an answer, and what it may
+ * have done, as the client says it of a close: lib/routes.ts, unansweredOf),
+ * never reaching the fake program. One flag for every client it wraps (the connection's own and
  * its work client).
  */
 function closeGate(code: string) {
@@ -390,7 +392,7 @@ function closeGate(code: string) {
   const outer = (c: Client): Client => {
     const w = Object.create(c) as Client;
     w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
-      if (state.on && path.endsWith('/close')) throw new ApiError(0, { code, message: '' });
+      if (state.on && path.endsWith('/close')) throw new ApiError(0, { code, message: '' }, code === NO_ANSWER ? { unanswered: 'done' } : {});
       return c.request<T>(method, path, body, signal);
     };
     return w;
@@ -540,8 +542,9 @@ function closeAnswer(make: () => ApiError) {
 
 const closeRefusals = () => [
   new ApiError(500, { code: 'internal_error', message: 'the close failed' }),
-  new ApiError(503, { code: DOOR_HOLD, message: '' }),
-  new ApiError(401, { code: DOOR_HOLD, message: '' }),
+  // The door's hold of a close it said it did not pass on (lib/api.ts: unanswered 'nothing').
+  new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing' }),
+  new ApiError(401, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing' }),
   new ApiError(429, { code: 'too_many_requests', message: 'slow down' }),
   new ApiError(409, { code: 'connection_busy', message: 'busy' }),
 ];
@@ -571,6 +574,52 @@ test('any other answer to the person\'s close (a failure, the panel\'s door hold
     assert.equal(await c.askClose(), 'done');
     assert.equal(c.state.phase.kind, 'idle');
     assert.equal(c.state.closeError, null);
+  }
+});
+
+test('a close the panel\'s door held after it may have passed it on keeps the connection, says it may have reached the program, and asks the program again', async () => {
+  for (const then of ['not open', 'open'] as const) {
+    let kinds: ApiError[] = [];
+    const held = new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorWords: { en: 'Held.', tr: 'Tutuldu.' } });
+    const { client, seen } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : new Response(null, { status: 204 })));
+    const gate = closeAnswer(() => held);
+    const outer = (c: Client): Client => {
+      const inner = gate.outer(c);
+      const w = Object.create(inner) as Client;
+      w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+        const next = path.endsWith('/kinds') ? kinds.shift() : undefined;
+        if (next) throw next;
+        return inner.request<T>(method, path, body, signal);
+      };
+      return w;
+    };
+    const t = fakeTimers();
+    const c = new OpenConnection(client, conn(3), t.timers, outer);
+    let closedLater = 0;
+    c.onClosed(() => closedLater++);
+    await c.open();
+    gate.arm(true);
+    assert.equal(await c.askClose(), 'kept', `${then}: it stays`);
+    assert.equal(c.state.phase.kind, 'open');
+    assert.equal(c.state.closeAsked, 'held', 'never "refused", never "nothing was closed"');
+    assert.equal(c.state.closeError, held, 'the hold itself, for the door\'s sentence');
+    gate.arm(false);
+    // Held again: decides nothing.
+    kinds = [held];
+    await c.closeAnswered();
+    assert.equal(c.state.closeAsked, 'held');
+    assert.equal(closedLater, 0);
+    kinds = then === 'not open' ? [new ApiError(409, { code: 'not_open', message: '' })] : [];
+    t.fire();
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    if (then === 'not open') {
+      assert.equal(c.state.phase.kind, 'idle', 'asked again at the regular check: it went');
+      assert.equal(closedLater, 1, 'its documents go');
+    } else {
+      assert.equal(c.state.closeAsked, 'still_open');
+      assert.equal(c.state.closeError, null);
+    }
+    assert.equal(seen.filter((s) => s.endsWith('/close')).length, 0, 'no second close');
   }
 });
 
@@ -715,4 +764,340 @@ test('the page\'s gate is outermost: a read that waited for an answer is checked
   assert.equal(c.state.phase.kind, 'changed');
   reach.stop();
   c.dispose();
+});
+
+// A second close after a close whose outcome is not known may be sent, but
+// not sent or refused it settles nothing: the first may have been done. The
+// page keeps saying what it said of the first, and still asks the program;
+// only an answer settles it.
+test('a second close after one whose outcome is not known: not sent or refused, the first stays not known and is still asked about; answered not open, the connection goes', async () => {
+  const notPassed = () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'no', doorWords: { en: 'Busy.', tr: 'Meşgul.' } });
+  const heldPassed = () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorSent: 'yes', doorWords: { en: 'Held.', tr: 'Tutuldu.' } });
+  const noAnswer = () => new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' });
+  for (const first of [noAnswer, heldPassed]) {
+    for (const second of ['not sent', 'held with 0', 'refused', 'not open'] as const) {
+      let kinds: ApiError[] = [];
+      const { client, seen } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : new Response(null, { status: 204 })));
+      let closeErr: ApiError = first();
+      const err1 = closeErr;
+      let closes = 0;
+      const outer = (c: Client): Client => {
+        const w = Object.create(c) as Client;
+        w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+          if (path.endsWith('/close')) {
+            closes++;
+            throw closeErr;
+          }
+          const next = path.endsWith('/kinds') ? kinds.shift() : undefined;
+          if (next) throw next;
+          return c.request<T>(method, path, body, signal);
+        };
+        return w;
+      };
+      const t = fakeTimers();
+      const c = new OpenConnection(client, conn(3), t.timers, outer);
+      let closedLater = 0;
+      c.onClosed(() => closedLater++);
+      await c.open();
+      assert.equal(await c.askClose(), 'kept');
+      const said = { closeAsked: c.state.closeAsked, closeError: c.state.closeError };
+      assert.ok(said.closeAsked === 'no_answer' || said.closeAsked === 'held');
+      closeErr =
+        second === 'not sent'
+          ? new ApiError(0, { code: NOT_SENT, message: '' })
+          : second === 'held with 0'
+            ? notPassed()
+            : second === 'refused'
+              ? new ApiError(500, { code: 'internal_error', message: 'failed' })
+              : new ApiError(409, { code: 'not_open', message: '' });
+      const label = `${err1.code} then ${second}`;
+      const result = await c.askClose();
+      if (second === 'not open') {
+        assert.equal(result, 'done', `${label}: it goes`);
+        assert.equal(c.state.closeAsked, null);
+        // Settled: nothing is asked about it any more.
+        const before = seen.length;
+        await c.closeAnswered();
+        assert.equal(seen.length, before);
+        continue;
+      }
+      assert.equal(result, 'kept', label);
+      assert.equal(c.state.phase.kind, 'open');
+      assert.equal(c.state.closeAsked, said.closeAsked, `${label}: still not known, never "nothing was closed"`);
+      assert.equal(c.state.closeError, said.closeError, `${label}: the first close's error`);
+      // Still asked: found not open, it goes without a third close.
+      kinds = [new ApiError(409, { code: 'not_open', message: '' })];
+      t.fire();
+      for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+      assert.equal(c.state.phase.kind, 'idle', `${label}: settled by the question`);
+      assert.equal(closedLater, 1);
+      assert.equal(closes, 2, `${label}: no third close`);
+    }
+  }
+});
+
+// While a close the person asked for is under way, no answer to the question
+// "still open?" decides anything, neither open nor not open: that close's own
+// answer decides, or the next question after it. A question asked before a
+// second close was sent that finds the connection open after that close
+// decides nothing either. So a question can no longer make the connection go
+// while a close is under way, for the person to open it again and that
+// close's answer to end the new open.
+test('while a close the person asked for is under way, no answer to the question decides anything, open or not open; that close\'s answer decides, or the next question after it', async () => {
+  const held = () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorSent: 'yes', doorWords: { en: 'Held.', tr: 'Tutuldu.' } });
+  const notOpen = () => new ApiError(409, { code: 'not_open', message: '' });
+  const deleted = () => new ApiError(404, { code: 'not_found', message: '' });
+  const tick = async () => {
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  };
+  /** An answer given when the test lets it (an Error is thrown). */
+  const later = () => {
+    let give: (v: unknown) => void = () => undefined;
+    const p = new Promise<unknown>((r) => (give = r));
+    return { answer: () => p.then((v) => (v instanceof Error ? Promise.reject(v) : v)), give };
+  };
+  const make = async () => {
+    const answers: { close: Array<() => Promise<unknown>>; kinds: Array<() => Promise<unknown>> } = { close: [], kinds: [] };
+    const { client } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : new Response(null, { status: 204 })));
+    let closesSent = 0;
+    let asked = 0;
+    const outer = (inner: Client): Client => {
+      const w = Object.create(inner) as Client;
+      w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+        if (path.endsWith('/close')) closesSent++;
+        if (path.endsWith('/kinds')) asked++;
+        const next = path.endsWith('/close') ? answers.close.shift() : path.endsWith('/kinds') ? answers.kinds.shift() : undefined;
+        if (next) return (await next()) as T;
+        return inner.request<T>(method, path, body, signal);
+      };
+      return w;
+    };
+    const t = fakeTimers();
+    const c = new OpenConnection(client, conn(3), t.timers, outer);
+    let closedLater = 0;
+    c.onClosed(() => closedLater++);
+    await c.open();
+    // The first close, held after it may have been passed on: not known.
+    answers.close.push(() => Promise.reject(held()));
+    assert.equal(await c.askClose(), 'kept');
+    assert.equal(c.state.closeAsked, 'held');
+    const said = c.state.closeError;
+    return { c, t, answers, said, closes: () => closesSent, asked: () => asked, closed: () => closedLater };
+  };
+  // Asked before the second close, answered open after that close (held with 1) ended: decides nothing.
+  {
+    const { c, answers, closed } = await make();
+    const q = later();
+    answers.kinds.push(q.answer);
+    const asked = c.closeAnswered();
+    await tick();
+    answers.close.push(() => Promise.reject(held()));
+    assert.equal(await c.askClose(), 'kept');
+    q.give({ kinds: [] });
+    await asked;
+    assert.equal(c.state.closeAsked, 'held', 'an "open" asked before the second close says nothing of now');
+    assert.equal(c.state.phase.kind, 'open');
+    // The next question decides: not open, it goes, without a third close.
+    answers.kinds.push(() => Promise.reject(notOpen()));
+    await c.closeAnswered();
+    assert.equal(c.state.phase.kind, 'idle');
+    assert.equal(closed(), 1);
+  }
+  // Answered open while the second close is still under way: decides nothing; a question after it does.
+  {
+    const { c, answers, closed } = await make();
+    const q = later();
+    answers.kinds.push(q.answer);
+    const asked = c.closeAnswered();
+    await tick();
+    const g = later();
+    answers.close.push(g.answer);
+    const second = c.askClose();
+    await tick();
+    q.give({ kinds: [] });
+    await asked;
+    assert.equal(c.state.phase.kind, 'closing', 'nothing said while a close is under way');
+    assert.equal(c.state.closeAsked, null);
+    g.give(held());
+    assert.equal(await second, 'kept');
+    assert.equal(c.state.closeAsked, 'held', 'the second close, not known');
+    // A question asked after the second close that finds it open: the program has it open.
+    answers.kinds.push(() => Promise.resolve({ kinds: [] }));
+    await c.closeAnswered();
+    assert.equal(c.state.closeAsked, 'still_open');
+    assert.equal(closed(), 0);
+  }
+  // While the second close is under way, nothing is asked at all.
+  {
+    const { c, t, answers, asked } = await make();
+    const g = later();
+    answers.close.push(g.answer);
+    const second = c.askClose();
+    await tick();
+    const before = asked();
+    await c.closeAnswered();
+    t.fire();
+    await tick();
+    assert.equal(asked(), before, 'not asked while a close is under way');
+    g.give(held());
+    assert.equal(await second, 'kept');
+    assert.equal(c.state.closeAsked, 'held');
+  }
+  // Found not open (or deleted) while the second close is under way: nothing goes; that close's answer decides.
+  for (const gone of [notOpen, deleted]) {
+    for (const then of ['refused', 'held with 0', 'done'] as const) {
+      const label = `${gone().status} then ${then}`;
+      const { c, t, answers, said, closed, closes } = await make();
+      const q = later();
+      answers.kinds.push(q.answer);
+      const asked = c.closeAnswered();
+      await tick();
+      const g = later();
+      answers.close.push(g.answer);
+      const second = c.askClose();
+      await tick();
+      q.give(gone());
+      await asked;
+      // The connection does not go: it cannot be opened again under the close's answer.
+      assert.equal(c.state.phase.kind, 'closing', `${label}: nothing goes while the close is under way`);
+      assert.equal(closed(), 0, `${label}: its documents stay`);
+      if (then === 'done') {
+        g.give({});
+        assert.equal(await second, 'done', `${label}: the second close is done`);
+        assert.equal(c.state.phase.kind, 'idle');
+        assert.equal(c.state.closeAsked, null);
+        assert.equal(closed(), 0, `${label}: done once, by the close's own answer`);
+        // Settled: nothing is asked about it any more.
+        t.fire();
+        await c.closeAnswered();
+        await tick();
+        assert.equal(closed(), 0);
+        assert.equal(closes(), 2);
+        continue;
+      }
+      g.give(then === 'refused' ? new ApiError(500, { code: 'internal_error', message: 'failed' }) : new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'no' }));
+      assert.equal(await second, 'kept', label);
+      assert.equal(c.state.phase.kind, 'open', `${label}: as it was`);
+      assert.equal(c.state.closeAsked, 'held', `${label}: still not known, as said before`);
+      assert.equal(c.state.closeError, said, `${label}: the first close's hold`);
+      assert.equal(closed(), 0);
+      // The next question takes it away, without a third close.
+      answers.kinds.push(() => Promise.reject(gone()));
+      t.fire();
+      await tick();
+      assert.equal((c.state.phase as ConnPhase).kind, 'idle', `${label}: settled by the next question`);
+      assert.equal(closed(), 1, `${label}: its documents go, once`);
+      assert.equal(closes(), 2, `${label}: no third close`);
+    }
+  }
+});
+
+// A close whose outcome is not known is asked about at the regular check in
+// every phase, not only while open: also after a close sent from a failed
+// open; the check stops when it is settled.
+test('a close whose outcome is not known is asked about at the regular check whatever the phase; the check stops when it is settled', async () => {
+  for (const answer of [() => new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' }), () => new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorSent: 'yes' })]) {
+    let kinds: ApiError[] = [];
+    let asked = 0;
+    const { client } = fake((m) => (m === 'GET' ? json(200, conn(3)) : err(422, 'sign_in_refused')));
+    const outer = (inner: Client): Client => {
+      const w = Object.create(inner) as Client;
+      w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+        if (path.endsWith('/close')) throw answer();
+        if (path.endsWith('/kinds')) {
+          asked++;
+          const next = kinds.shift();
+          if (next) throw next;
+        }
+        return inner.request<T>(method, path, body, signal);
+      };
+      return w;
+    };
+    const t = fakeTimers();
+    const c = new OpenConnection(client, conn(3), t.timers, outer);
+    let closedLater = 0;
+    c.onClosed(() => closedLater++);
+    await c.open();
+    assert.equal(c.state.phase.kind, 'failed');
+    assert.equal(t.handles.size, 0, 'no regular check on a failed open');
+    assert.equal(await c.askClose(), 'kept');
+    assert.equal(c.state.phase.kind, 'failed', 'as it was');
+    assert.ok(c.state.closeAsked === 'no_answer' || c.state.closeAsked === 'held');
+    assert.equal(t.handles.size, 1, 'the regular check runs while the close is not known');
+    // Asked at the check: no answer decides nothing, the check goes on.
+    kinds = [new ApiError(0, { code: NO_ANSWER, message: '' })];
+    t.fire();
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    assert.equal(asked, 1, 'asked in the failed phase');
+    assert.equal(t.handles.size, 1);
+    // Asked again: not open, it goes, and the check stops.
+    kinds = [new ApiError(409, { code: 'not_open', message: '' })];
+    t.fire();
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+    assert.equal(asked, 2);
+    assert.equal(c.state.phase.kind, 'idle');
+    assert.equal(closedLater, 1);
+    assert.equal(t.handles.size, 0, 'settled: the check stops');
+  }
+});
+
+// The screens keep a connection's open documents mounted through a close
+// under way (app/Shell.tsx): the closing phase carries the very phase it came
+// from, and a close that did not close gives that same phase back.
+test('a close under way carries the phase it came from; a close that did not close gives back the very same phase', async () => {
+  for (const answer of [() => new ApiError(500, { code: 'internal_error', message: 'failed' }), () => new ApiError(0, { code: NO_ANSWER, message: '' })]) {
+    const { client } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : new Response(null, { status: 204 })));
+    let release: () => void = () => undefined;
+    const out = new Promise<void>((r) => (release = r));
+    const outer = (inner: Client): Client => {
+      const w = Object.create(inner) as Client;
+      w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+        if (path.endsWith('/close')) {
+          await out;
+          throw answer();
+        }
+        return inner.request<T>(method, path, body, signal);
+      };
+      return w;
+    };
+    const c = new OpenConnection(client, conn(3), fakeTimers().timers, outer);
+    await c.open();
+    const was = c.state.phase;
+    assert.equal(was.kind, 'open');
+    const closing = c.askClose();
+    await new Promise((r) => setTimeout(r, 0));
+    const during = c.state.phase;
+    assert.equal(during.kind, 'closing');
+    assert.equal(during.kind === 'closing' ? during.was : null, was, 'the very phase it came from');
+    release();
+    assert.equal(await closing, 'kept');
+    assert.equal(c.state.phase, was, 'given back, the same object: nothing standing on it is made anew');
+  }
+});
+
+// From the door's header, through the client, to what a close ends as.
+test('the door\'s header decides through the client what a held connection close ends as: 1 and none not known (the door\'s sentence beside it only with 1), 0 refused', async () => {
+  for (const header of ['1', null, '0'] as const) {
+    const { client } = fake((m, url) => {
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      if (url.endsWith('/close'))
+        return new Response(JSON.stringify({ error: { code: 'DBM_NOT_ANSWERING', message: 'Held.', message_tr: 'Tutuldu.' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'X-CelikPanel-Door': '1', 'Retry-After': '5', ...(header === null ? {} : { [DOOR_SENT]: header }) },
+        });
+      return new Response(null, { status: 204 });
+    });
+    const c = new OpenConnection(client, conn(3), null);
+    await c.open();
+    assert.equal(await c.askClose(), 'kept');
+    if (header === '0') {
+      assert.equal(c.state.closeAsked, 'refused', 'not passed on: nothing was closed');
+      assert.equal(asideWords(c.state.closeError), null);
+    } else {
+      assert.equal(c.state.closeAsked, 'held', `${header}: it may have been done`);
+      assert.deepEqual(asideWords(c.state.closeError), header === '1' ? { en: 'Held.', tr: 'Tutuldu.' } : null);
+    }
+    c.dispose();
+  }
 });

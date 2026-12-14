@@ -20,6 +20,7 @@ import {
   offered,
   oneAtATime,
   PARAM_ROLES,
+  outcomeUnknownCode,
   planDeadline,
   planExpired,
   PLAN_MARGIN_SECONDS,
@@ -32,6 +33,8 @@ import {
   updateBody,
   withAcknowledged,
   type Input,
+  UNANSWERED,
+  UNANSWERED_HELD,
 } from './change.ts';
 import { editKey } from './gridkeys.ts';
 import type { Cell, Column, Editing, Ref, Settable } from './wire.ts';
@@ -270,6 +273,12 @@ test('each refusal of a change has its fix', () => {
     [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'nothing' }), 'plan', 'no_answer', 'general'],
     [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' }), 'plan', 'no_answer', 'general'],
     [new ApiError(0, { code: 'not_sent', message: '' }), 'run', 'not_sent', 'general'],
+    // Held by the panel's door after it passed the run on, or without saying that it did not: as unanswered, in words of its own.
+    [new ApiError(503, { code: 'door_hold', message: '' }, { unanswered: 'run' }), 'run', 'unanswered_held', 'reread'],
+    [new ApiError(429, { code: 'door_hold', message: '' }, { unanswered: 'run' }), 'run', 'unanswered_held', 'reread'],
+    // Held with the door's word that it did not pass it on: nothing ran, as any hold before.
+    [new ApiError(503, { code: 'door_hold', message: '' }, { unanswered: 'nothing' }), 'run', 'door_hold', 'general'],
+    [new ApiError(503, { code: 'door_hold', message: '' }, { unanswered: 'run' }), 'plan', 'door_hold', 'general'],
   ];
   for (const [err, phase, code, fix] of cases) {
     const p = changeProblem(err, phase);
@@ -280,6 +289,12 @@ test('each refusal of a change has its fix', () => {
   }
   assert.deepEqual(changeProblem(new ApiError(409, { code: 'caution', message: '', caution }), 'run').caution, caution);
   assert.equal(changeProblem(new Error('x'), 'plan').fix, 'general');
+});
+
+test('a change whose outcome is not known: sent without an answer, or held by the door after it may have passed it on, and nothing else', () => {
+  assert.equal(outcomeUnknownCode(UNANSWERED), true);
+  assert.equal(outcomeUnknownCode(UNANSWERED_HELD), true);
+  for (const code of ['door_hold', 'no_answer', 'not_sent', 'row_changed', 'engine_error']) assert.equal(outcomeUnknownCode(code), false, code);
 });
 
 test('the keys that change rows, and only without Ctrl, Alt or Cmd', () => {

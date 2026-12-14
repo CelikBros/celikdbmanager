@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStor
 
 import { useI18n } from '../i18n/context.tsx';
 import { numberText, type TextKey } from '../i18n/i18n.ts';
-import { ApiError, connectionPath, NO_ANSWER, type Client } from '../lib/api.ts';
+import { ApiError, connectionPath, unknownOutcome, type Client } from '../lib/api.ts';
 import { sizeText } from '../lib/cells.ts';
 import { explain } from '../lib/explain.ts';
 import type { Held, JobStore } from '../lib/jobStore.ts';
@@ -278,7 +278,8 @@ export function TransferProblem({ error, start = false, upload = false, limits, 
     );
   }
   if (!(error instanceof ApiError) || error.status === 0 || !routeCode(error.code) || (start && error.code === 'not_found')) {
-    if (error instanceof ApiError && error.code === NO_ANSWER && error.unanswered !== null && error.unanswered !== 'nothing') {
+    // Sent without an answer, or held by the panel's door after it may have passed it on (lib/api.ts, unknownOutcome).
+    if (unknownOutcome(error) !== null) {
       return (
         <ErrorGuide error={error} testId="xfer-problem" action={action}>
           <p data-testid="xfer-unanswered">{t(start ? 'xfer.unanswered.start' : 'xfer.unanswered.read')}</p>
@@ -729,7 +730,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
       const asked = store.ask();
       store.seen(await client.post<Job>(jobPath(job.id, '/run'), body), asked);
     } catch (err) {
-      if (err instanceof ApiError && err.code === NO_ANSWER) setMiss(Date.now());
+      if (unknownOutcome(err) !== null) setMiss(Date.now());
       if (err instanceof ApiError && nothingRanNote(err.code)) setNote('nothing_ran');
       else fail(err, 'job');
       void read(job.id);
@@ -747,7 +748,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
     } catch (err) {
       if (err instanceof ApiError && stopMetArriving(job, err.code)) setNote('stop_arriving');
       else fail(err, 'job');
-      if (err instanceof ApiError && err.code === NO_ANSWER) setMiss(Date.now());
+      if (unknownOutcome(err) !== null) setMiss(Date.now());
       void read(job.id);
     } finally {
       setBusy(null);
@@ -1357,7 +1358,7 @@ export function Transfer({ doc, client, work, connName, driver, forms, formsProb
                 }
               />
             )}
-            {problem instanceof ApiError && problem.code === NO_ANSWER && problem.unanswered === 'done' && busy === null && said === 'awaiting_file' && (
+            {unknownOutcome(problem) === 'done' && busy === null && said === 'awaiting_file' && (
               <p className="muted" data-testid="xfer-upload-broken">{t('xfer.sending.broken')}</p>
             )}
             {running && <p className="muted">{t('xfer.watching')}</p>}

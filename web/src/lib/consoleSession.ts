@@ -56,27 +56,37 @@
 //     page gets no answer (lib/reach.ts) it fails in place, as everything
 //     else does then: not sent (NOT_SENT), the console stays as it was, with
 //     its id, and the screen says the close was not sent and nothing was
-//     closed, so the person can ask again; sent without an answer
-//     (NO_ANSWER), the console stays too, the screen says the close may or
-//     may not have reached the program, and its state is read again when an
-//     answer comes and at the regular reading (closeAnswered): gone (404),
-//     the tab goes without a second close (onClosed); read (200), the screen
-//     says the program has it open and nothing was closed; any other answer
-//     decides nothing, and it is read again at the next regular reading. Any
-//     other answer of the close itself (the panel's door holding it, too
-//     many requests, a failure of the program, another refusal): nothing
-//     goes, the console keeps its id, and the screen says the close was
-//     refused, with the answer's own words. Nothing is sent again by itself.
-//     While the close is under way, a run asked on the console is not sent.
+//     closed, so the person can ask again. Sent without an answer
+//     (NO_ANSWER), or held by the panel's door after it passed the close on
+//     or without saying that it did not (lib/api.ts, unknownOutcome; the
+//     door answers a hold also when the connection to the program broke after
+//     it wrote the request): the console stays too, the screen says the close
+//     may or may not have reached the program (and, for a hold, that the
+//     panel answered that it cannot pass requests on, with the door's own
+//     sentence), and its state is read again when answers come again (the
+//     page's notice of no answer, or the panel's held notice, goes) and at
+//     the regular reading (closeAnswered): gone (404), the tab goes without a
+//     second close (onClosed); read (200), the screen says the program has it
+//     open and nothing was closed; any other answer decides nothing, and it
+//     is read again at the next regular reading. Any other answer of the
+//     close itself (the panel's door holding it with the word that it did not
+//     pass it on, too many requests, a failure of the program, another
+//     refusal): nothing goes, the console keeps its id, and the screen says
+//     the close was refused, with the answer's own words, unless an earlier
+//     close's outcome is not known: then the screen keeps saying that, and
+//     that close is still read; only an answer settles it (askClose). Nothing
+//     is sent again by itself. While the close is under way, a run asked on
+//     the console is not sent, the console is not read, and no answer to a
+//     reading decides anything, gone as little as open: the close's own
+//     answer decides, or the next reading after it.
 //   - A close the page makes by itself when everything ends anyway (the
 //     sign-in ended or was signed out, the window leaves; close): best-effort,
 //     never said on the screen. The program ends those consoles with the
 //     sign-in, and its connection's close ends them with it (forget).
 
-import { ApiError, connectionPath, consolePath, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, type Client } from './api.ts';
+import { ApiError, connectionPath, consolePath, DOOR_HOLD, DOOR_LEFT, NOT_SENT, unknownOutcome, type Client } from './api.ts';
 import { tooManyAnswers } from './busy.ts';
 import { hasMarked } from './marks.ts';
-import { noAnswer } from './reach.ts';
 import { runScript } from './run.ts';
 import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.ts';
 
@@ -100,22 +110,34 @@ export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | 'refused' | 're
  * What came of a close the person asked for that did not close (askClose):
  * not_sent: not sent, the page gets no answer, nothing was closed; no_answer:
  * sent without an answer, it may or may not have reached the program, read
- * again when an answer comes; still_open: read again, the program says the
- * console is still open, nothing was closed; refused: the close was answered
- * with a refusal (closeError holds the answer), nothing was closed.
+ * again when an answer comes; held: the same, for a close the panel's door
+ * held after passing it on or without saying that it did not (closeError
+ * holds the hold, for the door's sentence); still_open: read again, the
+ * program says the console is still open, nothing was closed; refused: the
+ * close was answered with a refusal (closeError holds the answer), nothing
+ * was closed.
  */
-export type CloseAsked = 'not_sent' | 'no_answer' | 'still_open' | 'refused' | null;
+export type CloseAsked = 'not_sent' | 'no_answer' | 'held' | 'still_open' | 'refused' | null;
+
+/** Whether what came of a close says that it may or may not have reached the program. */
+export function closeUnknown(why: CloseAsked): boolean {
+  return why === 'no_answer' || why === 'held';
+}
 
 /**
  * What the answer to a close the person asked for means (head of this file,
- * and lib/openConn.ts): done (the close answered with success), gone (it was
- * not there any more), ended (the sign-in ended: the page ends), or refused
- * (any other answer: nothing was closed). gone takes the statuses of the
- * thing closed; a console is gone on 404. An answer of the panel's door
- * (lib/api.ts, DOOR_HOLD, DOOR_LEFT) is never the program's: it closed
- * nothing, whatever its status.
+ * and lib/openConn.ts): gone (it was not there any more), ended (the sign-in
+ * ended: the page ends), unknown (sent without an answer, or held by the
+ * panel's door after it passed the close on or perhaps: it may or may not
+ * have reached the program; lib/api.ts, unknownOutcome), or refused (any
+ * other answer: nothing was closed). gone takes the statuses of the thing
+ * closed; a console is gone on 404. Any other answer of the panel's door (a
+ * hold of a close it did not pass on, the window's end; lib/api.ts,
+ * DOOR_HOLD, DOOR_LEFT) is never the program's: it closed nothing, whatever
+ * its status.
  */
-export function closeOutcome(err: unknown, gone: (err: ApiError) => boolean): 'gone' | 'ended' | 'refused' {
+export function closeOutcome(err: unknown, gone: (err: ApiError) => boolean): 'gone' | 'ended' | 'unknown' | 'refused' {
+  if (unknownOutcome(err) !== null) return 'unknown';
   if (!(err instanceof ApiError) || err.code === DOOR_HOLD || err.code === DOOR_LEFT) return 'refused';
   if (err.status === 401) return 'ended';
   if (gone(err)) return 'gone';
@@ -176,7 +198,7 @@ export interface ConsoleView {
   confirmSpent: boolean;
   /** A close the person asked for did not close: why (CloseAsked). */
   closeAsked: CloseAsked;
-  /** The answer that refused the close (closeAsked refused); null otherwise. */
+  /** The answer that refused the close (closeAsked refused), or the door's hold of it (held); null otherwise. */
   closeError: unknown;
   /** A close the person asked for is under way: nothing is run meanwhile. */
   closing: boolean;
@@ -221,8 +243,22 @@ export class ConsoleSession {
   private readonly listeners = new Set<() => void>();
   /** A close the person asked for is under way. */
   private closing = false;
-  /** A close the person asked for was sent and got no answer: the console's state is read when an answer comes. */
+  /**
+   * A close the person asked for was sent and got no answer (or was held
+   * after it may have been passed on): the console's state is read when an
+   * answer comes.
+   */
   private closeUnanswered = false;
+  /** What the screen said of that close (its note and its error), said again when a later close settles nothing. */
+  private closeUnknownSaid: { closeAsked: CloseAsked; closeError: unknown } = { closeAsked: null, closeError: null };
+  /**
+   * Counts the closes sent: a reading of the console (closeAnswered) that
+   * finds it open says so only if no close was sent after the reading was
+   * asked; otherwise it decides nothing, and the next reading does. Found
+   * gone, it is gone, whenever it was asked. An answer that comes while a
+   * close is under way decides nothing at all.
+   */
+  private closesSent = 0;
 
   /**
    * onRunning: told each time a run of this console begins (true) and ends
@@ -435,24 +471,33 @@ export class ConsoleSession {
     }
   }
 
-  /** Reads the console's state while nothing runs; reading extends nothing. */
+  /**
+   * Reads the console's state while nothing runs; reading extends nothing.
+   * While a close is under way it is not read, and an answer that comes then
+   * decides nothing: the close's own answer decides.
+   */
   async poll(): Promise<void> {
     if (this.closeUnanswered) return this.closeAnswered();
     const id = this.id;
-    if (!id || this.view.running) return;
+    if (!id || this.view.running || this.closing) return;
     try {
       const s = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
-      if (this.id === id) this.set({ inTransaction: s.in_transaction });
+      if (this.id === id && !this.closing) this.set({ inTransaction: s.in_transaction });
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404 && this.id === id) this.lost();
+      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing) this.lost();
     }
   }
 
   /**
    * The person closes the SQL tab: the close is sent, and the tab goes (true)
    * only when the close is known done or the console known gone (head of this
-   * file). Not sent, sent without an answer, or refused, the console stays
-   * with its id and the screen says why (closeAsked); false.
+   * file). Not sent, sent without an answer, held by the door after it passed
+   * the close on (or perhaps), or refused, the console stays with its id and
+   * the screen says why (closeAsked); false. A close asked after an earlier
+   * close whose outcome is not known is sent too (answered, or gone, it
+   * settles the earlier one); not sent or refused, it settles nothing: the
+   * earlier close stays not known, as the screen said it, and is still read
+   * (closeAnswered). Unanswered or held itself, it is the one not known.
    */
   async askClose(): Promise<boolean> {
     if (this.closing) return false;
@@ -462,20 +507,30 @@ export class ConsoleSession {
       return true;
     }
     this.closing = true;
-    this.closeUnanswered = false;
+    // An earlier close whose outcome is not known stays so (closeUnanswered)
+    // until an answer settles it.
     this.set({ closing: true, closeAsked: null, closeError: null });
+    this.closesSent++;
     try {
       await this.client.del(consolePath(this.connId, id));
     } catch (err) {
-      if (this.id !== id) return true; // ended meanwhile (its connection closed): nothing more of it here
-      if (noAnswer(err)) {
-        const sent = err.code === NO_ANSWER;
-        this.closeUnanswered = sent;
-        this.set({ closeAsked: sent ? 'no_answer' : 'not_sent' });
+      // Ended meanwhile, not by a reading of its own (none decides while this close is under
+      // way): its connection's close was found done (forget), its connection closed or
+      // changed elsewhere (connectionClosed), or the page left (close). Nothing more of it here.
+      if (this.id !== id) return true;
+      const outcome = err instanceof ApiError && err.code === NOT_SENT ? 'not_sent' : closeOutcome(err, (e) => e.status === 404);
+      if (outcome === 'unknown') {
+        // It may have reached the program: what came of it is read (closeAnswered).
+        this.closeUnanswered = true;
+        const held = err instanceof ApiError && err.code === DOOR_HOLD;
+        this.closeUnknownSaid = { closeAsked: held ? 'held' : 'no_answer', closeError: held ? err : null };
+        this.set(this.closeUnknownSaid);
         return false;
       }
-      if (closeOutcome(err, (e) => e.status === 404) === 'refused') {
-        this.set({ closeAsked: 'refused', closeError: err });
+      if (outcome === 'not_sent' || outcome === 'refused') {
+        // After a close whose outcome is not known, this one settles nothing.
+        if (this.closeUnanswered) this.set(this.closeUnknownSaid);
+        else this.set({ closeAsked: outcome, closeError: outcome === 'refused' ? err : null });
         return false;
       }
       // Gone already (404), or the sign-in ended (401, which ends the page): the tab goes.
@@ -491,22 +546,31 @@ export class ConsoleSession {
   private closeReading = false;
 
   /**
-   * The page gets answers again after a close the person asked for got none,
-   * and at each regular reading (poll) until it is known: the console's state
+   * The page gets answers again after a close the person asked for got none
+   * (or the panel passes requests on again after it held it), and at each
+   * regular reading (poll) until it is known: the console's state
    * is read. Gone (404), the close went through: the tab goes, without a
    * second close (onClosed). Read (200): the screen says the program has it
-   * open and nothing was closed. Any other answer, or none, decides nothing:
-   * it is read again at the next regular reading.
+   * open and nothing was closed, unless a close was sent after the reading
+   * was asked (closesSent): that close may have closed it since, so the
+   * answer decides nothing. While a close is under way nothing is read, and
+   * an answer that comes then decides nothing, gone as little as open: that
+   * close's own answer decides, or the next reading after it. Any other
+   * answer, or none, decides nothing: it is read again at the next regular
+   * reading.
    */
   async closeAnswered(): Promise<void> {
     const id = this.id;
-    if (!this.closeUnanswered || !id || this.closeReading) return;
+    // While a close is under way nothing is read: that close's own answer decides, or the next reading after it.
+    if (!this.closeUnanswered || !id || this.closeReading || this.closing) return;
+    const sentBefore = this.closesSent;
     this.closeReading = true;
     let status: ConsoleStatus;
     try {
       status = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
     } catch (err) {
-      if (!this.closeUnanswered || this.id !== id) return;
+      // An answer that comes while a close is under way decides nothing, gone as little as open.
+      if (!this.closeUnanswered || this.id !== id || this.closing) return;
       if (err instanceof ApiError && err.status === 404) {
         this.end();
         this.closedLater();
@@ -516,8 +580,10 @@ export class ConsoleSession {
       this.closeReading = false;
     }
     if (!this.closeUnanswered || this.id !== id) return;
+    // Read before a later close was sent (also one still under way: it was counted when it began): open then says nothing of now.
+    if (this.closesSent !== sentBefore) return;
     this.closeUnanswered = false;
-    this.set({ closeAsked: 'still_open', inTransaction: status.in_transaction });
+    this.set({ closeAsked: 'still_open', closeError: null, inTransaction: status.in_transaction });
   }
 
   /** This page holds nothing of the console any more; nothing is sent. */

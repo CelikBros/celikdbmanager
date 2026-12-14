@@ -2,15 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import { useI18n } from '../i18n/context.tsx';
 import { numberText, type TextKey } from '../i18n/i18n.ts';
-import { connectionPath, type Client } from '../lib/api.ts';
-import { planExpired, UNANSWERED } from '../lib/change.ts';
+import { asideWords, connectionPath, type Client } from '../lib/api.ts';
+import { outcomeUnknownCode, planExpired } from '../lib/change.ts';
 import { destroyedBy, renameBody, wholeTableBody, type Destroyed, type TreeAct } from '../lib/design.ts';
 import { immediate } from '../lib/reach.ts';
 import { TABLE_PROBLEM_CODES, TableFlow, type TableFlowState, type TableProblem } from '../lib/tableFlow.ts';
 import { TABLE_DESCRIBE_PATH, type TableDef, type TablePlan, type TablePlanBody, type TableResult } from '../lib/tableWire.ts';
 import type { Caution, Ref } from '../lib/wire.ts';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Busy, DoorAside, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import '../styles/edit.css';
@@ -188,7 +188,9 @@ export function TableProblemView({ problem, plan }: { problem: TableProblem; pla
   const next: TextKey = problem.fix === 'stopped' ? (plan?.all_or_nothing === false ? 'design.problem.stopped.partial' : 'design.problem.stopped.nothing') : (`design.problem.${code}.next` as TextKey);
   return (
     <div data-testid="plan-problem" data-code={problem.code} data-fix={problem.fix}>
-      <Guidance tone={code === UNANSWERED ? 'unknown' : 'failed'} title={t(`design.problem.${code}.title` as TextKey)} who={code === UNANSWERED ? undefined : t('who.you')} next={t(next)}>
+      <Guidance tone={outcomeUnknownCode(code) ? 'unknown' : 'failed'} title={t(`design.problem.${code}.title` as TextKey)} who={outcomeUnknownCode(code) ? undefined : t('who.you')} next={t(next)}>
+        {/* The door's sentence of a hold it said it passed on, beside the page's own words (lib/api.ts, asideWords). */}
+        <DoorAside words={asideWords(problem.error)} />
         {problem.words !== '' && (
           <p className="guide-words">
             <span className="muted">{t(problem.fix === 'correct' && problem.code === 'invalid_request' ? 'guide.words' : 'guide.words_db')} </span>

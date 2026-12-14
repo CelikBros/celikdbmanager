@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import { useI18n } from '../i18n/context.tsx';
 import { numberText, type TextKey } from '../i18n/i18n.ts';
-import { connectionPath, type Client } from '../lib/api.ts';
+import { asideWords, connectionPath, type Client } from '../lib/api.ts';
 import {
   CHANGE_SECONDS,
   PARAM_ROLES,
   PROBLEM_CODES,
-  UNANSWERED,
+  outcomeUnknownCode,
   choicesFor,
   planExpired,
   shownValue,
@@ -22,7 +22,7 @@ import { plainMarked } from '../lib/marks.ts';
 import type { Caution, Cell, ChangeAnswer, ChangeBody, ChangeKind, Column, Plan, PlanParam } from '../lib/wire.ts';
 import { CellValue } from '../ui/Cells.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
-import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Busy, DoorAside, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import '../styles/edit.css';
@@ -136,7 +136,9 @@ function ProblemView({ problem, kind }: { problem: ChangeProblem; kind: ChangeKi
   const next: TextKey = problem.fix === 'correct' && kind === 'delete' ? 'edit.problem.delete_next' : (`edit.problem.${code}.next` as TextKey);
   return (
     <div data-testid="plan-problem" data-code={problem.code} data-fix={problem.fix}>
-      <Guidance tone={code === UNANSWERED ? 'unknown' : 'failed'} title={t(`edit.problem.${code}.title` as TextKey)} who={code === UNANSWERED ? undefined : t('who.you')} next={t(next)}>
+      <Guidance tone={outcomeUnknownCode(code) ? 'unknown' : 'failed'} title={t(`edit.problem.${code}.title` as TextKey)} who={outcomeUnknownCode(code) ? undefined : t('who.you')} next={t(next)}>
+        {/* The door's sentence of a hold it said it passed on, beside the page's own words (lib/api.ts, asideWords). */}
+        <DoorAside words={asideWords(problem.error)} />
         {problem.words !== '' && (
           <p className="guide-words">
             <span className="muted">{t(problem.fix === 'report' || problem.code === 'plan_gone' ? 'guide.words' : 'guide.words_db')} </span>

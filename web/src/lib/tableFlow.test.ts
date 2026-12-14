@@ -84,6 +84,10 @@ test('each refusal has its fix: changed elsewhere, locked, gone, stopped, refuse
     [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' }), 'run', 'unanswered', 'unanswered'],
     [new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'nothing' }), 'plan', 'no_answer', 'general'],
     [new ApiError(0, { code: 'not_sent', message: '' }), 'run', 'not_sent', 'general'],
+    // Held by the panel's door after it passed the run on, or without saying that it did not: as unanswered, in words of its own.
+    [new ApiError(503, { code: 'door_hold', message: '' }, { unanswered: 'run' }), 'run', 'unanswered_held', 'unanswered'],
+    // Held with the door's word that it did not pass it on: nothing ran.
+    [new ApiError(503, { code: 'door_hold', message: '' }, { unanswered: 'nothing' }), 'run', 'door_hold', 'general'],
   ];
   for (const [error, phase, code, fix] of cases) {
     const p = tableProblem(error, phase);

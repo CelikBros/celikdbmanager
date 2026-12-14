@@ -107,6 +107,12 @@ func (s *standIn) program(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"error":{"code":"password_wrong"}}`)
+	case "/api/v1/hangup":
+		// The program takes the request and closes the connection without an answer.
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
 	case "/api/v1/sign-in-gone":
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
@@ -390,7 +396,30 @@ func checkError(t *testing.T, what string, a answer, status int, code string) {
 	if a.status == http.StatusServiceUnavailable && a.header.Get("Retry-After") == "" {
 		t.Fatalf("%s: a 503 without Retry-After", what)
 	}
+	// A hold says whether the door wrote the request to the program, 0 or 1;
+	// no other answer carries the header.
+	sent := a.header.Values(sentHeader)
+	if passingAnswer && (len(sent) != 1 || (sent[0] != sentNo && sent[0] != sentYes)) {
+		t.Fatalf("%s: a hold with %s %q", what, sentHeader, sent)
+	}
+	if !passingAnswer && len(sent) != 0 {
+		t.Fatalf("%s: an end with %s %q", what, sentHeader, sent)
+	}
 	checkCommon(t, what, a)
+}
+
+// checkHold is checkError for a hold, with the value of sentHeader it says.
+func checkHold(t *testing.T, what string, a answer, status int, code, sent string) {
+	t.Helper()
+	checkError(t, what, a, status, code)
+	if got := a.header.Get(sentHeader); got != sent {
+		t.Fatalf("%s: %s %q, want %q", what, sentHeader, got, sent)
+	}
+	// Only a hold of a request that was not passed on says "try again".
+	tryAgain := strings.Contains(a.error()["message"], "try again")
+	if tryAgain != (sent == sentNo) {
+		t.Fatalf("%s: %s %s and the sentence %q", what, sentHeader, sent, a.error()["message"])
+	}
 }
 
 // live says whether a browser's window is still open at the door.
@@ -760,7 +789,7 @@ func TestTheOneRuleOfTheDoorsErrors(t *testing.T) {
 		d.hook(http.MethodPost, "hold?code="+code+"&status=403")
 		for _, p := range []string{"api/v1/state", ".celikpanel/state"} {
 			a := b.do(http.MethodGet, p, nil)
-			checkError(t, code+" "+p, a, status, code)
+			checkHold(t, code+" "+p, a, status, code, sentNo)
 			want := "5"
 			if status == http.StatusTooManyRequests {
 				want = "60"
@@ -785,7 +814,7 @@ func TestTheOneRuleOfTheDoorsErrors(t *testing.T) {
 	d.hook(http.MethodPost, "hold?code=DBM_CHECK_UNAVAILABLE")
 	held := &browser{t: t, base: d.base}
 	held.enter()
-	checkError(t, "a held start", held.trade(), http.StatusServiceUnavailable, "DBM_CHECK_UNAVAILABLE")
+	checkHold(t, "a held start", held.trade(), http.StatusServiceUnavailable, "DBM_CHECK_UNAVAILABLE", sentNo)
 	d.hook(http.MethodPost, "hold?code=")
 	if a := held.trade(); a.status != http.StatusOK {
 		t.Fatalf("the start after its hold: %d", a.status)
@@ -805,7 +834,8 @@ func TestTheDoorLetsBackOnlyJSONOrAnEmpty204AndNeverTheProgramsMark(t *testing.T
 	b := open(t, d.base)
 	for _, p := range []string{"text", "html", "none", "jsonx", "redirect", "redirect-json", "empty-with-body"} {
 		a := b.do(http.MethodGet, "api/v1/"+p, nil)
-		checkError(t, p, a, http.StatusServiceUnavailable, codeBadAnswer)
+		// The program answered: the request reached it.
+		checkHold(t, p, a, http.StatusServiceUnavailable, codeBadAnswer, sentYes)
 		if strings.Contains(a.body, "program") {
 			t.Fatalf("%s: %q", p, a.body)
 		}
@@ -845,7 +875,7 @@ func TestAWindowHasAtMostEightRequestsOnTheirWay(t *testing.T) {
 		t.Fatalf("%d requests on their way", s.passed())
 	}
 	a := b.do(http.MethodGet, "api/v1/state", nil)
-	checkError(t, "the ninth", a, http.StatusTooManyRequests, codeTooMany)
+	checkHold(t, "the ninth", a, http.StatusTooManyRequests, codeTooMany, sentNo)
 	if a.header.Get("Retry-After") != "2" {
 		t.Fatalf("the ninth's Retry-After: %q", a.header.Get("Retry-After"))
 	}
@@ -1333,6 +1363,150 @@ func TestTheTestsHooks(t *testing.T) {
 	}
 	if a := b4.do(http.MethodGet, "api/v1/state", nil); a.status != http.StatusOK {
 		t.Fatalf("the window for a database outside the list: %d", a.status)
+	}
+}
+
+func TestAHoldSaysWhetherTheDoorPassedTheRequestOn(t *testing.T) {
+	s, env := startStandIns(t)
+	d := startDoor(t, env)
+	b := open(t, d.base)
+	const run = "api/v1/connections/c1/changes/run"
+	hold := func(q string) {
+		t.Helper()
+		if a := d.hook(http.MethodPost, "hold-next?"+q); a.status != http.StatusNoContent {
+			t.Fatalf("hold-next?%s: %d %q", q, a.status, a.body)
+		}
+	}
+	post := func(p string) answer {
+		t.Helper()
+		return b.send(http.MethodPost, p, map[string]string{"Content-Type": "application/json"}, []byte(`{"plan":"p"}`))
+	}
+
+	// Passed on, then held: the program got it, the browser gets the hold, 1.
+	hold("path=/api/v1/connections/*/changes/run&method=POST&sent=1")
+	n := s.passed()
+	a := post(run)
+	checkHold(t, "passed on and held", a, http.StatusServiceUnavailable, codeNotAnswering, sentYes)
+	if s.passed() != n+1 || s.last().URL.Path != "/"+run || s.last().Method != http.MethodPost {
+		t.Fatalf("passed on and held: the program saw %d requests", s.passed()-n)
+	}
+	if strings.Contains(a.body, "program\":true") {
+		t.Fatalf("the program's answer went back: %q", a.body)
+	}
+	// Taken once: the next one passes as any request.
+	if a := post(run); a.status != http.StatusOK || a.marked() {
+		t.Fatalf("the next request: %d marked %v", a.status, a.marked())
+	}
+
+	// Passed on, then held without the header at all.
+	hold("path=/" + run + "&sent=none&code=DBM_BAD_ANSWER")
+	n = s.passed()
+	a = post(run)
+	if a.status != http.StatusServiceUnavailable || !a.marked() || a.code() != codeBadAnswer || a.header.Get("Retry-After") != "5" || len(a.header.Values(sentHeader)) != 0 {
+		t.Fatalf("held without the header: %d %q %v", a.status, a.body, a.header)
+	}
+	if s.passed() != n+1 {
+		t.Fatal("held without the header: not passed on")
+	}
+	// As a door of an earlier build: its usual sentence, never the one of a request passed on.
+	if en, tr := words(codeBadAnswer); a.error()["message"] != en || a.error()["message_tr"] != tr {
+		t.Fatalf("held without the header says %q", a.error()["message"])
+	}
+
+	// Not passed on: the program never sees it; 0, and "try again".
+	hold("path=/" + run + "&sent=0&code=DBM_BUSY")
+	n = s.passed()
+	checkHold(t, "not passed on", post(run), http.StatusServiceUnavailable, "DBM_BUSY", sentNo)
+	if s.passed() != n {
+		t.Fatal("a hold with 0 passed the request on")
+	}
+
+	// Only the method and path named: another request passes, and the hold waits for its own.
+	hold("path=/api/v1/connections/*/changes/run&method=POST&sent=0")
+	if a := b.do(http.MethodGet, run, nil); a.status != http.StatusOK {
+		t.Fatalf("another method: %d", a.status)
+	}
+	if a := post("api/v1/connections/c1/changes/plan"); a.status != http.StatusOK {
+		t.Fatalf("another path: %d", a.status)
+	}
+	if a := post("api/v1/connections/c1/x/changes/run"); a.status != http.StatusOK {
+		t.Fatalf("a path of more parts: %d", a.status)
+	}
+	checkHold(t, "its own", post(run), http.StatusServiceUnavailable, codeNotAnswering, sentNo)
+	// Dropped without a path.
+	hold("path=/" + run + "&sent=0")
+	hold("")
+	if a := post(run); a.status != http.StatusOK {
+		t.Fatalf("after the holds were dropped: %d", a.status)
+	}
+	if !b.live() {
+		t.Fatal("a hold ended the window")
+	}
+	for _, bad := range []string{"hold-next?path=/" + run + "&sent=2", "hold-next?path=/" + run, "hold-next?path=/" + run + "&sent=1&code=DBM_ENDED_IDLE",
+		"hold-next?path=/" + run + "&sent=1&code=a-b", "hold-next?path=/.celikpanel/state&sent=1", "hold-next?path=/" + run + "&sent=1&method=PATCH"} {
+		if a := d.hook(http.MethodPost, bad); a.status != http.StatusBadRequest {
+			t.Fatalf("%s: %d", bad, a.status)
+		}
+	}
+
+	// The program takes the request and gives no answer: written, so 1. A
+	// POST, which the transport never sends a second time: the program saw it
+	// once.
+	n = s.passed()
+	checkHold(t, "the program hung up", post("api/v1/hangup"), http.StatusServiceUnavailable, codeNotAnswering, sentYes)
+	if s.passed() != n+1 {
+		t.Fatalf("the program hung up: it saw %d requests", s.passed()-n)
+	}
+	if !b.live() {
+		t.Fatal("a hold ended the window")
+	}
+}
+
+// A request the hook passes on goes to the program plainly: what the program
+// answers is read and dropped, never followed (its 401 ends no window, its
+// redirect is not followed) and never counted as a refusal of its own; the
+// browser gets the hold, counted once.
+func TestARequestTheHookPassesOnIsOnlyPassedOn(t *testing.T) {
+	s, env := startStandIns(t)
+	d := startDoor(t, env)
+	b := open(t, d.base)
+	refused := func() int {
+		t.Helper()
+		var c counts
+		if err := json.Unmarshal([]byte(d.hook(http.MethodGet, "counts").body), &c); err != nil {
+			t.Fatal(err)
+		}
+		return c.Refused
+	}
+	for _, p := range []string{"api/v1/sign-in-gone", "api/v1/redirect", "api/v1/text", "api/v1/hangup"} {
+		if a := d.hook(http.MethodPost, "hold-next?path=/"+p+"&sent=1"); a.status != http.StatusNoContent {
+			t.Fatalf("hold-next %s: %d", p, a.status)
+		}
+		n, r := s.passed(), refused()
+		a := b.send(http.MethodPost, p, map[string]string{"Content-Type": "application/json"}, []byte(`{}`))
+		checkHold(t, p, a, http.StatusServiceUnavailable, codeNotAnswering, sentYes)
+		if s.passed() != n+1 {
+			t.Fatalf("%s: the program saw %d requests", p, s.passed()-n)
+		}
+		if got := refused(); got != r+1 {
+			t.Fatalf("%s: counted %d refusals", p, got-r)
+		}
+		if !b.live() {
+			t.Fatalf("%s: the program's answer to a request passed on ended the window", p)
+		}
+	}
+}
+
+func TestADoorThatCannotReachTheProgramSaysTheRequestWasNotPassedOn(t *testing.T) {
+	s, env := startStandIns(t)
+	// The program's HTTP socket is not there: no connection, nothing written.
+	env["CDM_DOOR_HTTP"] = filepath.Join(filepath.Dir(env["CDM_DOOR_HTTP"]), "gone.sock")
+	d := startDoor(t, env)
+	b := open(t, d.base)
+	checkHold(t, "no program", b.send(http.MethodPost, "api/v1/connections/c1/changes/run", map[string]string{"Content-Type": "application/json"}, []byte(`{}`)),
+		http.StatusServiceUnavailable, codeNotAnswering, sentNo)
+	if s.passed() != 0 || !b.live() {
+		t.Fatalf("passed %d, live %v", s.passed(), b.live())
 	}
 }
 

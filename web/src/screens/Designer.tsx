@@ -55,6 +55,7 @@ import {
   type RowState,
 } from '../lib/design.ts';
 import { isShown } from '../lib/form.ts';
+import { outcomeUnknownCode } from '../lib/change.ts';
 import type { TableProblem } from '../lib/tableFlow.ts';
 import { TABLE_DESCRIBE_PATH, TABLE_FORM_PATH, type ColumnType, type TableDef, type TableForm, type TablePlanBody, type TableResult } from '../lib/tableWire.ts';
 import type { Feature, Field, ListAnswer, Ref } from '../lib/wire.ts';
@@ -83,6 +84,15 @@ import '../styles/design.css';
 // read is refused by the program and said here with Read again; the staged
 // edits are then listed so that they can be made again, never applied
 // silently.
+//
+// After a run whose outcome is not known (sent without an answer, or held by
+// the panel's door after it may have passed it on), no plan is made of an
+// existing table until it has been read again (unsettled): the program's
+// check of the parts as read stops a change of what exists, but not an
+// addition its engine names itself (a check or an index without a name),
+// which would be made twice. The page says so and offers Read again; Review
+// SQL meanwhile says why it makes no plan. A new table is not held so: the
+// program refuses to make a table that exists.
 
 type Tab = 'columns' | 'keys' | 'foreign' | 'checks' | 'indexes' | 'table';
 
@@ -132,6 +142,8 @@ export function Designer({ work, connId, connName, doc, features, active, outsid
   const [lost, setLost] = useState<EditLine[] | null>(null);
   const [changed, setChanged] = useState<'elsewhere' | 'page' | null>(null);
   const [result, setResult] = useState<TableResult | null>(null);
+  /** A run's outcome is not known and the table has not been read since: the round it was so at, and whether Review SQL was asked meanwhile. */
+  const [unsettled, setUnsettled] = useState<{ round: number; asked: boolean } | null>(null);
   const detailRef = useRef<HTMLElement>(null);
   const reviewRef = useRef<HTMLButtonElement>(null);
 
@@ -164,6 +176,8 @@ export function Designer({ work, connId, connName, doc, features, active, outsid
           d = readDesign(doc.ref, def);
         }
         if (gone) return;
+        // A read made after a run whose outcome is not known settles it.
+        setUnsettled((u) => (u !== null && round > u.round ? null : u));
         setForm(fm);
         setDesign((before) => (doc.fresh && before && before.read === null && before.columns.length > 0 ? before : d));
         setLoad({ status: 'loaded' });
@@ -205,12 +219,21 @@ export function Designer({ work, connId, connName, doc, features, active, outsid
   };
 
   const flow = f.flow;
+  // The plan's window says a run's outcome is not known: no plan of this table until it is read again.
+  const runUnknown = !fresh && flow?.problem ? outcomeUnknownCode(flow.problem.code) : false;
+  useEffect(() => {
+    if (runUnknown) setUnsettled((u) => u ?? { round, asked: false });
+  }, [runUnknown, round]);
   const problems = design && form ? problemsOf(design, form) : [];
   const staged = design ? stagedCount(design) : 0;
   const tableEdits = design ? tableChanged(design) : { name: false, comment: false, options: false };
 
   const review = () => {
     if (!design || !form) return;
+    if (unsettled !== null) {
+      setUnsettled({ ...unsettled, asked: true });
+      return;
+    }
     setRefused(null);
     const built = buildRequest(design, form, offers, '');
     if (!built.ok) {
@@ -676,6 +699,18 @@ export function Designer({ work, connId, connName, doc, features, active, outsid
           <Icon name="warn" size="s" />
           <p>{t(changed === 'page' ? 'design.changed.page' : 'design.changed.elsewhere')}</p>
           <button type="button" className="btn btn-line" onClick={readAgain} data-testid="design-reread-now">
+            {t('design.fix.reread')}
+          </button>
+        </div>
+      )}
+      {unsettled !== null && !flow && (
+        <div className="note danger strip" role="alert" data-testid="design-unsettled" data-asked={unsettled.asked ? 'true' : 'false'}>
+          <Icon name="warn" size="s" />
+          <p>
+            {t('design.unsettled')}
+            {unsettled.asked && ` ${t('design.unsettled.asked')}`}
+          </p>
+          <button type="button" className="btn btn-line" onClick={readAgain} data-testid="design-unsettled-reread">
             {t('design.fix.reread')}
           </button>
         </div>

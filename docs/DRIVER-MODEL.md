@@ -643,7 +643,29 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
   failure answered to a close, also one a proxy answers after the program closed the console.
   It also named behaviours that only the browser tests or no test hold: which closes let
   consoles go without a close of their own, and that Run is not offered while a tab's close is
-  under way.
+  under way. The change of 14 December 2026 that reads whether a hold of the panel's door
+  followed a request already passed on ("A hold does not say that the request was not passed
+  on", below) was reviewed four times in the same way, each round's fixes by a reader who had
+  not seen the round before. The first review found one high defect (a second close after a
+  close of unknown outcome said "nothing was closed" and stopped asking), one medium-high
+  (after a held row change the same insert could be planned again when the rows could not be
+  read) and medium ones (the workspace's notice said "try again" beside "not known"; an
+  earlier door's "try again" sentence stood beside it). The second found one high defect (a
+  connection's open documents were taken off the screen during a close and, when it did not
+  close, mounted again and signed in again by themselves; the tree did the same and was
+  closed in the round before) and two medium ones on two closes in a row. The third found one
+  medium defect in the round's own code (a connection found gone while a second close was
+  under way could be opened again, and that close's late answer then dropped the new open
+  and forgot its consoles) and low ones. The fourth, of the last round, found no defect of
+  that round and three older points that the rounds had not closed, known and left here: an
+  SQL tab's regular reading that was already on its way when a close was sent can find the
+  console gone and leave that close "not known" with nothing asking again (the tab goes with
+  the person's next close); a connection's regular check can start again after the page left
+  it, when a close's answer comes late; and after a hold that does not say whether it passed
+  a read on, the page's fallback words say "cannot pass this on", which may not be true of a
+  door of an earlier build. With these rounds the fourth screens review's first and last low
+  ones are closed: a reading asked before a later close no longer says "still open" for it,
+  and a hold after a close that was passed on is no longer said as "nothing was closed".
 
 ### Users and rights
 
@@ -1668,15 +1690,59 @@ for each connection.
   left: what the browser recorded of the address before any script ran (its own history) is
   not removed; the code is spent by then.
 - One rule for answers (`lib/door.ts`): only an answer the door marked as its own is the
-  door's. Of those, a 429, or a 503 that carries `Retry-After`, is passing: the page says so in
-  place, with the door's own sentence where it gives one, and keeps the window; every other
-  marked error status means the window is over, and the page leaves for the door's page. An
+  door's. Of those, a 429, or a 503 that carries `Retry-After`, is passing (a hold): the page
+  says so in place and keeps the window (what it says is the next point); every other marked
+  error status means the window is over, and the page leaves for the door's page. An
   unmarked answer is the program's, whatever its code, and never ends the window by itself
   (`app/App.tsx`). The program's own 401 is said in place, with its fix, by what asked, and
   the door's state is read once (a marked refusal there is followed). An answer that the
   program no longer holds the window's sign-in or its connection takes the workspace and its
   data off the screen and says the problem with its fix and the way back; then the door's
   state is read once in the same way.
+- A hold does not say that the request was not passed on (`lib/door.ts`, `doorSent`;
+  `lib/api.ts`, `unknownOutcome` and `asideWords`). The door answers a hold also when its
+  connection to the program broke after it wrote the request, and when the program answered
+  and the door refused the answer. Every hold of the door therefore carries the header
+  `X-CelikPanel-Door-Sent`: exactly `0`, the request was certainly not written to the
+  program; exactly `1`, it was written or may have been. No other answer carries it, and a
+  door of an earlier build sends none. The page reads one of three things: no (exactly `0`),
+  yes (exactly `1`), unsaid (no header, or any other value). After no, the hold is said as a
+  hold always was: in place, with the door's own sentence where it gives one, and the same
+  thing may be asked again. After yes or unsaid, a request that changes something (a run of a
+  change, of a table's change or of a console, a close, a file sent, a stop, a removal: what
+  `lib/routes.ts` says a request without an answer may have done) has an outcome that is not
+  known, exactly as one that was sent and got no answer: it is never said as failed, as done
+  or with "try again", and its window never offers the same plan again. A held read or plan
+  changes nothing and stays an ordinary hold, whatever the header says. The page's own words
+  say that the outcome is not known; the door's sentence stands beside them only after yes,
+  and is not shown at all after unsaid, since a door that does not say whether it passed the
+  request on wrote its sentence without knowing either. Under a request whose outcome is no
+  question (a read, a plan, a change that was not sent) the door's sentence stands in place
+  after no and after unsaid; after yes the page's own words stand alone, and say that the
+  panel could not bring the answer back: the door's sentence then speaks of a request that
+  may have been done, and "cannot pass this on" is not true of one it passed on. After a run
+  of a row change whose
+  outcome is not known (held so, or sent without an answer, in both ways), the grid makes no
+  plan until a read of the rows has succeeded: it keeps saying that it is not known whether
+  the change ran, offers reading again, and says why a plan asked meanwhile is not made
+  (`screens/GridEditing.tsx`). The table designer does the same for a table that exists
+  (`screens/Designer.tsx`): the program's check of the parts as read stops a second change of
+  what exists, but not an addition the engine names itself. A new table is not held so; the
+  program refuses to make a table that exists. Known and left: nothing else is held back
+  after such a hold (the page never sends a request again by itself, and after the hold the
+  person decides, as after a request without an answer); a rename, a drop or an emptying
+  asked from the tree is not held back after a run of unknown outcome; the making of a
+  console that is held so is said as any failure is, and that console may stay on the
+  program until its connection closes or the sign-in ends; an open that is held so is said as
+  one that may or may not have been done and still offers "Try again", as after an open
+  without an answer (opening again is the way to find out); the question about a
+  connection's close asks for its kinds, so a driver that could not list them would never be
+  said open (every driver lists them); a failed open whose answer lands during a close shows
+  its buttons while the close is under way; after a close whose outcome is not
+  known the tree and the documents stay usable, and a read the person asks for then signs in
+  again; that a covered document cannot be used during a close rests on its being hidden and
+  is held by no test; and the workspace's effect that asks about a held close when the
+  notice goes is held by no test of its own, the regular reading stands behind it.
 - The door's clock is the only clock in the panel way (`lib/doorClock.ts`): the time left
   comes from the door's answers, never from the program's state, and the program's presence
   route is never called. The page reports activity to the door only after the person's
@@ -1715,9 +1781,21 @@ for each connection.
   connection, an open console holds it until it is closed, so what waited is answered only
   once the console is closed within the program's wait; otherwise each place says that an
   open console holds the connection, which is true.
-- The notice that the panel cannot pass requests on (`lib/door.ts`, `heldAfter`): the
-  workspace's notice goes with the first answer the door passes on for a request sent after
-  the hold; each place's own notice goes with that place's next success.
+- The notice that the panel cannot pass requests on (`lib/door.ts`, `heldAfter`, `heldForm`):
+  the workspace's notice goes with the first answer the door passes on for a request sent
+  after the hold; each place's own notice goes with that place's next success. Until a hold
+  leaves an outcome not known, the notice shows the door's sentence (after a hold that said
+  yes the page's own words: the panel cannot pass requests on right now) and "Try again". A
+  hold of a request that may change
+  something, which said anything but no, leaves its outcome not known while a place of the
+  page says so, and the notice stays in a second form until it goes, also when later holds
+  are of reads or say no: the page's own words (the panel cannot pass requests on right now;
+  nothing is sent again by itself), the button "Ask the panel again", which reads the door's
+  state and sends nothing of the screens, and the door's sentence beside them only when the
+  latest hold was of such a request and said yes. The door's sentence is shown, here as
+  everywhere, only when the door gives it in the page's language. A held read or plan never
+  turns the notice. The start's own hold and a hold of a read of the door's state pass
+  nothing on to the program and count as no.
 - A page whose requests get no answer at all (`lib/reach.ts`, both ways): when a request is
   refused or dropped at the network level, the page cannot tell whether the program ended,
   the network broke or the door closed its port, and says only that. It shows one notice
@@ -1730,14 +1808,36 @@ for each connection.
   close answered with success; a console answered 404; a connection answered 409 `not_open` or
   404; or 401, which ends the page (`lib/consoleSession.ts` and `lib/openConn.ts`, `askClose`).
   Not sent, it stays as it was and the page says that nothing was closed. Sent without an
-  answer, it stays, the page says that the close may or may not have reached the program, and
-  the program is asked when answers come again and at the regular reading (a console's state
+  answer, or held by the panel's door after it passed the close on or without saying that it
+  did not (the point "A hold does not say that the request was not passed on" above), it
+  stays, the page says that the close may or may not have reached the program, and the
+  program is asked when answers come again, when the panel passes requests on again and at
+  the regular reading (a console's state
   every 20 seconds; for a connection, every 10 seconds while the page is shown, a read that
   answers only on an open connection and never signs in): gone, the tab or the connection goes
   without a second close; read with success, the page says that the program has it open; any
   other answer decides nothing and it is asked again. Any other answer of the close itself (the
-  panel's door holding it, too many requests, a failure of the program) closed nothing: nothing
-  goes, and the page says that the close was refused, with the answer. A connection's consoles
+  panel's door holding it with the word that it did not pass it on, too many requests, a
+  failure of the program) closed nothing: nothing goes, and the page says that the close was
+  refused, with the answer. A close asked again while an earlier close's outcome is not known
+  is sent; answered, it settles both; not sent or refused, it settles nothing, and the page
+  keeps saying that the earlier close is not known and keeps asking the program, at the
+  regular reading in every phase of the connection until it is settled. While a close the
+  person asked for is under way nothing is asked, and an answer to a question that comes
+  then decides nothing, gone as little as open: that close's own answer decides, or the next
+  question after it (a connection found gone meanwhile could be opened again, and the close's
+  late answer would then be taken for the new open). A question asked before a later close
+  was sent that finds the thing open decides nothing either, since that close may have closed
+  it; one that finds it gone, answered when no close is under way, settles it. For a
+  connection the page says "the program says the connection is open" and no more: a read the
+  person asked for meanwhile may have opened it again. While a connection's close is under
+  way its open documents stay as they were, covered by the close's progress, and a close that
+  did not close shows them again without reading them (`lib/openConn.ts`, the closing phase
+  keeps the phase it came from; `app/Shell.tsx`); the tree keeps what it listed and lists
+  nothing again by itself (`screens/Explorer.tsx`). Read as new, they would sign in again and
+  open again on the program a connection whose close had gone through; what the page reads by
+  itself reads only what is open. Only a close known done takes the documents away.
+  A connection's consoles
   are let go without a close of their own only when the connection's close is known done. While
   a console's close is under way no run is sent on it. The closes the page makes by itself when
   the sign-in ends or the window leaves stay best-effort and are never said. A read a window
@@ -1769,7 +1869,11 @@ for each connection.
   not prove: it speaks plain HTTP/1.1 on loopback, where a browser keeps at most six
   connections to one host, so the door's own bound of a window's requests in flight is never
   reached; and it has none of the panel's checks at the start of a window, its limits per
-  address, its proxy's deadline or its list of host names.
+  address, its proxy's deadline or its list of host names. Every hold it writes carries
+  `X-CelikPanel-Door-Sent` as the panel's door does (`0` for its own holds, `1` once it got a
+  connection to the program for the request, and for an answer of the program it refused),
+  and a hook of its own holds the next request of a path after passing it on, without passing
+  it on, or as a door of an earlier build that sends no such header.
 
 ## Libraries
 

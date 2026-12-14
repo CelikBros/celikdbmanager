@@ -126,6 +126,34 @@ test('no answer and not sent are told apart from an answer', () => {
   assert.ok(!noAnswer(new DOMException('x', 'AbortError')));
 });
 
+test('a hold of the panel\'s door is an answer, also one that may have passed the request on: never "no answer", the page stays reached and asks nothing', async () => {
+  const { DOOR_HOLD, unknownOutcome } = await import('./api.ts');
+  const { DOOR_SENT } = await import('./door.ts');
+  for (const sent of ['1', null, '0']) {
+    const timers = fakeTimers();
+    const env: Env = {
+      fetch: async () =>
+        new Response(JSON.stringify({ error: { code: 'DBM_NOT_ANSWERING' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'X-CelikPanel-Door': '1', 'Retry-After': '5', ...(sent === null ? {} : { [DOOR_SENT]: sent }) },
+        }),
+      storage: null,
+    };
+    const client = new Client(env);
+    let asks = 0;
+    const reach = new Reach(client, { timers, ask: async () => (asks++, true) });
+    reach.start();
+    const err = await reach.client(client).post(RUN, {}).catch((e: unknown) => e);
+    assert.ok(err instanceof ApiError && err.code === DOOR_HOLD, `${sent}`);
+    assert.equal(noAnswer(err), false);
+    assert.equal(unknownOutcome(err), sent === '0' ? null : 'run');
+    assert.equal(reach.state.unreached, false, `${sent}: the "no answer" notice does not come up`);
+    assert.deepEqual(timers.pending(), [], 'nothing is asked');
+    assert.equal(asks, 0);
+    reach.stop();
+  }
+});
+
 test('a request of the screens that gets no answer marks the page unreached, and the page asks by itself after growing pauses, one question at a time', async () => {
   const { p, timers, reach, screens, asks } = setUp();
   assert.equal(reach.state.unreached, false);

@@ -143,3 +143,22 @@ test('a check that gets no answer stops the request: it was not sent, and says s
   assert.deepEqual(seen, ['GET /api/v1/connections/c1'], 'only the check went');
   assert.equal(explain(err).title, 'err.tool.not_sent.title');
 });
+
+test('a check the panel\'s door holds, even one it passed on, stops the request: the change was never sent, so it is not said as one that may have run', async () => {
+  const { DOOR_HOLD, unknownOutcome } = await import('./api.ts');
+  const { DOOR_SENT } = await import('./door.ts');
+  const { changeProblem } = await import('./change.ts');
+  const { client, seen } = fakeClient(
+    () =>
+      new Response(JSON.stringify({ error: { code: 'DBM_NOT_ANSWERING' } }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json', 'X-CelikPanel-Door': '1', 'Retry-After': '5', [DOOR_SENT]: '1' },
+      }),
+  );
+  const g = guardedClient(client, 'c1', { check: () => readFresh(client, 'c1', 3).then(() => undefined), onNotOpen: () => undefined });
+  const err = await g.post(connectionPath('c1', '/changes/run'), { plan: 'p' }).catch((e: unknown) => e);
+  assert.ok(err instanceof ApiError && err.code === DOOR_HOLD);
+  assert.deepEqual(seen, ['GET /api/v1/connections/c1'], 'only the check went');
+  assert.equal(unknownOutcome(err), null, 'the held request is the check, a read');
+  assert.equal(changeProblem(err, 'run').code, DOOR_HOLD, 'said as a hold: nothing ran, the plan may be run again');
+});

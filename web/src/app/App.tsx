@@ -4,7 +4,7 @@ import { flushSync } from 'react-dom';
 import { I18nProvider } from '../i18n/context.tsx';
 import { translate } from '../i18n/i18n.ts';
 import { ApiError, Client, NO_ANSWER, PANEL_IN_FLIGHT } from '../lib/api.ts';
-import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, heldAfter, readDoor, type DoorReading, type Held } from '../lib/door.ts';
+import { DOOR_BACK, DOOR_ENDED, doorSentence, goToDoorPage, heldAfter, heldBy, heldForm, readDoor, type DoorReading, type Held } from '../lib/door.ts';
 import { endReason, readClock, readPanelUser, type DoorClockAnswer, type PanelEndReason } from '../lib/doorClock.ts';
 import type { EndReason } from '../lib/idle.ts';
 import { doorQuestion, programQuestion, Reach } from '../lib/reach.ts';
@@ -32,7 +32,7 @@ import { SignIn, WrongPasswordsNote, type EndNote } from '../screens/SignIn.tsx'
 import type { WrongPasswords } from '../lib/wrongPasswords.ts';
 import { browserTimers, forgetPresence, sessionStore } from '../lib/watch.ts';
 import { CoveredContext } from '../ui/Dialog.tsx';
-import { Busy, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
+import { Busy, DoorAside, ErrorGuide, Guidance } from '../ui/Guidance.tsx';
 import { PanelInfo } from '../ui/panelInfo.ts';
 import { Shown } from '../ui/Shown.tsx';
 import { installCopy } from '../ui/copy.ts';
@@ -128,7 +128,9 @@ export function App() {
    * The panel cannot pass requests on right now (a marked 429, or 503 with
    * Retry-After): said in place, with the door's sentence, until Try again
    * finds the door passing, or a request sent after it passes the door
-   * (lib/door.ts, heldAfter).
+   * (lib/door.ts, heldAfter). In its second form once a hold left an
+   * outcome not known: a request that may change something, which the door
+   * did not say it kept back (lib/door.ts, heldForm).
    */
   const [held, setHeld] = useState<Held | null>(null);
   /** The panel user the door names for this window (its state object's panel_user). */
@@ -201,7 +203,7 @@ export function App() {
   useEffect(() => client.onDoor(onDoor), [client, onDoor]);
   // Every answer to a request of the screens: a hold says it, and a request
   // the door passes on after it takes it away again.
-  useEffect(() => client.onAnswer((r, sent, sentSoFar) => setHeld((h) => heldAfter(h, r, sent, sentSoFar))), [client]);
+  useEffect(() => client.onAnswer((r, sent, sentSoFar, changes) => setHeld((h) => heldAfter(h, r, sent, sentSoFar, changes))), [client]);
 
   /** The panel way's sign-in is over for this page: its own end page; everything held of it goes. */
   const endPanel = useCallback(
@@ -361,7 +363,8 @@ export function App() {
     // of the door's spends it.
     startAnswered(r.kind === 'hold');
     if (r.kind === 'hold') {
-      setHeld({ words: r.words, after: client.sent() });
+      // The start's own hold: the door's route, nothing is passed on to the program.
+      setHeld(heldBy(null, r.words, 'no', client.sent()));
       setPhase('door_hold');
       return;
     }
@@ -391,7 +394,7 @@ export function App() {
   // extends a sign-in (lib/reach.ts).
   askRef.current =
     way === 'panel'
-      ? doorQuestion(client, { leave, hold: (words) => setHeld({ words, after: client.sent() }) })
+      ? doorQuestion(client, { leave, hold: (words) => setHeld((h) => heldBy(h, words, 'no', client.sent())) })
       : programQuestion(client, browserTimers());
 
   // Heard only while the signed-in screens show: it asks nothing before or after.
@@ -466,13 +469,18 @@ export function App() {
     return client.onSignInEnded(() => void programEnded());
   }, [phase, way, client, programEnded]);
 
-  /** Try again, while the panel cannot pass requests on: the door's state is read; a fine answer takes the notice away. */
+  /**
+   * Try again (Ask the panel again, in the notice's second form), while the
+   * panel cannot pass requests on: the door's state is read; a fine answer
+   * takes the notice away. Nothing of the screens is sent again.
+   */
   const retryHeld = async () => {
     const a = await client.raw('GET', '/.celikpanel/state');
     const r = readDoor(a.status, a.marked, a.retryAfter, a.data);
     if (r.kind === 'leave') leave(r.to);
     else if (r.kind === 'door') setHeld(null);
-    else if (r.kind === 'hold') setHeld({ words: r.words, after: client.sent() });
+    // A read of the door's own state passes nothing on to the program.
+    else if (r.kind === 'hold') setHeld((h) => heldBy(h, r.words, 'no', client.sent()));
   };
 
   // The focus never stays on the page's body after setup or sign-in: it goes
@@ -540,21 +548,34 @@ export function App() {
   const t = (key: Parameters<typeof translate>[1]) => translate(lang, key);
   const settings = settingsOpen && <Settings value={{ lang, look, density }} onSave={saveSettings} onCancel={() => setSettingsOpen(false)} />;
   const app = phase === 'app' && drivers !== null && setupError === null;
-  // The door's own sentence, as text, in the page's language; the page's own
-  // words only when the door gives none in it.
-  const heldWords = doorSentence(held?.words ?? null, lang);
+  // First form (no hold since the notice came up left an outcome not known,
+  // and the start's own hold): the door's own sentence, as text, in the
+  // page's language; the page's own words when the door gives none in it, or
+  // when it said it passed its request on (a read or a plan: its sentence
+  // speaks of a request that may have been done). Second form (a hold of a
+  // request that may change something, which the door did not say it kept
+  // back): the page's own words always, nothing is sent again by itself, and
+  // the door's sentence beside them only when the latest hold was of such a
+  // request and said it passed it on (lib/door.ts, heldForm). A first form
+  // after a hold that said it passed its read or plan on takes the second
+  // form's title (the panel cannot pass requests on right now: it did pass
+  // this one) with the first form's next step and Try again.
+  const heldShape = held !== null && phase !== 'door_hold' ? heldForm(held) : { form: 'first' as const, words: held?.words ?? null, passed: false };
+  const heldWords = heldShape.form === 'first' ? doorSentence(heldShape.words, lang) : '';
   const heldNotice = (
     <Guidance
       tone="waiting"
-      title={heldWords !== '' ? <Shown text={heldWords} /> : t('door.hold.title')}
-      next={heldWords !== '' ? undefined : t('door.hold.next')}
+      title={heldWords !== '' ? <Shown text={heldWords} /> : t(heldShape.form === 'second' || heldShape.passed ? 'door.hold.unsure.title' : 'door.hold.title')}
+      next={heldWords !== '' ? undefined : t(heldShape.form === 'second' ? 'door.hold.unsure.next' : 'door.hold.next')}
       testId="door-hold"
       action={
         <button type="button" className="btn btn-primary" onClick={() => void (phase === 'door_hold' ? begin() : retryHeld())} data-testid="door-hold-retry">
-          {t('action.try_again')}
+          {t(heldShape.form === 'second' ? 'door.hold.ask_again' : 'action.try_again')}
         </button>
       }
-    />
+    >
+      {heldShape.form === 'second' && <DoorAside words={heldShape.aside} />}
+    </Guidance>
   );
 
   return (
@@ -580,6 +601,7 @@ export function App() {
               idleLimit={panelWay ? door.minutes : standalone.limit}
               unreachable={!panelWay && unreachable}
               unreached={reachView.unreached}
+              held={held !== null}
               panel={panelWay ? panel : null}
               panelUser={panelWay ? panelUser : null}
               onPanelEnded={() => void panelProblem('connection')}

@@ -16,8 +16,8 @@
 //
 // The token lives in memory only, never in storage or an address.
 
-import { ApiError, NO_ANSWER } from './api.ts';
-import { planDeadline, planExpired, UNANSWERED } from './change.ts';
+import { ApiError, DOOR_HOLD, unknownOutcome } from './api.ts';
+import { planDeadline, planExpired, UNANSWERED, UNANSWERED_HELD } from './change.ts';
 import { TABLE_PLAN_PATH, TABLE_RUN_PATH, type TablePlan, type TablePlanBody, type TableResult } from './tableWire.ts';
 import type { Caution } from './wire.ts';
 
@@ -28,8 +28,9 @@ import type { Caution } from './wire.ts';
  *   replan       another session holds the table (locked), the plan expired or ran: plan again;
  *   acknowledge  a caution holds the change: show it, plan again with its token once accepted;
  *   stopped      the run passed its time limit: what is left is what the plan said;
- *   unanswered   the run was sent and no answer came: it may or may not have run; the
- *                window closes, and the plan is never offered again;
+ *   unanswered   the run was sent and no answer came, or the panel's door held it after
+ *                passing it on or perhaps: it may or may not have run; the window
+ *                closes, and the plan is never offered again;
  *   correct      the program or the engine refused what was asked: its words, at the edit
  *                they are about where the program says which (op), the edits kept;
  *   general      anything else, explained as any failure is.
@@ -65,7 +66,9 @@ export function tableProblem(error: unknown, phase: 'plan' | 'run'): TableProble
   if (!(error instanceof ApiError)) return { code: 'unknown', fix: 'general', words: '', caution: null, op: null, error };
   const base = { code: error.code, words: error.detail, caution: null, op: null, error };
   if (error.status === 409 && error.code === 'structure_changed') return { ...base, fix: 'reread' };
-  if (phase === 'run' && error.code === NO_ANSWER && error.unanswered === 'run') return { ...base, code: UNANSWERED, fix: 'unanswered' };
+  // Sent and no answer came, or held by the panel's door after it was (or
+  // may have been) passed on: it may or may not have run.
+  if (phase === 'run' && unknownOutcome(error) === 'run') return { ...base, code: error.code === DOOR_HOLD ? UNANSWERED_HELD : UNANSWERED, fix: 'unanswered' };
   if (error.status === 409 && error.code === 'locked') return { ...base, fix: 'replan' };
   if (error.status === 409 && error.code === 'caution' && error.caution) return { ...base, fix: 'acknowledge', caution: error.caution };
   if (error.status === 404 && error.code === 'not_found' && phase === 'run') return { ...base, code: 'plan_gone', fix: 'replan' };
@@ -79,7 +82,7 @@ export function tableProblem(error: unknown, phase: 'plan' | 'run'): TableProble
 }
 
 /** The refusals the plan's window explains in words of its own (design.problem.<code>); any other is explained as every failure is. */
-export const TABLE_PROBLEM_CODES = [UNANSWERED, 'structure_changed', 'locked', 'plan_gone', 'caution', 'time_limit', 'invalid_request', 'engine_error'] as const;
+export const TABLE_PROBLEM_CODES = [UNANSWERED, UNANSWERED_HELD, 'structure_changed', 'locked', 'plan_gone', 'caution', 'time_limit', 'invalid_request', 'engine_error'] as const;
 
 export interface TableFlowState {
   body: TablePlanBody;

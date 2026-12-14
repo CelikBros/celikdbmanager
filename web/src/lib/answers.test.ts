@@ -271,6 +271,57 @@ test('a request sent with no answer is said as unknown: it may or may not have r
   assert.equal(explain(new ApiError(422, { code: 'engine_error', message: 'x' })).tone, 'failed');
 });
 
+test('a request the panel\'s door held after it passed it on, or without saying that it did not, is said as unknown, with the door\'s sentence beside it; never "try again"', async () => {
+  const { translate } = await import('../i18n/i18n.ts');
+  const words = { en: 'The door says so.', tr: 'Kapı böyle diyor.' };
+  for (const u of ['run', 'done'] as const) {
+    const e = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: u, doorWords: words, doorSent: 'yes' }));
+    // A door that did not say whether it passed it on: the same words, and its sentence nowhere.
+    const unsaid = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: u, doorWords: words, doorSent: 'unsaid' }));
+    assert.deepEqual({ ...unsaid, doorAside: words }, e, `${u}: unsaid is said as yes, but for the door's sentence`);
+    assert.equal(unsaid.doorAside, null, `${u}: unsaid, the door's sentence is not beside it`);
+    assert.equal(unsaid.doorWords, null, `${u}: nor in its place`);
+    assert.equal(e.title, `err.tool.door_hold.${u}.title`);
+    assert.equal(e.next, `err.tool.door_hold.${u}.next`);
+    assert.equal(e.tone, 'unknown');
+    assert.equal(e.who, 'nobody');
+    assert.equal(e.doorWords, null, 'the door\'s sentence does not take the page\'s place');
+    assert.deepEqual(e.doorAside, words, 'it is said beside it');
+    for (const lang of ['en', 'tr'] as const) {
+      const title = translate(lang, e.title);
+      const next = translate(lang, e.next);
+      assert.match(title, lang === 'en' ? /panel answered that it cannot pass requests on right now, and it is not known whether this one reached the program and (ran|was done)/ : /Panel şu anda istekleri iletemediğini bildirdi; bu isteğin programa ulaşıp .* bilinmiyor/, `${lang} ${u}`);
+      assert.doesNotMatch(`${title} ${next}`, lang === 'en' ? /try again|[Nn]othing (was )?(changed|done|closed)/ : /yeniden deneyin|[Hh]içbir şey/, `${lang} ${u}: never "try again", never "nothing done"`);
+      assert.match(next, lang === 'en' ? /before you (run|do) it again/ : /yeniden (çalıştırmadan|yapmadan) önce/, `${lang} ${u}: look before repeating`);
+    }
+  }
+  // Not passed on (the door said 0), or a request that changes nothing: a hold
+  // as before, the door's sentence in place after 0 and when the door did not
+  // say; after 1 the page's own words alone (that sentence speaks of a request
+  // that may have been done), and they say the panel could not bring the
+  // answer back, not that it cannot pass this on.
+  for (const [extra, inPlace] of [
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'no' as const }, true],
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'unsaid' as const }, true],
+    [{ doorWords: words }, true],
+    [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'yes' as const }, false],
+    [{ doorWords: words, doorSent: 'yes' as const }, false],
+  ] as const) {
+    const e = explain(new ApiError(503, { code: DOOR_HOLD, message: '' }, extra));
+    assert.equal(e.title, inPlace ? 'err.tool.door_hold.title' : 'err.tool.door_hold.passed.title', JSON.stringify(extra));
+    assert.equal(e.next, inPlace ? 'err.tool.door_hold.next' : 'err.tool.door_hold.passed.next', JSON.stringify(extra));
+    assert.deepEqual(e.doorWords, inPlace ? words : null, JSON.stringify(extra));
+    assert.equal(e.doorAside, null);
+    assert.equal(e.tone, 'failed');
+  }
+  const passed = explain(new ApiError(429, { code: DOOR_HOLD, message: '' }, { unanswered: 'nothing', doorSent: 'yes' }));
+  assert.equal(translate('en', passed.title), 'The panel could not bring the answer back right now.');
+  assert.equal(translate('en', passed.next), 'Wait a moment, then try again.');
+  assert.equal(translate('tr', passed.title), 'Panel şu anda yanıtı geri getiremedi.');
+  assert.equal(translate('tr', passed.next), 'Biraz bekleyin, sonra yeniden deneyin.');
+  assert.equal(explain(new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' })).doorAside, null);
+});
+
 test('a request the page did not send while it gets no answer says so, and that nothing was done', async () => {
   const { translate } = await import('../i18n/i18n.ts');
   const { NOT_SENT } = await import('./api.ts');

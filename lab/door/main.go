@@ -66,8 +66,15 @@
 //     and ends nothing; every other error status means the window is over,
 //     and the door has ended the window the request named before it answers.
 //     Its JSON error is {"error":{"code","message","message_tr","kind","who",
-//     "next"}}. A key whose window has ended: 410, with the cause told only
-//     with the set's cookie from the window's address. A request of another
+//     "next"}}. A passing answer (a hold) carries X-CelikPanel-Door-Sent
+//     (sentHeader): 0 when the door did not write the request to the program
+//     (every hold of its own: a hold of the hooks, too many requests, a
+//     fault), 1 when it did or may have (DBM_NOT_ANSWERING after it got a
+//     connection to the program, and DBM_BAD_ANSWER, an answer of the program
+//     it refused). A hold is not "not passed on": only the 0 says that. No
+//     other answer carries the header. A key whose window has ended: 410,
+//     with the cause told only with the set's cookie from the window's
+//     address. A request of another
 //     site (Sec-Fetch-Site other than same-origin) is refused (403) before
 //     its key is read and ends nothing; so does a service worker's request.
 //     A host name that is not the door's: 421.
@@ -107,6 +114,15 @@
 // n), POST /end-program?n= (the program ends window n's sign-in, the door does
 // not), POST /hold?code=&status= (every window's request is answered with
 // that code, as the door answers it; no code stops it),
+// POST /hold-next?path=&method=&sent=1|0|none&code= (the next request of any
+// window to path, with method when given, is answered with a hold of code,
+// DBM_NOT_ANSWERING when none: sent=1 passes it on to the program first
+// (plainly: the program's answer is read whole and dropped, never followed)
+// and says 1; sent=none does the same, sends no sentHeader at all and says
+// the usual sentence, as a door of an earlier build; sent=0 does not pass it
+// on and says 0. A part * of path
+// stands for any one part. Several wait in the order given, each taken once;
+// POST /hold-next without a path drops every one that waits),
 // POST /prepare?database=&idle=&language=&connections= (for the next window),
 // POST /port?open=0|1 (the door's own port closes, every connection to it with
 // it, so that a browser's request is refused at the network level, as when
@@ -154,6 +170,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -165,6 +182,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -250,6 +268,20 @@ var table = func() map[string]bool {
 	return t
 }()
 
+// sentHeader is on every hold (a passing code) the door writes: whether it
+// wrote the request to the program (the panel's door, as agreed with it; the
+// screens read it in web/src/lib/door.ts, DOOR_SENT). Its values: sentNo, the
+// door did not write the request to the program; sentYes, it did or may have;
+// sentNone, no header at all (the hook /hold-next only, for a door of an
+// earlier build, which sends none and says its usual sentence).
+const (
+	sentHeader = "X-CelikPanel-Door-Sent"
+
+	sentNo   = "0"
+	sentYes  = "1"
+	sentNone = ""
+)
+
 // shortRule: what the log may say of a code or a field the program answered.
 var shortRule = regexp.MustCompile(`^[A-Za-z0-9_.]{1,64}$`)
 
@@ -287,6 +319,15 @@ func words(code string) (en, tr string) {
 	}
 	return "The stand-in door closed this window (" + code + "). Open the database again from the panel.",
 		"Deneme kapısı bu pencereyi kapattı (" + code + "). Veritabanını panelden yeniden açın."
+}
+
+// passedWords are the stand-in's sentences for a hold of a request it wrote
+// to the program, or may have (sentYes): no "try again", since the request may
+// have been done. Each names the code, as words does. A hold without the
+// header (sentNone) says words, as a door of an earlier build does.
+func passedWords(code string) (en, tr string) {
+	return "The stand-in door could not bring back the answer to this request (" + code + "). It may have been done.",
+		"Deneme kapısı bu isteğin yanıtını geri getiremedi (" + code + "). İstek yerine getirilmiş olabilir."
 }
 
 // config is what the door is started with.
@@ -474,6 +515,9 @@ type door struct {
 	log     io.Writer
 	now     func() time.Time
 
+	// direct passes on a request the hook /hold-next holds (passOn).
+	direct *http.Client
+
 	mu         sync.Mutex
 	windows    []*window
 	byKey      map[string]*window
@@ -482,8 +526,88 @@ type door struct {
 	next       *prepared
 	hold       string // the code every window's request is answered with, "" when none
 	holdStatus int
+	holdNext   []*nextHold // the hook /hold-next's, in order
 	count      counts
 	swept      time.Time // when the timer last ended the windows past their idle or life
+}
+
+// nextHold is one hold the hook /hold-next asked for: the next request of any
+// window whose method (any when "") and path (a part "*" stands for any one)
+// match is answered with code, after it is passed on to the program (sent
+// sentYes or sentNone) or without passing it on (sentNo).
+type nextHold struct {
+	method string
+	parts  []string
+	code   string
+	sent   string
+}
+
+func (h *nextHold) matches(method, p string) bool {
+	if h.method != "" && h.method != method {
+		return false
+	}
+	parts := strings.Split(p, "/")
+	if len(parts) != len(h.parts) {
+		return false
+	}
+	for i, part := range h.parts {
+		if part != "*" && part != parts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// takeHold takes the first hold of the hook /hold-next a request matches; nil
+// when none does.
+func (d *door) takeHold(method, p string) *nextHold {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i, h := range d.holdNext {
+		if h.matches(method, p) {
+			d.holdNext = slices.Delete(d.holdNext, i, i+1)
+			return h
+		}
+	}
+	return nil
+}
+
+// passOn writes a request the hook /hold-next holds to the program, with the
+// headers the door passes on (passedHeaders), reads the program's answer whole
+// and drops it. Nothing of the answer is followed (a 401 of the program ends
+// no window here) and nothing of it reaches the browser, which gets the hold.
+func (d *door) passOn(r *http.Request, win *window) {
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, "http://door"+r.URL.RequestURI(), r.Body)
+	if err != nil {
+		return
+	}
+	out.Host = r.Host
+	out.ContentLength = r.ContentLength
+	out.Header = passedHeaders(r, win)
+	resp, err := d.direct.Do(out)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+}
+
+// passedHeaders are the headers the program gets with a request the door
+// passes on: the browser's allowed ones, X-CDM-Request when it is exactly 1,
+// the window's binding, and no compression.
+func passedHeaders(in *http.Request, w *window) http.Header {
+	out := http.Header{}
+	for _, name := range forwarded {
+		if v := in.Header.Values(name); len(v) > 0 {
+			out[http.CanonicalHeaderKey(name)] = slices.Clone(v)
+		}
+	}
+	if v := in.Header.Values("X-CDM-Request"); len(v) == 1 && v[0] == "1" {
+		out.Set("X-CDM-Request", "1")
+	}
+	out.Set(bindingHeader, w.binding)
+	out.Set("Accept-Encoding", "identity")
+	return out
 }
 
 func unixTransport(sock string) *http.Transport {
@@ -504,6 +628,11 @@ func random(n int) (string, error) {
 
 type ctxWindow struct{}
 
+// ctxReached holds, for a request passed to the program, whether the door got
+// a connection to the program's socket for it (from then on the request may
+// have been written).
+type ctxReached struct{}
+
 var (
 	// errRefusedAnswer is an answer of the program the door does not let back.
 	errRefusedAnswer = errors.New("an answer that is not JSON or an empty 204")
@@ -522,25 +651,16 @@ func newDoor(cfg *config, origin, panel string, logw io.Writer) *door {
 	d := &door{cfg: cfg, origin: origin, host: strings.TrimPrefix(origin, "http://"), panel: panel, log: logw, now: time.Now,
 		byKey: map[string]*window{}, byStart: map[string]*window{}, sets: map[string]bool{},
 		control: &http.Client{Timeout: time.Minute, Transport: unixTransport(cfg.control)}}
+	program := unixTransport(cfg.http)
+	d.direct = &http.Client{Transport: program, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	d.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			w := pr.In.Context().Value(ctxWindow{}).(*window)
 			pr.SetURL(&url.URL{Scheme: "http", Host: "door"})
 			pr.Out.Host = pr.In.Host
-			out := http.Header{}
-			for _, name := range forwarded {
-				if v := pr.In.Header.Values(name); len(v) > 0 {
-					out[http.CanonicalHeaderKey(name)] = slices.Clone(v)
-				}
-			}
-			if v := pr.In.Header.Values("X-CDM-Request"); len(v) == 1 && v[0] == "1" {
-				out.Set("X-CDM-Request", "1")
-			}
-			out.Set(bindingHeader, w.binding)
-			out.Set("Accept-Encoding", "identity")
-			pr.Out.Header = out
+			pr.Out.Header = passedHeaders(pr.In, w)
 		},
-		Transport:     unixTransport(cfg.http),
+		Transport:     program,
 		FlushInterval: -1,
 		ErrorLog:      log.New(io.Discard, "", 0),
 		ModifyResponse: func(r *http.Response) error {
@@ -598,9 +718,16 @@ func newDoor(cfg *config, origin, panel string, logw io.Writer) *door {
 			case errors.Is(err, errSignInGone):
 				d.refuse(w, r, http.StatusUnauthorized, codeOpenAgain, win, true)
 			case errors.Is(err, errRefusedAnswer):
-				d.refuse(w, r, 0, codeBadAnswer, nil, true)
+				// The program answered: the request reached it.
+				d.refuseSent(w, r, 0, codeBadAnswer, nil, true, sentYes)
 			default:
-				d.refuse(w, r, 0, codeNotAnswering, nil, true)
+				// Not answering: written, or perhaps, once a connection to the
+				// program was got; not when none was.
+				sent := sentYes
+				if reached, ok := r.Context().Value(ctxReached{}).(*atomic.Bool); ok && !reached.Load() {
+					sent = sentNo
+				}
+				d.refuseSent(w, r, 0, codeNotAnswering, nil, true, sent)
 			}
 		},
 	}
@@ -689,9 +816,20 @@ func page(w http.ResponseWriter, status int, code string) {
 // refuse writes every refusal of the door and keeps the one rule: a passing
 // code is sent with its one status (and Retry-After), and ends nothing; any
 // other code is sent with status, never one the rule reads as passing, and
-// the window it names (nil when none) is ended first.
+// the window it names (nil when none) is ended first. A passing code here is
+// one the door answers without writing the request to the program (sentNo).
 func (d *door) refuse(w http.ResponseWriter, r *http.Request, status int, code string, win *window, asJSON bool) {
+	d.refuseSent(w, r, status, code, win, asJSON, sentNo)
+}
+
+// refuseSent is refuse, saying of a passing code whether the door wrote the
+// request to the program (sentHeader: sentNo, sentYes, or sentNone for no
+// header at all). No other answer carries the header.
+func (d *door) refuseSent(w http.ResponseWriter, r *http.Request, status int, code string, win *window, asJSON bool, sent string) {
 	if s, ok := passing[code]; ok {
+		if sent != sentNone {
+			w.Header().Set(sentHeader, sent)
+		}
 		status = s
 		if s == http.StatusServiceUnavailable {
 			w.Header().Set("Retry-After", "5")
@@ -720,6 +858,9 @@ func (d *door) refuse(w http.ResponseWriter, r *http.Request, status int, code s
 	kind, who, next := "verified", "person", "open_again"
 	if _, ok := passing[code]; ok {
 		kind, who, next = "unknown", "nobody", "wait"
+		if sent == sentYes {
+			en, tr = passedWords(code)
+		}
 	}
 	writeJSON(w, status, map[string]any{"error": map[string]string{
 		"code": code, "message": en, "message_tr": tr, "kind": kind, "who": who, "next": next,
@@ -1375,7 +1516,21 @@ func (d *door) api(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 	}()
 	r.Body = http.MaxBytesReader(w, r.Body, bodyMax)
-	d.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxWindow{}, win)))
+	reached := new(atomic.Bool)
+	ctx := context.WithValue(context.WithValue(r.Context(), ctxWindow{}, win), ctxReached{}, reached)
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { reached.Store(true) }})
+	if h := d.takeHold(r.Method, r.URL.Path); h != nil {
+		if h.sent != sentNo {
+			// Passed on: the program does what it is asked; its answer is read and dropped.
+			d.passOn(r.WithContext(ctx), win)
+		}
+		d.mu.Lock()
+		d.count.Refused++
+		d.mu.Unlock()
+		d.refuseSent(w, r, 0, h.code, nil, true, h.sent)
+		return
+	}
+	d.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // files answers a screen file, the index for an unknown path; another site
@@ -1540,6 +1695,50 @@ func (d *door) hookRoutes() *http.ServeMux {
 		}
 		d.mu.Lock()
 		d.hold, d.holdStatus = code, status
+		d.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	m.HandleFunc("POST /hold-next", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		p := q.Get("path")
+		if p == "" {
+			d.mu.Lock()
+			d.holdNext = nil
+			d.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if !strings.HasPrefix(p, "/api/v1/") {
+			http.Error(w, "path is a path under /api/v1/", http.StatusBadRequest)
+			return
+		}
+		h := &nextHold{method: q.Get("method"), parts: strings.Split(p, "/"), code: q.Get("code")}
+		switch h.method {
+		case "", http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete:
+		default:
+			http.Error(w, "method is GET, POST, PUT or DELETE", http.StatusBadRequest)
+			return
+		}
+		switch q.Get("sent") {
+		case "1":
+			h.sent = sentYes
+		case "0":
+			h.sent = sentNo
+		case "none":
+			h.sent = sentNone
+		default:
+			http.Error(w, "sent is 1, 0 or none", http.StatusBadRequest)
+			return
+		}
+		if h.code == "" {
+			h.code = codeNotAnswering
+		}
+		if passing[h.code] == 0 {
+			http.Error(w, "a passing code of the door's table", http.StatusBadRequest)
+			return
+		}
+		d.mu.Lock()
+		d.holdNext = append(d.holdNext, h)
 		d.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
