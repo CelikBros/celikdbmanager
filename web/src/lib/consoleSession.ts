@@ -78,11 +78,25 @@
 //     is sent again by itself. While the close is under way, a run asked on
 //     the console is not sent, the console is not read, and no answer to a
 //     reading decides anything, gone as little as open: the close's own
-//     answer decides, or the next reading after it.
+//     answer decides, or the next reading after it. A request already on its
+//     way when the close was sent (the regular reading, a run, a Stop) that
+//     finds the console gone once the close is said not known, and no close
+//     is under way, settles that close as a reading of it does: the tab goes
+//     without a second close (closeGone). A run on its way that finds the
+//     console gone while a close is under way ends the console here (lost):
+//     the tab then goes whatever that close answers, since the console is
+//     gone either way.
 //   - A close the page makes by itself when everything ends anyway (the
 //     sign-in ended or was signed out, the window leaves; close): best-effort,
 //     never said on the screen. The program ends those consoles with the
 //     sign-in, and its connection's close ends them with it (forget).
+//
+// A reading's answer decides nothing while a run is under way either: the
+// run's own answer does. Once the session has ended (end: the tab went, the
+// page left, its connection's close was found done), no late answer sets
+// anything; a console whose making is answered after that, or after its run
+// was given up (connectionClosed), is closed at once, best-effort, and never
+// becomes the session's console (ensure).
 
 import { ApiError, connectionPath, consolePath, DOOR_HOLD, DOOR_LEFT, NOT_SENT, unknownOutcome, type Client } from './api.ts';
 import { tooManyAnswers } from './busy.ts';
@@ -224,6 +238,11 @@ export const EMPTY_CONSOLE: ConsoleView = {
   closing: false,
 };
 
+/** What a run given up throws: as a request the page stopped. */
+function givenUp(): DOMException {
+  return new DOMException('The run was given up.', 'AbortError');
+}
+
 function samePath(a: string[] | null, b: string[]): boolean {
   return a !== null && a.length === b.length && a.every((x, i) => x === b[i]);
 }
@@ -335,7 +354,20 @@ export class ConsoleSession {
     return true;
   }
 
-  private async ensure(scope: string[]): Promise<string> {
+  /**
+   * The console the run goes to: this one, or a new one made in scope (the
+   * old one closed first). The run is given up (signal) when the session ends
+   * (end, any way it is reached) or the console is lost with its connection
+   * (connectionClosed). Given up while the old console's close is on its way,
+   * no console is made. Given up while the new one is being made, the one
+   * made is closed at once, best-effort like close() (its error not said),
+   * never becomes this session's console and sets nothing: nothing else holds
+   * it, and behind the panel it would hold the sign-in's connection to the
+   * database until its time without use is over. The making itself carries
+   * no signal: a console made by a request the page stopped waiting for would
+   * not be known, and could not be closed.
+   */
+  private async ensure(scope: string[], signal: AbortSignal): Promise<string> {
     const current = this.id;
     if (current && samePath(this.view.scope, scope)) return current;
     if (current) {
@@ -345,8 +377,13 @@ export class ConsoleSession {
       } catch {
         // Already closed.
       }
+      if (signal.aborted) throw givenUp();
     }
     const made = await this.client.post<{ console: string }>(connectionPath(this.connId, '/consoles'), { path: scope });
+    if (signal.aborted) {
+      void this.client.del(consolePath(this.connId, made.console)).catch(() => undefined);
+      throw givenUp();
+    }
     this.id = made.console;
     this.set({ scope });
     return made.console;
@@ -356,8 +393,10 @@ export class ConsoleSession {
     const controller = new AbortController();
     this.abort = controller;
     try {
-      const id = await this.ensure(scope);
+      const id = await this.ensure(scope, controller.signal);
       const out = await runScript(this.client, this.connId, id, script, token, controller.signal);
+      // Given up meanwhile (the session ended, or the console was lost with its connection): an answer that came anyway sets nothing.
+      if (controller.signal.aborted) return;
       if (out.kind === 'confirm') {
         // The window shows exactly what the program asked about, for
         // exactly the script it was asked with.
@@ -382,7 +421,7 @@ export class ConsoleSession {
       });
       this.finished(out.answer);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) return;
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found' && this.id !== null) {
         // Found gone after a close whose outcome is not known: that close went through.
         if (this.closeGone()) return;
@@ -479,6 +518,15 @@ export class ConsoleSession {
     this.set({ confirm: null, note: 'cancelled' });
   }
 
+  /**
+   * Stop asks the program to stop the run. Found gone (404): a close whose
+   * outcome is not known went through, and the tab goes (closeGone); with no
+   * such close nothing raw is shown: the run's own answer says what happened
+   * (the program stops a run when its console is closed, and answers it with
+   * the engine's "stopped", or 404 when the console was gone before it began;
+   * internal/core/work/console.go, shut and Run). An answer after the session
+   * ended, or after the console was replaced, sets nothing.
+   */
   async stop(): Promise<void> {
     const id = this.id;
     if (!id || !this.view.running) return;
@@ -486,14 +534,19 @@ export class ConsoleSession {
     try {
       await this.client.post(consolePath(this.connId, id, '/stop'));
     } catch (err) {
+      if (this.id !== id) return;
+      if (err instanceof ApiError && err.status === 404 && err.code === 'not_found') {
+        if (!this.closeGone()) this.set({ stopping: false });
+        return;
+      }
       this.set({ stopping: false, error: err });
     }
   }
 
   /**
    * Reads the console's state while nothing runs; reading extends nothing.
-   * While a close is under way it is not read, and an answer that comes then
-   * decides nothing: the close's own answer decides.
+   * While a close or a run is under way it is not read, and an answer that
+   * comes then decides nothing: the close's or the run's own answer decides.
    */
   async poll(): Promise<void> {
     if (this.closeUnanswered) return this.closeAnswered();
@@ -501,11 +554,11 @@ export class ConsoleSession {
     if (!id || this.view.running || this.closing) return;
     try {
       const s = await this.client.get<ConsoleStatus>(consolePath(this.connId, id));
-      if (this.id === id && !this.closing) this.set({ inTransaction: s.in_transaction });
+      if (this.id === id && !this.closing && !this.view.running) this.set({ inTransaction: s.in_transaction });
     } catch (err) {
       // Found gone after a close whose outcome is not known (this reading was sent before that
       // close): the close went through, and the tab goes. Otherwise the console was lost.
-      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing && !this.closeGone()) this.lost();
+      if (err instanceof ApiError && err.status === 404 && this.id === id && !this.closing && !this.view.running && !this.closeGone()) this.lost();
     }
   }
 
@@ -559,7 +612,8 @@ export class ConsoleSession {
       // Gone already (404), or the sign-in ended (401, which ends the page): the tab goes.
     } finally {
       this.closing = false;
-      if (this.view.closing) this.set({ closing: false });
+      // Ended meanwhile (above): nothing of it is set any more.
+      if (this.view.closing && this.id === id) this.set({ closing: false });
     }
     this.end();
     return true;

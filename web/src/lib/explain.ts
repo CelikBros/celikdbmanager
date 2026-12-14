@@ -303,9 +303,10 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
   // could not bring the answer back. "Cannot pass this on" is not true of it.
   const passedBack = !engine && err.code === DOOR_HOLD && err.doorSent === 'yes';
   // A hold whose door did not say whether it passed the request on (a door of
-  // an earlier build may have): when its own sentence is not said in place,
-  // the general words, never "cannot pass this on".
-  const unsaid = !engine && err.code === DOOR_HOLD && err.doorSent === 'unsaid';
+  // an earlier build may have), or whose error carries no word of it at all
+  // (as passedOn takes everything but 'no'): when its own sentence is not
+  // said in place, the general words, never "cannot pass this on".
+  const unsaid = !engine && err.code === DOOR_HOLD && err.doorSent !== 'no' && err.doorSent !== 'yes';
   return {
     title: passedBack ? 'err.tool.door_hold.passed.title' : unsaid ? 'err.tool.door_hold.unsaid.title' : (`err.${family}.${code}.title` as TextKey),
     next: passedBack ? 'err.tool.door_hold.passed.next' : !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),

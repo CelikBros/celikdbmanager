@@ -169,7 +169,12 @@ export class StatementWatch {
     });
   }
 
-  /** The page leaves: nothing waits any more; what waited is sent once more and answers as it answers. */
+  /**
+   * The page leaves: nothing waits any more, and what waited is given up as a
+   * request the page stopped (AbortError), never sent: no screen is there to
+   * take its answer. Only the page leaving disposes (app/Shell.tsx); a close
+   * of the connection does not, and is not changed by this.
+   */
   dispose(): void {
     this.disposed = true;
     this.running = [];
@@ -177,7 +182,7 @@ export class StatementWatch {
     this.probing = false;
     const all = this.waiters;
     this.waiters = [];
-    for (const w of all) w.resolve('go');
+    for (const w of all) w.reject(new DOMException('The page left.', 'AbortError'));
     this.view = NONE;
     this.listeners.clear();
   }

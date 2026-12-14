@@ -664,15 +664,21 @@ These rules are held by the page's code and by its unit or browser tests (`web/s
   a hold that does not say whether it passed a read on, the page's fallback words said
   "cannot pass this on", which may not be true of a door of an earlier build. A fifth
   review, of that round, found no defect of its three rules that a person would meet and
-  named older points, known and left here: a console whose making is answered after its SQL
-  tab was closed (Run pressed on a tab without a console, the tab closed before the answer)
-  is not closed by the page and stays until its time without use is over, holding its
-  connection meanwhile; after the page left a connection, a request of a screen answered
-  "not open" can still make the page read that connection once, and reads that waited for
-  the connection are still sent; a Stop that finds the console gone shows the program's
-  bare answer; and a regular reading that finds the console gone just after Run was pressed
-  leaves that run's own answer shown as a bare error beside the note that the console was
-  closed. With these rounds the fourth screens review's first and last low
+  named older points, which the round after it closed: a console whose making was answered
+  after its SQL tab was closed (Run pressed on a tab without a console, the tab closed
+  before the answer) was not closed by the page and stayed until its time without use was
+  over, holding its connection meanwhile; after the page left a connection, a request of a
+  screen answered "not open" could still make the page read that connection once, and reads
+  that waited for the connection were still sent; a Stop that found the console gone showed
+  the program's bare answer; and a regular reading that found the console gone just after
+  Run was pressed left that run's own answer shown as a bare error beside the note that the
+  console was closed. A sixth review, of that round, found no high or medium defect and
+  three low ones, known and left here: a regular reading sent before a run and answered
+  after that run's answer can overwrite the state of the transaction that the run's answer
+  gave; the reading of a close that is not known is still sent while a run is under way,
+  and sets that state too; and the first read that waited for a statement can still be sent
+  once after the page left, when the statement's tab is closed first. With these rounds the
+  fourth screens review's first and last low
   ones are closed: a reading asked before a later close no longer says "still open" for it,
   and a hold after a close that was passed on is no longer said as "nothing was closed".
 
@@ -1789,7 +1795,8 @@ for each connection.
   connection wait without being sent, and the workspace says once that the connection is busy
   with the statement in that console, with the way to it. When no statement of the page runs
   any more, the waiting reads go, the first alone; refused again, they all show that refusal
-  as what it is. Only reads wait; nothing is sent by a timer. Known and left: with one
+  as what it is. Only reads wait; nothing is sent by a timer. When the page leaves, what
+  still waits is given up. Known and left: with one
   connection, an open console holds it until it is closed, so what waited is answered only
   once the console is closed within the program's wait; otherwise each place says that an
   open console holds the connection, which is true.
@@ -1830,7 +1837,8 @@ for each connection.
   answers only on an open connection and never signs in): gone, the tab or the connection goes
   without a second close; read with success, the page says that the program has it open; any
   other answer decides nothing and it is asked again. A request of an SQL tab that was already
-  on its way when the close was sent (its regular reading, a run) and finds the console gone
+  on its way when the close was sent (its regular reading, a run, a Stop) and finds the
+  console gone
   while that close is not known and none is under way settles it the same way: the tab goes,
   and nothing says that it was closed elsewhere (`lib/consoleSession.ts`, `closeGone`); a
   console found gone in any other way keeps nothing of a close that was not known. Any other
@@ -1841,15 +1849,25 @@ for each connection.
   is sent; answered, it settles both; not sent or refused, it settles nothing, and the page
   keeps saying that the earlier close is not known and keeps asking the program, at the
   regular reading in every phase of the connection until it is settled; never after the page
-  left the connection (sign-out, the sign-in ended): a close's answer that comes then starts
-  no check, and that close is not asked about any more. While a close the
+  left the connection (sign-out, the sign-in ended): from then on the connection asks nothing
+  of its own (no regular check, no check before a request, no reading after an answer that
+  it is not open, no question about a close), its state changes no more whatever answer
+  comes late, and the reads that waited for a statement of the page are given up
+  (`lib/statementWait.ts`, `dispose`). While a close the
   person asked for is under way nothing is asked, and an answer to a question that comes
   then decides nothing, gone as little as open: that close's own answer decides, or the next
   question after it (a connection found gone meanwhile could be opened again, and the close's
   late answer would then be taken for the new open). One answer is taken meanwhile: a run of
   the SQL tab that was on its way and is answered that the console is gone. The console is
   gone then, nothing can be run on the tab while its close is under way, and the tab goes
-  when that close's answer comes, whatever it says. A question asked before a later close
+  when that close's answer comes, whatever it says. A regular reading's answer decides
+  nothing while a run is under way either: the run's own answer does. A Stop that finds the
+  console gone shows nothing of its own; the run's answer says what happened. A console
+  whose making is answered after its tab went, after the page left, or after its run was
+  given up with its connection, is closed at once, best-effort and once (not sent or held,
+  it stays until its time without use is over), and never becomes the tab's console; a tab
+  that ended sets nothing by an answer that comes late (`lib/consoleSession.ts`, `ensure`,
+  `end`). A question asked before a later close
   was sent that finds the thing open decides nothing either, since that close may have closed
   it; one that finds it gone, answered when no close is under way, settles it. For a
   connection the page says "the program says the connection is open" and no more: a read the

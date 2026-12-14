@@ -1413,6 +1413,19 @@ func TestAHoldSaysWhetherTheDoorPassedTheRequestOn(t *testing.T) {
 		t.Fatalf("held without the header says %q", a.error()["message"])
 	}
 
+	// Without the header, the sentence in English only: no Turkish sentence at all.
+	hold("path=/" + run + "&sent=none&code=DBM_BUSY&words=en")
+	a = post(run)
+	if a.status != http.StatusServiceUnavailable || a.code() != "DBM_BUSY" || len(a.header.Values(sentHeader)) != 0 {
+		t.Fatalf("held in English only: %d %q %v", a.status, a.body, a.header)
+	}
+	if en, _ := words("DBM_BUSY"); a.error()["message"] != en {
+		t.Fatalf("held in English only says %q", a.error()["message"])
+	}
+	if _, ok := a.error()["message_tr"]; ok {
+		t.Fatalf("held in English only carries a Turkish sentence: %q", a.body)
+	}
+
 	// Not passed on: the program never sees it; 0, and "try again".
 	hold("path=/" + run + "&sent=0&code=DBM_BUSY")
 	n = s.passed()
@@ -1443,7 +1456,8 @@ func TestAHoldSaysWhetherTheDoorPassedTheRequestOn(t *testing.T) {
 		t.Fatal("a hold ended the window")
 	}
 	for _, bad := range []string{"hold-next?path=/" + run + "&sent=2", "hold-next?path=/" + run, "hold-next?path=/" + run + "&sent=1&code=DBM_ENDED_IDLE",
-		"hold-next?path=/" + run + "&sent=1&code=a-b", "hold-next?path=/.celikpanel/state&sent=1", "hold-next?path=/" + run + "&sent=1&method=PATCH"} {
+		"hold-next?path=/" + run + "&sent=1&code=a-b", "hold-next?path=/.celikpanel/state&sent=1", "hold-next?path=/" + run + "&sent=1&method=PATCH",
+		"hold-next?path=/" + run + "&sent=1&words=tr"} {
 		if a := d.hook(http.MethodPost, bad); a.status != http.StatusBadRequest {
 			t.Fatalf("%s: %d", bad, a.status)
 		}

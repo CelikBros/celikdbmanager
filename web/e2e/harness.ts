@@ -540,10 +540,11 @@ export interface PanelRun {
    * lab/door/main.go): sent '1', it is passed on to the program first, the
    * program's answer is dropped and the hold says 1 (X-CelikPanel-Door-Sent);
    * 'none', the same with no such header at all; '0', it is not passed on and
-   * the hold says 0. code: a passing code (default DBM_NOT_ANSWERING). Each is
-   * taken once; null drops every one that waits.
+   * the hold says 0. code: a passing code (default DBM_NOT_ANSWERING). words
+   * 'en': the hold's sentence in English only, so a page in Turkish has none
+   * of its own. Each is taken once; null drops every one that waits.
    */
-  holdNext: (h: { path: string; method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; sent: '1' | '0' | 'none'; code?: string } | null) => Promise<void>;
+  holdNext: (h: { path: string; method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; sent: '1' | '0' | 'none'; code?: string; words?: 'en' } | null) => Promise<void>;
   prepare: (p: Prepare) => Promise<void>;
   /**
    * The door's own port closes, every connection to it with it (the hook
@@ -708,6 +709,7 @@ export async function startPanel(name: string, o: PanelOptions): Promise<PanelRu
         q.set('sent', h.sent);
         if (h.method !== undefined) q.set('method', h.method);
         if (h.code !== undefined) q.set('code', h.code);
+        if (h.words !== undefined) q.set('words', h.words);
       }
       await hook('POST', `/hold-next?${q}`);
     },

@@ -178,7 +178,8 @@ test('the panel way\'s answers: what holds a busy sign-in chooses the fix; the r
   assert.equal(many.title, 'err.tool.too_many_answers.title');
   for (const code of [DOOR_HOLD, DOOR_LEFT]) {
     const d = explain(new ApiError(503, { code, message: 'the door\'s words' }));
-    assert.equal(d.title, `err.tool.${code}.title`);
+    // A hold that carries no word of whether it was passed on is one that did not say: the general title.
+    assert.equal(d.title, code === DOOR_HOLD ? 'err.tool.door_hold.unsaid.title' : `err.tool.${code}.title`);
     assert.equal(d.words, '', 'the door\'s words are never shown');
   }
 });
@@ -307,7 +308,7 @@ test('a request the panel\'s door held after it passed it on, or without saying 
     [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'no' as const }, true, 'err.tool.door_hold.title'],
     [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'unsaid' as const }, true, 'err.tool.door_hold.unsaid.title'],
     [{ unanswered: 'nothing' as const, doorSent: 'unsaid' as const }, true, 'err.tool.door_hold.unsaid.title'],
-    [{ doorWords: words }, true, 'err.tool.door_hold.title'],
+    [{ doorWords: words }, true, 'err.tool.door_hold.unsaid.title'],
     [{ unanswered: 'nothing' as const, doorWords: words, doorSent: 'yes' as const }, false, 'err.tool.door_hold.passed.title'],
     [{ doorWords: words, doorSent: 'yes' as const }, false, 'err.tool.door_hold.passed.title'],
   ] as const) {

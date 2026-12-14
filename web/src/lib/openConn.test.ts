@@ -298,7 +298,7 @@ test('a reading that a close here or a later open replaced is not said', async (
   }
 });
 
-test('a read of the work waiting for a statement of this page is let go when the page leaves', async () => {
+test('a read of the work waiting for a statement of this page is given up when the page leaves, never sent', async () => {
   let lists = 0;
   const { client, seen } = fake((m, url) => {
     if (m === 'GET') return json(200, conn(3));
@@ -313,18 +313,17 @@ test('a read of the work waiting for a statement of this page is let go when the
   const c = new OpenConnection(client, conn(3));
   await c.open();
   c.statements.mark('sql-1', true);
-  let answered: unknown = null;
-  const read = c.work.post(connectionPath('c1', '/list'), { path: [] }).then((a) => (answered = a));
+  const read = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
   assert.equal(lists, 1);
   assert.deepEqual(c.statements.state, { running: ['sql-1'], held: true, waiting: 1 }, 'the read waits on the page');
 
   c.dispose();
+  const given = await read;
+  assert.ok(given instanceof DOMException && given.name === 'AbortError', 'the page left: the read that waited is given up, as a request the page stopped');
   for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
-  assert.deepEqual(answered, { objects: [], more: false }, 'the page left: the read that waited is sent once more and answered');
-  await read;
-  assert.equal(lists, 2);
-  assert.equal(seen.filter((s) => s.endsWith('/list')).length, 2);
+  assert.equal(lists, 1, 'never sent again');
+  assert.equal(seen.filter((s) => s.endsWith('/list')).length, 1);
 });
 
 test('the listed record is what an open expects, only while nothing is open', async () => {
@@ -1063,21 +1062,77 @@ test('after the page left a connection, a late answer to its close starts no che
       return w;
     };
     const t = fakeTimers();
-    const c = new OpenConnection(client, conn(3), t.timers, outer);
+    // Every timer ever started, kept even when cleared: fired below, one started after the page left would ask.
+    const started: Array<() => void> = [];
+    const timers: ConnTimers = { ...t.timers, setInterval: (fn, ms) => (started.push(fn), t.timers.setInterval(fn, ms)) };
+    const c = new OpenConnection(client, conn(3), timers, outer);
     await c.open();
     assert.equal(t.handles.size, 1, 'checked while open');
     const closing = c.askClose();
     await new Promise((r) => setTimeout(r, 0));
     c.dispose();
     assert.equal(t.handles.size, 0, 'the page left it: no check');
+    const before = started.length;
     give();
     assert.equal(await closing, 'kept');
     assert.equal(t.handles.size, 0, 'the late answer starts no check');
+    assert.equal(started.length, before, 'no timer started after the page left');
     await c.closeAnswered();
-    t.fire();
+    // Fire every timer ever started, the one of the open connection included: none asks.
+    for (const fire of started) fire();
     for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
     assert.equal(asked, 0, 'nothing is asked');
   }
+});
+
+// After the page left a connection, a screen's request already on its way that
+// is answered not_open makes the connection read nothing and change nothing,
+// a check asks nothing (and lets no request through), and a read that waited
+// for a statement of this page is given up, never sent.
+test('after the page left a connection, it asks nothing of its own: no reading after a late not_open, no check; a waiting read is given up', async () => {
+  let release: () => void = () => undefined;
+  const late = new Promise<void>((r) => (release = r));
+  let left = false;
+  const after: string[] = [];
+  let lists = 0;
+  const { client } = fake(async (m, url) => {
+    if (left) after.push(`${m} ${url}`);
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/kinds')) {
+      await late;
+      return err(409, 'not_open');
+    }
+    if (url.endsWith('/list')) {
+      lists++;
+      return json(409, { error: { code: 'connection_busy', message: '', details: ['console'] } });
+    }
+    return json(200, {});
+  });
+  const t = fakeTimers();
+  const c = new OpenConnection(client, conn(3), t.timers);
+  await c.open();
+  const work = c.work.post(connectionPath('c1', '/kinds'), { path: [] }).catch(() => undefined);
+  // A read refused because a statement of this page runs waits on the page.
+  c.statements.mark('sql-1', true);
+  const waiting = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(c.statements.state.waiting, 1, 'the read waits');
+  const listsBefore = lists;
+  const phase = c.state.phase;
+  c.dispose();
+  left = true;
+  release();
+  await work;
+  const given = await waiting;
+  assert.ok(given instanceof DOMException && given.name === 'AbortError', 'the waiting read is given up');
+  const checked = await c.check().catch((e: unknown) => e);
+  assert.ok(checked instanceof DOMException && checked.name === 'AbortError', 'a check after the page left sends nothing');
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(after.filter((x) => !x.endsWith('/kinds')), [], 'nothing of its own is sent after the page left');
+  assert.equal(lists, listsBefore, 'the waiting read was never sent');
+  assert.equal(c.state.phase, phase, 'its state does not change');
+  assert.equal(t.handles.size, 0, 'no check started');
 });
 
 // The screens keep a connection's open documents mounted through a close

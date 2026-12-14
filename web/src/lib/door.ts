@@ -169,7 +169,13 @@ export function readDoorAnswer(status: number, headers: Headers, body: unknown):
  * Until a hold leaves an outcome not known, the notice is in its first form:
  * the door's sentence in place of the page's words (not after a hold that
  * said 'yes': that sentence speaks of a request that may have been done,
- * which a read or a plan is not), and Try again. A hold of a request that may
+ * which a read or a plan is not), and Try again. Where the page's own words
+ * stand (after 'yes', or when the door gives no sentence in the page's
+ * language), their title is the general one, the panel cannot pass requests
+ * on right now, after a hold that said 'yes' or did not say (a door of an
+ * earlier build may have passed it on); only after 'no' does it say the
+ * panel cannot pass this one on. The next step is the first form's, Wait a
+ * moment, then try again (heldForm, general). A hold of a request that may
  * change something, which said anything but 'no', leaves its outcome not
  * known while places of the page say so: the notice is in its second form
  * until it goes, also when later holds are of reads or say 'no': the page's

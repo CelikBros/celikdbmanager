@@ -120,7 +120,8 @@
 // (plainly: the program's answer is read whole and dropped, never followed)
 // and says 1; sent=none does the same, sends no sentHeader at all and says
 // the usual sentence, as a door of an earlier build; sent=0 does not pass it
-// on and says 0. A part * of path
+// on and says 0; words=en says the sentence in English only, so that a page
+// in another language has none of its own. A part * of path
 // stands for any one part. Several wait in the order given, each taken once;
 // POST /hold-next without a path drops every one that waits),
 // POST /prepare?database=&idle=&language=&connections= (for the next window),
@@ -536,10 +537,11 @@ type door struct {
 // match is answered with code, after it is passed on to the program (sent
 // sentYes or sentNone) or without passing it on (sentNo).
 type nextHold struct {
-	method string
-	parts  []string
-	code   string
-	sent   string
+	method  string
+	parts   []string
+	code    string
+	sent    string
+	english bool // the sentence in English only (words=en)
 }
 
 func (h *nextHold) matches(method, p string) bool {
@@ -826,6 +828,12 @@ func (d *door) refuse(w http.ResponseWriter, r *http.Request, status int, code s
 // request to the program (sentHeader: sentNo, sentYes, or sentNone for no
 // header at all). No other answer carries the header.
 func (d *door) refuseSent(w http.ResponseWriter, r *http.Request, status int, code string, win *window, asJSON bool, sent string) {
+	d.refuseWords(w, r, status, code, win, asJSON, sent, false)
+}
+
+// refuseWords is refuseSent, with the sentence in English only when english
+// is set (the hook /hold-next, words=en).
+func (d *door) refuseWords(w http.ResponseWriter, r *http.Request, status int, code string, win *window, asJSON bool, sent string, english bool) {
 	if s, ok := passing[code]; ok {
 		if sent != sentNone {
 			w.Header().Set(sentHeader, sent)
@@ -862,9 +870,11 @@ func (d *door) refuseSent(w http.ResponseWriter, r *http.Request, status int, co
 			en, tr = passedWords(code)
 		}
 	}
-	writeJSON(w, status, map[string]any{"error": map[string]string{
-		"code": code, "message": en, "message_tr": tr, "kind": kind, "who": who, "next": next,
-	}})
+	e := map[string]string{"code": code, "message": en, "message_tr": tr, "kind": kind, "who": who, "next": next}
+	if english {
+		delete(e, "message_tr")
+	}
+	writeJSON(w, status, map[string]any{"error": e})
 }
 
 // post sends a control request and returns its status and answer.
@@ -1527,7 +1537,7 @@ func (d *door) api(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		d.count.Refused++
 		d.mu.Unlock()
-		d.refuseSent(w, r, 0, h.code, nil, true, h.sent)
+		d.refuseWords(w, r, 0, h.code, nil, true, h.sent, h.english)
 		return
 	}
 	d.proxy.ServeHTTP(w, r.WithContext(ctx))
@@ -1728,6 +1738,14 @@ func (d *door) hookRoutes() *http.ServeMux {
 			h.sent = sentNone
 		default:
 			http.Error(w, "sent is 1, 0 or none", http.StatusBadRequest)
+			return
+		}
+		switch q.Get("words") {
+		case "":
+		case "en":
+			h.english = true
+		default:
+			http.Error(w, "words is en, or not given", http.StatusBadRequest)
 			return
 		}
 		if h.code == "" {

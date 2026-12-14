@@ -1280,6 +1280,34 @@ for (const e of ENGINES) {
       await clean('a read held with 1', [/status of 503/]);
     });
 
+    test('a read the door held without saying whether it passed it on, with no sentence in the page’s language: in place the general title and Wait a moment, then try again; the notice’s first form with the general title, its own next step and Try again', async () => {
+      await fresh();
+      await expandPath(page, e.home(f()));
+      await openRelationDoc(page, 'items');
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await run.holdNext({ path: '/api/v1/connections/*/read', method: 'POST', sent: 'none', code: 'DBM_BUSY', words: 'en' });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      const failed = await visible(current(page).locator('[data-testid="grid-failed"]'), 30_000);
+      await textMatches(failed, within(tr['err.tool.door_hold.unsaid.title']));
+      await textMatches(failed, within(tr['err.tool.door_hold.next']));
+      const failedSaid = (await failed.textContent()) ?? '';
+      assert.ok(!failedSaid.includes(tr['err.tool.door_hold.title']), `not "cannot pass this on": ${failedSaid}`);
+      const notice = await visible(byId('door-hold'));
+      await textMatches(notice, within(tr['door.hold.unsure.title']));
+      await textMatches(notice, within(tr['door.hold.next']));
+      const noticeSaid = (await notice.textContent()) ?? '';
+      assert.ok(!noticeSaid.includes(tr['door.hold.title']) && !noticeSaid.includes(tr['door.hold.unsure.next']), `the first form, its title the general one: ${noticeSaid}`);
+      await textMatches(byId('door-hold-retry'), new RegExp(`^${tr['action.try_again']}$`));
+      const all = (await page.locator('body').textContent()) ?? '';
+      assert.ok(!all.includes(heldWordsEn('DBM_BUSY')) && !all.includes(heldWords('DBM_BUSY')), `no sentence of the door is on the screen: ${all}`);
+      await shot(page, `panel-${e.id}-held-read-unsaid`);
+      await byId('door-hold-retry').click();
+      await byId('door-hold').waitFor({ state: 'detached', timeout: 30_000 });
+      await current(page).locator('[data-testid="grid-refresh"]').click();
+      await visible(current(page).getByText('item 001', { exact: true }), 30_000);
+      await clean('a read held without the header', [/status of 503/]);
+    });
+
     test('a console statement the door held after it may have passed it on is said as not known to have run, with the door’s sentence; it ran once, and nothing runs it again', async () => {
       const id = String(9000 + Math.floor(Math.random() * 900));
       const count = () => labValue(e.id, f(), `SELECT count(*) FROM ${itemsTable()} WHERE id = ${id}`);

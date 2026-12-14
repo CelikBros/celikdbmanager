@@ -59,8 +59,12 @@
 // of their own) only when the connection's close is known done (askClose
 // answers 'done').
 // A close the page makes by itself (close: after an edit of a connection that
-// did not open) and the page leaving (dispose) stay as they were:
-// best-effort, never said.
+// did not open) stays as it was: best-effort, never said. After the page left
+// the connection (dispose), the connection sends no question of its own (no
+// regular check, no check before a request, no reading after a not_open
+// answer, no question about a close) and its state changes no more, whatever
+// answer comes late; the reads that waited for a statement of this page are
+// given up, never sent (lib/statementWait.ts).
 
 import { ApiError, connectionPath, DOOR_HOLD, NOT_SENT, type Client } from './api.ts';
 import { closeOutcome, type CloseAsked } from './consoleSession.ts';
@@ -174,7 +178,7 @@ export class OpenConnection {
    * An answer that comes while a close is under way decides nothing at all.
    */
   private closesSent = 0;
-  /** The page left it (dispose): nothing starts the regular check again, and nothing is asked any more. */
+  /** The page left it (dispose): it asks nothing of its own any more, and its state changes no more. */
   private disposed = false;
 
   /**
@@ -210,13 +214,15 @@ export class OpenConnection {
   };
 
   private set(p: Partial<ConnView>): void {
+    // After the page left it, a late answer changes nothing, and starts no check.
+    if (this.disposed) return;
     this.view = { ...this.view, ...p };
     // Closed elsewhere is read again too: the not_open answer may come before
     // the edit or the deletion that caused it can be read, or the reading
     // after it may fail; a later reading then says changed or deleted. A
     // close whose outcome is not known is asked about at the regular check
     // whatever the phase, until it is settled (closeAnswered); never again
-    // after the page left it (startChecks, dispose).
+    // after the page left it (above).
     if (this.view.phase.kind === 'open' || this.view.phase.kind === 'closed' || this.closeUnanswered) this.startChecks();
     else this.stopChecks();
     for (const l of this.listeners) l();
@@ -293,7 +299,8 @@ export class OpenConnection {
    * deleted or closed, as it is. Nothing is opened.
    */
   private notOpen(): Promise<void> {
-    if (this.view.phase.kind !== 'open') return Promise.resolve();
+    // After the page left it, nothing is read.
+    if (this.disposed || this.view.phase.kind !== 'open') return Promise.resolve();
     // The person's close that got no answer went through after all: not said as a close elsewhere.
     if (this.closeUnanswered) return this.closeAnswered();
     this.notOpenRead ??= (async () => {
@@ -315,6 +322,8 @@ export class OpenConnection {
 
   /** Resolves when the connection is still the one shown; otherwise says so and rejects. */
   async check(): Promise<void> {
+    // After the page left it, nothing is read, and a request that waited for this check is not sent.
+    if (this.disposed) throw new DOMException('The page left the connection.', 'AbortError');
     const want = this.expected;
     const mine = this.round;
     const f = await readFresh(this.client, want.id, want.version);
@@ -465,7 +474,11 @@ export class OpenConnection {
     return () => this.closedListeners.delete(listener);
   };
 
-  /** The page leaves (sign-out, the sign-in ended): no more checks, nothing sent. */
+  /**
+   * The page leaves (sign-out, the sign-in ended): no question of its own is
+   * sent any more and nothing changes (head of this file); the reads that
+   * wait for a statement are given up.
+   */
   dispose(): void {
     this.disposed = true;
     this.round++;
@@ -475,8 +488,7 @@ export class OpenConnection {
   }
 
   private startChecks(): void {
-    // After the page left it (dispose), a late answer (a close's, an open's) starts nothing.
-    if (this.timer !== null || !this.timers || this.disposed) return;
+    if (this.timer !== null || !this.timers) return;
     const t = this.timers;
     this.timer = t.setInterval(() => {
       if (!t.visible()) return;
