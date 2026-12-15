@@ -56,7 +56,8 @@ what the connected engine's driver says it can do.
 | The same idea, done differently | The core owns the screen, the driver owns its parts | The driver answers supported, not supported or differs, and describes its own types, options and rules through the contract. |
 | Only this engine has it | The driver | The driver declares the feature and brings its page. Other engines show nothing: no greyed-out placeholder. |
 
-A new engine is a new driver that passes the conformance suite. The core does not change.
+A new engine is a new driver that passes the conformance suite. It adds nothing of its own
+to the core (see "What a new engine may and may not change").
 
 ## The rule that keeps it true
 
@@ -69,6 +70,84 @@ Enforced by tests: `internal/engine` imports the standard library only (written)
 packages import no driver package and contain no driver identifier or engine name (written:
 `internal/core/architecture_test.go`). The only place that knows which drivers exist is the
 program's start-up (`internal/app`, through `internal/drivers`), where they are registered.
+
+## What a new engine may and may not change
+
+Decided by the owner on 15 December 2026, in place of the sentence "the core does not
+change". The main engines, in their order of importance, are PostgreSQL, MariaDB and SQLite.
+An engine added later must fit in without tangling what exists.
+
+**The rule.** A new engine adds nothing of its own to the core. Where it shows that the core
+assumed something, that assumption becomes a general question asked of every engine.
+
+**Why it is needed.** The shared parts were written by looking at the first two engines.
+Whatever those two both have entered the core without a question: a comment on a table and
+on a column, database users, a password at the sign-in, a network address. The study for the
+third engine (December 2026) found two such places in the core and about seven in the
+conformance suite. Each new kind of engine will show more. "The core does not change" cannot
+be kept from the first day. "The core knows no engine" can, and a test holds it (above).
+
+**How an assumption becomes a question.**
+
+1. It is stated without an engine's name: "a table and a column can carry a comment", never
+   "this engine has none".
+2. It enters the list of shared features as one that may vary (`internal/engine/feature.go`),
+   together with the section of the conformance suite that proves it. Every registered
+   driver answers, the earlier ones too: a driver that leaves it out is refused when the
+   program starts, as for every shared feature.
+3. Both answers are proven on real engines. Where the answer is "supported": that the thing
+   works. Where it is "not supported": that a request for it is refused in plain words and
+   changes nothing.
+4. The core acts on the session's answer: the shared screen leaves the part out, and a
+   request that uses it is refused before a driver writes a statement.
+5. The change to `internal/engine` is written in this document with its reason.
+
+Such a change names no engine and compares no driver's identifier; the architecture test
+holds that as before.
+
+**Nothing on a shared screen without a tie.** Every part of a shared screen (a box, a
+column, a button, a tab) is tied to exactly one of three: a feature every engine must have;
+a shared feature the session answered; a field the driver described (`Field`, `TableForm`).
+A part tied to none of them is an assumption and is handled as above. *Planned:* a test that
+holds this for the contract's request types, each optional part naming the feature it needs.
+
+**Which way a difference goes.** Tried in this order:
+
+- The engine's own choice for a shared thing (a storage engine, a collation, a table kept
+  without a row number): a field the driver describes. No change to the core.
+- An idea that means the same to the person in most engines and is missing or different in
+  some (a comment, the rename of an index, a column's place): a shared feature that may vary.
+  It is the answer only where a field cannot carry the difference: the shared screen itself
+  has a part for it, or the core must act on it.
+- Work only one engine has: the driver's own feature and its own page.
+
+**"Not supported" is an answer like any other.** The screens leave the thing out, with no
+greyed-out placeholder; a request for it is refused in plain words; the generated table says
+so. "Differs" carries its one sentence to the place where the difference is met.
+
+**The suite follows the same rule.** A section of the suite is left out for an engine only
+by that engine's answer to a shared feature, never because a harness left a hook empty, and
+the "not supported" answer has a check of its own. Making the suite neutral in this way is
+not weakening it. *Planned* for the places the third engine's study listed: a sign-in without
+a password, no network address, no database users, no connection limit kept by the engine,
+no comments.
+
+**Kinds of database beyond tables.** The features every engine must have today (read a
+table, run SQL) are true of the three main engines and of any engine that holds tables and
+speaks SQL. They are not true of every database: a document store, a key-value store, a graph
+or a search engine has neither. What all of them share is smaller: the connection form the
+driver describes; the sign-in as the person's own user; the tree by the driver's levels and
+kinds; a command in the engine's own language, run under a time limit and a row limit, and
+stopped; a change shown before it runs; the confirmation of a destructive one. Above that,
+the shape of the data (a table of rows and columns, a collection of documents, a space of
+keys, a graph) would be a thing a driver declares, each shape with its shared screen, its
+features and its part of the suite. Only the table shape exists. Nothing of the others is
+designed or written, and the first version holds the three main engines only. This paragraph
+is here so that no rule and no new code writes "every engine has tables and SQL" deeper into
+the core than it is today.
+
+**What to expect.** The first engine of a new kind adds a few questions. Later engines of
+the same kind add fewer, toward none.
 
 ## The contract as written
 
