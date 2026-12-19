@@ -1238,6 +1238,29 @@ change (a CI job with real engines) is *planned*.
   next page is asked for with the last row's key, which the driver writes and the core
   never reads. The core counts every row against the answer's budget and ends the page
   earlier with the same flag.
+- The tree builds a container's groups from the `Kinds` answer for that place, also where
+  the listing holds no object: both drivers answer every kind they have at a place, 0
+  included, for a place that holds nothing yet. So a database or schema with nothing in it
+  shows its groups with 0 as a filled one does, and what can be made there is offered on
+  its group: a new table by a button on the tables' group that is seen at all times, not
+  only inside the row's menu (`web/src/lib/explorer.ts`, `listChildren`;
+  `web/src/lib/design.ts`, `rowButtonAct`). While that answer is asked for the place says
+  that it loads; without one (the connection does not offer the structure reads, the
+  answer failed, or it names no kind) it says that nothing is here. The page invents no
+  group. Up to `v0.1.0-beta.3` an empty place said only "Nothing here.", and its first
+  table could be made in the SQL console only.
+- A kind the `Kinds` answer counts and the loaded pages of the listing hold nothing of is
+  listed on its own, group by group (functions and procedures, whose names an engine keeps
+  apart from the tables'; a kind on a later page of a long listing). Such a listing of a
+  single group exists only while it is needed. The counts and the listing are two answers
+  and may disagree for a moment after a change (a table dropped, its listing answered
+  before the new counts), which starts one for a group that is not listed apart. It is
+  dropped once both answers are loaded and agree that the group holds nothing, or once
+  the whole listing is loaded and holds the kind (`staleGroupLists`); a request for it
+  still on its way is then not taken. A group that held objects and holds none any more
+  is so shown as every group with nothing in it, and no refresh asks for its list again.
+  While the listing still has a further page, a group's own listing stays: it holds every
+  object of the kind, the loaded pages may hold only some.
 - A described column also says its identity, its generation expression (cut and flagged),
   whether it is stored, its collation and character set, and the keys it takes part in (at
   most eight, flagged). Sequences, functions and procedures are shared kinds; PostgreSQL

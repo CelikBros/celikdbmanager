@@ -55,6 +55,10 @@ The owner's word always comes first.
   asks for the password to be chosen and for no code.
 - 2026-12-05: the tool is to be ready in time for CelikPanel's first beta, as fast as
   possible. What the panel needs of the tool first comes before everything else.
+- 2026-12-19: a person makes and changes nothing by typing SQL. Everything of everyday
+  database work has its place on the screens; the SQL console stands beside them and is
+  never the only way to do a thing. Closing the screens' gaps against this rule comes
+  before the SQLite driver.
 
 ## How to work with the owner
 

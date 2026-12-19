@@ -7,7 +7,12 @@
 // its columns, then the sections its outline names with their counts (POST
 // .../outline). A group or a part exists only where the connected engine
 // answered one: there is no greyed-out place for what an engine does not have.
-// A group the engine has with no object in it is shown, dimmed, with 0.
+// A group the engine has with no object in it is shown, dimmed, with 0. That
+// holds for a container below the top with no object at all too (an empty
+// database or schema): once the kinds answer names a kind there, it shows its
+// groups as any container does, so that what can be made in it (a new table)
+// is offered on its group. While that answer is asked for it says it loads;
+// without one (not asked, failed, or naming no kind) it says it holds nothing.
 //
 // A container's listing holds the kinds that share its namespace; a kind
 // listed apart (functions and procedures, whose names are kept apart from the
@@ -162,10 +167,16 @@ function listChildren(input: TreeInput, connId: string, path: string[], levels: 
   const state = input.lists[at];
   if (!state || state.status === 'loading') return [status(at, connId, 'loading', { path })];
   if (state.status === 'failed') return [status(at, connId, 'failed', { path, error: state.error })];
-  if (state.objects.length === 0) return [status(at, connId, 'empty', { path })];
+  const k = path.length > 0 ? input.kinds?.[at] : undefined;
+  if (state.objects.length === 0) {
+    // An empty container below the top: its groups once the kinds answer names
+    // one, the loading row while it is asked for (so that "nothing here" does
+    // not show before the groups), and nothing here without an answer.
+    if (k?.status === 'loading') return [status(at, connId, 'loading', { path })];
+    if (k?.status !== 'loaded' || k.answer.kinds.length === 0) return [status(at, connId, 'empty', { path })];
+  }
   const more = state.more ? [status(at, connId, 'more', { path })] : [];
   if (path.length === 0) return [...state.objects.map((o) => objectNode(input, connId, path, o, levels)), ...more];
-  const k = input.kinds?.[at];
   const kinds = k?.status === 'loaded' ? k.answer : null;
   const groups = groupsOf(kinds, state.objects, byRank(levels)).map((g): Node => {
     const gk = groupKey(connId, path, g.kind);
@@ -180,6 +191,12 @@ function listChildren(input: TreeInput, connId: string, path: string[], levels: 
             ? [status(gk, connId, 'failed', { path, kind: g.kind, error: own.error })]
             : [...own.objects.map((o) => objectNode(input, connId, path, o, levels)), ...(own.more ? [status(gk, connId, 'more', { path, kind: g.kind })] : [])];
       const listed = own.status === 'loaded' ? own.objects.length : 0;
+      // An own listing that holds nothing, of a group counted 0, opens to nothing as
+      // any group with nothing in it does (also in the moment before it is dropped:
+      // staleGroupLists).
+      if (own.status === 'loaded' && listed === 0 && !own.more && g.count === 0) {
+        return { ...base, children: null, data: { t: 'group', connId, path, kind: g.kind, count: g.count, listed, more: false } };
+      }
       return { ...base, children, data: { t: 'group', connId, path, kind: g.kind, count: g.count, listed, more: own.status === 'loaded' && own.more } };
     }
     return {
@@ -259,4 +276,50 @@ export function listedApart(kinds: KindsAnswer | null, list: ListState | undefin
   if (!kinds || list?.status !== 'loaded') return [];
   const held = new Set(list.objects.map((o) => o.kind));
   return kinds.kinds.filter((k) => k.count > 0 && !held.has(k.kind)).map((k) => k.kind);
+}
+
+const GROUP_PART = `${SEP}g${SEP}`;
+
+/**
+ * The listings of single groups that are no longer listed apart, by the
+ * group's key: those whose container has both its kinds answer and its
+ * listing loaded, and whose kind listedApart no longer names. A group's own
+ * listing exists only while the group is listed apart: one started from a
+ * kinds answer and a listing that did not agree yet (a table dropped, whose
+ * listing came before the new counts; a first table made, whose counts came
+ * before the new listing) is dropped once both agree, so that no refresh asks
+ * it again. It is dropped only where the group loses nothing by it: the kind
+ * is counted 0 or not named, or the container's listing has no further page
+ * and so holds every object of it; while a further page is still to come, the
+ * own listing keeps the rows the person saw. Nothing is named while the kinds
+ * or the listing are loading or failed, so that nothing flickers; a listing
+ * still loading of its own is named as a loaded one is.
+ */
+export function staleGroupLists(kinds: Record<string, Answered<KindsAnswer>>, lists: Record<string, ListState>, groupLists: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  for (const gk of Object.keys(groupLists)) {
+    // A path is held as JSON, which writes no raw control character: the last separator is the group's.
+    const i = gk.lastIndexOf(GROUP_PART);
+    if (i < 0) continue;
+    const at = gk.slice(0, i);
+    const kind = gk.slice(i + GROUP_PART.length);
+    const k = kinds[at];
+    const list = lists[at];
+    if (k?.status !== 'loaded' || list?.status !== 'loaded') continue;
+    if (listedApart(k.answer, list).includes(kind)) continue;
+    const count = k.answer.kinds.find((x) => x.kind === kind)?.count ?? 0;
+    if (count === 0 || !list.more) out.push(gk);
+  }
+  return out;
+}
+
+/**
+ * Moves the request counters of entries the tree drops on: an answer still
+ * on its way was asked with the number it had, so it is no longer the latest
+ * and is not taken (it would bring the entry back). A counter is never
+ * deleted: the next request would count from 1 again and could take the
+ * number of the one still on its way.
+ */
+export function forgetAsked(asked: Map<string, number>, keys: readonly string[]): void {
+  for (const k of keys) asked.set(k, (asked.get(k) ?? 0) + 1);
 }

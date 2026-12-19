@@ -7,7 +7,7 @@ import { connectionPath, type Client } from '../lib/api.ts';
 import { nextRefusals, saysBusy } from '../lib/busy.ts';
 import { engineMark } from '../lib/engines.ts';
 import { has } from '../lib/features.ts';
-import { afterGivenUp, buildTree, connKey, givenUp, groupKey, listedApart, listKey, refKey, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
+import { afterGivenUp, buildTree, connKey, forgetAsked, givenUp, groupKey, listedApart, listKey, refKey, staleGroupLists, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { afterOf, firstPage, nextPage } from '../lib/paging.ts';
 import { readBody } from '../lib/refresh.ts';
@@ -19,9 +19,9 @@ import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnProblem } from './ConnProblem.tsx';
-import { treeActs, type TreeAct } from '../lib/design.ts';
+import { rowButtonAct, treeActs, type TreeAct } from '../lib/design.ts';
 import { transferActs, type TransferKind } from '../lib/transfer.ts';
-import { TreeMenu, TreeMenuButton, type RowAct } from './TreeMenu.tsx';
+import { TreeActButton, TreeMenu, TreeMenuButton, type RowAct } from './TreeMenu.tsx';
 
 // The explorer: every saved connection, and below an open one what its
 // driver lists (lib/explorer.ts), loaded when a node is opened (POST
@@ -267,6 +267,21 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       }
     }
   }, [kinds, lists, groupLists, loadGroup]);
+
+  // A group's own listing exists only while the group is listed apart
+  // (lib/explorer.ts, staleGroupLists): one no longer listed apart goes, so no
+  // refresh asks it again, and its request counter moves on, so that an answer
+  // still on its way is not taken and does not bring it back.
+  useEffect(() => {
+    const stale = staleGroupLists(kinds, lists, groupLists);
+    if (stale.length === 0) return;
+    forgetAsked(asked.current, stale);
+    setGroupLists((all) => {
+      const rest = { ...all };
+      for (const gk of stale) delete rest[gk];
+      return rest;
+    });
+  }, [kinds, lists, groupLists]);
 
   /** The sections an object has, with their counts: its parts after the columns. */
   const loadOutline = useCallback(
@@ -620,6 +635,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       <div className="tree" role="tree" aria-label={t('tree.label')} onKeyDown={onKey} data-testid="tree">
         {rows.map((row) => {
           const acts = actsOf(row);
+          // The action the row shows at all times, beside its menu (lib/design.ts, rowButtonAct).
+          const quick = rowButtonAct(acts);
           return (
           <Fragment key={row.node.key}>
           <TreeRow
@@ -646,7 +663,14 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
               listOf={(connId, path, kind) => (kind ? groupLists[groupKey(connId, path, kind)] : lists[listKey(connId, path)])}
               onMore={(connId, path, kind) => void (kind ? loadGroup(connId, path, kind, 'more') : loadMore(connId, path))}
               onOpenByName={(connId, path, name) => onOpenObject(connId, { path, kind: '', name })}
-              act={acts.length > 0 ? <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} label={row.node.data.t === 'container' ? t('xfer.act.menu') : undefined} /> : null}
+              act={
+                acts.length > 0 ? (
+                  <>
+                    {quick && <TreeActButton act={quick} onAct={() => doAct(row, quick)} />}
+                    <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} label={row.node.data.t === 'container' ? t('xfer.act.menu') : undefined} />
+                  </>
+                ) : null
+              }
             />
           </TreeRow>
           {menuFor === row.node.key && acts.length > 0 && (

@@ -7,22 +7,27 @@ in `docs/DRIVER-MODEL.md`; the release procedure in `release/RELEASE.md`; each r
 notes in `docs/`. Where this file and one of those disagree, that file is right and this
 one is to be corrected.
 
-Last updated: 19 December 2026, while the fourth release was being made.
+Last updated: 19 December 2026, with the fourth release.
 
 ## Türkçe özet
 
 - **Ürün:** CelikDBManager, Go ile yazılmış, web ekranları içine gömülü tek bir program.
   Bugün PostgreSQL ve MariaDB veritabanlarını yönetir; tek başına ve CelikPanel içinde
-  çalışır. Yayımlanmış son sürüm `v0.1.0-beta.3` (14 Aralık 2026).
-- **Şu an yapılan iş:** dördüncü sürüm `v0.1.0-beta.4` hazırlanıyor (sahip 19 Aralık 2026'da
-  onayladı). Yalnız ekranları değiştirir: sayfanın "kapalı" gösterdiği bir bağlantının
-  programda görünmeden yeniden açılmasına yol açan üç durum kapatıldı.
-- **Sürmekte olan ikinci iş:** SQLite için sürücünün altındaki katman. Dört bağımsız
-  güvenlik incelemesinden geçti, beşinci düzeltme turunda. Depoda henüz yok; program
+  çalışır. Yayımlanmış son sürüm `v0.1.0-beta.4` (19 Aralık 2026). Bir öncekine göre yalnız
+  ekranları değiştirir: sayfanın "kapalı" gösterdiği bir bağlantının programda görünmeden
+  yeniden açılmasına yol açan üç durum kapatıldı; boş bir veritabanı artık gruplarını ve
+  her zaman görünen "Yeni tablo" düğmesini gösterir.
+- **Sahibin 19 Aralık 2026 kararı:** kişi hiçbir şeyi SQL yazarak oluşturmak zorunda
+  kalmayacak; ekranlardaki eksikler SQLite'tan önce kapatılır.
+- **Şu an yapılan iş:** ekranlardaki eksikler. İlk sırada tablonun işlemlerinin görünür
+  olması ve görünüm, fonksiyon, yordam için tanım ekranı (okuma, oluşturma, değiştirme,
+  silme).
+- **Bekleyen iş:** SQLite için sürücünün altındaki katman. Dört bağımsız güvenlik
+  incelemesinden geçti, beşinci düzeltme turunda bekliyor. Depoda henüz yok; program
   SQLite bağlantısı sunmuyor.
-- **Sırada:** SQLite katmanını bitirip depoya almak, sonra SQLite sürücüsünü aşama aşama
-  yazmak; programda "yalnız Aç isteği veritabanına giriş yapar" değişikliği; panelin SQLite
-  sorusuna yanıtı.
+- **Sırada:** ekran eksikleri bitince SQLite katmanını depoya almak, sonra SQLite
+  sürücüsünü aşama aşama yazmak; programda "yalnız Aç isteği veritabanına giriş yapar"
+  değişikliği; panelin SQLite sorularına tam yanıt.
 - **Dikkat:** yayımlanmış sürüm asla değiştirilmez; depoda araç, kişi ya da kuruluş adı
   geçmez; denemeler gerçek motorlarda ve kilit alınarak yapılır; imza anahtarı depoya,
   kayda ya da sunucuya girmez; yayın, ana dala birleştirme ve geçmişi yeniden yazma sahibin
@@ -30,12 +35,13 @@ Last updated: 19 December 2026, while the fourth release was being made.
 
 ## Where the project stands
 
-- **Released:** `v0.1.0-beta.3` (14 December 2026), tag on `main`. Engines: PostgreSQL and
-  MariaDB. Both ways of running work: stand-alone, and behind CelikPanel's door.
-  CelikPanel carries `beta.3` in its own releases and ran it behind its real door on
-  Debian 13 and Ubuntu 24.04 (its note of 15 December 2026).
-- **Being released:** `v0.1.0-beta.4`, approved by the owner on 19 December 2026. Screens
-  only; no Go file differs from `beta.3`. Its notes say what was checked.
+- **Released:** `v0.1.0-beta.4` (19 December 2026, approved by the owner that day), tag on
+  `main`. Engines: PostgreSQL and MariaDB. Both ways of running work: stand-alone, and
+  behind CelikPanel's door. Against `beta.3` it changes the screens only; no Go file
+  differs. Its notes say what was checked, what was not and what was left.
+- **At CelikPanel:** the panel carries `beta.3` in its own releases and ran it behind its
+  real door on Debian 13 and Ubuntu 24.04 (its note of 15 December 2026). `beta.4` has not
+  run behind the real door.
 - **In work, not in the repository yet:** the SQLite layer under the driver.
 - **Branches:** work happens on `core/first-program`; `main` holds releases (each release
   is a merge commit carrying the tag, followed by its evidence file).
@@ -53,10 +59,11 @@ Last updated: 19 December 2026, while the fourth release was being made.
 - The panel way: start by a ticket, no stored password, the door's holds read by the page.
 - Release tools: reproducible build, signed manifest, a carrier's verification, the
   service units of both ways, the lab's install check.
-- Three releases (`v0.1.0-beta.1` to `beta.3`), each with notes and independent reviews.
-- For `beta.4`: the page sends nothing that could sign in for a connection it shows
+- Four releases (`v0.1.0-beta.1` to `beta.4`), each with notes and independent reviews.
+- In `beta.4`: the page sends nothing that could sign in for a connection it shows
   closed; outcomes that are not known (an open, a close, the making of a console's
-  session) are said as not known. Five independent reads.
+  session) are said as not known; a database or schema with nothing in it shows its
+  groups and the way to its first table. Seven independent reads.
 
 ## Decisions and why
 
@@ -111,14 +118,42 @@ the work, with their reasons:
 
 ## In work now
 
-1. **Release `v0.1.0-beta.4`** (`release/RELEASE.md`, steps 1 to 10): the checks on the
-   release's head, the notes, the merge into `main` and the tag, two builds that must be
-   byte-identical, the lab check of the archive, the evidence file, the signature, the
-   carrier's verification, publishing.
-2. **SQLite layer, fifth fix round** (after the fourth security review, which found one
-   serious point on Windows: names were compared by a rule that is not the file
-   system's). Then the manager's own judging, a narrow independent review of the round,
-   the design document's section, and the commit.
+1. **The screens' gaps against the owner's rule of 19 December 2026** (nothing needs typed
+   SQL; `AGENTS.md`). Closed in `beta.4`: a database or schema with nothing in it shows
+   its groups, and the tables' row carries a "New table" button that is always seen. Next,
+   in a release of its own: a screen that makes, changes, renames and drops the objects
+   defined by a text (views, functions, procedures, triggers), for which the program has
+   the routes and the page has nothing. Everything else that still needs typed SQL is
+   listed in the next section, in the order planned. This work comes before the SQLite
+   driver (owner, the same day).
+2. **SQLite layer, fifth fix round**, which waits for the work above (after the fourth
+   security review, which found one serious point on Windows: names were compared by a
+   rule that is not the file system's). Then the manager's own judging, a narrow
+   independent review of the round, the design document's section, and the commit.
+
+## The screens' gaps against "nothing by typing SQL" (read from the code, 19 December 2026)
+
+A reading of the whole page and program, to be checked item by item as each is built.
+In the order planned; the owner settles the points marked as his.
+
+1. *In `beta.4`:* an empty database or schema shows its groups; "New table" is a button
+   on the tables' row that is always seen.
+2. *Next release, the page only:* the actions of a table (design, rename, empty, drop) on
+   the table's own document, not only in a row menu that appears on hover; export and
+   import seen on the database's row; a pointer to "Add row" in an empty grid; a
+   "Definition" tab that shows the text of a view, a function or a procedure; a document
+   that makes, changes, renames and drops them (the program's four `definitions` routes
+   are the only routes no screen uses; the drivers answer them on both engines).
+3. *Then, with work in the drivers and the contract:* triggers (changing is written,
+   listing them is not: no trigger section on a table); sequences (shown, not set);
+   PostgreSQL schemas (make, rename, drop); comments on objects other than tables and
+   columns; a materialized view's rows and its refresh.
+4. *The owner's to settle:* MariaDB events (the driver changes them, but "scheduled jobs"
+   are outside the first version); data as CSV in and out; maintenance actions; making and
+   dropping databases (inside the panel the panel does it).
+5. *Known, large, not started:* export and import in the panel way (waits for a runner on
+   the panel's side); the rights screen; backup and restore; types, domains, extensions,
+   partitions, the remaining table options.
 
 ## Waiting
 
@@ -126,7 +161,7 @@ the work, with their reasons:
   shared question "does this engine have comments"), the engine's own pages, transfers by
   the system's own client program, the feature table, the worker process.
 - The program round "only the open signs in".
-- CelikPanel's answer on SQLite; a note to CelikPanel when `beta.4` is published.
+- CelikPanel's answer on SQLite; the panel taking `beta.4` into its own releases.
 - Left by the notes of each release under "Defects found, left for the next release" and
   in `docs/DRIVER-MODEL.md` under "Known and left".
 - Not started: rights screen, backup and restore, packaging and update, MySQL (never run

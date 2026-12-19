@@ -1147,7 +1147,21 @@ kbd,
   opacity: 1;
 }
 
-.tr.sel .row-act .ic {
+/* The one action a row shows at all times (a new table on the tables' group):
+   seen without hovering, the row no taller for it; the menu's button follows it. */
+.tr .row-new {
+  flex: none;
+  margin-left: 4px;
+  height: calc(var(--row) - 2px);
+  width: calc(var(--row) - 2px);
+}
+
+.tr .row-new + .row-act {
+  margin-left: 0;
+}
+
+.tr.sel .row-act .ic,
+.tr.sel .row-new .ic {
   color: var(--selected-text);
 }
 

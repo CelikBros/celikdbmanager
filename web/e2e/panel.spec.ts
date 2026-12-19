@@ -2253,6 +2253,37 @@ for (const e of ENGINES) {
       await clean('privileged');
     });
 
+    // MariaDB has no cheap place for it here: the panel's account reaches only
+    // the databases the panel names, and the fixture's own is not empty
+    // (e2e/design.spec.ts holds it in the stand-alone way).
+    if (e.id === 'postgresql') {
+      test('a schema with nothing in it: its tables’ group with 0 and a + seen at all times, which opens a new table’s designer there', async () => {
+        const schema = 'panel_empty';
+        labValue(e.id, f(), `CREATE SCHEMA ${schema};`);
+        try {
+          await fresh();
+          await expandPath(page, [f().name, schema]);
+          const group = page.locator('[data-testid="tree-group"][data-kind="table"]').first();
+          await visible(group, 30_000);
+          assert.equal(await page.locator('[data-testid="tree-group"][data-kind="table"]').count(), 1, 'one container is open');
+          await textMatches(group.getByTestId('tree-group-count'), /^0$/);
+          assert.equal(await byId('tree-empty').count(), 0, 'no "nothing here" beside the groups');
+          const plus = group.getByTestId('tree-new');
+          assert.equal(await plus.getAttribute('aria-label'), tr['design.act.new'], 'named in the panel’s language, as the menu’s item');
+          await page.mouse.move(1, 1);
+          assert.equal(await plus.evaluate((el) => getComputedStyle(el).opacity), '1', 'seen without a hover');
+          await plus.click();
+          const designer = await visible(current(page).locator('[data-testid="designer"]'), 30_000);
+          assert.equal(await designer.getAttribute('data-fresh'), 'true');
+          assert.deepEqual(await designer.locator('.crumb-part').allTextContents(), [f().name, schema], 'a new table in the empty schema');
+          await shot(page, `panel-${e.id}-empty-schema`);
+          await clean('an empty schema');
+        } finally {
+          labValue(e.id, f(), `DROP SCHEMA IF EXISTS ${schema} CASCADE;`);
+        }
+      });
+    }
+
     test('no export and no import anywhere: no entry on the database, no menu, no jobs button, and the page never asks the program’s transfer routes', async () => {
       const since = Date.now();
       await fresh();
