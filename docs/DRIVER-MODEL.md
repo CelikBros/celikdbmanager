@@ -1960,8 +1960,55 @@ for each connection.
   `end`). A question asked before a later close
   was sent that finds the thing open decides nothing either, since that close may have closed
   it; one that finds it gone, answered when no close is under way, settles it. For a
-  connection the page says "the program says the connection is open" and no more: a read the
-  person asked for meanwhile may have opened it again. While a connection's close is under
+  connection the page says "the program says the connection is open" and no more. The
+  question about a connection's close answered `connection_busy` counts as open: the program
+  decides "not open" before it asks the driver for a database connection, so only an open
+  connection can be busy (`lib/openConn.ts`, `busyWhileOpen`, with the program's lines).
+  The program signs in to the database on the first request that needs it, so a request
+  sent for a connection the page shows closed would open it again on the program, with
+  nothing on the page holding it and nothing to close it. The rule that prevents it
+  (`lib/guard.ts`, its head; `lib/openConn.ts`, `closeSettled` and `sendable`): a request of
+  an open connection's screens that could sign in (every request checked first, but a read
+  that says `open_only`) is sent only if, at the moment it would be sent, the connection is
+  open on this page and nothing has closed or opened it since the request entered. Known
+  not open by then, it is given up without a word in place, and its place goes with the
+  connection. While a close the person asked for is under way, or its outcome is not known,
+  it is not sent and says so in place (the page's own `close_unknown`); a close of unknown
+  outcome from before the request is first asked about, once, by a question that never
+  waits. A read that waited for a statement of the page is held to the same rule when it is
+  let go. The check of the stored connection before such a request is shared only among
+  requests of one round of opens and closes. While any close of a connection is under way
+  (the person's, or the page's own best-effort close) Open is not offered anywhere (the
+  list of saved connections, the start page, the tree, the places that offer to open again;
+  `offersOpen`) and the page sends none: the close's answer would otherwise say "closed" over
+  an open the program holds. That a close is under way is one fact for both kinds of close,
+  and while it is, nothing but that close's own answer writes the connection's state: what
+  a check found meanwhile (edited or deleted elsewhere) is kept, said when the close did
+  not close, and dropped when it did. The list of saved connections and the panel's start page say a
+  connection's state in the tree's words (`stateWords`): closing while a close is under way,
+  not known after an open of unknown outcome. A console made for a tab whose close waited
+  for that making is closed with the tab; a console whose making is not known is remembered
+  as one the connection may hold, and forgotten only when the connection's close is known
+  done. Known and left: the run of an import job is sent with the page's plain client and
+  signs in whatever the page shows; a request, or the making of a console, that was already
+  on the wire when the close was sent and is served after it opens the connection again on
+  the program, unseen by the page, until the sign-in ends or the time without use is over; a
+  tab closed while its console's making is not known goes without a word in place; a
+  console's run is counted among the requests that could sign in, though the program
+  answers it on its console alone; an open that begins while a waiting request's question
+  is on its way gives that request up; an open still under way when the person's close is
+  sent answers into that close (no screen offers a close while a connection opens); an
+  answer `not_open` that comes during the person's close is not kept, so after a close
+  that did not close the page shows the connection open until the next regular check or
+  request finds it closed; after an open with an edited record whose first reading failed,
+  the offer to try again goes by the driver of the record shown, while the open sends the
+  edited one; a connection the page already left would still send an open if one were
+  asked (none is). The fourth and the fifth independent read of the page's rule (18 and 19
+  December 2026) found the last four; the fifth found nothing more serious. The cure for
+  all of these is in the program, not the
+  page: only the open route signs in, and every other request answers `not_open` on a
+  connection that is not open. That is a change of the program's interface for a later
+  round. While a connection's close is under
   way its open documents stay as they were, covered by the close's progress, and a close that
   did not close shows them again without reading them (`lib/openConn.ts`, the closing phase
   keeps the phase it came from; `app/Shell.tsx`); the tree keeps what it listed and lists

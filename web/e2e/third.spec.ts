@@ -555,6 +555,29 @@ test('finding 1: a connection closed from another window says so and opens again
   await clean('closed elsewhere', [/status of 4\d\d/]);
 });
 
+test('Enter and a double-click on the row of a connection open here open nothing again: Open is not offered, and its SQL tab keeps its unsaved script', async () => {
+  await closeAll(page);
+  await openConn(page, 'PG lab');
+  await toConsole(page);
+  const script = 'SELECT 1 -- typed, not run';
+  await shownId(page, 'sql-area').fill(script);
+  const sent = watchRequests(page);
+  await connectionsOf(page);
+  const pg = row(page, 'PG lab');
+  await pg.dblclick();
+  await pg.focus();
+  await pg.press('Enter');
+  await page.waitForTimeout(1_500);
+  sent.stop();
+  assert.deepEqual(sent.seen.filter((r) => r.method === 'POST' && r.path.endsWith('/open')), [], 'neither opened it again');
+  assert.equal(await shownId(page, 'conn-open').isEnabled(), false, 'Open is not offered for it');
+  assert.ok((await page.getByTestId('server').count()) > 0, 'the connection stays open');
+  await toConsole(page);
+  assert.equal(await shownId(page, 'sql-area').inputValue(), script, 'the SQL tab keeps what was typed');
+  await closeAll(page);
+  await clean('an open connection asked to open again', [/status of 4\d\d/]);
+});
+
 test('finding 2: right-to-left letters next to digits draw differently in the tree, a tab, the grid and the confirmation window', async () => {
   assert.ok(fixture);
   await openConn(page, 'PG lab');

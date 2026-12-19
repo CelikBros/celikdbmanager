@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { ApiError, asideWords, Client, connectionPath, DOOR_HOLD, NO_ANSWER, NOT_SENT, type Env } from './api.ts';
 import { DOOR_SENT } from './door.ts';
 import { CHANGED_ELSEWHERE } from './guard.ts';
-import { CHECK_MS, elsewhere, fixedByEdit, OpenConnection, type ConnPhase, type ConnTimers } from './openConn.ts';
+import { CHECK_MS, elsewhere, fixedByEdit, offersOpen, offersOpenOn, OpenConnection, stateWords, type ConnPhase, type ConnTimers } from './openConn.ts';
 import type { Connection } from './wire.ts';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -622,8 +622,8 @@ test('a close the panel\'s door held after it may have passed it on keeps the co
   }
 });
 
-test('after a close without an answer, only a read that succeeds says the connection is still open; any other answer decides nothing, and the regular check asks again', async () => {
-  for (const refusal of closeRefusals()) {
+test('after a close without an answer, only a read that succeeds (or is refused as busy: below) says the connection is still open; any other answer decides nothing, and the regular check asks again', async () => {
+  for (const refusal of closeRefusals().filter((r) => r.code !== 'connection_busy')) {
     let kinds: ApiError[] = [];
     const { client } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : new Response(null, { status: 204 })));
     const gate = closeGate(NO_ANSWER);
@@ -1221,4 +1221,1165 @@ test('the door\'s header decides through the client what a held connection close
     }
     c.dispose();
   }
+});
+
+/** The door's hold of a request, with its header ('1', '0', or none). */
+const doorHeld = (header: '1' | '0' | null) =>
+  new Response(JSON.stringify({ error: { code: 'DBM_NOT_ANSWERING', message: 'Held.', message_tr: 'Tutuldu.' } }), {
+    status: 503,
+    headers: { 'Content-Type': 'application/json', 'X-CelikPanel-Door': '1', 'Retry-After': '5', ...(header === null ? {} : { [DOOR_SENT]: header }) },
+  });
+
+test('an open whose outcome is not known (no answer, held with 1 or unsaid) is said so, with Open again; held with 0, not sent and every answered refusal stay as they were; a close from it is sent', async () => {
+  const { openUnknown } = await import('./openConn.ts');
+  const { explain } = await import('./explain.ts');
+  const cases: Array<[string, () => Response | Promise<Response>, boolean]> = [
+    ['no answer', () => Promise.reject(new TypeError('Failed to fetch')), true],
+    ['held with 1', () => doorHeld('1'), true],
+    ['held unsaid', () => doorHeld(null), true],
+    ['held with 0', () => doorHeld('0'), false],
+    ['refused', () => err(422, 'sign_in_refused'), false],
+    ['failed', () => err(500, 'internal_error'), false],
+  ];
+  for (const [what, answer, unknown] of cases) {
+    const { client, seen } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? answer() : new Response(null, { status: 204 })));
+    const c = new OpenConnection(client, conn(3), null);
+    await c.open();
+    const phase = c.state.phase;
+    assert.equal(phase.kind, 'failed', what);
+    assert.equal(openUnknown(phase), unknown, what);
+    if (phase.kind === 'failed') {
+      const said = explain(phase.error, { open: true });
+      if (unknown) assert.match(said.title, /\.open\.title$/, `${what}: the open's own words`);
+      else assert.doesNotMatch(said.title, /\.open\.title$/, `${what}: as before`);
+    }
+    // A close asked from it is sent.
+    assert.equal(c.sendsClose(), true, what);
+    assert.equal(await c.askClose(), 'done', what);
+    assert.equal(seen.filter((s) => s.endsWith('/close')).length, 1, `${what}: the close is sent`);
+    c.dispose();
+  }
+  // Not sent (the page's gate while it gets no answer): as before.
+  const gate = (inner: Client): Client => {
+    const w = Object.create(inner) as Client;
+    w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+      if (path.endsWith('/open')) throw new ApiError(0, { code: NOT_SENT, message: '' });
+      return inner.request<T>(method, path, body, signal);
+    };
+    return w;
+  };
+  const { client } = fake((m) => (m === 'GET' ? json(200, conn(3)) : new Response(null, { status: 204 })));
+  const c = new OpenConnection(client, conn(3), null, gate);
+  await c.open();
+  assert.equal(c.state.phase.kind, 'failed');
+  assert.equal(openUnknown(c.state.phase), false, 'not sent: as before');
+  c.dispose();
+});
+
+test('after a close of unknown outcome, a request that could sign in is not sent before the close is settled: not open, it is given up and the connection goes; open, it goes on; nothing decided, it fails in place unsent', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  for (const then of ['not open', 'open', 'no answer', 'held'] as const) {
+    let kinds: () => Response | Promise<Response> = () => Promise.reject(new TypeError('Failed to fetch'));
+    let kindsAsked = 0;
+    const { client, seen } = fake((m, url) => {
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      if (url.endsWith('/kinds')) {
+        kindsAsked++;
+        return kinds();
+      }
+      return json(200, { objects: [], more: false });
+    });
+    const gate = closeGate(NO_ANSWER);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    let closedLater = 0;
+    c.onClosed(() => closedLater++);
+    await c.open();
+    gate.arm(true);
+    assert.equal(await c.askClose(), 'kept');
+    gate.arm(false);
+    if (then === 'not open') kinds = () => err(409, 'not_open');
+    if (then === 'open') kinds = () => json(200, { kinds: [] });
+    if (then === 'held') kinds = () => doorHeld('1');
+    seen.length = 0;
+    const out = await c.work.post(connectionPath('c1', '/list'), { path: [] }).then(
+      () => 'sent' as const,
+      (e: unknown) => e,
+    );
+    assert.equal(kindsAsked, 1, `${then}: the close is asked about first, once`);
+    if (then === 'not open') {
+      assert.ok(out instanceof DOMException && out.name === 'AbortError', 'given up as a request the page stopped');
+      assert.equal(c.state.phase.kind, 'idle', 'the connection went');
+      assert.equal(closedLater, 1);
+      assert.ok(!seen.some((s) => s.endsWith('/list')), 'nothing signed in');
+    } else if (then === 'open') {
+      assert.equal(out, 'sent');
+      assert.equal(c.state.closeAsked, 'still_open');
+      assert.deepEqual(seen.slice(-2), ['GET /api/v1/connections/c1', 'POST /api/v1/connections/c1/list'], 'then the usual check, then the request');
+    } else {
+      assert.ok(out instanceof ApiError && out.code === CLOSE_UNKNOWN, `${then}: fails in place with the page's own words`);
+      assert.ok(!seen.some((s) => s.endsWith('/list') || s.startsWith('GET ')), `${then}: neither the check nor the request was sent`);
+      assert.equal(c.state.phase.kind, 'open', `${then}: nothing decided`);
+      assert.equal(closedLater, 0);
+    }
+    assert.equal(seen.filter((s) => s.endsWith('/close')).length, 0, 'no second close');
+    c.dispose();
+  }
+  // A read the page makes by itself (open_only) is not held: it goes, and never signs in.
+  {
+    let kindsAsked = 0;
+    const { client, seen } = fake((m, url) => {
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      if (url.endsWith('/kinds')) {
+        kindsAsked++;
+        return Promise.reject(new TypeError('Failed to fetch'));
+      }
+      return json(200, { objects: [], more: false });
+    });
+    const gate = closeGate(NO_ANSWER);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    await c.open();
+    gate.arm(true);
+    await c.askClose();
+    gate.arm(false);
+    await c.work.post(connectionPath('c1', '/list'), { path: [], open_only: true });
+    assert.equal(kindsAsked, 0, 'not held by the close');
+    assert.ok(seen.includes('POST /api/v1/connections/c1/list'));
+    c.dispose();
+  }
+  // Two requests at once: one question, both wait for it.
+  {
+    let release: () => void = () => undefined;
+    let kindsAsked = 0;
+    const { client, seen } = fake((m, url) => {
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      if (url.endsWith('/kinds')) {
+        kindsAsked++;
+        return new Promise<Response>((r) => (release = () => r(err(409, 'not_open'))));
+      }
+      return json(200, { objects: [], more: false });
+    });
+    const gate = closeGate(NO_ANSWER);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    await c.open();
+    gate.arm(true);
+    await c.askClose();
+    gate.arm(false);
+    const a = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+    const b = c.work.post(connectionPath('c1', '/describe'), {}).catch((e: unknown) => e);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(kindsAsked, 1, 'one question on its way, shared');
+    release();
+    for (const out of [await a, await b]) assert.ok(out instanceof DOMException && out.name === 'AbortError');
+    assert.ok(!seen.some((s) => s.endsWith('/list') || s.endsWith('/describe')), 'neither was sent');
+    c.dispose();
+  }
+});
+
+test('a console this page may have made without knowing it is forgotten only when the connection is known not open on the program: a close known done, or an answer that it was closed, changed or deleted elsewhere', async () => {
+  const { heldByUnseen } = await import('./statementWait.ts');
+  const busyAnswer = () => json(409, { error: { code: 'connection_busy', message: '', details: ['console'] } });
+  // forgotten: true where the connection is known not open on the program after the way; false where it may still be open there.
+  const ways = [
+    ['close done', true],
+    ['close found done later', true],
+    ['closed elsewhere', true],
+    ['changed elsewhere', true],
+    ['deleted elsewhere', true],
+    ['the page\'s own close answered done', true],
+    ['the page\'s own close answered not open', true],
+    ['the page\'s own close not answered', false],
+    ['the page\'s own close not sent', false],
+    ['a failed open', false],
+    ['a new open of the open connection', false],
+  ] as const;
+  for (const [how, forgotten] of ways) {
+    let kinds: () => Response | Promise<Response> = () => Promise.reject(new TypeError('Failed to fetch'));
+    let stored: () => Response = () => json(200, conn(3));
+    let openAnswer: () => Response = () => json(200, opened(conn(3)));
+    let closeAnswer: () => Response = () => new Response(null, { status: 204 });
+    let work: () => Response = busyAnswer;
+    const { client } = fake((m, url) => {
+      if (m === 'GET') return stored();
+      if (url.endsWith('/open')) return openAnswer();
+      if (url.endsWith('/kinds')) return kinds();
+      if (url.endsWith('/close')) return closeAnswer();
+      return work();
+    });
+    const gate = closeGate(how === 'the page\'s own close not sent' ? NOT_SENT : NO_ANSWER);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    await c.open();
+    c.statements.madeUnseen();
+    const before = await c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+    assert.equal(heldByUnseen(before), true, `${how}: remembered before`);
+    if (how === 'close done') assert.equal(await c.askClose(), 'done');
+    else if (how === 'close found done later') {
+      gate.arm(true);
+      await c.askClose();
+      gate.arm(false);
+      kinds = () => err(409, 'not_open');
+      assert.equal(await c.closeAnswered(), 'gone');
+    } else if (how === 'closed elsewhere') {
+      work = () => err(409, 'not_open');
+      await c.work.post(connectionPath('c1', '/list'), { path: [] }).catch(() => undefined);
+      assert.equal(c.state.phase.kind, 'closed');
+    } else if (how === 'changed elsewhere' || how === 'deleted elsewhere') {
+      stored = how === 'changed elsewhere' ? () => json(200, conn(4)) : () => err(404, 'not_found');
+      await c.check().catch(() => undefined);
+      assert.equal(c.state.phase.kind, how === 'changed elsewhere' ? 'changed' : 'gone');
+      stored = () => json(200, conn(3));
+    } else if (how === 'a failed open') {
+      openAnswer = () => err(422, 'sign_in_refused');
+      await c.open();
+      assert.equal(c.state.phase.kind, 'failed');
+      openAnswer = () => json(200, opened(conn(3)));
+    } else if (how.startsWith('the page\'s own close')) {
+      if (how === 'the page\'s own close answered not open') closeAnswer = () => err(409, 'not_open');
+      gate.arm(how === 'the page\'s own close not answered' || how === 'the page\'s own close not sent');
+      await c.close();
+      gate.arm(false);
+      assert.equal(c.state.phase.kind, 'idle', `${how}: let go here all the same`);
+    }
+    // Open (again, or a second time: an open of a connection already open answers the open work that is there).
+    await c.open();
+    assert.equal(c.state.phase.kind, 'open');
+    work = busyAnswer;
+    const after = await c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+    assert.equal(heldByUnseen(after), !forgotten, `${how}: ${forgotten ? 'forgotten' : 'still remembered'}`);
+    c.dispose();
+  }
+  // A close that did not close (not sent, unknown) forgets nothing: the connection may still be open.
+  for (const code of [NOT_SENT, NO_ANSWER]) {
+    const { client } = fake((m, url) => (m === 'GET' ? json(200, conn(3)) : url.endsWith('/open') ? json(200, opened(conn(3))) : busyAnswer()));
+    const gate = closeGate(code);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    await c.open();
+    c.statements.madeUnseen();
+    gate.arm(true);
+    assert.equal(await c.askClose(), 'kept');
+    gate.arm(false);
+    const still = await c.work.post(connectionPath('c1', '/list'), { path: [], open_only: true }).catch((e: unknown) => e);
+    assert.equal(heldByUnseen(still), true, `${code}: still remembered`);
+    c.dispose();
+  }
+});
+
+/**
+ * A connection open on c1 whose first close of the person got no answer, with
+ * a request of its work waiting on the question about that close: the
+ * question's answer is given by the test (give), the next close's answer is set
+ * by closeWith (an error thrown before the fake program, or null to let it
+ * answer 204), and a later question answers at once with what nextKinds says.
+ */
+async function waitingOnQuestion() {
+  let give: (r: Response) => void = () => undefined;
+  let nextKinds: (() => Response) | null = null;
+  let kindsAsked = 0;
+  const { client, seen } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/kinds')) {
+      kindsAsked++;
+      if (nextKinds) return nextKinds();
+      return new Promise<Response>((r) => (give = r));
+    }
+    if (url.endsWith('/close')) return new Response(null, { status: 204 });
+    return json(200, { objects: [], more: false });
+  });
+  let closeWith: ApiError | null = new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' });
+  const outer = (inner: Client): Client => {
+    const w = Object.create(inner) as Client;
+    w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+      if (path.endsWith('/close') && closeWith) throw closeWith;
+      return inner.request<T>(method, path, body, signal);
+    };
+    return w;
+  };
+  const c = new OpenConnection(client, conn(3), null, outer);
+  await c.open();
+  assert.equal(await c.askClose(), 'kept', 'the first close got no answer');
+  seen.length = 0;
+  const waiting = c.work.post(connectionPath('c1', '/list'), { path: [] }).then(
+    () => 'sent' as const,
+    (e: unknown) => e,
+  );
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(kindsAsked, 1, 'the request waits on the question');
+  return {
+    c,
+    seen,
+    waiting,
+    give: (r: Response) => give(r),
+    kindsAsked: () => kindsAsked,
+    closeWith: (e: ApiError | null) => void (closeWith = e),
+    nextKinds: (f: () => Response) => void (nextKinds = f),
+  };
+}
+
+const listSent = (seen: string[]) => seen.some((s) => s.endsWith('/list'));
+
+test('a question about a close asked before a later close was sent, answered open, does not let a waiting request through: it fails in place unsent, and the next request asks again', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  for (const later of ['not known', 'not sent'] as const) {
+    const w = await waitingOnQuestion();
+    // A second close of the person is sent, and ends before the question's answer comes.
+    w.closeWith(later === 'not known' ? new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' }) : new ApiError(0, { code: NOT_SENT, message: '' }));
+    assert.equal(await w.c.askClose(), 'kept', `${later}: the second close settled nothing`);
+    w.give(json(200, { kinds: [] }));
+    const out = await w.waiting;
+    assert.ok(out instanceof ApiError && out.code === CLOSE_UNKNOWN, `${later}: open, asked before that close, says nothing of now`);
+    assert.ok(!listSent(w.seen) && !w.seen.some((s) => s.startsWith('GET ')), `${later}: neither the check nor the request was sent`);
+    assert.notEqual(w.c.state.closeAsked, 'still_open', `${later}: not said open`);
+    // The next request asks again; answered open now, it goes.
+    w.nextKinds(() => json(200, { kinds: [] }));
+    const next = await w.c.work.post(connectionPath('c1', '/list'), { path: [] }).then(() => 'sent' as const, (e: unknown) => e);
+    assert.equal(w.kindsAsked(), 2, `${later}: asked again`);
+    assert.equal(next, 'sent', `${later}: asked after the later close, open lets it through`);
+    w.c.dispose();
+  }
+});
+
+test('a waiting request whose question decided nothing because the connection went meanwhile by another way is given up, not said as a close not known', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  for (const how of ['the person\'s close answered', 'the page\'s own close'] as const) {
+    for (const answer of ['open', 'no answer'] as const) {
+      const w = await waitingOnQuestion();
+      if (how === 'the person\'s close answered') {
+        w.closeWith(null);
+        assert.equal(await w.c.askClose(), 'done');
+      } else await w.c.close();
+      assert.equal(w.c.state.phase.kind, 'idle', `${how}: the connection went`);
+      if (answer === 'open') w.give(json(200, { kinds: [] }));
+      else w.give(doorHeld('1'));
+      const out = await w.waiting;
+      assert.ok(out instanceof DOMException && out.name === 'AbortError', `${how}, ${answer}: given up as a request the page stopped`);
+      assert.ok(!(out instanceof ApiError && out.code === CLOSE_UNKNOWN));
+      assert.ok(!listSent(w.seen), `${how}, ${answer}: not sent`);
+      w.c.dispose();
+    }
+  }
+});
+
+test('the page leaving while a waiting request\'s question is on its way gives the request up when the question comes back, whatever it found', async () => {
+  for (const answer of ['open', 'not open', 'no answer'] as const) {
+    const w = await waitingOnQuestion();
+    w.c.dispose();
+    w.give(answer === 'open' ? json(200, { kinds: [] }) : answer === 'not open' ? err(409, 'not_open') : doorHeld('1'));
+    const out = await w.waiting;
+    assert.ok(out instanceof DOMException && out.name === 'AbortError', `${answer}: given up`);
+    assert.ok(!listSent(w.seen) && !w.seen.some((s) => s.startsWith('GET ')), `${answer}: nothing sent`);
+  }
+});
+
+/**
+ * A connection open on c1 behind the page's real gate (lib/reach.ts), whose
+ * close of the person got no answer; answers came again since. The program
+ * answers while up; down, every request gets no answer, and so does the page's
+ * own question. holdKinds: the question about the close waits until let go,
+ * then gets no answer.
+ */
+async function behindGate(holdKinds = false) {
+  const { Reach } = await import('./reach.ts');
+  const state = { up: true };
+  const seen: string[] = [];
+  let letKindsGo: () => void = () => undefined;
+  const env: Env = {
+    fetch: async (url, init) => {
+      const m = init.method ?? 'GET';
+      seen.push(`${m} ${url}`);
+      if (url.endsWith('/close')) throw new TypeError('Failed to fetch');
+      if (url.endsWith('/kinds') && holdKinds) {
+        await new Promise<void>((r) => (letKindsGo = r));
+        throw new TypeError('Failed to fetch');
+      }
+      if (!state.up) throw new TypeError('Failed to fetch');
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      if (url.endsWith('/kinds')) return json(200, { kinds: [] });
+      return json(200, { ok: true });
+    },
+    storage: null,
+  };
+  const base = new Client(env);
+  const reach = new Reach(base, { timers: { now: () => 0, setTimeout: () => 0, clearTimeout: () => undefined }, ask: async () => state.up });
+  reach.start();
+  const c = new OpenConnection(base, conn(3), null, (x) => reach.client(x));
+  await c.open();
+  assert.equal(await c.askClose(), 'kept', 'the close got no answer');
+  await reach.askNow();
+  assert.equal(reach.state.unreached, false, 'answers came again');
+  seen.length = 0;
+  return { c, reach, seen, state, letKindsGo: () => letKindsGo() };
+}
+
+const ticks = async () => {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+};
+
+test('after a close of unknown outcome, a change asked while the page stops getting answers fails in place at once and is never sent later by itself', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  const { c, reach, seen, state } = await behindGate();
+  state.up = false;
+  let settled = 'pending' as unknown;
+  void c.work.post(connectionPath('c1', '/tables/run'), { plan: 'p1' }).then(
+    () => (settled = 'sent'),
+    (e: unknown) => (settled = e),
+  );
+  await ticks();
+  assert.equal(reach.state.unreached, true, 'the question got no answer: the page says so');
+  assert.ok(settled instanceof ApiError && settled.code === CLOSE_UNKNOWN, 'the change failed in place, unsent, at once');
+  // A change asked now is not sent either.
+  const other = await c.work.post(connectionPath('c1', '/changes/run'), { plan: 'p2' }).catch((e: unknown) => e);
+  assert.ok(other instanceof ApiError && other.code === NOT_SENT);
+  // Answers come again: nothing goes by itself.
+  state.up = true;
+  await reach.askNow();
+  await ticks();
+  assert.equal(reach.state.unreached, false);
+  assert.ok(!seen.some((s) => s.endsWith('/tables/run') || s.endsWith('/changes/run')), 'no change was ever sent');
+  c.dispose();
+  reach.stop();
+});
+
+test('after a close of unknown outcome, a read sent with immediate() does not wait on the page behind the question: it ends at once', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  const { immediate } = await import('./reach.ts');
+  const { c, reach, seen, state } = await behindGate();
+  state.up = false;
+  let settled = 'pending' as unknown;
+  void c.work.post(connectionPath('c1', '/tables/describe'), { path: [], kind: 'table', name: 't' }, immediate()).then(
+    () => (settled = 'answered'),
+    (e: unknown) => (settled = e),
+  );
+  await ticks();
+  assert.equal(reach.state.unreached, true);
+  assert.ok(settled instanceof ApiError && settled.code === CLOSE_UNKNOWN, 'the window waiting on it is not left busy');
+  state.up = true;
+  await reach.askNow();
+  await ticks();
+  assert.ok(!seen.some((s) => s.endsWith('/tables/describe')), 'not sent later');
+  c.dispose();
+  reach.stop();
+});
+
+test('a request that joins the regular question about a close already on its way fails in place when that question gets no answer, and is not sent later', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  const { c, reach, seen, state, letKindsGo } = await behindGate(true);
+  // The regular check asks about the close; its question is on its way.
+  let asked = 'pending' as unknown;
+  void c.closeAnswered().then((found) => (asked = found));
+  await ticks();
+  assert.equal(seen.filter((s) => s.endsWith('/kinds')).length, 1);
+  let settled = 'pending' as unknown;
+  void c.work.post(connectionPath('c1', '/tables/run'), { plan: 'p1' }).then(
+    () => (settled = 'sent'),
+    (e: unknown) => (settled = e),
+  );
+  await ticks();
+  assert.equal(seen.filter((s) => s.endsWith('/kinds')).length, 1, 'the request joined the question on its way');
+  assert.equal(settled, 'pending');
+  // The page stops getting answers: the question gets none.
+  state.up = false;
+  letKindsGo();
+  await ticks();
+  assert.equal(asked, 'none', 'nothing decided, at once');
+  assert.equal(reach.state.unreached, true, 'the page says it gets no answer');
+  const failed: unknown = settled;
+  assert.ok(failed instanceof ApiError && failed.code === CLOSE_UNKNOWN, 'the request failed in place');
+  state.up = true;
+  await reach.askNow();
+  await ticks();
+  assert.ok(!seen.some((s) => s.endsWith('/tables/run')), 'not sent later');
+  assert.equal(seen.filter((s) => s.endsWith('/kinds')).length, 1, 'the question was not sent again by the gate itself');
+  c.dispose();
+  reach.stop();
+});
+
+// Nothing that could sign in is sent for a connection that is not open here
+// (lib/guard.ts, the rule of that file): at the moment a request would be
+// sent, the connection is open here and nothing has closed or opened it since
+// the request entered.
+
+const busyConsole = () => json(409, { error: { code: 'connection_busy', message: '', details: ['console'] } });
+const givenUp = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
+const sentOf = (seen: string[], route: string) => seen.filter((s) => s === `POST /api/v1/connections/c1${route}`).length;
+const noAnswer = () => new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' });
+
+test('a read that waited for a statement of this page is given up, never sent, when the statement ends because the connection went: its close answered done, or found done by the question', async () => {
+  for (const how of ['close done', 'close found done later'] as const) {
+    const { client, seen } = fake((m, url) => {
+      if (m === 'GET') return json(200, conn(3));
+      if (url.endsWith('/open')) return json(200, opened(conn(3)));
+      // The question about the close: the connection is not open (the close went through).
+      if (url.endsWith('/kinds')) return err(409, 'not_open');
+      if (url.endsWith('/list')) return busyConsole();
+      return new Response(null, { status: 204 });
+    });
+    const gate = closeGate(NO_ANSWER);
+    const c = new OpenConnection(client, conn(3), null, gate.outer);
+    await c.open();
+    // A statement of this page's SQL tab runs (app/Shell.tsx, onRunning).
+    c.statements.mark('sql-1', true);
+    // The person expands a tree node (a read that may sign in): refused as busy, it waits for the statement.
+    const read = c.work.post(connectionPath('c1', '/list'), { path: ['db'] }).catch((e: unknown) => e);
+    await ticks();
+    assert.equal(sentOf(seen, '/list'), 1);
+    assert.equal(c.statements.state.waiting, 1, `${how}: the read waits for the statement`);
+    if (how === 'close done') {
+      assert.equal(await c.askClose(), 'done');
+      // As app/Shell.tsx: the documents go with the connection, and their sessions end (forget -> end -> onRunning(false)).
+      c.statements.mark('sql-1', false);
+    } else {
+      // As app/Shell.tsx: a close found done later drops the documents, and their sessions end.
+      c.onClosed(() => c.statements.mark('sql-1', false));
+      gate.arm(true);
+      assert.equal(await c.askClose(), 'kept', 'the close got no answer');
+      gate.arm(false);
+      assert.equal(await c.closeAnswered(), 'gone');
+    }
+    assert.equal(c.state.phase.kind, 'idle', `${how}: the page shows the connection closed`);
+    seen.length = 0;
+    const out = await read;
+    await ticks();
+    assert.ok(givenUp(out), `${how}: given up as a request the page stopped, nothing said where it was asked`);
+    assert.deepEqual(seen, [], `${how}: neither the read nor its check was sent after the connection went`);
+    c.dispose();
+  }
+});
+
+test('several reads that waited for a statement of this page, let go at once after the connection went, are all given up: none is sent, and no check is read for them', async () => {
+  const { client, seen } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/close')) return new Response(null, { status: 204 });
+    return busyConsole();
+  });
+  const c = new OpenConnection(client, conn(3));
+  await c.open();
+  c.statements.mark('sql-1', true);
+  const reads = ['/list', '/describe', '/outline'].map((route) => c.work.post(connectionPath('c1', route), { path: ['db'] }).catch((e: unknown) => e));
+  await ticks();
+  assert.equal(c.statements.state.waiting, 3, 'all three wait for the statement');
+  assert.equal(await c.askClose(), 'done');
+  seen.length = 0;
+  c.statements.mark('sql-1', false);
+  const outs = await Promise.all(reads);
+  await ticks();
+  for (const out of outs) assert.ok(givenUp(out), 'given up');
+  assert.deepEqual(seen, [], 'nothing was sent: no read, no check');
+  c.dispose();
+});
+
+test('a request that could sign in, entering while the connection is not open here, is given up at once: no question about an earlier close, no check', async () => {
+  const { client, seen } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return err(422, 'sign_in_refused');
+    if (url.endsWith('/kinds')) return err(409, 'not_open');
+    return json(200, { objects: [], more: false });
+  });
+  const gate = closeGate(NO_ANSWER);
+  const c = new OpenConnection(client, conn(3), null, gate.outer);
+  await c.open();
+  assert.equal(c.state.phase.kind, 'failed');
+  // A close from the failed open is sent, and gets no answer: its outcome is not known.
+  gate.arm(true);
+  assert.equal(await c.askClose(), 'kept');
+  gate.arm(false);
+  assert.equal(c.state.phase.kind, 'failed');
+  seen.length = 0;
+  const out = await c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+  assert.ok(givenUp(out), 'given up');
+  assert.deepEqual(seen, [], 'nothing was sent: no question, no check, no request');
+  c.dispose();
+});
+
+test('a read that waited for a statement of this page, let go as the page leaves (the statement marked ended, then the page leaves at once), is given up and never sent', async () => {
+  const { client, seen } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    return busyConsole();
+  });
+  const c = new OpenConnection(client, conn(3));
+  await c.open();
+  c.statements.mark('sql-1', true);
+  const read = c.work.post(connectionPath('c1', '/list'), { path: [] }).catch((e: unknown) => e);
+  await ticks();
+  assert.equal(c.statements.state.waiting, 1);
+  seen.length = 0;
+  // app/Shell.tsx leaving: the sessions close first (their statements end), then the connections go.
+  c.statements.mark('sql-1', false);
+  c.dispose();
+  assert.ok(givenUp(await read), 'given up');
+  await ticks();
+  assert.deepEqual(seen, [], 'nothing was sent');
+});
+
+/**
+ * A connection open on c1 and a request of its work that could sign in (a
+ * /list, ask) whose check (the reading of the saved record) is on its way
+ * until letCheck. The next close of the person answers as closeWith says (an
+ * error thrown before the fake program, or null: the program answers 204),
+ * or waits for letClose after holdClose; the question about a close answers
+ * as kinds says. The activity list (a read never checked first) answers
+ * not_open: the connection was closed elsewhere.
+ */
+async function checkOnItsWay() {
+  let holdGet = false;
+  let letGet: () => void = () => undefined;
+  let holdClose = false;
+  let letClose: () => void = () => undefined;
+  let kinds: () => Response | Promise<Response> = () => json(200, { kinds: [] });
+  const { client, seen } = fake((m, url) => {
+    if (url.endsWith('/activity')) return err(409, 'not_open');
+    if (m === 'GET') {
+      if (!holdGet) return json(200, conn(3));
+      holdGet = false;
+      return new Promise<Response>((r) => (letGet = () => r(json(200, conn(3)))));
+    }
+    if (url.endsWith('/open')) return json(200, opened(conn(3)));
+    if (url.endsWith('/kinds')) return kinds();
+    if (url.endsWith('/close')) {
+      if (!holdClose) return new Response(null, { status: 204 });
+      holdClose = false;
+      return new Promise<Response>((r) => (letClose = () => r(new Response(null, { status: 204 }))));
+    }
+    return json(200, { objects: [], more: false });
+  });
+  let closeWith: ApiError | null = null;
+  const outer = (inner: Client): Client => {
+    const w = Object.create(inner) as Client;
+    w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+      if (path.endsWith('/close') && closeWith) throw closeWith;
+      return inner.request<T>(method, path, body, signal);
+    };
+    return w;
+  };
+  const c = new OpenConnection(client, conn(3), null, outer);
+  await c.open();
+  assert.equal(c.state.phase.kind, 'open');
+  const ask = async () => {
+    holdGet = true;
+    const out = c.work.post(connectionPath('c1', '/list'), { path: [] }).then(
+      () => 'sent' as const,
+      (e: unknown) => e,
+    );
+    await ticks();
+    assert.equal(seen.at(-1), 'GET /api/v1/connections/c1', 'the check is on its way');
+    return { out };
+  };
+  return {
+    c,
+    seen,
+    ask,
+    letCheck: () => letGet(),
+    closeWith: (e: ApiError | null) => void (closeWith = e),
+    holdClose: () => void (holdClose = true),
+    letClose: () => letClose(),
+    kinds: (f: () => Response | Promise<Response>) => void (kinds = f),
+  };
+}
+
+test('a request whose check is on its way when the person\'s close is answered done is given up, not sent', async () => {
+  const w = await checkOnItsWay();
+  const { out } = await w.ask();
+  assert.equal(await w.c.askClose(), 'done');
+  assert.equal(w.c.state.phase.kind, 'idle', 'the page shows the connection closed');
+  w.letCheck();
+  assert.ok(givenUp(await out), 'given up, nothing said where it was asked');
+  assert.equal(sentOf(w.seen, '/list'), 0, 'a request that may sign in is not sent after the close is known done');
+  w.c.dispose();
+});
+
+test('a request whose check outlives a close of unknown outcome: found done by the question, it is given up; not settled, it fails in place unsent', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  for (const found of ['not open', 'nothing decided'] as const) {
+    const w = await checkOnItsWay();
+    const { out } = await w.ask();
+    w.closeWith(noAnswer());
+    assert.equal(await w.c.askClose(), 'kept', `${found}: the close got no answer`);
+    if (found === 'not open') {
+      w.kinds(() => err(409, 'not_open'));
+      assert.equal(await w.c.closeAnswered(), 'gone');
+      assert.equal(w.c.state.phase.kind, 'idle');
+    } else {
+      w.kinds(() => Promise.reject(new TypeError('Failed to fetch')));
+      assert.equal(await w.c.closeAnswered(), 'none');
+      assert.equal(w.c.state.phase.kind, 'open', 'nothing decided: the connection stays as it was');
+    }
+    w.letCheck();
+    const got = await out;
+    if (found === 'not open') assert.ok(givenUp(got), 'found done by the question: given up');
+    else assert.ok(got instanceof ApiError && got.code === CLOSE_UNKNOWN, 'not settled: fails in place with the page\'s own words');
+    assert.equal(sentOf(w.seen, '/list'), 0, `${found}: not sent`);
+    w.c.dispose();
+  }
+});
+
+test('a request let through by the question about an earlier close (found open) whose check then outlives a second close answered done is given up, not sent', async () => {
+  const w = await checkOnItsWay();
+  w.closeWith(noAnswer());
+  assert.equal(await w.c.askClose(), 'kept', 'the first close got no answer');
+  w.closeWith(null);
+  // The request asks about that close first: open, it goes on to its check, which is held.
+  const { out } = await w.ask();
+  assert.equal(sentOf(w.seen, '/kinds'), 1, 'the question was asked');
+  assert.equal(w.c.state.closeAsked, 'still_open');
+  assert.equal(await w.c.askClose(), 'done', 'the second close is answered done');
+  w.letCheck();
+  assert.ok(givenUp(await out), 'given up');
+  assert.equal(sentOf(w.seen, '/list'), 0, 'not sent');
+  w.c.dispose();
+});
+
+test('a request whose check is on its way when the connection is closed elsewhere, or closed here and opened again, is given up, not sent', async () => {
+  for (const how of ['closed elsewhere', 'closed and opened again'] as const) {
+    const w = await checkOnItsWay();
+    const { out } = await w.ask();
+    if (how === 'closed elsewhere') {
+      // The activity list (never checked first) is answered not_open: the page says the connection was closed.
+      await w.c.work.get(connectionPath('c1', '/activity')).catch(() => undefined);
+      assert.equal(w.c.state.phase.kind, 'closed');
+    } else {
+      assert.equal(await w.c.askClose(), 'done');
+      await w.c.open();
+      assert.equal(w.c.state.phase.kind, 'open', 'open again, as another open');
+    }
+    w.letCheck();
+    assert.ok(givenUp(await out), `${how}: given up`);
+    assert.equal(sentOf(w.seen, '/list'), 0, `${how}: not sent`);
+    w.c.dispose();
+  }
+});
+
+test('a request whose check is on its way when the person\'s close is not sent or refused is sent: nothing closed the connection', async () => {
+  for (const how of ['not sent', 'refused'] as const) {
+    const w = await checkOnItsWay();
+    const { out } = await w.ask();
+    w.closeWith(how === 'not sent' ? new ApiError(0, { code: NOT_SENT, message: '' }) : new ApiError(500, { code: 'internal', message: '' }));
+    assert.equal(await w.c.askClose(), 'kept');
+    assert.equal(w.c.state.phase.kind, 'open');
+    w.letCheck();
+    assert.equal(await out, 'sent', `${how}: sent`);
+    assert.equal(sentOf(w.seen, '/list'), 1);
+    w.c.dispose();
+  }
+});
+
+test('while a close the person asked for is under way, a request that could sign in is not sent: entering, it fails in place before its check; its check coming back, it fails in place; a read that says open_only goes', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  const w = await checkOnItsWay();
+  const { out: late } = await w.ask();
+  w.holdClose();
+  const closing = w.c.askClose();
+  await ticks();
+  assert.equal(w.c.state.phase.kind, 'closing', 'the close is under way');
+  w.seen.length = 0;
+  const entering = await w.c.work.post(connectionPath('c1', '/describe'), { path: [] }).catch((e: unknown) => e);
+  assert.ok(entering instanceof ApiError && entering.code === CLOSE_UNKNOWN, 'entering: fails in place with the page\'s own words');
+  assert.deepEqual(w.seen, [], 'entering: neither its check nor the request was sent');
+  w.letCheck();
+  const back = await late;
+  assert.ok(back instanceof ApiError && back.code === CLOSE_UNKNOWN, 'its check coming back: fails in place');
+  // A read that says open_only never signs in, and goes as before.
+  await w.c.work.post(connectionPath('c1', '/list'), { path: [], open_only: true });
+  assert.equal(sentOf(w.seen, '/list'), 1, 'the open_only read was sent, and only it');
+  w.letClose();
+  assert.equal(await closing, 'done');
+  assert.equal(sentOf(w.seen, '/describe'), 0);
+  w.c.dispose();
+});
+
+test('a check begun before a close and a new open is not shared with a request of the new open: that request asks its own', async () => {
+  const w = await checkOnItsWay();
+  // A request of the first open: its check is on its way.
+  const { out: early } = await w.ask();
+  assert.equal(await w.c.askClose(), 'done');
+  await w.c.open();
+  assert.equal(w.c.state.phase.kind, 'open', 'open again, as another open');
+  const getsBefore = w.seen.filter((s) => s.startsWith('GET ')).length;
+  // A request of the new open, while the first check is still on its way.
+  let late: unknown = 'pending';
+  void w.c.work.post(connectionPath('c1', '/describe'), { path: [] }).then(
+    () => (late = 'sent'),
+    (e: unknown) => (late = e),
+  );
+  await ticks();
+  assert.equal(w.seen.filter((s) => s.startsWith('GET ')).length, getsBefore + 1, 'it read the connection itself');
+  assert.equal(late, 'sent', 'and went, without waiting for the earlier check');
+  w.letCheck();
+  assert.ok(givenUp(await early), 'the request of the first open is given up');
+  assert.equal(sentOf(w.seen, '/list'), 0);
+  w.c.dispose();
+});
+
+test('a request that enters while a close of unknown outcome is asked about, when an open begins and is answered before the question\'s answer and the check come back, is given up, not sent', async () => {
+  const w = await waitingOnQuestion();
+  // An open begins and is answered while the question is on its way.
+  await w.c.open();
+  assert.equal(w.c.state.phase.kind, 'open');
+  const getsBefore = w.seen.filter((s) => s.startsWith('GET ')).length;
+  // The question's answer comes now: open.
+  w.give(json(200, { kinds: [] }));
+  const out = await w.waiting;
+  assert.ok(givenUp(out), 'given up: the connection was opened again since it entered, not as it knew it');
+  assert.ok(!listSent(w.seen), 'not sent');
+  assert.equal(w.seen.filter((s) => s.startsWith('GET ')).length, getsBefore, 'no check was read for it');
+  w.c.dispose();
+});
+
+test('the question about a close of unknown outcome refused as busy (a console holds the one connection) says the connection is open on the program, as success does: a waiting request goes on', async () => {
+  for (const busy of [busyConsole, () => json(409, { error: { code: 'connection_busy', message: '' } })]) {
+    const w = await waitingOnQuestion();
+    w.give(busy());
+    assert.equal(await w.waiting, 'sent', 'found open: the request goes on to its check, and is sent');
+    assert.equal(w.c.state.closeAsked, 'still_open', 'the page says the program has it open');
+    assert.equal(w.c.state.phase.kind, 'open');
+    w.c.dispose();
+  }
+});
+
+test('the question about a close of unknown outcome answered with another 409 refusal (locked: the engine waited on a lock) decides nothing: the waiting request fails in place, unsent', async () => {
+  const { CLOSE_UNKNOWN } = await import('./guard.ts');
+  // 409 locked: internal/engine/errors.go, CodeLocked; answered 409 by internal/core/httpapi/wire.go (engineFail).
+  const w = await waitingOnQuestion();
+  w.give(err(409, 'locked'));
+  const out = await w.waiting;
+  assert.ok(out instanceof ApiError && out.code === CLOSE_UNKNOWN, 'nothing decided: fails in place with the page\'s own words');
+  assert.ok(!listSent(w.seen), 'not sent');
+  assert.notEqual(w.c.state.closeAsked, 'still_open', 'not said open');
+  assert.equal(w.c.state.phase.kind, 'open', 'and not said closed');
+  w.c.dispose();
+});
+
+test('the list of saved connections says a connection\'s state as the tree does: closing while a close is under way, not known whether opened for an open of unknown outcome', () => {
+  const ok = conn(3);
+  const at: [ConnPhase, string][] = [
+    [{ kind: 'idle' }, 'conn.state.closed'],
+    [{ kind: 'opening' }, 'ws.opening'],
+    [{ kind: 'open', opened: opened(ok) as never }, 'conn.state.open'],
+    [{ kind: 'closing', was: { kind: 'open', opened: opened(ok) as never } }, 'ws.closing'],
+    [{ kind: 'closing', was: { kind: 'failed', error: noAnswer() } }, 'ws.closing'],
+    [{ kind: 'failed', error: noAnswer() }, 'err.tool.no_answer.open.title'],
+    [{ kind: 'failed', error: new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done', doorSent: 'yes' }) }, 'err.tool.door_hold.open.title'],
+    [{ kind: 'failed', error: new ApiError(422, { code: 'sign_in_refused', message: '' }) }, 'conn.state.closed'],
+    [{ kind: 'failed', error: new ApiError(0, { code: NOT_SENT, message: '' }) }, 'conn.state.closed'],
+    [{ kind: 'closed' }, 'conn.state.closed'],
+    [{ kind: 'changed', now: conn(4) }, 'conn.state.closed'],
+    [{ kind: 'gone' }, 'conn.state.closed'],
+  ];
+  for (const [phase, key] of at) assert.equal(stateWords(phase), key, `${phase.kind}`);
+});
+
+test('Open is offered for a saved connection only when its driver is known and it is neither open nor opening here, nor closing (a close under way)', () => {
+  const phases: ConnPhase['kind'][] = ['idle', 'opening', 'open', 'failed', 'closed', 'changed', 'gone', 'closing'];
+  for (const p of phases) {
+    assert.equal(offersOpen(p, true), p !== 'open' && p !== 'opening' && p !== 'closing', `${p}, driver known`);
+    assert.equal(offersOpen(p, false), false, `${p}, driver not known`);
+  }
+});
+
+/**
+ * A connection open on c1 whose next close (the person's, or the page's own
+ * best-effort one) is held on the program until letClose, which answers it
+ * 204. The fake program records what it was sent, in order.
+ */
+async function closeHeld() {
+  let letClose: () => void = () => undefined;
+  const program: string[] = [];
+  let hold = false;
+  const { client } = fake((m, url) => {
+    if (m === 'GET') return json(200, conn(3));
+    if (url.endsWith('/open')) {
+      program.push('open');
+      return json(200, opened(conn(3)));
+    }
+    if (url.endsWith('/close')) {
+      program.push('close');
+      if (!hold) return new Response(null, { status: 204 });
+      // The program ran the close at once; its answer reaches the page later.
+      return new Promise<Response>((r) => (letClose = () => r(new Response(null, { status: 204 }))));
+    }
+    return json(200, {});
+  });
+  const c = new OpenConnection(client, conn(3));
+  await c.open();
+  program.length = 0;
+  hold = true;
+  return { c, program, letClose: () => letClose() };
+}
+
+test('while a close is under way (the person\'s, or the page\'s own), Open is not offered, and an open asked all the same is not sent: the page never shows closed a connection its own answered open holds open on the program', async () => {
+  for (const how of ['the person\'s close', 'the page\'s own close'] as const) {
+    const w = await closeHeld();
+    const phase = (): ConnPhase['kind'] => w.c.state.phase.kind;
+    const closing: Promise<unknown> = how === 'the person\'s close' ? w.c.askClose() : w.c.close();
+    await ticks();
+    assert.equal(phase(), 'closing', `${how}: under way`);
+    assert.equal(offersOpen(phase(), true), false, `${how}: Open is not offered`);
+    // An open asked all the same (a caller that did not look): nothing is sent, nothing changes.
+    await w.c.open();
+    assert.deepEqual(w.program, ['close'], `${how}: the open was not sent`);
+    assert.equal(phase(), 'closing', `${how}: still closing`);
+    w.letClose();
+    const result = await closing;
+    if (how === 'the person\'s close') assert.equal(result, 'done');
+    assert.equal(phase(), 'idle', `${how}: closed here, and closed on the program: nothing holds it open there`);
+    // Once the close is answered, Open is offered again, and opens.
+    assert.equal(offersOpen(phase(), true), true, `${how}: offered again`);
+    await w.c.open();
+    assert.deepEqual(w.program, ['close', 'open']);
+    assert.equal(phase(), 'open', `${how}: open again`);
+    w.c.dispose();
+  }
+});
+type CloseEnd = 'done' | 'refused' | 'unknown' | 'not_sent';
+
+/**
+ * A fake program whose stored record of c1 is `stored` (null: deleted); its
+ * first open answers as firstOpen says (held: until letOpen). Every close is
+ * held until endClose says how it ends: answered done (204), refused (500),
+ * sent without an answer, or not sent. What reached the program is recorded
+ * in order (an open counted when sent, a close when sent).
+ */
+async function closeAttacked(firstOpen: 'ok' | 'refused' | 'held') {
+  const s = { stored: 3 as number | null, opens: 0, sent: [] as string[] };
+  let letOpen: () => void = () => undefined;
+  let endClose: (how: CloseEnd) => void = () => undefined;
+  const { client } = fake((m, url) => {
+    if (m === 'GET') return s.stored === null ? err(404, 'not_found') : json(200, conn(s.stored));
+    if (url.endsWith('/open')) {
+      s.opens++;
+      s.sent.push('open');
+      if (s.opens === 1 && firstOpen === 'refused') return err(422, 'sign_in_refused');
+      if (s.opens === 1 && firstOpen === 'held') return new Promise<Response>((r) => (letOpen = () => r(json(200, opened(conn(3))))));
+      return json(200, opened(conn(s.stored ?? 3)));
+    }
+    // A read that says open_only: answered.
+    return json(200, {});
+  });
+  const outer = (inner: Client): Client => {
+    const w = Object.create(inner) as Client;
+    w.request = async <T>(method: Parameters<Client['request']>[0], path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+      if (!path.endsWith('/close')) return inner.request<T>(method, path, body, signal);
+      s.sent.push('close');
+      const how = await new Promise<CloseEnd>((r) => (endClose = r));
+      if (how === 'done') return undefined as T;
+      if (how === 'refused') throw new ApiError(500, { code: 'internal_error', message: '' });
+      if (how === 'unknown') throw noAnswer();
+      throw new ApiError(0, { code: NOT_SENT, message: '' });
+    };
+    return w;
+  };
+  const c = new OpenConnection(client, conn(3), null, outer);
+  if (firstOpen === 'held') void c.open();
+  else await c.open();
+  await ticks();
+  s.sent.length = 0;
+  // A document's own quiet read (open_only), shown behind the closing cover: it is checked first.
+  const quietRead = () => c.work.post(connectionPath('c1', '/describe'), { path: [], kind: 'table', name: 't', open_only: true }).then(() => 'sent' as const, (e: unknown) => e);
+  return { s, c, quietRead, letOpen: () => letOpen(), endClose: (how: CloseEnd) => endClose(how), phase: (): ConnPhase['kind'] => c.state.phase.kind };
+}
+
+/** The edit or the deletion another window makes. */
+const attack = (s: { stored: number | null }, found: 'changed' | 'gone') => void (s.stored = found === 'changed' ? 4 : null);
+
+test('while the person\'s close is under way, a check that finds the connection changed or deleted elsewhere writes no phase: Open is not offered, an open asked is not sent, the read fails as ever', async () => {
+  for (const found of ['changed', 'gone'] as const) {
+    const w = await closeAttacked('ok');
+    const closing = w.c.askClose();
+    await ticks();
+    assert.equal(w.phase(), 'closing');
+    attack(w.s, found);
+    const out = await w.quietRead();
+    assert.ok(out instanceof ApiError && out.code === CHANGED_ELSEWHERE, `${found}: the read is not sent, as ever`);
+    assert.equal(w.phase(), 'closing', `${found}: still closing`);
+    assert.equal(offersOpen(w.phase(), true), false, `${found}: Open is not offered`);
+    await w.c.open(conn(4));
+    assert.deepEqual(w.s.sent, ['close'], `${found}: an open asked all the same is not sent`);
+    w.endClose('done');
+    assert.equal(await closing, 'done');
+    assert.equal(w.phase(), 'idle', `${found}: known done, the connection goes`);
+    w.c.dispose();
+  }
+});
+
+test('the page\'s own best-effort close, from failed or from opening, keeps any open from being sent until it is answered, whatever a check finds meanwhile: its answer never says closed over an answered open', async () => {
+  for (const from of ['failed', 'opening'] as const) {
+    for (const found of ['changed', 'gone'] as const) {
+      const w = await closeAttacked(from === 'failed' ? 'refused' : 'held');
+      assert.equal(w.phase(), from);
+      attack(w.s, found);
+      // After an edit of the connection that did not open (app/Shell.tsx, onSaved), or any caller.
+      const closing = w.c.close();
+      await ticks();
+      assert.equal(w.phase(), 'closing');
+      const out = await w.quietRead();
+      assert.ok(out instanceof ApiError && out.code === CHANGED_ELSEWHERE, `${from}, ${found}: the read is not sent`);
+      assert.equal(w.phase(), 'closing', `${from}, ${found}: still closing`);
+      assert.equal(offersOpen(w.phase(), true), false, `${from}, ${found}: Open is not offered`);
+      await w.c.open(conn(4));
+      assert.deepEqual(w.s.sent, ['close'], `${from}, ${found}: no open is sent while the close is under way`);
+      // An open sent before the close: its answer, coming now, is dropped.
+      w.letOpen();
+      await ticks();
+      assert.equal(w.phase(), 'closing', `${from}, ${found}: still closing`);
+      w.endClose('done');
+      await closing;
+      assert.equal(w.phase(), 'idle', `${from}, ${found}: let go`);
+      assert.deepEqual(w.s.sent, ['close'], `${from}, ${found}: the program got the close only: nothing holds it open`);
+      w.c.dispose();
+    }
+  }
+});
+
+test('what a check found during the person\'s close is said once that close did not close (refused, not sent, not known); a close done lets the connection go', async () => {
+  const said = { refused: 'refused', not_sent: 'not_sent', unknown: 'no_answer' } as const;
+  for (const found of ['changed', 'gone'] as const) {
+    for (const end of ['refused', 'not_sent', 'unknown', 'done'] as const) {
+      const w = await closeAttacked('ok');
+      const closing = w.c.askClose();
+      await ticks();
+      attack(w.s, found);
+      await w.quietRead();
+      assert.equal(w.phase(), 'closing');
+      w.endClose(end);
+      const result = await closing;
+      if (end === 'done') {
+        assert.equal(result, 'done');
+        assert.equal(w.phase(), 'idle', `${found}, done: the connection goes`);
+      } else {
+        assert.equal(result, 'kept');
+        assert.equal(w.phase(), found, `${found}, ${end}: said as it would have been`);
+        const p = w.c.state.phase;
+        if (p.kind === 'changed') assert.equal(p.now.version, 4, 'what it points at now');
+        assert.equal(w.c.state.closeAsked, said[end], `${found}, ${end}: and what came of the close`);
+      }
+      // Nothing was found twice, nor kept for a later close.
+      w.c.dispose();
+    }
+  }
+});
+
+test('Open on the problem a connection shows goes by the driver of the record it would open: in changed, the record as it is now', () => {
+  const was = conn(3);
+  const now: Connection = { ...conn(4), driver: 'other' };
+  const known = (ids: string[]) => (c: Connection) => ids.includes(c.driver);
+  assert.equal(offersOpenOn({ kind: 'changed', now }, was, known(['d'])), false, 'the new record\'s driver is not known here: not offered');
+  assert.equal(offersOpenOn({ kind: 'changed', now }, was, known(['other'])), true, 'the new record\'s driver is known: offered');
+  assert.equal(offersOpenOn({ kind: 'closed' }, was, known(['d'])), true);
+  assert.equal(offersOpenOn({ kind: 'closed' }, was, known(['other'])), false);
+  assert.equal(offersOpenOn({ kind: 'closing', was: { kind: 'failed', error: null } }, was, known(['d'])), false, 'never while a close is under way');
+});
+
+test('the page\'s own close asked while the person\'s close is under way does nothing: the phase stays closing, nothing is sent, and the person\'s close\'s answer decides (done: the connection goes; refused: it is back open as it was, not idle)', async () => {
+  for (const end of ['done', 'refused'] as const) {
+    const w = await closeAttacked('ok');
+    const before = w.c.state.phase;
+    assert.equal(before.kind, 'open');
+    const closing = w.c.askClose();
+    await ticks();
+    assert.equal(w.phase(), 'closing', `${end}: the person's close is under way`);
+    // The page's own close (app/Shell.tsx, after an edit), asked meanwhile.
+    await w.c.close();
+    await ticks();
+    assert.equal(w.phase(), 'closing', `${end}: still closing: the page's own close wrote nothing`);
+    assert.equal(offersOpen(w.phase(), true), false, `${end}: Open is not offered`);
+    assert.deepEqual(w.s.sent, ['close'], `${end}: only the person's close was sent`);
+    w.endClose(end);
+    const result = await closing;
+    assert.deepEqual(w.s.sent, ['close'], `${end}: nothing more was sent after its answer`);
+    if (end === 'done') {
+      assert.equal(result, 'done');
+      assert.equal(w.phase(), 'idle', 'done: the connection goes');
+    } else {
+      assert.equal(result, 'kept');
+      assert.equal(w.c.state.phase, before, 'refused: the connection is back as it was, open, the very same phase');
+      assert.equal(w.c.state.closeAsked, 'refused', 'refused: and the page says the close was refused');
+    }
+    w.c.dispose();
+  }
+});
+
+/**
+ * A second close the person asks for, from open, refused: the page must show
+ * the connection open as before that close, with the close said refused.
+ */
+async function secondCloseRefused(w: Awaited<ReturnType<typeof closeAttacked>>, why: string) {
+  const before = w.c.state.phase;
+  assert.equal(before.kind, 'open', `${why}: open before the second close`);
+  const closing = w.c.askClose();
+  await ticks();
+  assert.equal(w.phase(), 'closing', `${why}: the second close is under way`);
+  w.endClose('refused');
+  assert.equal(await closing, 'kept');
+  assert.equal(w.phase(), 'open', `${why}: the refused close leaves the connection open, not said changed by an old finding`);
+  assert.equal(w.c.state.phase, before, `${why}: the very same phase as before that close`);
+  assert.equal(w.c.state.closeAsked, 'refused', `${why}: and the page says the close was refused`);
+}
+
+test('what a check found during the person\'s close answered done is never said after a later close: opened again with the record as it is now, a second close refused leaves it open, not changed', async () => {
+  const w = await closeAttacked('ok');
+  const closing = w.c.askClose();
+  await ticks();
+  attack(w.s, 'changed');
+  const out = await w.quietRead();
+  assert.ok(out instanceof ApiError && out.code === CHANGED_ELSEWHERE, 'the read is not sent, as ever');
+  assert.equal(w.phase(), 'closing');
+  w.endClose('done');
+  assert.equal(await closing, 'done');
+  assert.equal(w.phase(), 'idle', 'known done: the connection goes');
+  // The person opens it again, with the record as it is now.
+  await w.c.open(conn(4));
+  assert.equal(w.phase(), 'open');
+  assert.equal(w.c.state.identity.version, 4, 'it names the record as it is now');
+  await secondCloseRefused(w, 'after a close done');
+  assert.deepEqual(w.s.sent, ['close', 'open', 'close'], 'the program got the first close, the open, and the refused second close');
+  w.c.dispose();
+});
+
+test('what a check found during the page\'s own close is never said after a later close: opened again with the record as it is now, a close of the person refused leaves it open, not changed', async () => {
+  for (const from of ['failed', 'open'] as const) {
+    const w = await closeAttacked(from === 'failed' ? 'refused' : 'ok');
+    assert.equal(w.phase(), from);
+    const closing = w.c.close();
+    await ticks();
+    assert.equal(w.phase(), 'closing');
+    attack(w.s, 'changed');
+    const out = await w.quietRead();
+    assert.ok(out instanceof ApiError && out.code === CHANGED_ELSEWHERE, `${from}: the read is not sent, as ever`);
+    assert.equal(w.phase(), 'closing', `${from}: still closing`);
+    w.endClose('done');
+    await closing;
+    assert.equal(w.phase(), 'idle', `${from}: let go`);
+    await w.c.open(conn(4));
+    assert.equal(w.phase(), 'open', `${from}: open again`);
+    assert.equal(w.c.state.identity.version, 4, `${from}: it names the record as it is now`);
+    await secondCloseRefused(w, `after the page's own close from ${from}`);
+    assert.deepEqual(w.s.sent, ['close', 'open', 'close'], `${from}: the page's close, the open, the person's refused close`);
+    w.c.dispose();
+  }
+});
+
+test('a finding is said once: after a close refused said the connection changed, the person opens with the new settings, and a later close refused leaves it open, not changed again', async () => {
+  const w = await closeAttacked('ok');
+  const closing = w.c.askClose();
+  await ticks();
+  attack(w.s, 'changed');
+  await w.quietRead();
+  assert.equal(w.phase(), 'closing');
+  w.endClose('refused');
+  assert.equal(await closing, 'kept');
+  const said = w.c.state.phase;
+  assert.equal(said.kind, 'changed', 'the first close refused: the finding is said');
+  if (said.kind === 'changed') assert.equal(said.now.version, 4);
+  // Open with the new settings (screens/ConnProblem.tsx).
+  assert.equal(offersOpen(w.phase(), true), true, 'Open with the new settings is offered');
+  await w.c.open(conn(4));
+  assert.equal(w.phase(), 'open');
+  assert.equal(w.c.state.identity.version, 4);
+  await secondCloseRefused(w, 'after the finding was said');
+  assert.deepEqual(w.s.sent, ['close', 'open', 'close'], 'the refused close, the open with the new settings, the refused second close');
+  w.c.dispose();
 });

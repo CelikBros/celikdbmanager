@@ -3,7 +3,7 @@ import { useI18n } from '../i18n/context.tsx';
 import { numberText } from '../i18n/i18n.ts';
 import { engineMark } from '../lib/engines.ts';
 import { summaryParts } from '../lib/form.ts';
-import type { OpenConnection } from '../lib/openConn.ts';
+import { offersOpen, stateWords, type OpenConnection } from '../lib/openConn.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { Busy } from '../ui/Guidance.tsx';
 import { EngineTag, Icon } from '../ui/Icon.tsx';
@@ -60,7 +60,7 @@ export function StartPage({ product, version, drivers, conns, idleLimit, onAdd, 
                   <EngineTag letters={mark.letters} tone={mark.tone} />
                   <Shown text={c.name} oneLine className="name strong" />
                   <span className="mono muted">{d ? summaryParts(d.form, c.values).join(' · ') : ''}</span>
-                  <button type="button" className="btn btn-line" onClick={() => onOpen(c)} disabled={!d || phase === 'opening' || phase === 'open'} data-testid="start-open">
+                  <button type="button" className="btn btn-line" onClick={() => onOpen(c)} disabled={!offersOpen(phase, d !== undefined)} data-testid="start-open">
                     <Icon name="open" />
                     {phase === 'open' ? t('start.is_open') : t('action.open')}
                   </button>
@@ -103,14 +103,15 @@ export function PanelStart({ product, version, drivers, conns, idleLimit, databa
             {list.map((c) => {
               const d = drivers.find((x) => x.id === c.driver);
               const mark = engineMark(drivers, c.driver);
-              const phase = ctlOf(c.id)?.state.phase.kind ?? 'idle';
+              const phase = ctlOf(c.id)?.state.phase ?? ({ kind: 'idle' } as const);
               return (
                 <li key={c.id} className="saved-row" data-testid="start-row" data-name={c.name}>
                   <EngineTag letters={mark.letters} tone={mark.tone} />
                   <Shown text={c.name} oneLine className="name strong" />
                   <span className="mono muted">{d ? summaryParts(d.form, c.values).join(' · ') : ''}</span>
+                  {/* Said as the tree and the list of saved connections say it (lib/openConn.ts, stateWords). */}
                   <span className="muted" data-testid="start-state">
-                    {phase === 'open' ? t('tree.conn_open') : phase === 'opening' ? t('ws.opening') : t('tree.conn_closed')}
+                    {t(stateWords(phase))}
                   </span>
                 </li>
               );

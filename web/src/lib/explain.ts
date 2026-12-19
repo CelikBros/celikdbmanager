@@ -12,10 +12,19 @@
 // Taken from the owner's catalogue, entry D (operation guidance): a title, then
 // Why, Who acts and Next step; an unknown code gets a neutral sentence and the
 // code under the technical details.
+//
+// The page's own codes (a request it made no answer of, or did not send) are
+// the tool's family: NO_ANSWER and DOOR_HOLD of a request whose outcome is not
+// known are said as unknown (an open as an open: it is not known whether the
+// connection was opened; ExplainContext.open); NOT_SENT and CLOSE_UNKNOWN (not
+// sent while a close of the connection has an outcome that is not known,
+// lib/guard.ts) as blocked, with nothing of the program's words.
 
 import { ApiError, asideWords, BODY_TOO_LARGE, DOOR_HOLD, DOOR_LEFT, NO_ANSWER, NOT_SENT, unknownOutcome } from './api.ts';
 import type { TextKey } from '../i18n/i18n.ts';
 import type { DoorWords } from './door.ts';
+import { CLOSE_UNKNOWN } from './guard.ts';
+import { heldByUnseen } from './statementWait.ts';
 import type { ErrorBody } from './wire.ts';
 
 export type Who = 'you' | 'dbadmin' | 'nobody';
@@ -119,6 +128,8 @@ const TOOL: Record<string, Who> = {
   [NO_ANSWER]: 'you',
   // The page's own: not sent, for a request before it got no answer (lib/reach.ts).
   [NOT_SENT]: 'nobody',
+  // The page's own: not sent, because it is not known whether a close of its connection went through (lib/guard.ts).
+  [CLOSE_UNKNOWN]: 'nobody',
   // The panel way: the sign-in's connections to the database are all in use
   // (409); details say what holds them, and choose the fix (busyNext).
   connection_busy: 'you',
@@ -193,6 +204,7 @@ const QUIET = new Set([
   'edited_elsewhere',
   NO_ANSWER,
   NOT_SENT,
+  CLOSE_UNKNOWN,
   DOOR_HOLD,
   DOOR_LEFT,
   BODY_TOO_LARGE,
@@ -210,6 +222,13 @@ export function isEngineError(err: ApiError): boolean {
  */
 export interface ExplainContext {
   passwordGiven?: boolean;
+  /**
+   * The failed request is the open of a connection (lib/openConn.ts,
+   * openUnknown): an outcome not known is said as an open, that it is not
+   * known whether the connection was opened, and that opening again finds out
+   * and opens nothing a second time; never "try again".
+   */
+  open?: boolean;
 }
 
 export const NO_PASSWORD_CHECK = 'no_password_check';
@@ -219,9 +238,14 @@ export const PRIVILEGED_USER = 'privileged_user';
 /** What holds a busy sign-in's connections, in the order the fix is chosen by. */
 export const BUSY_DETAILS = ['console_transaction', 'console', 'request'] as const;
 
-/** The fix of connection_busy, chosen by what holds the connections. */
-function busyNext(details: string[]): TextKey {
-  const d = BUSY_DETAILS.find((w) => details.includes(w));
+/**
+ * The fix of connection_busy, chosen by what holds the connections; a refusal
+ * marked as explained by a console this page may have made without knowing it
+ * (lib/statementWait.ts, heldByUnseen) has its own.
+ */
+function busyNext(err: ApiError): TextKey {
+  if (heldByUnseen(err)) return 'err.tool.connection_busy.next_unseen';
+  const d = BUSY_DETAILS.find((w) => err.details.includes(w));
   return d ? (`err.tool.connection_busy.next_${d}` as TextKey) : 'err.tool.connection_busy.next';
 }
 export const LOCKED = 'locked';
@@ -268,9 +292,11 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
     // The door's sentence of a hold is said beside it only when the door
     // said it passed the request on.
     const held = err.code === DOOR_HOLD;
+    // An open: it is not known whether the connection was opened (ExplainContext.open).
+    const what = context.open ? 'open' : unknown;
     return {
-      title: held ? `err.tool.door_hold.${unknown}.title` : `err.tool.no_answer.${unknown}.title`,
-      next: held ? `err.tool.door_hold.${unknown}.next` : `err.tool.no_answer.${unknown}.next`,
+      title: held ? `err.tool.door_hold.${what}.title` : `err.tool.no_answer.${what}.title`,
+      next: held ? `err.tool.door_hold.${what}.next` : `err.tool.no_answer.${what}.next`,
       who: 'nobody',
       words: '',
       wordsFrom: 'program',
@@ -309,7 +335,7 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
   const unsaid = !engine && err.code === DOOR_HOLD && err.doorSent !== 'no' && err.doorSent !== 'yes';
   return {
     title: passedBack ? 'err.tool.door_hold.passed.title' : unsaid ? 'err.tool.door_hold.unsaid.title' : (`err.${family}.${code}.title` as TextKey),
-    next: passedBack ? 'err.tool.door_hold.passed.next' : !engine && err.code === CONNECTION_BUSY ? busyNext(err.details) : (`err.${family}.${code}.next` as TextKey),
+    next: passedBack ? 'err.tool.door_hold.passed.next' : !engine && err.code === CONNECTION_BUSY ? busyNext(err) : (`err.${family}.${code}.next` as TextKey),
     who: who ?? 'you',
     words: QUIET.has(err.code) ? '' : err.detail,
     // result_too_large arrives among the engine's answers but is the
@@ -328,7 +354,7 @@ export function explain(err: unknown, context: ExplainContext = {}): Explained {
     // or a change that was not sent, where the page's own words stand.
     doorWords: !engine && err.code === DOOR_HOLD && !passedBack ? err.doorWords : null,
     doorAside: null,
-    tone: !engine && err.code === NOT_SENT ? 'blocked' : 'failed',
+    tone: !engine && (err.code === NOT_SENT || err.code === CLOSE_UNKNOWN) ? 'blocked' : 'failed',
   };
 }
 
@@ -355,9 +381,10 @@ export function allExplainKeys(): string[] {
   }
   keys.push('err.engine.no_password_check.none.title', 'err.engine.no_password_check.none.next');
   for (const d of BUSY_DETAILS) keys.push(`err.tool.connection_busy.next_${d}`);
+  keys.push('err.tool.connection_busy.next_unseen');
   keys.push('err.engine.privileged_user.rights');
   keys.push('err.engine.statement_rejected.read_wrote.title', 'err.engine.statement_rejected.read_wrote.next');
-  for (const u of ['run', 'done']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`, `err.tool.door_hold.${u}.title`, `err.tool.door_hold.${u}.next`);
+  for (const u of ['run', 'done', 'open']) keys.push(`err.tool.no_answer.${u}.title`, `err.tool.no_answer.${u}.next`, `err.tool.door_hold.${u}.title`, `err.tool.door_hold.${u}.next`);
   keys.push('err.tool.door_hold.passed.title', 'err.tool.door_hold.passed.next', 'err.tool.door_hold.unsaid.title');
   return keys;
 }

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildTree, connKey, groupKey, kindRank, kindWords, listedApart, listKey, refKey, type Node, type TreeInput } from './explorer.ts';
+import { ApiError } from './api.ts';
+import { afterGivenUp, buildTree, connKey, givenUp, groupKey, kindRank, kindWords, listedApart, listKey, refKey, type Node, type TreeInput } from './explorer.ts';
 import type { Connection, Opened } from './wire.ts';
 
 const conn = (id: string): Connection => ({ id, name: `conn ${id}`, version: 1, driver: 'x', values: {}, secrets_set: [] });
@@ -166,4 +167,22 @@ test('a kind listed apart (its names kept apart from the tables’): asked on it
   assert.ok(more.t === 'status' && more.kind === 'function', 'its next page is the group’s own');
   const procs = sales.children!.find((n) => n.data.t === 'group' && n.data.kind === 'procedure')!;
   assert.deepEqual(labels(procs.children), ['[failed]']);
+});
+
+test('a request the page gave up is no failure in the tree: an entry still loading goes, so the next expand reads it as new; a loaded one only stops loading its next page; nothing failed is stored', () => {
+  assert.equal(givenUp(new DOMException('The connection was closed.', 'AbortError')), true);
+  assert.equal(givenUp(new DOMException('x', 'TimeoutError')), false);
+  assert.equal(givenUp(new ApiError(409, { code: 'close_unknown', message: '' })), false, 'a request not sent for a close not known is said in place');
+  type E = { status: 'loading' } | { status: 'loaded'; objects: string[]; loadingMore?: boolean; moreError?: unknown } | { status: 'failed'; error: unknown };
+  const loaded: E = { status: 'loaded', objects: ['a'] };
+  const more: E = { status: 'loaded', objects: ['a'], loadingMore: true };
+  const failed: E = { status: 'failed', error: 'x' };
+  const all: Record<string, E> = { l: { status: 'loading' }, d: loaded, m: more, f: failed };
+  const gone = afterGivenUp(all, 'l');
+  assert.deepEqual(Object.keys(gone).sort(), ['d', 'f', 'm'], 'the entry still loading goes; the others stay');
+  assert.equal(afterGivenUp(all, 'd'), all, 'a loaded entry stays as it was');
+  assert.deepEqual(afterGivenUp(all, 'm').m, { status: 'loaded', objects: ['a'], loadingMore: false }, 'no longer loading its next page, and no failure of it');
+  assert.equal(afterGivenUp(all, 'f'), all, 'a failed entry stays as it was');
+  assert.equal(afterGivenUp(all, 'nothing'), all, 'an entry already gone (the connection went) is not made again');
+  assert.equal(all.l?.status, 'loading', 'what was given is not changed');
 });

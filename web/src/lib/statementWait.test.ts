@@ -328,15 +328,15 @@ test('a console tells when its run begins and ends, also when it is closed while
     del: (async () => undefined) as ConsoleClient['del'],
   };
   const marks: boolean[] = [];
-  const s = new ConsoleSession(client, 'c1', { onRunning: (r) => marks.push(r) });
+  const s = new ConsoleSession(client, 'c1', [], { onRunning: (r) => marks.push(r) });
   s.edit('SELECT 1');
-  s.run([]);
+  s.run();
   await settle();
   assert.deepEqual(marks, [true]);
   finish(done);
   await settle();
   assert.deepEqual(marks, [true, false]);
-  s.run([]);
+  s.run();
   await settle();
   assert.deepEqual(marks, [true, false, true]);
   s.close();
@@ -344,4 +344,211 @@ test('a console tells when its run begins and ends, also when it is closed while
   assert.equal(s.state.running, false);
   s.close();
   assert.deepEqual(marks, [true, false, true, false], 'told once');
+});
+
+test('a busy refusal naming a console, after a making of unknown outcome, with no console of this page there, is marked as a session this page cannot see; nothing waits for it', async () => {
+  const { heldByUnseen } = await import('./statementWait.ts');
+  let consoles = 0;
+  const make = () => {
+    const { inner, sent } = fakeInner(() => busy('console'));
+    const w = new StatementWatch();
+    w.seeConsoles(() => consoles);
+    return { w, work: w.client(inner, 'c1'), sent };
+  };
+  // Not remembered: said as every such refusal is.
+  {
+    const { work } = make();
+    const err = await within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+    assert.ok(heldByConsole(err));
+    assert.equal(heldByUnseen(err), false, 'no making of unknown outcome: not marked');
+  }
+  // Remembered: marked, sent once, nothing waits; also a read sent with immediate().
+  {
+    const { w, work, sent } = make();
+    w.madeUnseen();
+    const err = await within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(err), true, 'marked');
+    assert.equal(sent.length, 1, 'sent once, never again by itself');
+    assert.equal(w.state.waiting, 0, 'nothing waits');
+    const now = await within(work.post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(now), true, 'a read a window waits on: marked too');
+    // A busy refusal not naming a console is not marked.
+    const other = make();
+    other.w.madeUnseen();
+    const { inner } = fakeInner(() => busy('request'));
+    const plain = await within(other.w.client(inner, 'c1').post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(plain), false, 'not a console: not marked');
+    // A console of this page open or being made there: it explains the refusal, not marked.
+    consoles = 1;
+    const seen = await within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(seen), false, 'a console of this page holds it');
+    consoles = 0;
+    // Forgotten when the connection is known not open (lib/openConn.ts).
+    w.forgetUnseen();
+    const after = await within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(after), false, 'forgotten after the close');
+  }
+  // A statement of this page runs: the read waits for it as before, not marked.
+  {
+    const { w, work } = make();
+    w.madeUnseen();
+    w.mark('sql-1', true);
+    const waiting = work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e);
+    await settle();
+    assert.equal(w.state.waiting, 1, 'it waits for the statement');
+    w.mark('sql-1', false);
+    const err = await within(waiting);
+    assert.ok(heldByConsole(err));
+    // Refused again with no statement running: now nothing of this page explains it.
+    assert.equal(heldByUnseen(err), true, 'refused again after the statement ended, with no console of the page: marked');
+  }
+  // The page left: nothing is remembered.
+  {
+    const { w } = make();
+    w.madeUnseen();
+    w.dispose();
+    w.madeUnseen();
+    const { inner } = fakeInner(() => busy('console'));
+    const err = await within(w.client(inner, 'c1').post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e));
+    assert.equal(heldByUnseen(err), false, 'after the page left nothing is marked');
+  }
+});
+
+test('a making of unknown outcome is remembered for a console\'s time without use and one minute: marked just before that bound, not after it; a later making moves the bound', async () => {
+  const { heldByUnseen, UNSEEN_FOR_MS, CONSOLE_IDLE_MS } = await import('./statementWait.ts');
+  assert.equal(CONSOLE_IDLE_MS, 10 * 60 * 1000, 'internal/core/work/work.go, ConsoleIdle');
+  assert.equal(UNSEEN_FOR_MS, CONSOLE_IDLE_MS + 60 * 1000);
+  let clock = 1_000_000;
+  const w = new StatementWatch(() => clock);
+  const { inner } = fakeInner(() => busy('console'));
+  const work = w.client(inner, 'c1');
+  const refused = () => within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+  w.madeUnseen();
+  clock += UNSEEN_FOR_MS;
+  assert.equal(heldByUnseen(await refused()), true, 'at the bound: marked');
+  clock += 1;
+  assert.equal(heldByUnseen(await refused()), false, 'past the bound: no such console can exist any more, not marked');
+  // A second making moves the bound from its own time.
+  w.madeUnseen();
+  clock += UNSEEN_FOR_MS - 1;
+  assert.equal(heldByUnseen(await refused()), true, 'within the bound of the later making: marked');
+  w.madeUnseen();
+  clock += UNSEEN_FOR_MS;
+  assert.equal(heldByUnseen(await refused()), true, 'the latest making counts, not the first');
+  clock += 1;
+  assert.equal(heldByUnseen(await refused()), false);
+});
+
+test('a read sent with immediate() while a statement of this page runs on the connection, refused as busy with a console, is not marked: that statement explains it; after the page left nothing is marked', async () => {
+  const { heldByUnseen } = await import('./statementWait.ts');
+  const w = new StatementWatch();
+  const { inner, sent } = fakeInner(() => busy('console'));
+  const work = w.client(inner, 'c1');
+  w.madeUnseen();
+  w.mark('sql-1', true);
+  const during = await within(work.post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e));
+  assert.ok(heldByConsole(during));
+  assert.equal(heldByUnseen(during), false, 'a statement of this page runs: not marked');
+  assert.equal(sent.length, 1, 'sent once, at once');
+  w.mark('sql-1', false);
+  const after = await within(work.post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e));
+  assert.equal(heldByUnseen(after), true, 'none runs any more: marked');
+  // The page left: a making told after it is not kept, and nothing is marked.
+  w.dispose();
+  w.madeUnseen();
+  const left = await within(work.post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e));
+  assert.equal(heldByUnseen(left), false, 'after the page left: not marked');
+});
+
+test('a busy refusal naming a console with an open transaction is never marked: a console this page made without knowing it ran nothing, and the refusal keeps its own advice', async () => {
+  const { heldByUnseen } = await import('./statementWait.ts');
+  const { explain } = await import('./explain.ts');
+  for (const details of [['console_transaction'], ['console', 'console_transaction']]) {
+    const w = new StatementWatch();
+    w.madeUnseen();
+    const { inner } = fakeInner(() => busy(...details));
+    const work = w.client(inner, 'c1');
+    for (const err of [
+      await within(work.post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e)),
+      await within(work.post(`${BASE}/describe`, {}, immediate()).catch((e: unknown) => e)),
+      await within(work.post(`${BASE}/consoles`, { path: [] }).catch((e: unknown) => e)),
+    ]) {
+      assert.equal(heldByUnseen(err), false, `${details.join(',')}: not marked`);
+      assert.equal(explain(err).next, 'err.tool.connection_busy.next_console_transaction', `${details.join(',')}: the advice about the open transaction stays`);
+    }
+  }
+  // Naming a console alone, it is marked, and said so.
+  const w = new StatementWatch();
+  w.madeUnseen();
+  const { inner } = fakeInner(() => busy('console'));
+  const err = await within(w.client(inner, 'c1').post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e));
+  assert.equal(explain(err).next, 'err.tool.connection_busy.next_unseen');
+});
+
+test('an SQL tab\'s own making refused as busy with a console, while a making of unknown outcome is remembered and no other console of this page is open or being made there, is marked; it is never held or sent again', async () => {
+  const { heldByUnseen } = await import('./statementWait.ts');
+  const making = async (w: StatementWatch, ...details: string[]) => {
+    const { inner, sent } = fakeInner(() => busy(...details));
+    const err = await within(w.client(inner, 'c1').post(`${BASE}/consoles`, { path: [] }).catch((e: unknown) => e));
+    assert.equal(sent.length, 1, 'sent once, never again by itself');
+    assert.equal(w.state.waiting, 0, 'nothing waits');
+    return err;
+  };
+  let consoles = 1;
+  const w = new StatementWatch();
+  w.seeConsoles(() => consoles);
+  assert.equal(heldByUnseen(await making(w, 'console')), false, 'nothing remembered: not marked');
+  w.madeUnseen();
+  // The session making it counts as being made: alone, it is marked.
+  assert.equal(heldByUnseen(await making(w, 'console')), true, 'the session itself alone: marked');
+  consoles = 2;
+  assert.equal(heldByUnseen(await making(w, 'console')), false, 'another console of this page there: it explains the refusal');
+  consoles = 1;
+  w.mark('sql-2', true);
+  assert.equal(heldByUnseen(await making(w, 'console')), false, 'a statement of this page runs there: not marked');
+  w.mark('sql-2', false);
+  assert.equal(heldByUnseen(await making(w, 'request')), false, 'not a console: not marked');
+  // A read is marked only with no console of this page at all.
+  const { inner } = fakeInner(() => busy('console'));
+  assert.equal(heldByUnseen(await within(w.client(inner, 'c1').post(`${BASE}/list`, { path: [] }).catch((e: unknown) => e))), false, 'a read while a console is being made: not marked');
+  // Another request than the making is not marked either.
+  const other = fakeInner(() => busy('console'));
+  assert.equal(heldByUnseen(await within(w.client(other.inner, 'c1').post(`${BASE}/consoles/k1/run`, { script: 'x' }).catch((e: unknown) => e))), false, 'a run: not marked');
+});
+
+test('an SQL tab whose making is refused as busy after a making of unknown outcome says so with the words of a session this page cannot see', async () => {
+  const { explain } = await import('./explain.ts');
+  const w = new StatementWatch();
+  let n = 0;
+  const { inner } = fakeInner((path) => {
+    if (path.endsWith('/consoles')) {
+      n++;
+      // The first making gets no answer; the next is refused as busy with a console.
+      return n === 1 ? new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'done' }) : busy('console');
+    }
+    return undefined;
+  });
+  const work = w.client(inner, 'c1');
+  const sessions: ConsoleSession[] = [];
+  w.seeConsoles(() => sessions.filter((x) => x.holds()).length);
+  const s = new ConsoleSession(work, 'c1', [], { onUnseen: () => w.madeUnseen() });
+  sessions.push(s);
+  s.edit('SELECT 1');
+  s.run();
+  await settle();
+  assert.equal(s.state.note, 'make_unknown');
+  s.run();
+  await settle();
+  assert.equal(explain(s.state.error).next, 'err.tool.connection_busy.next_unseen', 'the tab\'s own making: said as the session it cannot see');
+  // With another tab holding a console there, it is that tab's console.
+  const theirs = fakeInner((path) => (path.endsWith('/consoles') ? { console: 'k7' } : { statements: 1, results: [], in_transaction: false }));
+  const t = new ConsoleSession(theirs.inner, 'c1', [], {});
+  sessions.push(t);
+  t.edit('SELECT 2');
+  t.run();
+  await settle();
+  assert.equal(t.holds(), true);
+  s.run();
+  await settle();
+  assert.equal(explain(s.state.error).next, 'err.tool.connection_busy.next_console');
 });

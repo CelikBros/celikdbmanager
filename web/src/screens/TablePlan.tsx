@@ -27,15 +27,24 @@ import '../styles/design.css';
 //
 // Below it, the host of what the tree asks for a table that exists: a rename
 // (its new name asked in the tool's own window first), an emptying and a drop,
-// each through the same plan, show, run.
+// each through the same plan, show, run. The window is no document of its
+// connection: it goes when the connection goes (app/Shell.tsx), and a request
+// it made that the page gave up (AbortError: the connection went, the page
+// left) is no failure: the window closes and says nothing. Closing, it takes
+// away only itself, never a newer window opened since (onClose, onDone:
+// app/Shell.tsx, lib/tableFlow.ts withoutWindow). After a run whose
+// outcome is not known, the tree reads its lists again by itself, quietly, as
+// its own refresh does (onUnanswered), so that a drop or a rename that ran is
+// shown; the window itself stays as it was (the plan is not offered again).
 
 /** A change of structure runs within this many minutes (internal/engine, StructureRunTimeout). */
 export const STRUCTURE_RUN_MINUTES = 5;
 
 /** The change flow of one designer or one action of the tree (lib/tableFlow.ts). */
-export function useTableFlow(client: Client, connId: string, onDone: (result: TableResult, body: TablePlanBody) => void) {
+export function useTableFlow(client: Client, connId: string, onDone: (result: TableResult, body: TablePlanBody) => void, onUnanswered: (body: TablePlanBody) => void = () => undefined) {
   const machine = useMemo(() => new TableFlow({ post: (path, body) => client.post(connectionPath(connId, path), body), now: () => Date.now() }), [client, connId]);
   machine.onDone = onDone;
+  machine.onUnanswered = onUnanswered;
   const subscribe = useCallback((listener: () => void) => machine.subscribe(listener), [machine]);
   const flow = useSyncExternalStore(subscribe, () => machine.get());
   return {
@@ -324,14 +333,23 @@ export interface TableAct {
  * request, so that a table changed since is refused), then planned, shown and
  * run. The caution accepted here lives with this action only.
  */
-export function TableActHost({ act, client, onDone, onClose }: {
+export function TableActHost({ act, client, onDone, onClose, onUnanswered }: {
   act: TableAct;
   client: Client;
+  /** A run succeeded; also after this window closed (the screens read again). It takes away this window only, never a newer one. */
   onDone: (connId: string, was: Ref, result: TableResult) => void;
+  /** This window ends; also called late, after a newer window was opened: it takes away this window only. */
   onClose: () => void;
+  /** A run's outcome is not known: the tree reads its lists of the connection again, quietly. */
+  onUnanswered?: (connId: string) => void;
 }) {
   const { t } = useI18n();
-  const f = useTableFlow(client, act.connId, (result) => onDone(act.connId, act.ref, result));
+  const f = useTableFlow(
+    client,
+    act.connId,
+    (result) => onDone(act.connId, act.ref, result),
+    () => onUnanswered?.(act.connId),
+  );
   const [stage, setStage] = useState<'name' | 'reading' | 'failed' | 'flow'>(act.kind === 'rename' ? 'name' : 'reading');
   const [name, setName] = useState(act.ref.name);
   const [readError, setReadError] = useState<unknown>(null);
@@ -349,6 +367,11 @@ export function TableActHost({ act, client, onDone, onClose }: {
       setStage('flow');
       void f.plan(wholeTableBody(act.ref, act.kind === 'drop' ? 'drop_table' : 'truncate_table', def, ''));
     } catch (error) {
+      // Given up by the page (its connection went, the page left): no failure, the window goes.
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        onClose();
+        return;
+      }
       setReadError(error);
       setStage('failed');
     }
@@ -359,6 +382,12 @@ export function TableActHost({ act, client, onDone, onClose }: {
     if (act.kind !== 'rename') void readAndPlan();
     else inputRef.current?.select();
   }, [act, readAndPlan]);
+
+  // A plan or a run the page gave up leaves the flow empty (lib/tableFlow.ts): the window goes, saying nothing.
+  const emptied = stage === 'flow' && f.flow === null;
+  useEffect(() => {
+    if (emptied) onClose();
+  }, [emptied, onClose]);
 
   const planRename = () => {
     if (name === '' || name === act.ref.name) return;

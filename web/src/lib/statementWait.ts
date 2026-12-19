@@ -20,7 +20,12 @@
 //
 // When no statement of this page runs on it any more (it ended, was stopped,
 // or its console was closed), the reads that wait are sent again, the first
-// alone: until it is answered the others (and any read asked meanwhile) keep
+// alone, each through the connection's check (lib/guard.ts): a read that
+// could sign in, let go after the connection went (its close known done, its
+// sessions ended with it), is given up there as a request the page stopped,
+// unsent and without the check, and so are the others after it (a read that
+// says open_only goes as before: it never signs in). Until the first is answered
+// the others (and any read asked meanwhile) keep
 // waiting, so that the page's few requests under way at once (lib/api.ts,
 // PANEL_IN_FLIGHT) stay free for the person's next step, such as closing the
 // console. Answered, the others go. Refused again with a connection_busy no
@@ -38,6 +43,41 @@
 // and answers what the program answers. Such a window may be the way out of
 // the very statement it would wait for (the running statements' stop window,
 // screens/Activity.tsx), so it must never stay busy until that statement ends.
+//
+// A console this page may have made without knowing it: the making of a
+// console of this connection got no answer, or the panel's door held it after
+// it passed it on or without saying that it did not (lib/consoleSession.ts,
+// ensure). Such a console, if it was made, holds the connection until its
+// time without use is over, the connection is closed or the sign-in ends; the
+// page does not know its id and cannot close it. The connection remembers
+// the time of the latest such making (madeUnseen, by the page's clock) until
+// the connection is known not open on the program (forgetUnseen,
+// lib/openConn.ts: a close of it known done, by the person's close answered
+// done, the question about a close of unknown outcome finding it not open, or
+// this page's own best-effort close answered so; or an answer that said it is
+// closed, changed or deleted elsewhere: its consoles ended with it; never on
+// an open begun or failed, nor on a close not sent, not answered or refused),
+// the page leaves, or no such console can exist any
+// more: a console that runs nothing
+// ends by itself after 10 minutes (internal/core/work/work.go, ConsoleIdle),
+// so nothing is marked later than that and one minute of margin after the
+// latest making; otherwise the sentence would be said, for the rest of the
+// page's life, of what holds the connection now (another window's console,
+// say). While it is remembered,
+// a read of it refused with connection_busy naming a console and no console
+// with an open transaction (such a console ran nothing, so it holds no
+// transaction: a refusal naming one is another console's, and keeps its own
+// advice), with no statement of this page running on it and no console of
+// this page open or being made on it (seeConsoles, told by app/Shell.tsx), is
+// marked (heldByUnseen), and so is the same refusal of an SQL tab's own making
+// of a console (the session itself counts as being made then: no OTHER
+// console of this page may be open or being made on it). Each is said with
+// its own next step (lib/explain.ts): a session
+// this page cannot see may hold the connection, and closing the connection
+// and opening it again ends it, the close closing the connection for every
+// window of the sign-in (internal/core/work/work.go, CloseConnection).
+// Nothing waits or is sent again for it: the refusal is said where it was
+// asked, as every such refusal is.
 
 import { ApiError, connectionPath, type Client, type Method } from './api.ts';
 import { isImmediate } from './reach.ts';
@@ -51,6 +91,15 @@ function leftError(): DOMException {
 /** The words of a connection_busy that name a console (internal/engine/budget.go). */
 const CONSOLE_DETAILS = ['console', 'console_transaction'];
 
+/**
+ * Whether a refusal may be a console this page made without knowing it: it
+ * names a console, and no console with an open transaction (such a console
+ * ran nothing; head of this file).
+ */
+function unseenMayHold(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && err.code === 'connection_busy' && err.details.includes('console') && !err.details.includes('console_transaction');
+}
+
 /** Whether a request is a read of the connection that may wait for its statement and be sent again. */
 export function deferrable(method: Method, path: string, connId: string): boolean {
   const base = connectionPath(connId, '/');
@@ -63,6 +112,20 @@ export function deferrable(method: Method, path: string, connId: string): boolea
 /** Whether an error is the program's connection_busy naming a console among what holds the connections. */
 export function heldByConsole(err: unknown): boolean {
   return err instanceof ApiError && err.status === 409 && err.code === 'connection_busy' && err.details.some((d) => CONSOLE_DETAILS.includes(d));
+}
+
+/** The refusals marked as explained by a console this page may have made without knowing it (head of this file). */
+const UNSEEN = new WeakSet<ApiError>();
+
+/** A console that runs nothing ends by itself after this long (internal/core/work/work.go, ConsoleIdle). */
+export const CONSOLE_IDLE_MS = 10 * 60 * 1000;
+
+/** How long after the latest making of unknown outcome a refusal may still be marked: the console's idle time and one minute of margin. */
+export const UNSEEN_FOR_MS = CONSOLE_IDLE_MS + 60 * 1000;
+
+/** Whether a refusal was marked as explained by a console this page may have made without knowing it. */
+export function heldByUnseen(err: unknown): boolean {
+  return err instanceof ApiError && UNSEEN.has(err);
 }
 
 export interface StatementView {
@@ -96,6 +159,55 @@ export class StatementWatch {
   private view: StatementView = NONE;
   private readonly listeners = new Set<() => void>();
   private disposed = false;
+  /** When the latest making of a console of this connection had an outcome that is not known (head of this file); null: none remembered. */
+  private unseenAt: number | null = null;
+  /** How many consoles of this page on the connection are open or being made (app/Shell.tsx). */
+  private consoles: () => number = () => 0;
+  private readonly now: () => number;
+
+  /** now: the page's clock (tests move it). */
+  constructor(now: () => number = Date.now) {
+    this.now = now;
+  }
+
+  /**
+   * A making of a console of this connection had an outcome that is not
+   * known: its time is remembered until forgetUnseen, the page leaves, or
+   * UNSEEN_FOR_MS after it; a later making moves that bound.
+   */
+  madeUnseen(): void {
+    if (!this.disposed) this.unseenAt = this.now();
+  }
+
+  /** The connection is known not open on the program (lib/openConn.ts): what it held went with it. */
+  forgetUnseen(): void {
+    this.unseenAt = null;
+  }
+
+  /** A console this page may have made without knowing it may still hold the connection. */
+  private mayHoldUnseen(): boolean {
+    return this.unseenAt !== null && this.now() - this.unseenAt <= UNSEEN_FOR_MS;
+  }
+
+  /** Tells how to count the consoles of this page on the connection that are open or being made. */
+  seeConsoles(consoles: () => number): void {
+    this.consoles = consoles;
+  }
+
+  /**
+   * Marks a refusal said where it was asked, when a console this page may have
+   * made without knowing it explains it. After the page left nothing is
+   * marked: dispose forgets the making's time, and madeUnseen keeps none after
+   * it; the check of disposed here is a second guard. A statement of this page
+   * running explains the refusal itself; only a read sent with immediate()
+   * comes here while one runs (any other waits). own: the consoles of this
+   * page the request itself counts for (1 for a console's making: the session
+   * making it counts as being made), never counted as what holds it.
+   */
+  private said(err: unknown, own = 0): unknown {
+    if (!this.disposed && this.mayHoldUnseen() && unseenMayHold(err) && this.running.length === 0 && this.consoles() <= own) UNSEEN.add(err as ApiError);
+    return err;
+  }
 
   get state(): StatementView {
     return this.view;
@@ -186,6 +298,7 @@ export class StatementWatch {
    */
   dispose(): void {
     this.disposed = true;
+    this.unseenAt = null;
     this.running = [];
     this.held = false;
     this.probing = false;
@@ -204,7 +317,22 @@ export class StatementWatch {
   client(inner: Client, connId: string): Client {
     const wrapped = Object.create(inner) as Client;
     wrapped.request = async <T>(method: Method, path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
-      if (!deferrable(method, path, connId) || isImmediate(signal)) return inner.request<T>(method, path, body, signal);
+      if (!deferrable(method, path, connId)) {
+        if (!(method === 'POST' && path === connectionPath(connId, '/consoles'))) return inner.request<T>(method, path, body, signal);
+        // An SQL tab's making of a console: never held or sent again, but its refusal is marked as a read's is.
+        try {
+          return await inner.request<T>(method, path, body, signal);
+        } catch (err) {
+          throw this.said(err, 1);
+        }
+      }
+      if (isImmediate(signal)) {
+        try {
+          return await inner.request<T>(method, path, body, signal);
+        } catch (err) {
+          throw this.said(err);
+        }
+      }
       let probe = false;
       for (;;) {
         if (!probe && !this.disposed && ((this.held && this.running.length > 0) || this.probing)) {
@@ -235,8 +363,8 @@ export class StatementWatch {
           // Refused as what it is. The reads that waited behind this one are
           // refused with it when it is the same refusal; any other answer
           // says nothing of them, and they go.
-          if (probe) this.settle(!this.disposed && heldByConsole(err) ? err : null);
-          throw err;
+          if (probe) this.settle(!this.disposed && heldByConsole(err) ? this.said(err) : null);
+          throw this.said(err);
         }
         if (probe) this.settle(null);
         return out;

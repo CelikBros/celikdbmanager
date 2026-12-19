@@ -28,6 +28,36 @@ export type DescState = { status: 'loading' } | { status: 'loaded'; described: D
 /** A kinds or an outline answer as loaded; a failed one leaves the tree as the listing or the description shows it. */
 export type Answered<T> = { status: 'loading' } | { status: 'loaded'; answer: T } | { status: 'failed'; error: unknown };
 
+/**
+ * A request the page gave up before sending it (AbortError: its connection
+ * is known not open here any more, or the page left; lib/guard.ts). It is no
+ * failure, and the tree says none.
+ */
+export function givenUp(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
+
+/**
+ * What the tree keeps of an entry (a listing, a description, kinds or an
+ * outline) whose request was given up (givenUp): no failure and no failed
+ * next page is stored. An entry still loading goes, so that nothing waits
+ * for an answer that will never come: an entry that is not there is read as
+ * new by the next expand of its node (screens/Explorer.tsx, setOpen) or by the
+ * tree's own reads. A loaded one stays as it was, no longer loading its next
+ * page; a failed one stays as it was.
+ */
+export function afterGivenUp<T extends { status: string; loadingMore?: boolean }>(all: Record<string, T>, key: string): Record<string, T> {
+  const was = all[key];
+  if (!was) return all;
+  if (was.status === 'loading') {
+    const rest = { ...all };
+    delete rest[key];
+    return rest;
+  }
+  if (was.loadingMore) return { ...all, [key]: { ...was, loadingMore: false } };
+  return all;
+}
+
 /** The kinds the core itself knows as relations: a table or a view opens as a document. */
 export const RELATION_KINDS: ReadonlySet<string> = new Set(['table', 'view']);
 

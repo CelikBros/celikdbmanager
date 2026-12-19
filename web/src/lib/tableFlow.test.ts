@@ -3,7 +3,7 @@ import { test } from 'node:test';
 
 import { ApiError } from './api.ts';
 import { PLAN_MARGIN_SECONDS } from './change.ts';
-import { refusedOp, TableFlow, tableProblem } from './tableFlow.ts';
+import { refusedOp, TableFlow, tableProblem, withoutWindow } from './tableFlow.ts';
 import { TABLE_PLAN_PATH, TABLE_RUN_PATH, type TablePlan, type TablePlanBody, type TableResult } from './tableWire.ts';
 
 const body: TablePlanBody = { table: { path: ['db'], kind: 'table', name: 't' }, ops: [{ kind: 'rename_table', name: 'u' }], acknowledged: '' };
@@ -187,4 +187,64 @@ test('a run that succeeds after the window was closed is still said, so the scre
   await refused;
   assert.equal(flow.get(), null, 'a refusal after the close changes nothing');
   assert.equal(done.length, 2);
+});
+
+test('a plan or a run the page gave up before sending it is no failure: nothing is said, and the flow holds nothing', async () => {
+  const givenUp = () => new DOMException('The connection was closed.', 'AbortError');
+  {
+    const r = rig([() => givenUp()]);
+    await r.flow.plan(body);
+    assert.equal(r.flow.get(), null, 'a plan given up: no problem shown');
+  }
+  {
+    const r = rig([() => plan('p1'), () => givenUp()]);
+    const unanswered: TablePlanBody[] = [];
+    r.flow.onUnanswered = (b) => unanswered.push(b);
+    await r.flow.plan(body);
+    await r.flow.run();
+    assert.equal(r.flow.get(), null, 'a run given up: no problem shown');
+    assert.deepEqual(r.done, [], 'not said as done');
+    assert.deepEqual(unanswered, [], 'nor as one whose outcome is not known: it was never sent');
+  }
+  // Any other failure that is no answer of the program stays a failure.
+  {
+    const r = rig([() => new TypeError('boom')]);
+    await r.flow.plan(body);
+    assert.equal(r.flow.get()?.problem?.fix, 'general');
+  }
+});
+
+test('a run whose outcome is not known is said (onUnanswered), also after the window was closed; the window stays as it was', async () => {
+  const unknown = () => new ApiError(0, { code: 'no_answer', message: '' }, { unanswered: 'run' });
+  for (const closed of [false, true]) {
+    let answer: (v: unknown) => void = () => undefined;
+    const r = rig([() => plan('p1'), () => new Promise((_, reject) => (answer = reject))]);
+    const unanswered: TablePlanBody[] = [];
+    r.flow.onUnanswered = (b) => unanswered.push(b);
+    await r.flow.plan(body);
+    const running = r.flow.run();
+    if (closed) r.flow.close();
+    answer(unknown());
+    await running;
+    assert.deepEqual(unanswered, [body], `closed ${closed}: said once, with its body`);
+    if (closed) assert.equal(r.flow.get(), null);
+    else assert.equal(r.flow.get()?.problem?.fix, 'unanswered', 'the window says it may or may not have run, and offers Close only');
+  }
+  // An answered refusal of the run is not said so.
+  const r = rig([() => plan('p1'), () => new ApiError(409, { code: 'locked', message: '' })]);
+  let said = 0;
+  r.flow.onUnanswered = () => said++;
+  await r.flow.plan(body);
+  await r.flow.run();
+  assert.equal(said, 0);
+});
+
+test('a window of the tree\'s actions that ends takes away only itself: an end that comes late, after a newer window was opened, leaves that one shown', () => {
+  type Act = { kind: 'drop'; n: number };
+  const a: Act = { kind: 'drop', n: 1 };
+  const b: Act = { kind: 'drop', n: 2 };
+  assert.equal(withoutWindow<Act>(1)(a), null, 'its own end takes it away');
+  assert.equal(withoutWindow<Act>(1)(b), b, 'the older window\'s late end leaves the newer one');
+  assert.equal(withoutWindow<Act>(2)(a), a, 'and the other way round');
+  assert.equal(withoutWindow<Act>(1)(null), null, 'nothing shown: nothing changes');
 });

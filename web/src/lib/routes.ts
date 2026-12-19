@@ -8,6 +8,13 @@
 /** The reads of a connection: POST routes under /api/v1/connections/{id}/ that change nothing (paths and names travel in the body). */
 export const CONNECTION_READS: ReadonlySet<string> = new Set(['list', 'describe', 'kinds', 'outline', 'facts', 'section', 'read', 'count', 'tables/form', 'tables/describe', 'definitions/kinds', 'definitions/read']);
 
+/**
+ * The reading routes whose body's open_only the program reads: asked so, they
+ * answer not_open instead of signing in (internal/core/httpapi/routes.go,
+ * readCall). On any other route the word is not read, and the request may sign in.
+ */
+export const OPEN_ONLY_READS: ReadonlySet<string> = new Set(['list', 'kinds', 'outline', 'facts', 'section', 'describe', 'read', 'count']);
+
 /** The plans of a connection: they are shown and run only by their identifier, so asking for one changes nothing. */
 const CONNECTION_PLANS: ReadonlySet<string> = new Set(['changes/plan', 'tables/plan', 'definitions/plan']);
 

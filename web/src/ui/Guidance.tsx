@@ -81,18 +81,19 @@ export function useWho(): (who: Who) => string {
 
 /**
  * A failure, explained by its code, with the program's or the engine's own
- * words beside it. passwordGiven: see lib/explain.ts, ExplainContext.
+ * words beside it. passwordGiven, open: see lib/explain.ts, ExplainContext.
  */
-export function ErrorGuide({ error, action, testId, children, passwordGiven }: {
+export function ErrorGuide({ error, action, testId, children, passwordGiven, open }: {
   error: unknown;
   action?: ReactNode;
   testId?: string;
   children?: ReactNode;
   passwordGiven?: boolean;
+  open?: boolean;
 }) {
   const { t, lang } = useI18n();
   const whoText = useWho();
-  const e = explain(error, { passwordGiven });
+  const e = explain(error, { passwordGiven, open });
   // The door's own sentence of a passing answer, as text, in the person's
   // language; the page's own title and next step only when it gives none.
   // For a request whose outcome is not known, the page's own title and next

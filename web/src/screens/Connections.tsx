@@ -7,7 +7,7 @@ import { connectionPath, type Client } from '../lib/api.ts';
 import { saysBusy } from '../lib/busy.ts';
 import { engineMark } from '../lib/engines.ts';
 import { summaryParts } from '../lib/form.ts';
-import type { OpenConnection } from '../lib/openConn.ts';
+import { offersOpen, stateWords, type OpenConnection } from '../lib/openConn.ts';
 import type { Connection, Driver } from '../lib/wire.ts';
 import { ConnectionIdentity } from '../ui/ConnectionIdentity.tsx';
 import { ConfirmDialog } from '../ui/Dialog.tsx';
@@ -85,7 +85,8 @@ export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, o
   const onKey = (e: KeyboardEvent<HTMLTableSectionElement>) => {
     if (!list || list.length === 0) return;
     const at = Math.max(0, list.findIndex((c) => c.id === picked?.id));
-    if (e.key === 'Enter' && picked && pickedDriver) {
+    // On a connection open or opening here, Enter does what picking it does (lib/openConn.ts, offersOpen).
+    if (e.key === 'Enter' && picked && offersOpen(pickedPhase, pickedDriver !== undefined)) {
       e.preventDefault();
       onOpen(picked);
       return;
@@ -106,7 +107,7 @@ export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, o
           <Icon name="plus" />
           {t('conn.add')}
         </button>
-        <button type="button" className="btn" onClick={() => picked && onOpen(picked)} disabled={!picked || !pickedDriver || pickedPhase === 'open' || pickedPhase === 'opening'} data-testid="conn-open">
+        <button type="button" className="btn" onClick={() => picked && onOpen(picked)} disabled={!picked || !offersOpen(pickedPhase, pickedDriver !== undefined)} data-testid="conn-open">
           <Icon name="open" />
           {t('action.open')}
         </button>
@@ -174,7 +175,8 @@ export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, o
                 const d = driverOf(c);
                 const mark = engineMark(drivers, c.driver);
                 const on = c.id === picked?.id;
-                const phase = ctlOf(c.id)?.state.phase.kind ?? 'idle';
+                const state = ctlOf(c.id)?.state.phase ?? ({ kind: 'idle' } as const);
+                const phase = state.kind;
                 return (
                   <tr
                     key={c.id}
@@ -184,7 +186,7 @@ export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, o
                     data-row={i}
                     onClick={() => setPickedId(c.id)}
                     onFocus={() => setPickedId(c.id)}
-                    onDoubleClick={() => d && onOpen(c)}
+                    onDoubleClick={() => offersOpen(phase, d !== undefined) && onOpen(c)}
                     data-testid="conn-row"
                     data-name={c.name}
                   >
@@ -202,7 +204,7 @@ export function Connections({ client, drivers, conns, onReload, onAdd, onEdit, o
                       <span aria-hidden="true">{d ? summaryParts(d.form, c.values).join(' · ') : ''}</span>
                     </td>
                     <td>{c.secrets_set.length > 0 ? t('conn.password.saved') : t('conn.password.none')}</td>
-                    <td className={phase === 'open' ? 'ok-t' : 'muted'}>{phase === 'open' ? t('conn.state.open') : phase === 'opening' ? t('ws.opening') : t('conn.state.closed')}</td>
+                    <td className={phase === 'open' ? 'ok-t' : 'muted'} data-testid="conn-state">{t(stateWords(state))}</td>
                   </tr>
                 );
               })}

@@ -162,3 +162,139 @@ test('a check the panel\'s door holds, even one it passed on, stops the request:
   assert.equal(unknownOutcome(err), null, 'the held request is the check, a read');
   assert.equal(changeProblem(err, 'run').code, DOOR_HOLD, 'said as a hold: nothing ran, the plan may be run again');
 });
+
+test('after a close of unknown outcome, a request that could sign in waits for that close to be settled before its check; a read that says open_only does not', async () => {
+  const { couldSignIn } = await import('./guard.ts');
+  const id = 'c1';
+  assert.equal(couldSignIn('POST', connectionPath(id, '/list'), id, { path: [] }), true, 'a read asked for may sign in');
+  assert.equal(couldSignIn('POST', connectionPath(id, '/list'), id, { path: [], open_only: true }), false, 'a read the page makes by itself never signs in');
+  assert.equal(couldSignIn('POST', connectionPath(id, '/kinds'), id, { path: [], open_only: false }), true);
+  assert.equal(couldSignIn('POST', connectionPath(id, '/close'), id, undefined), false, 'not a request that is checked');
+  assert.equal(couldSignIn('GET', connectionPath(id, '/activity'), id, undefined), false);
+  const order: string[] = [];
+  const { client, seen } = fakeClient(() => json(200, { objects: [] }));
+  let settled: 'open' | 'abort' | 'unknown' = 'open';
+  const g = guardedClient(client, id, {
+    check: async () => void order.push('check'),
+    closeSettled: async () => {
+      order.push('settled');
+      if (settled === 'abort') throw new DOMException('The connection was closed.', 'AbortError');
+      if (settled === 'unknown') throw new ApiError(409, { code: 'close_unknown', message: '' });
+    },
+    onNotOpen: () => undefined,
+  });
+  await g.post(connectionPath(id, '/list'), { path: [] });
+  assert.deepEqual(order, ['settled', 'check'], 'the close is settled first, then the usual check');
+  order.length = 0;
+  await g.post(connectionPath(id, '/list'), { path: [], open_only: true });
+  assert.deepEqual(order, ['check'], 'open_only: not held by the close');
+  for (const how of ['abort', 'unknown'] as const) {
+    settled = how;
+    order.length = 0;
+    seen.length = 0;
+    const err = await g.post(connectionPath(id, '/describe'), { path: [] }).catch((e: unknown) => e);
+    assert.ok(how === 'abort' ? err instanceof DOMException && err.name === 'AbortError' : err instanceof ApiError && err.code === 'close_unknown', how);
+    assert.deepEqual(order, ['settled'], `${how}: no check`);
+    assert.deepEqual(seen, [], `${how}: nothing sent`);
+  }
+});
+
+test('the word open_only exempts a request from the close\'s settling only on the routes whose body the program reads it in; anywhere else the request is held', async () => {
+  const { couldSignIn } = await import('./guard.ts');
+  const { OPEN_ONLY_READS } = await import('./routes.ts');
+  const id = 'c1';
+  // internal/core/httpapi/routes.go, readCall: the eight reading routes.
+  assert.deepEqual([...OPEN_ONLY_READS].sort(), ['count', 'describe', 'facts', 'kinds', 'list', 'outline', 'read', 'section']);
+  for (const route of OPEN_ONLY_READS) {
+    assert.equal(couldSignIn('POST', connectionPath(id, `/${route}`), id, { path: [], open_only: true }), false, `${route}: never signs in`);
+    assert.equal(couldSignIn('POST', connectionPath(id, `/${route}`), id, { path: [] }), true, `${route}: without the word it may`);
+  }
+  // The same body on routes that do not read the word: reads among them, a plan, a run, a console's making and its run.
+  for (const route of ['tables/describe', 'tables/form', 'definitions/read', 'definitions/kinds', 'changes/plan', 'tables/run', 'consoles', 'consoles/k1/run']) {
+    assert.equal(couldSignIn('POST', connectionPath(id, `/${route}`), id, { path: [], open_only: true }), true, `${route}: the word is not read there`);
+  }
+  // Through the client: held by the close first, then checked, then sent.
+  const order: string[] = [];
+  const { client } = fakeClient(() => json(200, {}));
+  const g = guardedClient(client, id, {
+    check: async () => void order.push('check'),
+    closeSettled: async () => void order.push('settled'),
+    onNotOpen: () => undefined,
+  });
+  await g.post(connectionPath(id, '/tables/run'), { plan: 'p1', open_only: true });
+  assert.deepEqual(order, ['settled', 'check'], 'a run that carries the word is still held');
+  order.length = 0;
+  await g.post(connectionPath(id, '/kinds'), { path: [], open_only: true });
+  assert.deepEqual(order, ['check'], 'a reading route with the word is not');
+});
+
+test('a request that could sign in is asked once more, after its check, whether it may still be sent, with the mark it entered with; refused, it is not sent; a read that says open_only is not asked', async () => {
+  const id = 'c1';
+  const order: string[] = [];
+  const marks: unknown[] = [];
+  const { client, seen } = fakeClient(() => json(200, {}));
+  let refuse: 'no' | 'abort' | 'unknown' = 'no';
+  let entered = 0;
+  const g = guardedClient(client, id, {
+    check: async () => void order.push('check'),
+    closeSettled: async () => {
+      order.push('settled');
+      return ++entered;
+    },
+    sendable: (mark) => {
+      order.push('sendable');
+      marks.push(mark);
+      if (refuse === 'abort') throw new DOMException('The connection was closed.', 'AbortError');
+      if (refuse === 'unknown') throw new ApiError(409, { code: 'close_unknown', message: '' });
+    },
+    onNotOpen: () => undefined,
+  });
+  await g.post(connectionPath(id, '/list'), { path: [] });
+  assert.deepEqual(order, ['settled', 'check', 'sendable'], 'entering, then the check, then the last word before it goes');
+  assert.deepEqual(marks, [1], 'with the mark it entered with');
+  assert.deepEqual(seen, ['POST /api/v1/connections/c1/list']);
+  order.length = 0;
+  seen.length = 0;
+  await g.post(connectionPath(id, '/list'), { path: [], open_only: true });
+  assert.deepEqual(order, ['check'], 'open_only: never signs in, not asked');
+  for (const how of ['abort', 'unknown'] as const) {
+    refuse = how;
+    order.length = 0;
+    seen.length = 0;
+    const err = await g.post(connectionPath(id, '/tables/run'), { plan: 'p1' }).catch((e: unknown) => e);
+    assert.ok(how === 'abort' ? err instanceof DOMException && err.name === 'AbortError' : err instanceof ApiError && err.code === 'close_unknown', how);
+    assert.deepEqual(order, ['settled', 'check', 'sendable'], how);
+    assert.deepEqual(seen, [], `${how}: nothing sent`);
+  }
+});
+
+test('a check of an earlier round that ends while the new round\'s check is on its way leaves that one shared: a further request of the new round reads nothing more', async () => {
+  const { client, seen } = fakeClient(() => json(200, { objects: [] }));
+  let round = 1;
+  const checks: Array<() => void> = [];
+  const g = guardedClient(client, 'c1', {
+    check: () => new Promise<void>((r) => checks.push(r)),
+    round: () => round,
+    onNotOpen: () => undefined,
+  });
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  };
+  const first = g.post(connectionPath('c1', '/list'), { path: [] });
+  await settle();
+  assert.equal(checks.length, 1, 'the first round reads the connection');
+  // A close and a new open: the round moves, and a request of the new round reads its own.
+  round = 2;
+  const second = g.post(connectionPath('c1', '/describe'), { path: [] });
+  await settle();
+  assert.equal(checks.length, 2, 'the new round reads its own');
+  // The earlier round's check ends while the new round's is still on its way.
+  checks[0]!();
+  await first;
+  const third = g.post(connectionPath('c1', '/outline'), { path: [] });
+  await settle();
+  assert.equal(checks.length, 2, 'the further request of the new round shares its check: one reading, not two');
+  checks[1]!();
+  await Promise.all([second, third]);
+  assert.equal(seen.length, 3, 'the three requests were sent');
+});
