@@ -2,7 +2,7 @@ import { useEffect, useRef, type KeyboardEvent } from 'react';
 
 import { useI18n } from '../i18n/context.tsx';
 import type { TextKey } from '../i18n/i18n.ts';
-import type { TreeAct } from '../lib/design.ts';
+import { clickActs, type TreeAct } from '../lib/design.ts';
 import type { TransferKind } from '../lib/transfer.ts';
 import { Icon, type IconName } from '../ui/Icon.tsx';
 import '../styles/design.css';
@@ -15,7 +15,9 @@ import '../styles/design.css';
 // exists. The menu opens from its button on the row, from the other mouse
 // button on the row, or from the keyboard on the row (the context-menu key,
 // Shift+F10); the arrows move in it, Esc closes it and gives the focus back to
-// the row.
+// the row. A new table is also on a button of its own on the tables' group,
+// shown at all times (lib/design.ts, rowButtonAct), so that an empty database
+// shows the way to its first table without a menu being opened.
 
 /** An action of a row's menu. */
 export type RowAct = TreeAct | TransferKind;
@@ -52,6 +54,34 @@ export function TreeMenuButton({ open, onOpen, label }: { open: boolean; onOpen:
       data-testid="tree-act-menu"
     >
       <Icon name="sliders" size="s" />
+    </button>
+  );
+}
+
+/**
+ * The button on a row for the one action it shows at all times (a new
+ * table): it does what the menu's item does. Out of the Tab order, as the
+ * row's other buttons are: the tree keeps one Tab stop, and the keyboard
+ * reaches the same action through the row's menu.
+ */
+export function TreeActButton({ act, onAct }: { act: 'new'; onAct: () => void }) {
+  const { t } = useI18n();
+  const name = t(ACT_TEXT[act]);
+  return (
+    <button
+      type="button"
+      className="btn btn-icon row-new"
+      tabIndex={-1}
+      onClick={(e) => {
+        e.stopPropagation();
+        // The second click of a double click opens no second designer (lib/design.ts, clickActs).
+        if (clickActs(e.detail)) onAct();
+      }}
+      title={name}
+      aria-label={name}
+      data-testid={`tree-${act}`}
+    >
+      <Icon name={ACT_ICON[act]} size="s" />
     </button>
   );
 }

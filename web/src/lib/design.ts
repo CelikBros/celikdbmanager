@@ -86,6 +86,24 @@ export function treeActs(features: Feature[] | null | undefined, row: { t: 'grou
   return [];
 }
 
+/**
+ * The action a row offers on a button of its own, shown at all times beside
+ * its menu, so that it is found without opening the menu: a new table, where
+ * the row's actions (treeActs) hold one. Nothing on any other row.
+ */
+export function rowButtonAct(acts: readonly string[]): 'new' | null {
+  return acts.includes('new') ? 'new' : null;
+}
+
+/**
+ * Whether a click on that button acts (the click's detail: its count in a
+ * row, 0 from the keyboard): the second click of a double click does nothing,
+ * since a new table's designer is never shared and each click opens another.
+ */
+export function clickActs(detail: number): boolean {
+  return detail <= 1;
+}
+
 // --- types -----------------------------------------------------------------
 
 /** One string for a type, by its schema and name. */

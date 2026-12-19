@@ -3,7 +3,9 @@
 // a table made with a column of each class of type and each kind of default;
 // a column added, changed, renamed and dropped; keys, a foreign key, a check
 // and an index (with a condition where the engine offers one); a rename, an
-// emptying and a drop from the tree. Every change is shown as the program
+// emptying and a drop from the tree; a container with nothing in it (a new
+// schema, a new database) offering its first table on its tables' group, by a
+// + seen at all times, and back to 0 when that table is dropped. Every change is shown as the program
 // planned it (the statements shown are the plan's own), runs by the plan's
 // identifier, and the table read back is what was asked. A table changed
 // elsewhere is refused and Read again recovers, a lock held elsewhere is said
@@ -14,19 +16,22 @@
 import assert from 'node:assert/strict';
 import { after, afterEach, before, test } from 'node:test';
 
-import type { Locator, Page, Response } from 'playwright-core';
+import type { Locator, Page, Request, Response } from 'playwright-core';
 
 import {
   connAct,
   css,
   cspViolations,
   current,
+  dropEmptyDatabase,
   dropFixture,
+  emptyDatabase,
   expandPath,
   inBackground,
   labUntil,
   labValue,
   leftovers,
+  makeEmptyDatabase,
   makeFixture,
   mariadbIn,
   MARIADB_PORT,
@@ -48,6 +53,8 @@ import {
 } from './harness.ts';
 
 const ADMIN_PASSWORD = `design-${Math.random().toString(36).slice(2)}-admin-password`;
+/** A PostgreSQL schema with nothing in it, made in the fixture's database and dropped by the test that makes it. */
+const EMPTY_SCHEMA = 'dz_empty';
 
 let program: Program;
 let fixture: Fixture | null = null;
@@ -434,6 +441,145 @@ for (const e of [PG, MDB]) {
     assert.ok(constraintsOf(e, 'dz_made').some((l) => (e === PG ? /^dz_made_pkey p$/ : /^PRIMARY PRIMARY KEY$/).test(l)), 'the primary key');
     await closeConn();
     await clean(`${e.label} new table`);
+  });
+
+  test(`${e.label}: a container with nothing in it shows its tables’ group with 0 and a + seen at all times; the + opens one designer there, the table made appears under the group, and dropped, the group is 0 again and its tables are not asked on their own`, async () => {
+    assert.ok(fixture);
+    const f = fixture;
+    // PostgreSQL: a new schema of the fixture's own database; MariaDB: a database of its own.
+    const place = e === PG ? [f.name, EMPTY_SCHEMA] : [emptyDatabase(f)];
+    if (e === PG) labDo(e, `CREATE SCHEMA ${EMPTY_SCHEMA};`);
+    else makeEmptyDatabase(f);
+    try {
+      if ((await byId('ws-close').count()) > 0) await closeConn();
+      await connAct(page, e.conn, 'open');
+      await visible(byId('server'), 40_000);
+      await expandPath(page, place);
+      const group = tableGroup();
+      await visible(group);
+      assert.equal(await page.locator('[data-testid="tree-group"][data-kind="table"]').count(), 1, 'one container is open');
+      await textMatches(group.getByTestId('tree-group-count'), /^0$/);
+      assert.equal(await byId('tree-empty').count(), 0, 'no "Nothing here." beside the groups');
+      const container = page.locator(`[data-testid="tree-container"][data-name=${css(place.at(-1)!)}]`).first();
+      const level = Number(await container.getAttribute('aria-level'));
+      assert.equal(await group.getAttribute('aria-level'), String(level + 1), 'the group is the empty container’s');
+      const counts = await page.locator(`[data-testid="tree-group"][aria-level="${level + 1}"]`).evaluateAll((els) => els.map((el) => `${el.getAttribute('data-kind')} ${el.querySelector('[data-testid="tree-group-count"]')?.textContent}`));
+      assert.ok(counts.length >= 2 && counts.every((c) => / 0$/.test(c)), `every group of the empty container counts 0: ${counts.join(', ')}`);
+
+      // The + is on the tables' group only, named as the menu's item is, and seen without a hover or a pick.
+      const plus = group.getByTestId('tree-new');
+      assert.equal(await byId('tree-new').count(), 1, 'no + on any other row');
+      assert.equal(await plus.getAttribute('title'), 'New table');
+      assert.equal(await plus.getAttribute('aria-label'), 'New table');
+      assert.equal(await plus.getAttribute('tabindex'), '-1', 'out of the Tab order, as the row’s other buttons are');
+      await page.mouse.move(1, 1);
+      assert.equal(await group.getAttribute('aria-selected'), 'false');
+      const opacity = (l: Locator) => l.evaluate((el) => getComputedStyle(el).opacity);
+      assert.equal(await opacity(plus), '1', 'the + is seen at all times');
+      assert.equal(await opacity(group.getByTestId('tree-act-menu')), '0', 'the menu’s button still waits for a hover');
+      // Dense: the row is no taller for its +.
+      const views = page.locator('[data-testid="tree-group"][data-kind="view"]').first();
+      assert.equal((await group.boundingBox())!.height, (await views.boundingBox())!.height, 'the tables’ group is as tall as a group without a +');
+      await shot(page, `design-empty-${e.id}`);
+
+      // The + does what the menu's New table does: a new table's designer in that place;
+      // a double click opens one, not two.
+      const designTabs = page.locator('[data-testid="doc-tab"][data-kind="design"]');
+      const tabsBefore = await designTabs.count();
+      await plus.dblclick();
+      await visible(designer());
+      await page.waitForTimeout(600);
+      assert.equal((await designTabs.count()) - tabsBefore, 1, 'a double click on the + opens exactly one new table');
+      assert.equal(await designer().getAttribute('data-fresh'), 'true');
+      assert.deepEqual(await designer().locator('.crumb-part').allTextContents(), place, 'the designer makes the table in the empty container');
+      await inDoc('[data-testid="design-name"]').fill('dz_first');
+      await addColumn({ name: 'id', type: e === PG ? 'integer' : 'int', notNull: true });
+      const p = await review();
+      await runPlan(/^Make the table$/, p);
+      await inDoc('[data-testid="designer"][data-table="dz_first"]').waitFor({ state: 'visible' });
+      // The tree lists it under the group, which counts it.
+      await visible(relation('dz_first'));
+      await textMatches(group.getByTestId('tree-group-count'), /^1$/);
+      assert.equal(
+        lab(e, e === PG ? `SELECT count(*) FROM pg_class WHERE relname = 'dz_first' AND relnamespace = '${EMPTY_SCHEMA}'::regnamespace` : `SELECT count(*) FROM information_schema.tables WHERE table_schema = '${emptyDatabase(f)}' AND table_name = 'dz_first'`),
+        '1',
+        'the engine holds the table in that place',
+      );
+
+      // Dropped from the tree, with the refresh's listing answered before its counts
+      // (the counts are held until then): the tables are listed on their own for a
+      // moment, and that listing goes once the counts agree.
+      const placeJson = JSON.stringify(place);
+      const LIST = /\/api\/v1\/connections\/[^/]+\/list$/;
+      const KINDS = /\/api\/v1\/connections\/[^/]+\/kinds$/;
+      const bodyOf = (r: Request) => {
+        try {
+          return JSON.parse(r.postData() ?? 'null') as { path?: string[]; kinds?: string[] } | null;
+        } catch {
+          return null;
+        }
+      };
+      const atPlace = (r: Request) => JSON.stringify(bodyOf(r)?.path) === placeJson;
+      let listsAnswered = 0;
+      const ownAsked: string[] = [];
+      const onResponse = (res: Response) => {
+        const r = res.request();
+        if (r.method() === 'POST' && LIST.test(new URL(r.url()).pathname) && atPlace(r) && !bodyOf(r)?.kinds) listsAnswered++;
+      };
+      const onRequest = (r: Request) => {
+        if (r.method() === 'POST' && LIST.test(new URL(r.url()).pathname) && atPlace(r) && bodyOf(r)?.kinds?.includes('table')) ownAsked.push(r.postData() ?? '');
+      };
+      let armedAt: number | null = null;
+      let held = 0;
+      page.on('response', onResponse);
+      page.on('request', onRequest);
+      await page.route(KINDS, async (route) => {
+        if (armedAt !== null && atPlace(route.request())) {
+          const from = armedAt;
+          held++;
+          const until = Date.now() + 15_000;
+          while (listsAnswered <= from && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+        }
+        await route.continue().catch(() => undefined);
+      });
+      try {
+        await treeAct(relation('dz_first'), 'drop');
+        const dropPlan = await planned(async () => undefined);
+        assert.equal(dropPlan.confirms, true);
+        armedAt = listsAnswered;
+        await runPlan(/^Drop the table$/, dropPlan);
+        if ((await byId('design-dropped-note').count()) > 0) await byId('design-dropped-close').click();
+        await relation('dz_first').waitFor({ state: 'detached', timeout: 30_000 });
+        await textMatches(group.getByTestId('tree-group-count'), /^0$/);
+        const until = Date.now() + 15_000;
+        while ((await group.getAttribute('aria-expanded')) !== null && Date.now() < until) await page.waitForTimeout(100);
+        assert.equal(await group.getAttribute('aria-expanded'), null, 'Tables 0 is not expandable, as a group with nothing in it');
+        assert.equal(await group.getByTestId('tree-new').count(), 1, 'the + is still there');
+        assert.ok(held >= 1, 'the counts were held until the listing was answered');
+        assert.ok(ownAsked.length >= 1, 'the bad order was met: the tables were asked on their own meanwhile');
+        armedAt = null;
+
+        // One quiet refresh of the tree asks the place again, and the tables on their own no more.
+        ownAsked.length = 0;
+        const kindsAgain = page.waitForResponse((res) => KINDS.test(new URL(res.url()).pathname) && atPlace(res.request()));
+        const listAgain = page.waitForResponse((res) => LIST.test(new URL(res.url()).pathname) && atPlace(res.request()) && !bodyOf(res.request())?.kinds);
+        await byId('tree-refresh').click();
+        await Promise.all([kindsAgain, listAgain]);
+        await page.waitForTimeout(1_500);
+        assert.deepEqual(ownAsked, [], 'no listing of the tables on their own is asked for that place');
+        assert.equal(await group.getAttribute('aria-expanded'), null);
+      } finally {
+        await page.unroute(KINDS);
+        page.off('response', onResponse);
+        page.off('request', onRequest);
+      }
+      await closeConn();
+    } finally {
+      if (e === PG) labDo(e, `DROP SCHEMA IF EXISTS ${EMPTY_SCHEMA} CASCADE;`);
+      else dropEmptyDatabase(f);
+    }
+    assert.equal(lab(e, e === PG ? `SELECT count(*) FROM pg_namespace WHERE nspname = '${EMPTY_SCHEMA}'` : `SELECT count(*) FROM information_schema.schemata WHERE schema_name = '${emptyDatabase(f)}'`), '0', 'the empty container is gone');
+    await clean(`${e.label} empty container`);
   });
 
   test(`${e.label}: a column added, changed, renamed and dropped, by the keyboard too; Cancel in the confirmation changes nothing`, async () => {

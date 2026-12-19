@@ -48,6 +48,41 @@
 // size (internal/core/httpapi, maxBody) is not sent: the screen says to split
 // it.
 //
+// One place. A session has one place, given when it is made (its SQL tab's
+// place, fixed when the tab is opened; app/Shell.tsx), and never another: a
+// session that holds a console runs on it, and one that holds none makes one
+// in its place. Nothing is ever moved: a console holds what the tab's
+// statements left in it (an open transaction, the session's settings), and
+// moving would close it first, a close that can be refused or have an outcome
+// not known, leaving the tab's work in a console it no longer holds.
+//
+// Making the console. The script is sent only once the console's making is
+// answered. A making sent without an answer, or held by the panel's door
+// after it passed it on or without saying that it did not (lib/api.ts,
+// unknownOutcome), may have made a console whose id the page does not know:
+// the run ends in place, nothing of the script ran, and the screen says that
+// it is not known whether a session was opened for this SQL tab, that such a
+// session is not this tab's, runs nothing and ends by itself after its time
+// without use or with its connection's close, and that Run can be pressed
+// again (make_unknown). The run's own outcome not known is a different thing,
+// said as the run's error. The workspace is told (onUnseen), so that a read of
+// the connection refused as busy with a console, while this page holds none
+// there, says why (lib/statementWait.ts, madeUnseen). Any other answer of the
+// making (a refusal, a hold that did not pass it on, not sent) fails the run in
+// place as any failure does. A close of the tab asked while the making of the
+// run under way now is on its way (the session holds no console) gives the run
+// up and waits for that making's answer: the tab never goes while it is on its
+// way (a console made then would be held by nothing). A console that making
+// then answers with becomes this session's console (nothing of the run is sent
+// on it), and the close goes on with it as with any console: its close is sent
+// first, and the tab goes only when that close is known done; not sent,
+// refused or not known, the tab stays and says so, as for every close of a
+// tab. A making whose own outcome is not known: the workspace is told (as
+// above) and the tab goes, with nothing known to close; any other answer, the
+// tab goes. A making of an earlier run given up another way (stale) is not
+// waited for; with a console held, the close is as for any console. Stop does
+// nothing while a making is on its way: no statement runs yet.
+//
 // Closing. Two kinds of close, kept apart:
 //   - A close the person asks for (the SQL tab's close, askClose): the close
 //     is sent first, and the tab goes only when the close is known done or
@@ -103,8 +138,11 @@
 // apart (closesSent). Once the session has ended (end: the tab went, the
 // page left, its connection's close was found done), no late answer sets
 // anything; a console whose making is answered after that, or after its run
-// was given up (connectionClosed), is closed at once, best-effort, and never
-// becomes the session's console (ensure).
+// was given up any other way than by the tab's close (connectionClosed), is
+// closed at once, best-effort, and never becomes the session's console
+// (ensure). A close of the tab that waited for a making and finds the session
+// ended meanwhile sets nothing: whoever ended it took the tab away
+// (app/Shell.tsx finds the session no longer its own, and does nothing).
 
 import { ApiError, connectionPath, consolePath, DOOR_HOLD, DOOR_LEFT, NOT_SENT, unknownOutcome, type Client } from './api.ts';
 import { tooManyAnswers } from './busy.ts';
@@ -124,9 +162,12 @@ import type { ConfirmTarget, ConsoleStatus, RunAnswer, Statement } from './wire.
  * asks about. stopped_before: the run was stopped while the program asked the
  * server where the statements would run, before any of them ran
  * (internal/core/work/console.go answers that alone with the error
- * "stopped" in place of a run's answer).
+ * "stopped" in place of a run's answer). make_unknown: the console's making
+ * got no answer (or was held after it may have been passed on): it is not
+ * known whether a session was opened, and nothing of the script ran
+ * (noteError holds the answer, for the door's sentence).
  */
-export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | 'refused' | 'refused_confirmed' | 'stopped_before' | null;
+export type ConsoleNote = 'cancelled' | 'closed' | 'closed_tx' | 'refused' | 'refused_confirmed' | 'stopped_before' | 'make_unknown' | null;
 
 /**
  * What came of a close the person asked for that did not close (askClose):
@@ -209,6 +250,8 @@ export interface ConsoleView {
   confirm: Confirmation | null;
   confirmBusy: boolean;
   note: ConsoleNote;
+  /** The answer behind the note (make_unknown), for the door's sentence; null otherwise. */
+  noteError: unknown;
   /** The size of a script refused before sending because it is too large; null otherwise. */
   tooLarge: number | null;
   stopping: boolean;
@@ -238,6 +281,7 @@ export const EMPTY_CONSOLE: ConsoleView = {
   confirm: null,
   confirmBusy: false,
   note: null,
+  noteError: null,
   tooLarge: null,
   stopping: false,
   confirmSpent: false,
@@ -251,15 +295,13 @@ function givenUp(): DOMException {
   return new DOMException('The run was given up.', 'AbortError');
 }
 
-function samePath(a: string[] | null, b: string[]): boolean {
-  return a !== null && a.length === b.length && a.every((x, i) => x === b[i]);
-}
-
 export type ConsoleClient = Pick<Client, 'post' | 'get' | 'del'>;
 
 export class ConsoleSession {
   private readonly client: ConsoleClient;
   private readonly connId: string;
+  /** The session's one place: every console of it is made there (head of this file). */
+  private readonly place: string[];
   private readonly now: () => number;
   private readonly finished: (answer: RunAnswer) => void;
   private readonly runningNow: (running: boolean) => void;
@@ -276,6 +318,21 @@ export class ConsoleSession {
    * answer comes.
    */
   private closeUnanswered = false;
+  /**
+   * The makings on their way without an answer (ensure): more than one when a
+   * run given up with its connection's close is pressed again before the
+   * first making is answered.
+   */
+  private makings = 0;
+  /**
+   * The making of the latest run (ensure), until it is answered: the tab's
+   * close waits for it only while it is the run under way now (its signal not
+   * given up) and the session holds no console. byTab: the tab's close gave its
+   * run up and waits; a console it answers with then becomes this session's.
+   */
+  private making: { signal: AbortSignal; byTab: boolean; answered: Promise<void> } | null = null;
+  /** The session has ended (end): nothing it is answered sets anything any more. */
+  private over = false;
   /** What the screen said of that close (its note and its error), said again when a later close settles nothing. */
   private closeUnknownSaid: { closeAsked: CloseAsked; closeError: unknown } = { closeAsked: null, closeError: null };
   /**
@@ -298,22 +355,44 @@ export class ConsoleSession {
    * (false), whatever ends it, the console's close included; the connection's
    * reads wait for it (lib/statementWait.ts). onClosed: a close the person
    * asked for that got no answer was found done (closeAnswered): the tab goes.
+   * onUnseen: a making of a console got no answer (or was held after it may
+   * have been passed on): a console this page does not know may hold the
+   * connection (lib/statementWait.ts, madeUnseen). Told whatever became of
+   * the run meanwhile.
    */
   constructor(
     client: ConsoleClient,
     connId: string,
-    options: { now?: () => number; onFinished?: (answer: RunAnswer) => void; onRunning?: (running: boolean) => void; onClosed?: () => void } = {},
+    place: string[],
+    options: { now?: () => number; onFinished?: (answer: RunAnswer) => void; onRunning?: (running: boolean) => void; onClosed?: () => void; onUnseen?: () => void } = {},
   ) {
     this.client = client;
     this.connId = connId;
+    this.place = [...place];
     this.now = options.now ?? Date.now;
     this.finished = options.onFinished ?? (() => undefined);
     this.runningNow = options.onRunning ?? (() => undefined);
     this.closedLater = options.onClosed ?? (() => undefined);
+    this.unseen = options.onUnseen ?? (() => undefined);
   }
+
+  private readonly unseen: () => void;
 
   get state(): ConsoleView {
     return this.view;
+  }
+
+  /** The connection this console belongs to. */
+  get connection(): string {
+    return this.connId;
+  }
+
+  /**
+   * This session holds a console the page knows on the program, or one may be
+   * on its way: it has an id, or a making is on its way without an answer.
+   */
+  holds(): boolean {
+    return this.id !== null || this.makings > 0;
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -369,33 +448,60 @@ export class ConsoleSession {
   }
 
   /**
-   * The console the run goes to: this one, or a new one made in scope (the
-   * old one closed first). The run is given up (signal) when the session ends
-   * (end, any way it is reached) or the console is lost with its connection
-   * (connectionClosed). Given up while the old console's close is on its way,
-   * no console is made. Given up while the new one is being made, the one
-   * made is closed at once, best-effort like close() (its error not said),
-   * never becomes this session's console and sets nothing: nothing else holds
-   * it, and behind the panel it would hold the sign-in's connection to the
-   * database until its time without use is over. The making itself carries
-   * no signal: a console made by a request the page stopped waiting for would
-   * not be known, and could not be closed.
+   * The console the run goes to: this one, or a new one made in the session's
+   * place. null: the making's outcome is not known, the run ends in place,
+   * nothing ran, and the note says so (make_unknown). The run is given up
+   * (signal) when the session ends (end, any way it is reached), the console
+   * is lost with its connection (connectionClosed), or the tab's close is
+   * asked (askClose, which waits for the making's answer). Given up by the
+   * tab's close, the console made becomes this session's, and that close goes
+   * on with it (askClose). Given up any other way, the one made is closed at
+   * once, best-effort like close() (its error not said), never becomes this
+   * session's console and sets nothing: nothing else holds it, and behind the
+   * panel it would hold the sign-in's connection to the database until its
+   * time without use is over. The making itself carries no signal: a console
+   * made by a request the page stopped waiting for would not be known, and
+   * could not be closed.
    */
-  private async ensure(scope: string[], signal: AbortSignal): Promise<string> {
-    const current = this.id;
-    if (current && samePath(this.view.scope, scope)) return current;
-    if (current) {
-      this.id = null;
-      try {
-        await this.client.del(consolePath(this.connId, current));
-      } catch {
-        // Already closed.
-      }
-      if (signal.aborted) throw givenUp();
+  private async ensure(signal: AbortSignal): Promise<string | null> {
+    if (this.id) return this.id;
+    const making = { signal, byTab: false, answered: Promise.resolve() };
+    this.making = making;
+    this.makings++;
+    const work = this.make(making);
+    making.answered = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      return await work;
+    } finally {
+      this.makings--;
+      if (this.making === making) this.making = null;
     }
-    const made = await this.client.post<{ console: string }>(connectionPath(this.connId, '/consoles'), { path: scope });
+  }
+
+  /** Makes the console the run goes to, in the session's place (ensure). */
+  private async make(making: { signal: AbortSignal; byTab: boolean }): Promise<string | null> {
+    const { signal } = making;
+    const scope = this.place;
+    let made: { console: string };
+    try {
+      made = await this.client.post<{ console: string }>(connectionPath(this.connId, '/consoles'), { path: scope });
+    } catch (err) {
+      if (unknownOutcome(err) === null) throw err;
+      // It may have made a console the page does not know: the workspace is told whatever became of the run.
+      this.unseen();
+      if (signal.aborted) throw givenUp();
+      this.set({ note: 'make_unknown', noteError: err });
+      return null;
+    }
     if (signal.aborted) {
-      void this.client.del(consolePath(this.connId, made.console)).catch(() => undefined);
+      // The tab's close waits for it: it becomes this session's console, and that close goes on with it. Nothing of the run is sent.
+      if (making.byTab && !this.over && this.id === null) {
+        this.id = made.console;
+        this.set({ scope });
+      } else void this.client.del(consolePath(this.connId, made.console)).catch(() => undefined);
       throw givenUp();
     }
     this.id = made.console;
@@ -403,11 +509,16 @@ export class ConsoleSession {
     return made.console;
   }
 
-  private async go(script: string, scope: string[], token: string): Promise<void> {
+  private async go(script: string, token: string): Promise<void> {
     const controller = new AbortController();
     this.abort = controller;
     try {
-      const id = await this.ensure(scope, controller.signal);
+      const id = await this.ensure(controller.signal);
+      if (id === null) {
+        // Ended in place before anything was sent to run: the note says why.
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false });
+        return;
+      }
       const out = await runScript(this.client, this.connId, id, script, token, controller.signal);
       // Given up meanwhile (the session ended, or the console was lost with its connection): an answer that came anyway sets nothing.
       if (controller.signal.aborted) return;
@@ -435,7 +546,15 @@ export class ConsoleSession {
       });
       this.finished(out.answer);
     } catch (err) {
-      if ((err instanceof DOMException && err.name === 'AbortError') || controller.signal.aborted) return;
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        // Given up before it was sent while the session goes on (lib/guard.ts:
+        // its connection was opened again, or went, since the run was asked;
+        // whatever ends the session says the rest): nothing ran, nothing is
+        // said, and the tab no longer says it runs.
+        this.set({ running: false, startedAt: null, stopping: false, error: null, confirm: null, confirmBusy: false });
+        return;
+      }
       if (err instanceof ApiError && err.status === 404 && err.code === 'not_found' && this.id !== null) {
         // Found gone after a close whose outcome is not known: that close went through.
         if (this.closeGone()) return;
@@ -470,8 +589,8 @@ export class ConsoleSession {
     this.set({ running: false, startedAt: null, stopping: false, error: err, confirm: null, confirmBusy: false, confirmSpent: confirmed });
   }
 
-  /** Runs the script in the text area, in scope. */
-  run(scope: string[]): void {
+  /** Runs the script in the text area, on the session's console (made in its place first when it holds none). */
+  run(): void {
     // A close of this console is under way: nothing is sent on it (the screen offers no Run meanwhile).
     if (this.closing || this.view.running || this.view.confirm) return;
     const script = this.view.script;
@@ -483,9 +602,9 @@ export class ConsoleSession {
     }
     // A run asked after a close that did not close: the person goes on here, and what came of that close is not read any more.
     this.closeUnanswered = false;
-    this.set({ running: true, startedAt: this.now(), error: null, note: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false, closeAsked: null, closeError: null });
+    this.set({ running: true, startedAt: this.now(), error: null, note: null, noteError: null, tooLarge: null, confirm: null, answer: null, stopping: false, confirmSpent: false, closeAsked: null, closeError: null });
     this.runsBegun++;
-    void this.go(script, scope, '');
+    void this.go(script, '');
   }
 
   /** The person confirmed in the window: the script the window was built from runs, with its token. */
@@ -494,8 +613,7 @@ export class ConsoleSession {
     if (!c) return; // no window, nothing to confirm
     // A close of this console is under way: nothing is sent; the window stays, its token unspent.
     if (this.closing) return;
-    const scope = this.view.scope;
-    if (scope === null || this.id === null) {
+    if (this.id === null) {
       // The console ended behind the window: say so instead of doing nothing.
       this.lost();
       return;
@@ -507,9 +625,9 @@ export class ConsoleSession {
     // The window closes before the run is sent: its token goes with this run
     // alone and is never sent again, whatever the answer.
     this.closeUnanswered = false;
-    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, confirmSpent: false, closeAsked: null, closeError: null });
+    this.set({ confirm: null, running: true, startedAt: this.now(), error: null, note: null, noteError: null, confirmSpent: false, closeAsked: null, closeError: null });
     this.runsBegun++;
-    void this.go(c.script, scope, c.token);
+    void this.go(c.script, c.token);
   }
 
   /**
@@ -525,13 +643,15 @@ export class ConsoleSession {
       this.closedLater();
       return;
     }
+    // A making on its way is given up with its connection: what it makes is closed at once, also while the tab's close waits.
+    if (this.making) this.making.byTab = false;
     this.abort?.abort();
     this.lost();
     if (this.view.running) this.set({ running: false, startedAt: null, stopping: false });
   }
 
   cancelConfirm(): void {
-    this.set({ confirm: null, note: 'cancelled' });
+    this.set({ confirm: null, note: 'cancelled', noteError: null });
   }
 
   /**
@@ -541,7 +661,9 @@ export class ConsoleSession {
    * (the program stops a run when its console is closed, and answers it with
    * the engine's "stopped", or 404 when the console was gone before it began;
    * internal/core/work/console.go, shut and Run). An answer after the session
-   * ended, or after the console was replaced, sets nothing.
+   * ended, or after the console was replaced, sets nothing. While the run's
+   * making is on its way the session holds no console and no statement runs:
+   * nothing is sent.
    */
   async stop(): Promise<void> {
     const id = this.id;
@@ -592,9 +714,34 @@ export class ConsoleSession {
    * settles the earlier one); not sent or refused, it settles nothing: the
    * earlier close stays not known, as the screen said it, and is still read
    * (closeAnswered). Unanswered or held itself, it is the one not known.
+   * Asked while the making of the run under way now is on its way, the
+   * session holding no console: the run is given up, and this close waits
+   * for the making's answer; a console it answers with becomes this
+   * session's (ensure), and the close goes on with it as above; none, the tab
+   * goes. The tab never goes before. A stale making (of a run given up
+   * another way) is not waited for. Ended meanwhile (the page left, the
+   * connection's close found done, its connection closed elsewhere after
+   * the person's close of this tab had got no answer): nothing is set, and
+   * true: whoever ended it took the tab away.
    */
   async askClose(): Promise<boolean> {
     if (this.closing) return false;
+    const making = this.making;
+    if (this.id === null && making && !making.signal.aborted) {
+      this.closing = true;
+      making.byTab = true;
+      this.set({ closing: true, closeAsked: null, closeError: null });
+      // The run is given up: nothing of it is sent; a console made meanwhile becomes this session's (ensure).
+      this.abort?.abort();
+      if (this.view.running) this.set({ running: false, startedAt: null, stopping: false });
+      try {
+        await making.answered;
+      } finally {
+        this.closing = false;
+        if (!this.over && this.view.closing) this.set({ closing: false });
+      }
+      if (this.over) return true;
+    }
     const id = this.id;
     if (!id) {
       this.end();
@@ -688,6 +835,7 @@ export class ConsoleSession {
 
   /** This page holds nothing of the console any more; nothing is sent. */
   private end(): void {
+    this.over = true;
     this.abort?.abort();
     this.id = null;
     this.closeUnanswered = false;

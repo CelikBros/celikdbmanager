@@ -7,21 +7,21 @@ import { connectionPath, type Client } from '../lib/api.ts';
 import { nextRefusals, saysBusy } from '../lib/busy.ts';
 import { engineMark } from '../lib/engines.ts';
 import { has } from '../lib/features.ts';
-import { buildTree, connKey, groupKey, listedApart, listKey, refKey, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
+import { afterGivenUp, buildTree, connKey, forgetAsked, givenUp, groupKey, listedApart, listKey, refKey, staleGroupLists, type Answered, type DescState, type Item, type ListState, type Node } from '../lib/explorer.ts';
 import { plainMarked } from '../lib/marks.ts';
 import { afterOf, firstPage, nextPage } from '../lib/paging.ts';
 import { readBody } from '../lib/refresh.ts';
 import { groupTitle as kindGroupTitle, kindTitle, sectionInfo, sectionTitle, STRUCTURE_READ, type Texts } from '../lib/structure.ts';
-import type { OpenConnection } from '../lib/openConn.ts';
+import { offersOpen, stateWords, type OpenConnection } from '../lib/openConn.ts';
 import { treeKey, typeAhead, visibleRows, type Row } from '../lib/treeModel.ts';
 import type { Connection, DbObject, Described, Driver, KindsAnswer, ListAnswer, OutlineAnswer, Ref } from '../lib/wire.ts';
 import { Busy, ErrorGuide } from '../ui/Guidance.tsx';
 import { EngineTag, Icon, type IconName } from '../ui/Icon.tsx';
 import { Say, Shown } from '../ui/Shown.tsx';
 import { ConnProblem } from './ConnProblem.tsx';
-import { treeActs, type TreeAct } from '../lib/design.ts';
+import { rowButtonAct, treeActs, type TreeAct } from '../lib/design.ts';
 import { transferActs, type TransferKind } from '../lib/transfer.ts';
-import { TreeMenu, TreeMenuButton, type RowAct } from './TreeMenu.tsx';
+import { TreeActButton, TreeMenu, TreeMenuButton, type RowAct } from './TreeMenu.tsx';
 
 // The explorer: every saved connection, and below an open one what its
 // driver lists (lib/explorer.ts), loaded when a node is opened (POST
@@ -155,6 +155,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setKinds((all) => ({ ...all, [at]: { status: 'loaded', answer } }));
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        // Given up by the page: no failure (lib/explorer.ts, afterGivenUp).
+        if (givenUp(error)) return setKinds((all) => afterGivenUp(all, at));
         // Without the counts the groups come from the listing, as they did.
         setKinds((all) => (quiet && all[at]?.status === 'loaded' ? all : { ...all, [at]: { status: 'failed', error } }));
       }
@@ -182,6 +184,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setRefusals((all) => (all[k] ? { ...all, [k]: 0 } : all));
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        if (givenUp(error)) return setLists((all) => afterGivenUp(all, k));
         setRefusals((all) => ({ ...all, [k]: nextRefusals(all[k] ?? 0, error) }));
         // A refresh that fails keeps the list shown; one asked for shows why.
         setLists((all) => (quiet && all[k]?.status === 'loaded' ? all : { ...all, [k]: { status: 'failed', error } }));
@@ -207,6 +210,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setLists((all) => ({ ...all, [k]: { status: 'loaded', ...nextPage(held, out) } }));
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        if (givenUp(error)) return setLists((all) => afterGivenUp(all, k));
         setLists((all) => ({ ...all, [k]: { ...prev, loadingMore: false, moreError: error } }));
       }
     },
@@ -240,6 +244,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         });
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        if (givenUp(error)) return setGroupLists((all) => afterGivenUp(all, k));
         setGroupLists((all) => {
           const was = all[k];
           if (how === 'more' && was?.status === 'loaded') return { ...all, [k]: { ...was, loadingMore: false, moreError: error } };
@@ -263,6 +268,21 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     }
   }, [kinds, lists, groupLists, loadGroup]);
 
+  // A group's own listing exists only while the group is listed apart
+  // (lib/explorer.ts, staleGroupLists): one no longer listed apart goes, so no
+  // refresh asks it again, and its request counter moves on, so that an answer
+  // still on its way is not taken and does not bring it back.
+  useEffect(() => {
+    const stale = staleGroupLists(kinds, lists, groupLists);
+    if (stale.length === 0) return;
+    forgetAsked(asked.current, stale);
+    setGroupLists((all) => {
+      const rest = { ...all };
+      for (const gk of stale) delete rest[gk];
+      return rest;
+    });
+  }, [kinds, lists, groupLists]);
+
   /** The sections an object has, with their counts: its parts after the columns. */
   const loadOutline = useCallback(
     async (connId: string, ref: Ref) => {
@@ -279,6 +299,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setOutlines((all) => ({ ...all, [k]: { status: 'loaded', answer } }));
       } catch (error) {
         if (asked.current.get(ask) !== n) return;
+        if (givenUp(error)) return setOutlines((all) => afterGivenUp(all, k));
         setOutlines((all) => ({ ...all, [k]: { status: 'failed', error } }));
       }
     },
@@ -300,6 +321,7 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
         setDescs((all) => ({ ...all, [k]: { status: 'loaded', described: d } }));
       } catch (error) {
         if (asked.current.get(k) !== n) return;
+        if (givenUp(error)) return setDescs((all) => afterGivenUp(all, k));
         setDescs((all) => ({ ...all, [k]: { status: 'failed', error } }));
       }
     },
@@ -312,7 +334,10 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
   // close (not sent, refused, or of an outcome not known) keeps the tree as it
   // was, and lists nothing again. A listing asked for then would sign in
   // again (it is not quiet) and open again on the program a connection whose
-  // close may have gone through (lib/openConn.ts, askClose and closeAnswered).
+  // close may have gone through (lib/openConn.ts, askClose and closeAnswered);
+  // one the person asks for after such a close is not sent before the close is
+  // settled by one question, and fails in place when that question decides
+  // nothing (lib/openConn.ts, closeSettled).
   const phaseOf = useRef(new Map<string, string>());
   const phaseKey = shownConns.map((c, i) => `${c.id}:${ctlStates[i]?.phase.kind ?? 'idle'}`).join(',');
   useEffect(() => {
@@ -459,7 +484,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
     if (!open) return;
     if (d.t === 'conn') {
       const ctl = ctlOf(d.connId);
-      if (ctl && ctl.state.phase.kind === 'idle') onOpen(ctl.state.identity);
+      // Only a connection not opened here opens by this (lib/openConn.ts, offersOpen).
+      if (ctl && ctl.state.phase.kind === 'idle' && offersOpen(ctl.state.phase.kind, driverOf(d.connId) !== null)) onOpen(ctl.state.identity);
     }
     // Opened again, a list is listed again at once; what it showed stays until the answer comes.
     if (d.t === 'container') void load(d.connId, d.path, lists[listKey(d.connId, d.path)]?.status === 'loaded');
@@ -609,6 +635,8 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
       <div className="tree" role="tree" aria-label={t('tree.label')} onKeyDown={onKey} data-testid="tree">
         {rows.map((row) => {
           const acts = actsOf(row);
+          // The action the row shows at all times, beside its menu (lib/design.ts, rowButtonAct).
+          const quick = rowButtonAct(acts);
           return (
           <Fragment key={row.node.key}>
           <TreeRow
@@ -635,7 +663,14 @@ export function Explorer({ drivers, conns, connections, ctlOf, versions, onOpen,
               listOf={(connId, path, kind) => (kind ? groupLists[groupKey(connId, path, kind)] : lists[listKey(connId, path)])}
               onMore={(connId, path, kind) => void (kind ? loadGroup(connId, path, kind, 'more') : loadMore(connId, path))}
               onOpenByName={(connId, path, name) => onOpenObject(connId, { path, kind: '', name })}
-              act={acts.length > 0 ? <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} label={row.node.data.t === 'container' ? t('xfer.act.menu') : undefined} /> : null}
+              act={
+                acts.length > 0 ? (
+                  <>
+                    {quick && <TreeActButton act={quick} onAct={() => doAct(row, quick)} />}
+                    <TreeMenuButton open={menuFor === row.node.key} onOpen={() => setMenuFor(menuFor === row.node.key ? null : row.node.key)} label={row.node.data.t === 'container' ? t('xfer.act.menu') : undefined} />
+                  </>
+                ) : null
+              }
             />
           </TreeRow>
           {menuFor === row.node.key && acts.length > 0 && (
@@ -775,7 +810,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
             <small>{about}</small>
           </span>
           <span className={`state${open ? '' : ' off'}`} aria-hidden="true" />
-          <span className="sr-only">{open ? t('tree.conn_open') : t('tree.conn_closed')}</span>
+          <span className="sr-only">{t(stateWords(state?.phase ?? { kind: 'idle' }))}</span>
           {open && (
             <button
               type="button"
@@ -894,8 +929,7 @@ function RowBody({ row, drivers, ctlOf, kindName, onClose, onEdit, onRetry, list
       }
       const ctl = ctlOf(d.connId);
       if (!ctl) return null;
-      const driver = drivers.find((x) => x.id === ctl.state.identity.driver) ?? null;
-      return <ConnProblem ctl={ctl} driver={driver} prefix="ws" compact onEdit={onEdit} onDismiss={() => onClose(d.connId)} />;
+      return <ConnProblem ctl={ctl} driverOf={(c) => drivers.find((x) => x.id === c.driver) ?? null} prefix="ws" compact onEdit={onEdit} onDismiss={() => onClose(d.connId)} />;
     }
   }
 }

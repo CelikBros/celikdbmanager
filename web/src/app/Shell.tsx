@@ -40,6 +40,7 @@ import { TopBar } from './TopBar.tsx';
 import { afterRun } from '../lib/afterRun.ts';
 import type { TreeAct } from '../lib/design.ts';
 import type { TableResult } from '../lib/tableWire.ts';
+import { withoutWindow } from '../lib/tableFlow.ts';
 import { Designer } from '../screens/Designer.tsx';
 import { TableActHost, type TableAct } from '../screens/TablePlan.tsx';
 
@@ -175,6 +176,8 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
         ctl.subscribe(bump);
         ctl.statements.subscribe(bump);
         ctl.onClosed(() => connClosedLater.current(c.id));
+        // How many consoles of this page hold the connection, or are on their way (lib/statementWait.ts, seeConsoles).
+        ctl.statements.seeConsoles(() => [...sessions.current.values()].filter((s) => s.connection === c.id && s.holds()).length);
         ctls.current.set(c.id, ctl);
       }
       return ctl;
@@ -235,9 +238,12 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
       if (made && made.kind === 'sql' && !sessions.current.has(made.id)) {
         const ctl = ctls.current.get(made.connId);
         if (ctl) {
-          const s = new ConsoleSession(ctl.work, made.connId, {
+          // The tab's place is fixed when it opens: its session's one place (lib/consoleSession.ts).
+          const s = new ConsoleSession(ctl.work, made.connId, made.place, {
             onFinished: (a) => (changesStructure(a) ? bumpVersion(made.connId) : undefined),
             onRunning: (running) => ctl.statements.mark(made.id, running),
+            // A making of unknown outcome: a console this page cannot see may hold the connection.
+            onUnseen: () => ctl.statements.madeUnseen(),
             // The person's close that got no answer was found done: the tab goes, nothing more is sent.
             onClosed: () => {
               sessions.current.delete(made.id);
@@ -293,6 +299,11 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
     setRedescribe((r) => ({ connId, refs: out.tree, n: (r?.n ?? 0) + 1 }));
     setDropped(out.dropped);
   };
+  // The tree's action window shown now. Its end (closed, given up, its run
+  // done) takes away only itself, by its own count, never a newer window
+  // opened since (lib/tableFlow.ts, withoutWindow): its handlers are made
+  // while it is the one shown, and keep its count.
+  const actN = tableAct?.n ?? -1;
 
   /**
    * Documents go. Their consoles: closed best-effort when it went elsewhere
@@ -312,13 +323,19 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
   /**
    * The person closes an SQL tab (lib/consoleSession.ts, askClose): the tab
    * goes once its console's close is done; a close not sent or not answered
-   * keeps it, shown, with what happened.
+   * keeps it, shown, with what happened. A session that ended while its close
+   * waited (the page left, the connection went) was taken away by what ended
+   * it: nothing more is done here, no document closed twice, no focus moved.
    */
   const askCloseDoc = useCallback(async (id: string, fromKeys = false) => {
     const s = sessions.current.get(id);
-    if (s && !(await s.askClose())) {
-      setDocs((d) => (d.list.some((x) => x.id === id) ? showDoc(d, id) : d));
-      return;
+    if (s) {
+      const went = await s.askClose();
+      if (sessions.current.get(id) !== s) return;
+      if (!went) {
+        setDocs((d) => (d.list.some((x) => x.id === id) ? showDoc(d, id) : d));
+        return;
+      }
     }
     if (fromKeys) focusStrip.current = true;
     sessions.current.delete(id);
@@ -349,6 +366,15 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
       for (const d of docsOf(docs, ctl.id)) sessions.current.get(d.id)?.connectionClosed();
     }
   }, [phases, docs]);
+  // The tree's action window is no document: it goes when its connection goes,
+  // any way (closed here, found closed later, closed, changed or deleted
+  // elsewhere), and asks nothing more of it. A close under way keeps it, as it
+  // keeps the documents.
+  useEffect(() => {
+    if (!tableAct) return;
+    const kind = ctls.current.get(tableAct.connId)?.state.phase.kind;
+    if (kind !== 'open' && kind !== 'closing') setTableAct(null);
+  }, [phases, tableAct]);
   // The panel way: the connection said deleted or changed is another
   // sign-in's doing (see panelConnId below): the program's problem, said by
   // the page (onPanelEnded), which ends nothing.
@@ -876,7 +902,7 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
               const live = phase?.kind === 'open' ? phase : phase?.kind === 'closing' && phase.was.kind === 'open' ? phase.was : null;
               const away = !standsAlone && ctl && phase && phase.kind !== 'open' ? (
                 <div className="doc-away">
-                  <ConnProblem ctl={ctl} driver={driverOf(ctl.state.identity)} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
+                  <ConnProblem ctl={ctl} driverOf={driverOf} prefix="doc" onEdit={panelWay ? undefined : editConnection} onDismiss={() => void reallyClose(ctl.id)} />
                 </div>
               ) : null;
               const covered = away !== null;
@@ -1052,10 +1078,11 @@ export function Shell({ client: base, gate, drivers, product, version, look, onS
           act={tableAct}
           client={ctlOf(tableAct.connId)!.work}
           onDone={(connId, was, result) => {
-            setTableAct(null);
+            setTableAct(withoutWindow(actN));
             onTableRun(connId, was, result, null);
           }}
-          onClose={() => setTableAct(null)}
+          onClose={() => setTableAct(withoutWindow(actN))}
+          onUnanswered={bumpVersion}
         />
       )}
       {form && !panelWay && (

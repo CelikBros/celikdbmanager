@@ -20,7 +20,11 @@
 // own end (the door ends the window), and the door's end crossing an answer
 // of the program (the door's page wins); an answer of the program that copies
 // a door's code is not followed; each passing answer of the door keeps the
-// page and says the door's own sentence, and Try again works; an answer that
+// page and says the door's own sentence, and Try again works; an open the
+// door held after it passed it on is said as not known, with Open again; a
+// read asked after a connection's close of unknown outcome is not sent before
+// that close is settled, and the tree's action window opened then goes with
+// the connection once that close is found done, saying no failure; an answer that
 // is not passing leaves; a statement over 1 MiB is not sent; a database that
 // refuses the sign-in; storage after a whole visit; no call to the presence
 // route; the policy header on and no violation; no service worker; the page
@@ -433,6 +437,8 @@ for (const e of ENGINES) {
       assert.equal(await back.getAttribute('target'), null, 'an ordinary link, in this window');
       await textMatches(back, /^Panelin veritabanlarına dön$/);
       assert.deepEqual(await page.getByTestId('panel-database').allTextContents(), [f().name, OTHER_DB]);
+      // The connection's state in the words the tree and the list of saved connections use (lib/openConn.ts, stateWords).
+      await textMatches(byId('start-state'), new RegExp(`^${tr['conn.state.open']}$`));
       // Both layouts and both looks: the way back is a control of the bar's
       // own height, never an underlined text link.
       for (const density of ['dense', 'roomy'] as const) {
@@ -1716,6 +1722,158 @@ for (const e of ENGINES) {
       }
     });
 
+    test('an open the door held after it passed it on: not known whether it opened, Open again and never Try again; opened again, it opens', { timeout: 120_000 }, async () => {
+      const OPEN = /^\/api\/v1\/connections\/[^/]+\/open$/;
+      const opens = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && OPEN.test(r.path)).length;
+      await fresh();
+      await page.getByTestId('ws-close').first().click();
+      await page.locator('[data-testid="tree-container"]').first().waitFor({ state: 'detached', timeout: 20_000 });
+      const before = opens();
+      await run.holdNext({ path: '/api/v1/connections/*/open', method: 'POST', sent: '1' });
+      const conn = page.getByTestId('tree-conn').first();
+      if ((await conn.getAttribute('aria-expanded')) === 'true') await conn.getByTestId('tree-twisty').click();
+      await conn.getByTestId('tree-twisty').click();
+      const failed = await visible(byId('ws-open-failed'), 40_000);
+      assert.equal(await failed.getAttribute('data-guidance'), 'unknown');
+      await textMatches(failed, within(tr['err.tool.door_hold.open.title']));
+      await textMatches(failed, within(tr['err.tool.door_hold.open.next']));
+      await textMatches(failed.getByTestId('door-aside'), within(passedWords('DBM_NOT_ANSWERING')));
+      assert.equal(await byId('ws-try-again').count(), 0, 'never "try again"');
+      await textMatches(byId('ws-open-again'), new RegExp(`^${tr['ws.open_again']}$`));
+      assert.equal(opens(), before + 1);
+      await shot(page, `panel-${e.id}-held-open`);
+      await byId('ws-open-again').click();
+      await visible(page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`), 40_000);
+      assert.equal(opens(), before + 2, 'opened by the second open');
+      assert.equal(await byId('ws-open-failed').count(), 0);
+      await clean('an open held', [/status of 503/]);
+    });
+
+    test('after a connection’s close the door held after it passed it on, a read asked from the tree is not sent before the close is settled: said in place, nothing signs in; settled, the connection goes', { timeout: 180_000 }, async () => {
+      const CLOSE = /^\/api\/v1\/connections\/[^/]+\/close$/;
+      const READ = /^\/api\/v1\/connections\/[^/]+\/(describe|outline|facts|section|read|count|list|kinds)$/;
+      const closes = () => requestsOf(page, 0).filter((r) => r.method === 'POST' && CLOSE.test(r.path)).length;
+      const server = page.locator('[data-testid="server"]');
+      const readings: Array<{ path: string; openOnly: boolean }> = [];
+      const listen = (r: import('playwright-core').Request) => {
+        const path = new URL(r.url()).pathname;
+        if (r.method() !== 'POST' || !READ.test(path)) return;
+        let openOnly = false;
+        try {
+          openOnly = (JSON.parse(r.postData() ?? 'null') as { open_only?: unknown } | null)?.open_only === true;
+        } catch {
+          // Not JSON: not open_only.
+        }
+        readings.push({ path, openOnly });
+      };
+      await fresh();
+      await visible(server.first(), 40_000);
+      const db = page.locator(`[data-testid="tree-container"][data-name=${JSON.stringify(f().name)}]`).first();
+      await visible(db, 30_000);
+      if ((await db.getAttribute('aria-expanded')) === 'true') await db.getByTestId('tree-twisty').click();
+      page.on('request', listen);
+      try {
+        const before = closes();
+        await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '1' });
+        // The questions about the close are held (0) while the test needs its outcome not known.
+        const QUESTIONS = 20;
+        for (let i = 0; i < QUESTIONS; i++) await run.holdNext({ path: '/api/v1/connections/*/kinds', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+        await byId('ws-close').click();
+        await visible(byId('conn-close-held'), 30_000);
+        readings.length = 0;
+        // A read asked from the tree: the database's list.
+        await db.getByTestId('tree-twisty').click();
+        const failed = await visible(page.getByTestId('tree-failed'), 30_000);
+        await textMatches(failed, within(tr['err.tool.close_unknown.title']));
+        await page.waitForTimeout(1_500);
+        assert.deepEqual(readings.filter((r) => !r.openOnly), [], 'nothing that may sign in was sent');
+        // That the read asks about the close before it fails is not claimed
+        // here: from the outside, its question cannot be told from the same
+        // question the regular check asks, nor from one a not_open answer to the
+        // tree's own refresh asks. src/lib/openConn.test.ts proves it.
+        assert.ok((await server.count()) > 0, 'nothing decided: the connection stays');
+        await shot(page, `panel-${e.id}-held-close-read`);
+        // The questions go through: the close went through, and the connection goes without a second close.
+        await run.holdNext(null);
+        await server.first().waitFor({ state: 'detached', timeout: 60_000 });
+        assert.equal(closes(), before + 1, 'no second close');
+        assert.deepEqual(readings.filter((r) => !r.openOnly), [], 'nothing signed in again');
+        await clean('a read after a close held', [/status of 503/]);
+      } finally {
+        page.off('request', listen);
+      }
+    });
+
+    test('the tree’s action window of a connection whose close the door held after it passed it on goes with the connection when the question finds it not open: no failure, no try again, nothing signs in', { timeout: 180_000 }, async () => {
+      const table = 'held_tree';
+      const q = e.id === 'postgresql' ? `public.${table}` : `\`${f().name}\`.${table}`;
+      const SIGNS = /^\/api\/v1\/connections\/[^/]+\/(tables\/(describe|plan|run)|list|describe|kinds)$/;
+      const server = page.locator('[data-testid="server"]');
+      const sent: Array<{ path: string; openOnly: boolean }> = [];
+      const listen = (r: import('playwright-core').Request) => {
+        const path = new URL(r.url()).pathname;
+        if (r.method() !== 'POST' || !SIGNS.test(path)) return;
+        let openOnly = false;
+        try {
+          openOnly = (JSON.parse(r.postData() ?? 'null') as { open_only?: unknown } | null)?.open_only === true;
+        } catch {
+          // Not JSON: not open_only.
+        }
+        sent.push({ path, openOnly });
+      };
+      labValue(e.id, f(), `CREATE TABLE ${q} (id ${e.id === 'postgresql' ? 'integer' : 'INT'} PRIMARY KEY)`);
+      labValue(e.id, f(), `INSERT INTO ${q} (id) VALUES (1)`);
+      try {
+        await fresh();
+        await visible(server.first(), 40_000);
+        await expandPath(page, e.home(f()));
+        const rel = page.locator(`[data-testid="tree-relation"][data-name="${table}"]`).first();
+        await visible(rel, 30_000);
+        page.on('request', listen);
+        await run.holdNext({ path: '/api/v1/connections/*/close', method: 'POST', sent: '1' });
+        // The questions about the close are held (0) while the test needs its outcome not known.
+        for (let i = 0; i < 20; i++) await run.holdNext({ path: '/api/v1/connections/*/kinds', method: 'POST', sent: '0', code: 'DBM_BUSY' });
+        await byId('ws-close').click();
+        await visible(byId('conn-close-held'), 30_000);
+        sent.length = 0;
+        // The window opened from the tree: its first read is not sent, and says why in place.
+        await rel.locator('.lb').first().click();
+        await rel.getByTestId('tree-act-menu').click();
+        await visible(byId('tree-menu'));
+        await byId('tree-act-truncate').click();
+        const win = await visible(byId('table-plan'), 30_000);
+        await textMatches(await visible(win.getByTestId('act-read-failed'), 30_000), within(tr['err.tool.close_unknown.title']));
+        assert.deepEqual(sent.filter((r) => !r.openOnly), [], 'nothing that may sign in was sent');
+        await shot(page, `panel-${e.id}-held-close-tree-window`);
+        // From now on, a failure said in the window is recorded.
+        await page.evaluate(() => {
+          const w = window as unknown as { saidFailed: string[] };
+          w.saidFailed = [];
+          new MutationObserver((changes) => {
+            for (const c of changes)
+              for (const n of c.addedNodes) {
+                if (!(n instanceof HTMLElement)) continue;
+                const hit = n.matches('[data-testid="act-read-failed"]') ? n : n.querySelector('[data-testid="act-read-failed"]');
+                if (hit) w.saidFailed.push(hit.textContent ?? '');
+              }
+          }).observe(document.body, { childList: true, subtree: true });
+        });
+        // The questions go through: the close went through. The window goes with the connection.
+        await run.holdNext(null);
+        await server.first().waitFor({ state: 'detached', timeout: 60_000 });
+        await win.waitFor({ state: 'detached', timeout: 10_000 });
+        await page.waitForTimeout(1_500);
+        assert.deepEqual(await page.evaluate(() => (window as unknown as { saidFailed: string[] }).saidFailed), [], 'no failure was said in the window');
+        assert.equal(await byId('table-plan').count(), 0, 'no window is left to try again from');
+        assert.deepEqual(sent.filter((r) => !r.openOnly), [], 'nothing signed in');
+        assert.equal(labValue(e.id, f(), `SELECT count(*) FROM ${q}`), '1', 'nothing ran');
+        await clean('a tree window after a close held', [/status of 503/]);
+      } finally {
+        page.off('request', listen);
+        labValue(e.id, f(), `DROP TABLE IF EXISTS ${q}`);
+      }
+    });
+
     test('an answer of the door that is not passing ends the window: the page leaves for the door’s page', async () => {
       for (const [code, status] of [
         ['DBM_ENDED_REFUSED', undefined],
@@ -2094,6 +2252,37 @@ for (const e of ENGINES) {
       assert.equal((await run.last()).ended, '');
       await clean('privileged');
     });
+
+    // MariaDB has no cheap place for it here: the panel's account reaches only
+    // the databases the panel names, and the fixture's own is not empty
+    // (e2e/design.spec.ts holds it in the stand-alone way).
+    if (e.id === 'postgresql') {
+      test('a schema with nothing in it: its tables’ group with 0 and a + seen at all times, which opens a new table’s designer there', async () => {
+        const schema = 'panel_empty';
+        labValue(e.id, f(), `CREATE SCHEMA ${schema};`);
+        try {
+          await fresh();
+          await expandPath(page, [f().name, schema]);
+          const group = page.locator('[data-testid="tree-group"][data-kind="table"]').first();
+          await visible(group, 30_000);
+          assert.equal(await page.locator('[data-testid="tree-group"][data-kind="table"]').count(), 1, 'one container is open');
+          await textMatches(group.getByTestId('tree-group-count'), /^0$/);
+          assert.equal(await byId('tree-empty').count(), 0, 'no "nothing here" beside the groups');
+          const plus = group.getByTestId('tree-new');
+          assert.equal(await plus.getAttribute('aria-label'), tr['design.act.new'], 'named in the panel’s language, as the menu’s item');
+          await page.mouse.move(1, 1);
+          assert.equal(await plus.evaluate((el) => getComputedStyle(el).opacity), '1', 'seen without a hover');
+          await plus.click();
+          const designer = await visible(current(page).locator('[data-testid="designer"]'), 30_000);
+          assert.equal(await designer.getAttribute('data-fresh'), 'true');
+          assert.deepEqual(await designer.locator('.crumb-part').allTextContents(), [f().name, schema], 'a new table in the empty schema');
+          await shot(page, `panel-${e.id}-empty-schema`);
+          await clean('an empty schema');
+        } finally {
+          labValue(e.id, f(), `DROP SCHEMA IF EXISTS ${schema} CASCADE;`);
+        }
+      });
+    }
 
     test('no export and no import anywhere: no entry on the database, no menu, no jobs button, and the page never asks the program’s transfer routes', async () => {
       const since = Date.now();

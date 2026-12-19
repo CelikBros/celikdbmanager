@@ -4,10 +4,10 @@ Bir veritabanı yönetim aracı: Go ile yazılmış, web ekranları içinde gele
 Bugün PostgreSQL ve MariaDB veritabanlarını yönetir; her motorun kendi sürücüsü vardır ve
 ekranlar her motor için o motorda olanı gösterir.
 
-**Durum: üçüncü beta, `v0.1.0-beta.3`.** Bu bir beta sürümüdür: kopyası elinizde olan
+**Durum: dördüncü beta, `v0.1.0-beta.4`.** Bu bir beta sürümüdür: kopyası elinizde olan
 verilerde kullanın. Nelerin denendiği, nelerin denenmediği ve bilinip bırakılan kusurlar
 sürümle birlikte yayımlanan sürüm notlarında yazılıdır:
-`docs/RELEASE-NOTES-v0.1.0-beta.3.md` (İngilizce).
+`docs/RELEASE-NOTES-v0.1.0-beta.4.md` (İngilizce).
 
 ## Ne yapar
 

@@ -346,3 +346,43 @@ test('a request the page did not send while it gets no answer says so, and that 
   assert.match(translate('en', 'err.tool.not_sent.title'), /Nothing was done/);
   assert.match(translate('tr', 'err.tool.not_sent.title'), /Hiçbir şey yapılmadı/);
 });
+
+test('the page\'s own close_unknown is said with its own words, blocked, and never as the program\'s', async () => {
+  const { closeUnknownError } = await import('./guard.ts');
+  const e = explain(closeUnknownError());
+  assert.equal(e.title, 'err.tool.close_unknown.title');
+  assert.equal(e.next, 'err.tool.close_unknown.next');
+  assert.equal(e.tone, 'blocked');
+  assert.equal(e.words, '', 'no words of the program');
+});
+
+test('an open whose outcome is not known has its own words; the same answers elsewhere keep theirs', async () => {
+  const { NO_ANSWER } = await import('./api.ts');
+  const noAnswer = new ApiError(0, { code: NO_ANSWER, message: '' }, { unanswered: 'done' });
+  const held = new ApiError(503, { code: DOOR_HOLD, message: '' }, { unanswered: 'done' });
+  assert.equal(explain(noAnswer, { open: true }).title, 'err.tool.no_answer.open.title');
+  assert.equal(explain(noAnswer, { open: true }).next, 'err.tool.no_answer.open.next');
+  assert.equal(explain(held, { open: true }).title, 'err.tool.door_hold.open.title');
+  assert.equal(explain(noAnswer).title, 'err.tool.no_answer.done.title', 'not an open: as before');
+  assert.equal(explain(held).title, 'err.tool.door_hold.done.title');
+  // A hold that did not pass the open on, and an answered refusal: as before, with or without the context.
+  const notPassed = new ApiError(503, { code: DOOR_HOLD, message: '' });
+  assert.equal(explain(notPassed, { open: true }).title, explain(notPassed).title);
+  const refused = new ApiError(422, { code: 'sign_in_refused', message: '' });
+  assert.equal(explain(refused, { open: true }).title, explain(refused).title);
+});
+
+test('a busy refusal marked as a session this page cannot see has its own next step', async () => {
+  const { StatementWatch } = await import('./statementWait.ts');
+  const { Client } = await import('./api.ts');
+  const w = new StatementWatch();
+  w.madeUnseen();
+  const inner = Object.create(Client.prototype) as InstanceType<typeof Client>;
+  inner.request = async () => {
+    throw new ApiError(409, { code: 'connection_busy', message: 'm', details: ['console'] });
+  };
+  const err = await w.client(inner, 'c1').post('/api/v1/connections/c1/list', { path: [] }).catch((x: unknown) => x);
+  assert.equal(explain(err).next, 'err.tool.connection_busy.next_unseen');
+  assert.equal(explain(err).title, 'err.tool.connection_busy.title', 'the same refusal, said as such');
+  assert.equal(explain(new ApiError(409, { code: 'connection_busy', message: 'm', details: ['console'] })).next, 'err.tool.connection_busy.next_console', 'unmarked: as before');
+});

@@ -12,3 +12,8 @@
 export function readBody<T extends object>(body: T, self: boolean): T & { open_only?: true } {
   return self ? { ...body, open_only: true } : body;
 }
+
+/** Whether a request's body says open_only (readBody): such a read never signs in. */
+export function saysOpenOnly(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && (body as { open_only?: unknown }).open_only === true;
+}

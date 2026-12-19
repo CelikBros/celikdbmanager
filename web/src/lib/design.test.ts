@@ -6,6 +6,7 @@ import {
   addConstraint,
   addIndex,
   buildRequest,
+  clickActs,
   columnOptions,
   columnState,
   defaultChoice,
@@ -24,6 +25,7 @@ import {
   renameBody,
   renameIndex,
   revertRow,
+  rowButtonAct,
   setColumnType,
   setComment,
   setName,
@@ -110,6 +112,27 @@ test('features: what the driver offers decides what exists, and nothing does wit
     assert.deepEqual(treeActs(set, { t: 'group', kind: 'table' }), []);
     assert.deepEqual(treeActs(set, { t: 'object', kind: 'table' }), []);
   }
+});
+
+test('the button always on a row is a new table, and only where the row’s actions hold one', () => {
+  const f = (ids: string[]): Feature[] => ids.map((id) => ({ id, support: 'supported', note: '' }));
+  const change = f(['structure.change']);
+  assert.equal(rowButtonAct(treeActs(change, { t: 'group', kind: 'table' })), 'new', 'the tables’ group of a connection that changes tables');
+  assert.equal(rowButtonAct(treeActs(change, { t: 'object', kind: 'table' })), null, 'a table keeps its actions in the menu');
+  assert.equal(rowButtonAct(treeActs(change, { t: 'group', kind: 'view' })), null);
+  assert.equal(rowButtonAct(treeActs(change, { t: 'group', kind: 'sequence' })), null);
+  for (const set of [f([]), f(['tree.browse', 'structure.read']), [{ id: 'structure.change', support: 'not_supported', note: '' } as Feature], null]) {
+    assert.equal(rowButtonAct(treeActs(set, { t: 'group', kind: 'table' })), null, 'no button, not even a greyed one, where tables are not changed');
+  }
+  assert.equal(rowButtonAct(['export', 'import']), null, 'a database’s export and import stay in its menu');
+  assert.equal(rowButtonAct([]), null);
+});
+
+test('the second click of a double click on that button does nothing; a click and the keyboard act', () => {
+  assert.equal(clickActs(0), true, 'Enter or Space on the button');
+  assert.equal(clickActs(1), true);
+  assert.equal(clickActs(2), false, 'a double click opens one designer');
+  assert.equal(clickActs(3), false);
 });
 
 test('a type asks for a parameter only where it takes one, within the form’s bounds', () => {

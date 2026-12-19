@@ -52,6 +52,10 @@ import { Shown } from '../ui/Shown.tsx';
 // such statement before the last one that asks is listed first, in a group of
 // its own (lib/run.ts, confirmGroups). Each statement is placed by its number
 // among the script's statements and the line it starts on.
+//
+// A run that ends in place before anything was sent to run because the
+// console's making has an outcome not known says so in the results
+// (lib/consoleSession.ts, ensure), apart from a run's own outcome not known.
 
 export function effectKey(effect: Effect): TextKey {
   return `effect.${effect}`;
@@ -136,7 +140,7 @@ export function SqlConsole({ session, place, connection, drivers }: {
   // (lib/consolePlace.ts).
   const scopeFallback = t(noPlaceKey(homeOf(driverOf(connection), connection)));
   const run = () => {
-    if (!runDisabled) session.run(place);
+    if (!runDisabled) session.run();
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -296,6 +300,12 @@ export function SqlConsole({ session, place, connection, drivers }: {
               )}
               {view.note === 'stopped_before' && (
                 <Guidance tone="neutral" testId="sql-stopped-before" title={t('sql.stopped_before.title')} next={t('sql.stopped_before.next')} />
+              )}
+              {/* The console's making has an outcome not known (lib/consoleSession.ts, ensure): kept apart from a run's own. */}
+              {view.note === 'make_unknown' && (
+                <Guidance tone="unknown" testId="sql-make-unknown" title={t('sql.make_unknown.title')} why={t('sql.make_unknown.why')} next={t('sql.make_unknown.next')}>
+                  <DoorAside words={asideWords(view.noteError)} />
+                </Guidance>
               )}
               {/* A connection that is not open is said once, by the connection's own problem above the document (lib/guard.ts), not as this console's failure. */}
               {view.error !== null && !(view.error instanceof ApiError && view.error.code === 'not_open') && <ErrorGuide error={view.error} testId="sql-failed" />}

@@ -12,7 +12,12 @@
 //   accept()    keeps the token of the caution that refused the change, for
 //               this flow only, and plans again with it;
 //   close()     forgets the change; an answer still on its way is dropped,
-//               except a run that succeeded: that is still said (onDone).
+//               except a run that succeeded: that is still said (onDone), and
+//               a run whose outcome is not known (onUnanswered).
+//
+// A plan or a run the page gave up before sending it (AbortError: its
+// connection went, or the page left; lib/openConn.ts, closeSettled) is no
+// failure: nothing is said of it, and the flow holds nothing any more.
 //
 // The token lives in memory only, never in storage or an address.
 
@@ -62,6 +67,21 @@ export function refusedOp(error: ApiError): { op: number | null; words: string }
   return { op, words: m ? m[2]! : error.detail };
 }
 
+/**
+ * A window of the tree's actions ending (closed, given up, or its run done)
+ * takes away only itself, by the count it was opened with (n), never a newer
+ * window opened since: an answer that comes late to an older window must not
+ * take the window shown now, nor what that one may still have to say.
+ */
+export function withoutWindow<T extends { n: number }>(n: number): (shown: T | null) => T | null {
+  return (shown) => (shown !== null && shown.n === n ? null : shown);
+}
+
+/** A request the page gave up before sending it (head of this file). */
+function givenUp(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
+
 export function tableProblem(error: unknown, phase: 'plan' | 'run'): TableProblem {
   if (!(error instanceof ApiError)) return { code: 'unknown', fix: 'general', words: '', caution: null, op: null, error };
   const base = { code: error.code, words: error.detail, caution: null, op: null, error };
@@ -107,6 +127,8 @@ export class TableFlow {
   private readonly deps: TableFlowDeps;
   /** Called once a run succeeded, with its answer and the change's body. */
   onDone: (result: TableResult, body: TablePlanBody) => void = () => undefined;
+  /** Called once a run's outcome is not known (fix unanswered), with the change's body; also after the window closed. */
+  onUnanswered: (body: TablePlanBody) => void = () => undefined;
 
   constructor(deps: TableFlowDeps) {
     this.deps = deps;
@@ -141,6 +163,7 @@ export class TableFlow {
       this.set({ body: sent, phase: 'shown', plan, deadline: planDeadline(this.deps.now(), plan.expires_in_seconds), problem: null });
     } catch (error) {
       if (this.seq !== n) return;
+      if (givenUp(error)) return this.set(null);
       this.set({ body: sent, phase: 'failed', plan: null, deadline: 0, problem: tableProblem(error, 'plan') });
     }
   }
@@ -160,9 +183,13 @@ export class TableFlow {
       if (this.seq === n) this.set(null);
       this.onDone(result, f.body);
     } catch (error) {
+      const problem = tableProblem(error, 'run');
+      // It may have run: said even when the window was closed meanwhile.
+      if (problem.fix === 'unanswered') this.onUnanswered(f.body);
       if (this.seq !== n) return;
+      if (givenUp(error)) return this.set(null);
       // The plan stays beside the refusal: what a stopped run leaves is what it said.
-      this.set({ ...f, phase: 'failed', problem: tableProblem(error, 'run') });
+      this.set({ ...f, phase: 'failed', problem });
     }
   }
 

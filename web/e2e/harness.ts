@@ -339,6 +339,39 @@ export function mariadbIn(f: Fixture, sql: string): void {
   mariadb(`USE \`${f.name}\`;\n${sql}\n`);
 }
 
+/** The name of the fixture's second MariaDB database, the one with nothing in it (makeEmptyDatabase). */
+export const emptyDatabase = (f: Fixture): string => `${f.name}_e`;
+
+/**
+ * A MariaDB database with nothing in it, the fixture's user granted it as it
+ * is granted its own: made by the lab's administrator, as the fixture's own
+ * database is (the fixture's user may make no database of another name).
+ * Dropped by dropEmptyDatabase, and with the fixture.
+ */
+export function makeEmptyDatabase(f: Fixture): string {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
+  const db = emptyDatabase(f);
+  mariadb(`CREATE DATABASE \`${db}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\nGRANT ALL PRIVILEGES ON \`${grantName(db)}\`.* TO '${f.name}'@'%';\n`);
+  return db;
+}
+
+/**
+ * Drops what makeEmptyDatabase made: the database, then the grant (a grant
+ * outlives its database; the user's go with the user at the fixture's end).
+ * Safe to call twice: a grant already taken back is no error here.
+ */
+export function dropEmptyDatabase(f: Fixture): void {
+  if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
+  const db = emptyDatabase(f);
+  mariadb(`DROP DATABASE IF EXISTS \`${db}\`;\n`);
+  try {
+    mariadb(`REVOKE ALL PRIVILEGES ON \`${grantName(db)}\`.* FROM '${f.name}'@'%';\n`);
+  } catch (e) {
+    // MariaDB's error 1141: there is no such grant.
+    if (!/\b1141\b/.test(String(e))) throw e;
+  }
+}
+
 /** What a query answers in the lab, one value a line: in the fixture's PostgreSQL database as its own user, or in MariaDB as the lab's administrator. */
 export function labValue(engine: 'postgresql' | 'mariadb', f: Fixture, sql: string): string {
   if (!/^cdmtest_web_[0-9a-f]{8}$/.test(f.name)) throw new Error('not a fixture');
@@ -392,7 +425,7 @@ export function dropFixture(f: Fixture | null): string[] {
     problems.push(String(e));
   }
   try {
-    mariadb(`DROP DATABASE IF EXISTS \`${f.name}\`;\nDROP USER IF EXISTS '${f.name}_b'@'%';\nDROP USER IF EXISTS '${f.name}'@'%';\n`);
+    mariadb(`DROP DATABASE IF EXISTS \`${f.name}\`;\nDROP DATABASE IF EXISTS \`${emptyDatabase(f)}\`;\nDROP USER IF EXISTS '${f.name}_b'@'%';\nDROP USER IF EXISTS '${f.name}'@'%';\n`);
   } catch (e) {
     problems.push(String(e));
   }

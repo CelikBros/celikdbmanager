@@ -28,7 +28,8 @@ object on the right, a dense grid and the console, one page for both ways. The t
 build, sign and verify a release are in `release` (`release/RELEASE.md`); the first release
 is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`), the second `v0.1.0-beta.2`
 (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`), the third `v0.1.0-beta.3`
-(`docs/RELEASE-NOTES-v0.1.0-beta.3.md`). The statement check, the drivers, the core and the
+(`docs/RELEASE-NOTES-v0.1.0-beta.3.md`), the fourth `v0.1.0-beta.4`
+(`docs/RELEASE-NOTES-v0.1.0-beta.4.md`). The statement check, the drivers, the core and the
 screens have each been reviewed independently more than once; what the reviews found, what
 was closed and what is still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
@@ -56,7 +57,8 @@ what the connected engine's driver says it can do.
 | The same idea, done differently | The core owns the screen, the driver owns its parts | The driver answers supported, not supported or differs, and describes its own types, options and rules through the contract. |
 | Only this engine has it | The driver | The driver declares the feature and brings its page. Other engines show nothing: no greyed-out placeholder. |
 
-A new engine is a new driver that passes the conformance suite. The core does not change.
+A new engine is a new driver that passes the conformance suite. It adds nothing of its own
+to the core (see "What a new engine may and may not change").
 
 ## The rule that keeps it true
 
@@ -69,6 +71,84 @@ Enforced by tests: `internal/engine` imports the standard library only (written)
 packages import no driver package and contain no driver identifier or engine name (written:
 `internal/core/architecture_test.go`). The only place that knows which drivers exist is the
 program's start-up (`internal/app`, through `internal/drivers`), where they are registered.
+
+## What a new engine may and may not change
+
+Decided by the owner on 15 December 2026, in place of the sentence "the core does not
+change". The main engines, in their order of importance, are PostgreSQL, MariaDB and SQLite.
+An engine added later must fit in without tangling what exists.
+
+**The rule.** A new engine adds nothing of its own to the core. Where it shows that the core
+assumed something, that assumption becomes a general question asked of every engine.
+
+**Why it is needed.** The shared parts were written by looking at the first two engines.
+Whatever those two both have entered the core without a question: a comment on a table and
+on a column, database users, a password at the sign-in, a network address. The study for the
+third engine (December 2026) found two such places in the core and about seven in the
+conformance suite. Each new kind of engine will show more. "The core does not change" cannot
+be kept from the first day. "The core knows no engine" can, and a test holds it (above).
+
+**How an assumption becomes a question.**
+
+1. It is stated without an engine's name: "a table and a column can carry a comment", never
+   "this engine has none".
+2. It enters the list of shared features as one that may vary (`internal/engine/feature.go`),
+   together with the section of the conformance suite that proves it. Every registered
+   driver answers, the earlier ones too: a driver that leaves it out is refused when the
+   program starts, as for every shared feature.
+3. Both answers are proven on real engines. Where the answer is "supported": that the thing
+   works. Where it is "not supported": that a request for it is refused in plain words and
+   changes nothing.
+4. The core acts on the session's answer: the shared screen leaves the part out, and a
+   request that uses it is refused before a driver writes a statement.
+5. The change to `internal/engine` is written in this document with its reason.
+
+Such a change names no engine and compares no driver's identifier; the architecture test
+holds that as before.
+
+**Nothing on a shared screen without a tie.** Every part of a shared screen (a box, a
+column, a button, a tab) is tied to exactly one of three: a feature every engine must have;
+a shared feature the session answered; a field the driver described (`Field`, `TableForm`).
+A part tied to none of them is an assumption and is handled as above. *Planned:* a test that
+holds this for the contract's request types, each optional part naming the feature it needs.
+
+**Which way a difference goes.** Tried in this order:
+
+- The engine's own choice for a shared thing (a storage engine, a collation, a table kept
+  without a row number): a field the driver describes. No change to the core.
+- An idea that means the same to the person in most engines and is missing or different in
+  some (a comment, the rename of an index, a column's place): a shared feature that may vary.
+  It is the answer only where a field cannot carry the difference: the shared screen itself
+  has a part for it, or the core must act on it.
+- Work only one engine has: the driver's own feature and its own page.
+
+**"Not supported" is an answer like any other.** The screens leave the thing out, with no
+greyed-out placeholder; a request for it is refused in plain words; the generated table says
+so. "Differs" carries its one sentence to the place where the difference is met.
+
+**The suite follows the same rule.** A section of the suite is left out for an engine only
+by that engine's answer to a shared feature, never because a harness left a hook empty, and
+the "not supported" answer has a check of its own. Making the suite neutral in this way is
+not weakening it. *Planned* for the places the third engine's study listed: a sign-in without
+a password, no network address, no database users, no connection limit kept by the engine,
+no comments.
+
+**Kinds of database beyond tables.** The features every engine must have today (read a
+table, run SQL) are true of the three main engines and of any engine that holds tables and
+speaks SQL. They are not true of every database: a document store, a key-value store, a graph
+or a search engine has neither. What all of them share is smaller: the connection form the
+driver describes; the sign-in as the person's own user; the tree by the driver's levels and
+kinds; a command in the engine's own language, run under a time limit and a row limit, and
+stopped; a change shown before it runs; the confirmation of a destructive one. Above that,
+the shape of the data (a table of rows and columns, a collection of documents, a space of
+keys, a graph) would be a thing a driver declares, each shape with its shared screen, its
+features and its part of the suite. Only the table shape exists. Nothing of the others is
+designed or written, and the first version holds the three main engines only. This paragraph
+is here so that no rule and no new code writes "every engine has tables and SQL" deeper into
+the core than it is today.
+
+**What to expect.** The first engine of a new kind adds a few questions. Later engines of
+the same kind add fewer, toward none.
 
 ## The contract as written
 
@@ -1159,6 +1239,29 @@ change (a CI job with real engines) is *planned*.
   next page is asked for with the last row's key, which the driver writes and the core
   never reads. The core counts every row against the answer's budget and ends the page
   earlier with the same flag.
+- The tree builds a container's groups from the `Kinds` answer for that place, also where
+  the listing holds no object: both drivers answer every kind they have at a place, 0
+  included, for a place that holds nothing yet. So a database or schema with nothing in it
+  shows its groups with 0 as a filled one does, and what can be made there is offered on
+  its group: a new table by a button on the tables' group that is seen at all times, not
+  only inside the row's menu (`web/src/lib/explorer.ts`, `listChildren`;
+  `web/src/lib/design.ts`, `rowButtonAct`). While that answer is asked for the place says
+  that it loads; without one (the connection does not offer the structure reads, the
+  answer failed, or it names no kind) it says that nothing is here. The page invents no
+  group. Up to `v0.1.0-beta.3` an empty place said only "Nothing here.", and its first
+  table could be made in the SQL console only.
+- A kind the `Kinds` answer counts and the loaded pages of the listing hold nothing of is
+  listed on its own, group by group (functions and procedures, whose names an engine keeps
+  apart from the tables'; a kind on a later page of a long listing). Such a listing of a
+  single group exists only while it is needed. The counts and the listing are two answers
+  and may disagree for a moment after a change (a table dropped, its listing answered
+  before the new counts), which starts one for a group that is not listed apart. It is
+  dropped once both answers are loaded and agree that the group holds nothing, or once
+  the whole listing is loaded and holds the kind (`staleGroupLists`); a request for it
+  still on its way is then not taken. A group that held objects and holds none any more
+  is so shown as every group with nothing in it, and no refresh asks for its list again.
+  While the listing still has a further page, a group's own listing stays: it holds every
+  object of the kind, the loaded pages may hold only some.
 - A described column also says its identity, its generation expression (cut and flagged),
   whether it is stored, its collation and character set, and the keys it takes part in (at
   most eight, flagged). Sequences, functions and procedures are shared kinds; PostgreSQL
@@ -1595,7 +1698,8 @@ review of that round is owed.
   `release/RELEASE.md` is the authority for the procedure, the files of a release and the
   units. The first release is `v0.1.0-beta.1`; the second is `v0.1.0-beta.2`
   (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`); the third is `v0.1.0-beta.3`
-  (`docs/RELEASE-NOTES-v0.1.0-beta.3.md`).
+  (`docs/RELEASE-NOTES-v0.1.0-beta.3.md`); the fourth is `v0.1.0-beta.4`
+  (`docs/RELEASE-NOTES-v0.1.0-beta.4.md`).
 
 ### What the panel way does, and its known limits
 
@@ -1881,8 +1985,55 @@ for each connection.
   `end`). A question asked before a later close
   was sent that finds the thing open decides nothing either, since that close may have closed
   it; one that finds it gone, answered when no close is under way, settles it. For a
-  connection the page says "the program says the connection is open" and no more: a read the
-  person asked for meanwhile may have opened it again. While a connection's close is under
+  connection the page says "the program says the connection is open" and no more. The
+  question about a connection's close answered `connection_busy` counts as open: the program
+  decides "not open" before it asks the driver for a database connection, so only an open
+  connection can be busy (`lib/openConn.ts`, `busyWhileOpen`, with the program's lines).
+  The program signs in to the database on the first request that needs it, so a request
+  sent for a connection the page shows closed would open it again on the program, with
+  nothing on the page holding it and nothing to close it. The rule that prevents it
+  (`lib/guard.ts`, its head; `lib/openConn.ts`, `closeSettled` and `sendable`): a request of
+  an open connection's screens that could sign in (every request checked first, but a read
+  that says `open_only`) is sent only if, at the moment it would be sent, the connection is
+  open on this page and nothing has closed or opened it since the request entered. Known
+  not open by then, it is given up without a word in place, and its place goes with the
+  connection. While a close the person asked for is under way, or its outcome is not known,
+  it is not sent and says so in place (the page's own `close_unknown`); a close of unknown
+  outcome from before the request is first asked about, once, by a question that never
+  waits. A read that waited for a statement of the page is held to the same rule when it is
+  let go. The check of the stored connection before such a request is shared only among
+  requests of one round of opens and closes. While any close of a connection is under way
+  (the person's, or the page's own best-effort close) Open is not offered anywhere (the
+  list of saved connections, the start page, the tree, the places that offer to open again;
+  `offersOpen`) and the page sends none: the close's answer would otherwise say "closed" over
+  an open the program holds. That a close is under way is one fact for both kinds of close,
+  and while it is, nothing but that close's own answer writes the connection's state: what
+  a check found meanwhile (edited or deleted elsewhere) is kept, said when the close did
+  not close, and dropped when it did. The list of saved connections and the panel's start page say a
+  connection's state in the tree's words (`stateWords`): closing while a close is under way,
+  not known after an open of unknown outcome. A console made for a tab whose close waited
+  for that making is closed with the tab; a console whose making is not known is remembered
+  as one the connection may hold, and forgotten only when the connection's close is known
+  done. Known and left: the run of an import job is sent with the page's plain client and
+  signs in whatever the page shows; a request, or the making of a console, that was already
+  on the wire when the close was sent and is served after it opens the connection again on
+  the program, unseen by the page, until the sign-in ends or the time without use is over; a
+  tab closed while its console's making is not known goes without a word in place; a
+  console's run is counted among the requests that could sign in, though the program
+  answers it on its console alone; an open that begins while a waiting request's question
+  is on its way gives that request up; an open still under way when the person's close is
+  sent answers into that close (no screen offers a close while a connection opens); an
+  answer `not_open` that comes during the person's close is not kept, so after a close
+  that did not close the page shows the connection open until the next regular check or
+  request finds it closed; after an open with an edited record whose first reading failed,
+  the offer to try again goes by the driver of the record shown, while the open sends the
+  edited one; a connection the page already left would still send an open if one were
+  asked (none is). The fourth and the fifth independent read of the page's rule (18 and 19
+  December 2026) found the last four; the fifth found nothing more serious. The cure for
+  all of these is in the program, not the
+  page: only the open route signs in, and every other request answers `not_open` on a
+  connection that is not open. That is a change of the program's interface for a later
+  round. While a connection's close is under
   way its open documents stay as they were, covered by the close's progress, and a close that
   did not close shows them again without reading them (`lib/openConn.ts`, the closing phase
   keeps the phase it came from; `app/Shell.tsx`); the tree keeps what it listed and lists
