@@ -28,7 +28,8 @@ object on the right, a dense grid and the console, one page for both ways. The t
 build, sign and verify a release are in `release` (`release/RELEASE.md`); the first release
 is `v0.1.0-beta.1` (`docs/RELEASE-NOTES-v0.1.0-beta.1.md`), the second `v0.1.0-beta.2`
 (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`), the third `v0.1.0-beta.3`
-(`docs/RELEASE-NOTES-v0.1.0-beta.3.md`). The statement check, the drivers, the core and the
+(`docs/RELEASE-NOTES-v0.1.0-beta.3.md`), the fourth `v0.1.0-beta.4`
+(`docs/RELEASE-NOTES-v0.1.0-beta.4.md`). The statement check, the drivers, the core and the
 screens have each been reviewed independently more than once; what the reviews found, what
 was closed and what is still open is written in the sections on known limits below. Every
 section below marked *planned* describes a part that is designed and not written. An engine
@@ -1697,7 +1698,8 @@ review of that round is owed.
   `release/RELEASE.md` is the authority for the procedure, the files of a release and the
   units. The first release is `v0.1.0-beta.1`; the second is `v0.1.0-beta.2`
   (`docs/RELEASE-NOTES-v0.1.0-beta.2.md`); the third is `v0.1.0-beta.3`
-  (`docs/RELEASE-NOTES-v0.1.0-beta.3.md`).
+  (`docs/RELEASE-NOTES-v0.1.0-beta.3.md`); the fourth is `v0.1.0-beta.4`
+  (`docs/RELEASE-NOTES-v0.1.0-beta.4.md`).
 
 ### What the panel way does, and its known limits
 
