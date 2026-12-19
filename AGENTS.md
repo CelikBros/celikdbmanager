@@ -69,6 +69,9 @@ The owner's word always comes first.
   in a file, a file name or a commit message. Commits carry the GitHub account only.
 - When the owner is away, keep working. Wait only for a question that truly needs him.
 - Leave nothing behind: no stray files, branches or test machines.
+- 2026-12-19: the project's state, the technical decisions and their reasons, the finished
+  and the waiting work and the points to watch are kept in `PROJECT_STATUS.md`, brought up
+  to date after every important change.
 - Before building a common system (update, licence, website, operation guidance, skins and
   the like), read the owner's shared catalogue of proven systems and start from what is
   there. Other projects' folders are read-only. No secret, key, real server address or
