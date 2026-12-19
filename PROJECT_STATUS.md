@@ -147,7 +147,7 @@ the work, with their reasons:
   CelikPanel; only own notes are written there, and never a secret or a real address.
 - Product pages say only what is built, and never call the tool open source.
 - The SQLite layer exists only outside the repository until it is committed: its saved
-  state is in the untracked folder `.claude/wip/` of the workstation.
+  state is in an untracked folder of the workstation that the workstation's own notes name.
 - Work that was cut off (a closed editor, a usage limit) is picked up from this file, the
   workstation's own notes, and the saved folder; nothing is assumed finished that was not
   run again.
